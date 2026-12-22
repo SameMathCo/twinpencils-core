@@ -1,7 +1,9 @@
 {
   "name": "@samemathco/specs",
   "version": "0.1.0",
-  "private": true,
+  "publishConfig": {
+    "access": "public"
+  },
   "description": "Versioned JSON contracts (fixed-monthly.v1, transaction-log.v1, validation-result.v1), product rule catalogs, 30 golden installment fixtures, and zero-dependency conformance comparator.",
   "type": "module",
   "license": "Apache-2.0",

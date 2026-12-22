@@ -7,7 +7,6 @@ license = "Apache-2.0"
 repository = "https://github.com/SameMathCo/twinpencils-core"
 documentation = "https://docs.rs/twinpencils-wasm"
 readme = "README.md"
-publish = false
 keywords = ["finance", "lending", "wasm", "webassembly", "deterministic"]
 categories = ["finance", "wasm"]
 include = [

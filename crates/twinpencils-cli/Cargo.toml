@@ -7,7 +7,6 @@ license = "Apache-2.0"
 repository = "https://github.com/SameMathCo/twinpencils-core"
 documentation = "https://github.com/SameMathCo/twinpencils-core#readme"
 readme = "README.md"
-publish = false
 keywords = ["finance", "lending", "cli", "conformance", "deterministic"]
 categories = ["command-line-utilities", "finance"]
 include = [

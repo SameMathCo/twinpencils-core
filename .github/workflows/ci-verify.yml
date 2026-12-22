@@ -259,7 +259,7 @@ jobs:
           chmod +x "$CLI_BIN"
           node scripts/ci/test-binary-paths.mjs --repo . --unpacked dist/unpacked --cli-bin "$CLI_BIN"
           node scripts/ci/test-doc-links.mjs --repo . --unpacked dist/unpacked
-          node scripts/ci/verify-apache2-candidate.mjs --repo . --unpacked dist/unpacked
+          node scripts/ci/verify-apache2-candidate.mjs --repo . --unpacked dist/unpacked --allow-publish-enabled
           node scripts/ci/test-overflow-boundaries.mjs --npm-core dist/unpacked/npm-core --cli-bin "$CLI_BIN"
 
   # ---------------------------------------------------------------------------

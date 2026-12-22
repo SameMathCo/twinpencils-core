@@ -1,7 +1,9 @@
 {
   "name": "@samemathco/twinpencils-core",
   "version": "0.1.0",
-  "private": true,
+  "publishConfig": {
+    "access": "public"
+  },
   "description": "Deterministic Rust/WebAssembly financial calculation engine (exact i128 rational math, 6 day-count conventions, 12 rounding modes, DSI, fees, TILA APR, servicing, verification, proof checks).",
   "type": "module",
   "license": "Apache-2.0",
