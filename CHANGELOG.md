@@ -4,7 +4,15 @@ All notable changes to `twinpencils-core`, `twinpencils-wasm`, `twinpencils-cli`
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.1.2] - 2026-12-22
+## [0.1.3] - 2026-12-22
+
+### Fixed
+- **Amortized early-payoff overpayment conservation (#20):** When unearned future interest credit exceeds remaining principal on an early payoff, the full borrower credit difference is now reported in `summary.unallocatedOverpaymentCents` and `highlights.overpaymentCents` (never dropped), and independently enforced by `INV_PAYOFF_CONSERVATION` in `certifyServicingLoan`. Updated `INV_BILL_CONSERVATION` law text to document the paid-in-full bill-closure clause accurately.
+- **DSI Three-View delinquency count after missed payments (#20):** Mark a term satisfied once its scheduled installment (`o_pmt`) has been received (matching `evaluateServicingLoan`), preventing borrowers who miss 2+ payments and resume from showing inflated delinquent term counts.
+- **`SEMI_MONTHLY` month-end anchor stability (#20):** Anchor both monthly due dates directly to `start.day` (`start.day` and `start.day ± 15`), clamping only per target month so short months (e.g., February) never shift subsequent mid-month due dates.
+- **Regression & mutation coverage (#20):** Added unit, WASM, and scaled property-test coverage for all three #20 fixes plus the 4 remaining mutation killers (monthly TILA APR month-end rule, half-month TILA odd-day divisor 15 vs 14, half-month 15-day spacing, and zero-balance bill interest).
+
+## [0.1.2] - 2026-12-22 *(Yanked on crates.io / Deprecated on npm)*
 
 ### Added
 - Scaled 7-family differential & property-based test suite (`crates/twinpencils-core/tests/property_scale_suite.rs`, 1,000 loans default / 10,000 loans via `TWINPENCILS_PROP_SCALE=10` with daily randomized `TWINPENCILS_PROP_SEED` in `nightly-formal.yml`).

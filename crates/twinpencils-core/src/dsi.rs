@@ -450,7 +450,6 @@ pub fn evaluate_dsi_three_view(input: &DsiReamortInput) -> Result<DsiReamortRepo
         last_pay_date: Ymd,
         eff_rate: i64,
         total_paid: i64,
-        end_unpaid_int: i64,
     }
     let mut actual_per_term: Vec<Option<ActualTermAccum>> = (0..periods.len()).map(|_| None).collect();
     let mut act_bal = input.principal_cents;
@@ -509,7 +508,6 @@ pub fn evaluate_dsi_three_view(input: &DsiReamortInput) -> Result<DsiReamortRepo
             rem_cash -= alloc_cash;
             bal_cursor = (bal_cursor - alloc_prin).max(0);
             let slice_end_bal = if rem_cash == 0 { act_bal } else { bal_cursor };
-            let slice_unpaid_int = if rem_cash == 0 { act_unpaid_int } else { 0 };
             let slice_days = rem_days;
             rem_days = 0;
 
@@ -522,7 +520,6 @@ pub fn evaluate_dsi_three_view(input: &DsiReamortInput) -> Result<DsiReamortRepo
                     entry.last_pay_date = *pay_date;
                     entry.eff_rate = act_eff_rate;
                     entry.total_paid = checked_add_i64(entry.total_paid, alloc_cash, "actualTotalPaidCents")?;
-                    entry.end_unpaid_int = slice_unpaid_int;
                 }
                 None => {
                     actual_per_term[idx] = Some(ActualTermAccum {
@@ -534,13 +531,12 @@ pub fn evaluate_dsi_three_view(input: &DsiReamortInput) -> Result<DsiReamortRepo
                         last_pay_date: *pay_date,
                         eff_rate: act_eff_rate,
                         total_paid: alloc_cash,
-                        end_unpaid_int: slice_unpaid_int,
                     });
                 }
             }
 
             let entry = actual_per_term[idx].as_ref().unwrap();
-            let satisfied = entry.end_bal == 0 || (entry.end_unpaid_int == 0 && entry.total_paid >= o_pmt);
+            let satisfied = entry.end_bal == 0 || entry.total_paid >= o_pmt;
             if satisfied && fifo_term_idx + 1 < periods.len() {
                 fifo_term_idx += 1;
             }
@@ -592,8 +588,7 @@ pub fn evaluate_dsi_three_view(input: &DsiReamortInput) -> Result<DsiReamortRepo
                 let a_date = acc_row.last_pay_date;
                 let a_rate = acc_row.eff_rate;
                 let a_total_paid = acc_row.total_paid;
-                let a_unpaid_int = acc_row.end_unpaid_int;
-                let is_full_paid = a_end == 0 || (a_unpaid_int == 0 && a_total_paid >= o_pmt);
+                let is_full_paid = a_end == 0 || a_total_paid >= o_pmt;
                 if is_full_paid {
                     paid_term_count += 1;
                     re_bal = a_end;

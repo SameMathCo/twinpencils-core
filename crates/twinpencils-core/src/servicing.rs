@@ -11,7 +11,7 @@
 use crate::calendar::{
     calculate_payoff_quote, days_between_convention, try_interest_cents_for_interval, DayCountConvention,
 };
-use crate::date::{days_in_month, Ymd};
+use crate::date::Ymd;
 use crate::dsi::accrue_across_rates;
 use crate::fixed_monthly::level_payment_cents;
 use crate::rounding::RoundingMode;
@@ -60,18 +60,16 @@ impl PaymentFrequency {
         match self {
             PaymentFrequency::Monthly => start.add_months(period as i32, Some(start.day)),
             PaymentFrequency::SemiMonthly => {
-                // Calendar half-months: 2 payments per month (no 15-day drift over 12+ months)
+                // Calendar half-months anchored strictly to `start.day` (clamped only per target month):
+                //   start.day <= 15 => anchor days are (start.day, start.day + 15)
+                //   start.day >  15 => anchor days are (start.day - 15, start.day)
                 let whole_months = (period / 2) as i32;
                 if period % 2 == 0 {
                     start.add_months(whole_months, Some(start.day))
+                } else if start.day <= 15 {
+                    start.add_months(whole_months, Some(start.day + 15))
                 } else {
-                    let base = start.add_months(whole_months, Some(start.day));
-                    if base.day <= 15 {
-                        let max_d = days_in_month(base.year, base.month);
-                        Ymd::new(base.year, base.month, (base.day + 15).min(max_d)).unwrap()
-                    } else {
-                        base.add_months(1, Some(base.day - 15))
-                    }
+                    start.add_months(whole_months + 1, Some(start.day - 15))
                 }
             }
             PaymentFrequency::BiWeekly => start.add_days(period as i64 * 14),
@@ -1511,8 +1509,13 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
         .map(|(_, r)| *r)
         .unwrap_or(base_rate);
 
-    let (remaining_principal, accrued_interest_to_snapshot_cents, payoff_quote_cents, per_diem_micro_cents) =
-        if input.billing_model == BillingModel::DailySimpleInterest {
+    let (
+        remaining_principal,
+        accrued_interest_to_snapshot_cents,
+        payoff_quote_cents,
+        per_diem_micro_cents,
+        prepaid_overpayment_refund,
+    ) = if input.billing_model == BillingModel::DailySimpleInterest {
             let per_diem = calculate_payoff_quote(
                 dsi_principal,
                 active_rate_at_snapshot,
@@ -1528,7 +1531,7 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
                 unpaid_fees_now,
                 "payoffQuoteCents",
             )?;
-            (dsi_principal, dsi_unpaid_interest, payoff_total, per_diem)
+            (dsi_principal, dsi_unpaid_interest, payoff_total, per_diem, 0i64)
         } else {
             let rem_prin = checked_sub_i64(
                 checked_add_i64(input.principal_cents, mod_cents_as_of_snapshot, "remainingPrincipalCents")?,
@@ -1591,6 +1594,7 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
             };
 
             let effective_rem_prin = (rem_prin - excess_future_prepaid).max(0);
+            let prepaid_overpayment = (excess_future_prepaid - rem_prin).max(0);
             let total_accrued_unpaid =
                 checked_add_i64(unpaid_billed_interest, stub_unpaid, "accruedInterestToSnapshotCents")?;
             let per_diem = calculate_payoff_quote(
@@ -1608,8 +1612,21 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
                 unpaid_fees_now,
                 "payoffQuoteCents",
             )?;
-            (effective_rem_prin, total_accrued_unpaid, payoff_total, per_diem)
+            (
+                effective_rem_prin,
+                total_accrued_unpaid,
+                payoff_total,
+                per_diem,
+                prepaid_overpayment,
+            )
         };
+
+    // Issue #20: Never drop borrower overpayment when unearned future interest credit exceeds remaining principal
+    let total_overpayment_cents = checked_add_i64(
+        total_overpayment_cents,
+        prepaid_overpayment_refund,
+        "unallocatedOverpaymentCents",
+    )?;
 
     let is_paid_in_full = if input.billing_model == BillingModel::DailySimpleInterest {
         remaining_principal == 0 && accrued_interest_to_snapshot_cents == 0 && unpaid_fees_now == 0

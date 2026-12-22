@@ -3822,4 +3822,260 @@ mod tests {
         // (c)(6)(i) Weekly: $1,000, 1978-01-10, 52x $21 from 1978-01-17 -> 17.55% exact actuarial
         assert_apr("(c)(6)(i)", Ymd::new(1978, 1, 10).unwrap(), 100_000, reg_days(Ymd::new(1978, 1, 17).unwrap(), 7, 52, 2_100), 52.0, 17.55, 0.02);
     }
+
+    #[test]
+    fn issue_20_early_payoff_overpayment_three_view_semi_monthly_and_4_mutation_killers() {
+        use crate::calendar::DayCountConvention;
+        use crate::dsi::{evaluate_dsi_three_view, DsiReamortInput, DsiReceipt};
+        use crate::fixed_monthly::try_build_fixed_monthly_schedule;
+        use crate::formal_proofs::{certify_servicing_loan, verify_servicing_report_invariants};
+        use crate::rounding::RoundingMode;
+        use crate::servicing::{
+            evaluate_servicing_loan, AllocationStrategy, BillingModel, PaymentFrequency,
+            ServicingBalanceMod, ServicingDeposit, ServicingLoanInput,
+        };
+        use crate::tila::{generate_tila_disclosure_dated, TilaPaymentRow};
+
+        // 1. Issue #20 Bug 1: AMORTIZED early payoff reports borrower overpayment ($206.66) & ProofCertificate catches tampering
+        let base_loan = ServicingLoanInput {
+            id: "R19".into(),
+            name: "Issue 20 Repro".into(),
+            description: String::new(),
+            start_date: "2026-01-01".into(),
+            snapshot_date: "2026-03-15".into(),
+            principal_cents: 1_000_000,
+            annual_rate_bps: 1200,
+            term_months: 12,
+            term_extension_months: 0,
+            origination_fee_cents: 0,
+            billing_model: BillingModel::Amortized,
+            allocation_strategy: AllocationStrategy::Fifo,
+            convention: DayCountConvention::Thirty360,
+            rounding_mode: RoundingMode::RoundHalfEven,
+            custom_waterfall: vec![],
+            rate_overrides: vec![],
+            payment_overrides: vec![],
+            balance_modifications: vec![],
+            per_term_fees: vec![],
+            deposits: vec![ServicingDeposit {
+                id: "D1".into(),
+                effective_date: "2026-02-01".into(),
+                clearing_date: None,
+                amount_cents: 1_040_000,
+                channel: "ACH".into(),
+                active: true,
+                is_adhoc_refund: false,
+                refunds: vec![],
+                note: String::new(),
+            }],
+            payment_frequency: PaymentFrequency::Monthly,
+            interest_only_periods: 0,
+            balloon_payment_cents: None,
+            rate_floor_bps: None,
+            rate_cap_bps: None,
+            skipped_periods: vec![],
+            due_date_overrides: vec![],
+            convert_excess_to_principal: false,
+            pre_bill_days: 0,
+        };
+        let early_rep = evaluate_servicing_loan(&base_loan).unwrap();
+        assert_eq!(early_rep.summary.payoff_quote_cents, 0);
+        assert!(early_rep.highlights.is_paid_in_full);
+        assert_eq!(early_rep.summary.unallocated_overpayment_cents, 20_666);
+        assert_eq!(early_rep.highlights.overpayment_cents, 20_666);
+        assert!(early_rep.highlights.has_overpayment);
+        assert_eq!(certify_servicing_loan(&base_loan).unwrap().status, "CERTIFIED");
+
+        // Certificate tamper test: hiding borrower overpayment must fail INV_PAYOFF_CONSERVATION
+        let mut tampered = early_rep.clone();
+        tampered.summary.unallocated_overpayment_cents = 0;
+        tampered.highlights.overpayment_cents = 0;
+        let tam_cert = verify_servicing_report_invariants(&base_loan, &tampered).unwrap();
+        assert_eq!(tam_cert.status, "INVARIANT_FAILED");
+        assert!(!tam_cert.invariants.iter().find(|i| i.id == "INV_PAYOFF_CONSERVATION").unwrap().passed);
+
+        // 2. Issue #20 Bug 2: evaluateDsiThreeView delinquency count matches evaluateServicingLoan after missed payments
+        let sched = try_build_fixed_monthly_schedule(Ymd::new(2025, 1, 1).unwrap(), 1_000_000, 2400, 36).unwrap();
+        for (missed, expected_late) in [
+            (vec![3usize, 4], 2usize),
+            (vec![3, 4, 5], 3),
+            (vec![2, 3, 4, 5, 6, 7], 6),
+        ] {
+            let paid: Vec<DsiReceipt> = sched
+                .schedule
+                .iter()
+                .take(12)
+                .enumerate()
+                .filter(|(idx, _)| !missed.contains(&(idx + 1)))
+                .map(|(_, r)| DsiReceipt {
+                    id: r.due_date.clone(),
+                    date: r.due_date.clone(),
+                    amount_cents: sched.regular_payment_cents,
+                })
+                .collect();
+            let tv = evaluate_dsi_three_view(&DsiReamortInput {
+                start_date: "2025-01-01".into(),
+                as_of_date: "2026-01-15".into(),
+                principal_cents: 1_000_000,
+                annual_rate_bps: 2400,
+                term_months: 36,
+                convention: DayCountConvention::Actual365,
+                rounding_mode: RoundingMode::RoundHalfEven,
+                rate_changes: vec![],
+                payments: paid.clone(),
+            })
+            .unwrap();
+            let mut srv_in = base_loan.clone();
+            srv_in.start_date = "2025-01-01".into();
+            srv_in.snapshot_date = "2026-01-15".into();
+            srv_in.annual_rate_bps = 2400;
+            srv_in.term_months = 36;
+            srv_in.billing_model = BillingModel::DailySimpleInterest;
+            srv_in.convention = DayCountConvention::Actual365;
+            srv_in.deposits = paid
+                .iter()
+                .map(|p| ServicingDeposit {
+                    id: p.id.clone(),
+                    effective_date: p.date.clone(),
+                    clearing_date: None,
+                    amount_cents: p.amount_cents,
+                    channel: "ACH".into(),
+                    active: true,
+                    is_adhoc_refund: false,
+                    refunds: vec![],
+                    note: String::new(),
+                })
+                .collect();
+            let srv = evaluate_servicing_loan(&srv_in).unwrap();
+            let srv_late = srv.bills.iter().filter(|b| b.days_past_due > 0).count();
+            assert_eq!(srv_late, expected_late);
+            assert_eq!(tv.delinquent_term_count, expected_late);
+        }
+
+        // 3. Issue #20 Bug 3 + MK3: SEMI_MONTHLY month-end anchoring (29th/30th/31st) & 15-day half-month spacing
+        let mut semi_end = base_loan.clone();
+        semi_end.start_date = "2026-01-31".into();
+        semi_end.snapshot_date = "2026-01-31".into();
+        semi_end.deposits.clear();
+        semi_end.payment_frequency = PaymentFrequency::SemiMonthly;
+        let semi_rep = evaluate_servicing_loan(&semi_end).unwrap();
+        let got_dates: Vec<&str> = semi_rep.bills.iter().take(8).map(|b| b.due_date.as_str()).collect();
+        assert_eq!(
+            got_dates,
+            vec![
+                "2026-02-16",
+                "2026-02-28",
+                "2026-03-16",
+                "2026-03-31",
+                "2026-04-16",
+                "2026-04-30",
+                "2026-05-16",
+                "2026-05-31",
+            ]
+        );
+        let mut semi_first = semi_end.clone();
+        semi_first.start_date = "2026-01-01".into();
+        semi_first.snapshot_date = "2026-01-01".into();
+        let semi_first_rep = evaluate_servicing_loan(&semi_first).unwrap();
+        assert_eq!(semi_first_rep.bills[0].due_date, "2026-01-16");
+        assert_eq!(semi_first_rep.bills[1].due_date, "2026-02-01");
+
+        // 4. MK1: Monthly TILA APR month-end rule (2025-02-28 -> 2025-03-31 is 1.0 exact unit period, not 1 + 3/30)
+        let mk_reg_rows = |dates: &[&str]| -> Vec<TilaPaymentRow> {
+            dates
+                .iter()
+                .enumerate()
+                .map(|(k, d)| TilaPaymentRow {
+                    payment_number: (k + 1) as u32,
+                    payment_date: (*d).into(),
+                    payment_amount_cents: 90_000,
+                    principal_cents: 0,
+                    interest_cents: 0,
+                    fees_cents: 0,
+                    balance_cents: 0,
+                })
+                .collect()
+        };
+        let eom_dates = [
+            "2025-03-31", "2025-04-30", "2025-05-31", "2025-06-30", "2025-07-31", "2025-08-31",
+            "2025-09-30", "2025-10-31", "2025-11-30", "2025-12-31", "2026-01-31", "2026-02-28",
+        ];
+        let reg_dates = [
+            "2025-02-01", "2025-03-01", "2025-04-01", "2025-05-01", "2025-06-01", "2025-07-01",
+            "2025-08-01", "2025-09-01", "2025-10-01", "2025-11-01", "2025-12-01", "2026-01-01",
+        ];
+        let tila_eom = generate_tila_disclosure_dated(
+            Ymd::new(2025, 2, 28).unwrap(),
+            1_000_000,
+            0,
+            mk_reg_rows(&eom_dates),
+            12.0,
+        )
+        .unwrap();
+        let tila_reg = generate_tila_disclosure_dated(
+            Ymd::new(2025, 1, 1).unwrap(),
+            1_000_000,
+            0,
+            mk_reg_rows(&reg_dates),
+            12.0,
+        )
+        .unwrap();
+        assert!(
+            (tila_eom.annual_percentage_rate_pct - tila_reg.annual_percentage_rate_pct).abs() < 0.01,
+            "Month-end rule broken: EOM APR {:.4}% != regular monthly APR {:.4}%",
+            tila_eom.annual_percentage_rate_pct,
+            tila_reg.annual_percentage_rate_pct
+        );
+
+        // 5. MK2: Half-month TILA APR odd days divided by 15 (not 14): 2 payments of $5,500 on 2025-01-23 & 2025-02-08 (7 odd days)
+        let semi_odd_rows = vec![
+            TilaPaymentRow { payment_number: 1, payment_date: "2025-01-23".into(), payment_amount_cents: 550_000, principal_cents: 0, interest_cents: 0, fees_cents: 0, balance_cents: 0 },
+            TilaPaymentRow { payment_number: 2, payment_date: "2025-02-08".into(), payment_amount_cents: 550_000, principal_cents: 0, interest_cents: 0, fees_cents: 0, balance_cents: 0 },
+        ];
+        let tila_semi_odd = generate_tila_disclosure_dated(
+            Ymd::new(2025, 1, 1).unwrap(),
+            1_000_000,
+            0,
+            semi_odd_rows,
+            24.0,
+        )
+        .unwrap();
+        // Exact Reg Z Appendix J root with f = 7/15: 550000/((1 + 7/15*i)*(1+i)) + 550000/((1 + 7/15*i)*(1+i)^2) = 1000000
+        let i_semi = tila_semi_odd.annual_percentage_rate_pct / 100.0 / 24.0;
+        let f_15 = 7.0 / 15.0;
+        let pv_15 = 550_000.0 / ((1.0 + f_15 * i_semi) * (1.0 + i_semi))
+            + 550_000.0 / ((1.0 + f_15 * i_semi) * (1.0 + i_semi).powi(2));
+        assert!(
+            (pv_15 - 1_000_000.0).abs() < 25.0,
+            "Semi-monthly odd-day divisor must be 15 (PV residual={:.2}, APR={:.4}%)",
+            pv_15 - 1_000_000.0,
+            tila_semi_odd.annual_percentage_rate_pct
+        );
+
+        // 6. MK4: Bill-building loop must charge $0 interest during zero-balance intervals (servicing.rs#L585)
+        let mut zero_bal_bill_loan = base_loan.clone();
+        zero_bal_bill_loan.start_date = "2025-01-01".into();
+        zero_bal_bill_loan.snapshot_date = "2025-02-01".into();
+        zero_bal_bill_loan.principal_cents = 100_000;
+        zero_bal_bill_loan.billing_model = BillingModel::DailySimpleInterest;
+        zero_bal_bill_loan.convention = DayCountConvention::Actual365;
+        zero_bal_bill_loan.deposits.clear();
+        zero_bal_bill_loan.balance_modifications = vec![
+            ServicingBalanceMod {
+                id: "M0".into(),
+                effective_date: "2025-01-01".into(),
+                amount_cents: -100_000,
+                reason: "Zero out".into(),
+            },
+            ServicingBalanceMod {
+                id: "M1".into(),
+                effective_date: "2025-01-20".into(),
+                amount_cents: 50_000,
+                reason: "Re-advance".into(),
+            },
+        ];
+        let zb_rep = evaluate_servicing_loan(&zero_bal_bill_loan).unwrap();
+        // 12 days (2025-01-20..2025-02-01) on $500 at 12% Actual/365 = 197 cents (NOT 31 days = 510 cents)
+        assert_eq!(zb_rep.bills[0].scheduled_interest_cents, 197);
+    }
 }

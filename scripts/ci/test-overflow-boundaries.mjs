@@ -1470,6 +1470,63 @@ for (const [label, amt, rate, term] of [
   assert.equal(iss16TwoPartial.rows[0].reAmortizedInterestCents, iss16Replay.totalAccruedInterestCents);
   assert.equal(iss16TwoPartial.rows[0].reAmortizedInterestCents, 9582);
   passed += 1;
+
+  // Issue #20: AMORTIZED early-payoff overpayment, DSI three-view missed+resumed delinquency, SEMI_MONTHLY month-end anchor
+  const iss20EarlyInput = {
+    ...iss15Base,
+    id: 'ISS20-EARLY',
+    startDate: '2026-01-01',
+    snapshotDate: '2026-03-15',
+    billingModel: 'AMORTIZED',
+    convention: 'THIRTY_360',
+    deposits: [{ id: 'D1', effectiveDate: '2026-02-01', amountCents: 1_040_000 }],
+  };
+  const iss20Early = core.evaluateServicingLoan(iss20EarlyInput);
+  assert.equal(iss20Early.summary.payoffQuoteCents, 0);
+  assert.equal(iss20Early.summary.unallocatedOverpaymentCents, 20_666);
+  assert.equal(iss20Early.highlights.overpaymentCents, 20_666);
+  assert.equal(iss20Early.highlights.hasOverpayment, true);
+  assert.equal(core.certifyServicingLoan(iss20EarlyInput).status, 'CERTIFIED');
+
+  const iss20Plan = core.calculateLoanSchedule('2025-01-01', 1_000_000, 2400, 36);
+  for (const [missed, expLate] of [
+    [[3, 4], 2],
+    [[3, 4, 5], 3],
+    [[2, 3, 4, 5, 6, 7], 6],
+  ]) {
+    const paid = iss20Plan.schedule
+      .slice(0, 12)
+      .filter((_, idx) => !missed.includes(idx + 1))
+      .map((r) => ({ id: r.dueDate, date: r.dueDate, amountCents: iss20Plan.regularPaymentCents }));
+    const tv = core.evaluateDsiThreeView({
+      startDate: '2025-01-01',
+      asOfDate: '2026-01-15',
+      principalCents: 1_000_000,
+      annualRateBps: 2400,
+      termMonths: 36,
+      convention: 'ACTUAL_365',
+      roundingMode: 'ROUND_HALF_EVEN',
+      rateChanges: [],
+      payments: paid,
+    });
+    assert.equal(tv.delinquentTermCount, expLate);
+  }
+
+  const iss20Semi = core.evaluateServicingLoan({
+    ...iss15Base,
+    id: 'ISS20-SEMI',
+    startDate: '2026-01-31',
+    snapshotDate: '2026-01-31',
+    billingModel: 'AMORTIZED',
+    convention: 'THIRTY_360',
+    paymentFrequency: 'SEMI_MONTHLY',
+    deposits: [],
+  });
+  assert.deepEqual(
+    iss20Semi.bills.slice(0, 8).map((b) => b.dueDate),
+    ['2026-02-16', '2026-02-28', '2026-03-16', '2026-03-31', '2026-04-16', '2026-04-30', '2026-05-16', '2026-05-31'],
+  );
+  passed += 1;
 }
 
 // 4. Native release CLI boundary checks (if --cli-bin provided)

@@ -139,7 +139,7 @@ pub fn verify_servicing_report_invariants(
     }
     invariants.push(FormalInvariantCheck {
         id: "INV_BILL_CONSERVATION".into(),
-        law: "paid_fees + paid_interest + paid_principal == total_paid && total_paid + remaining == total_due".into(),
+        law: "paid_fees + paid_interest + paid_principal == total_paid && (is_paid_in_full ? remaining == 0 && status == PAID && total_paid <= total_due : total_paid + remaining == total_due)".into(),
         passed: bill_conservation_ok,
         verifier: "rust-core-runtime".into(),
         detail: if bill_conservation_ok {
@@ -752,20 +752,31 @@ fn verify_payoff_invariant(
             let expected_payoff = prin
                 .checked_add(unpaid_int)
                 .and_then(|v| v.checked_add(unpaid_fees_now));
+            let mut trace_overpayment = 0i64;
+            for t in report.deposit_traces.iter().filter(|t| t.active && t.applied_as_of_snapshot) {
+                match trace_overpayment.checked_add(t.unallocated_excess_cents) {
+                    Some(v) => trace_overpayment = v,
+                    None => return (false, "Overflow summing DSI trace unallocated excess.".into()),
+                }
+            }
             if prin != s.remaining_principal_cents
                 || unpaid_int != s.accrued_interest_to_snapshot_cents
                 || expected_payoff != Some(s.payoff_quote_cents)
+                || trace_overpayment != s.unallocated_overpayment_cents
+                || report.highlights.overpayment_cents != s.unallocated_overpayment_cents
             {
                 return (
                     false,
                     format!(
-                        "DSI ledger mismatch: expected(prin={}, unpaidInt={}, payoff={:?}) != summary(prin={}, unpaidInt={}, payoff={}).",
+                        "DSI ledger mismatch: expected(prin={}, unpaidInt={}, payoff={:?}, overpay={}) != summary(prin={}, unpaidInt={}, payoff={}, overpay={}).",
                         prin,
                         unpaid_int,
                         expected_payoff,
+                        trace_overpayment,
                         s.remaining_principal_cents,
                         s.accrued_interest_to_snapshot_cents,
-                        s.payoff_quote_cents
+                        s.payoff_quote_cents,
+                        s.unallocated_overpayment_cents
                     ),
                 );
             }
@@ -925,6 +936,15 @@ fn verify_payoff_invariant(
             };
 
             let expected_prin = (rem_prin_raw - excess_future_prepaid).max(0);
+            let expected_prepaid_overpayment = (excess_future_prepaid - rem_prin_raw).max(0);
+            let mut trace_overpayment = 0i64;
+            for t in report.deposit_traces.iter().filter(|t| t.active && t.applied_as_of_snapshot) {
+                match trace_overpayment.checked_add(t.unallocated_excess_cents) {
+                    Some(v) => trace_overpayment = v,
+                    None => return (false, "Overflow summing amortized trace unallocated excess.".into()),
+                }
+            }
+            let expected_overpayment = trace_overpayment.checked_add(expected_prepaid_overpayment);
             if expected_prin != s.remaining_principal_cents {
                 return (
                     false,
@@ -941,15 +961,19 @@ fn verify_payoff_invariant(
                 .and_then(|v| v.checked_add(unpaid_fees_now));
             if expected_accrued != Some(s.accrued_interest_to_snapshot_cents)
                 || expected_payoff != Some(s.payoff_quote_cents)
+                || expected_overpayment != Some(s.unallocated_overpayment_cents)
+                || report.highlights.overpayment_cents != s.unallocated_overpayment_cents
             {
                 return (
                     false,
                     format!(
-                        "Amortized payoff mismatch: expected(unpaidInt={:?}, payoff={:?}) != summary(unpaidInt={}, payoff={}).",
+                        "Amortized payoff/overpayment mismatch: expected(unpaidInt={:?}, payoff={:?}, overpay={:?}) != summary(unpaidInt={}, payoff={}, overpay={}).",
                         expected_accrued,
                         expected_payoff,
+                        expected_overpayment,
                         s.accrued_interest_to_snapshot_cents,
-                        s.payoff_quote_cents
+                        s.payoff_quote_cents,
+                        s.unallocated_overpayment_cents
                     ),
                 );
             }
