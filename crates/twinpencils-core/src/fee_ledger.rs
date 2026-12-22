@@ -11,14 +11,14 @@ use std::collections::{HashMap, HashSet};
 pub const FEE_LEDGER_VERSION: &str = "fee-ledger.v1";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FeeTier {
     pub up_to_balance_cents: Option<i64>,
     pub fee_cents: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FeeCalculationRule {
     pub mode: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -34,7 +34,7 @@ pub struct FeeCalculationRule {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FeeRuleDefinition {
     pub code: String,
     pub label: String,
@@ -58,7 +58,7 @@ pub struct FeeRuleDefinition {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FeeLedgerContract {
     pub start_date: String,
     pub principal_cents: i64,
@@ -69,7 +69,7 @@ pub struct FeeLedgerContract {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "type")]
+#[serde(tag = "type", deny_unknown_fields)]
 pub enum FeeLedgerEvent {
     #[serde(rename = "payment", rename_all = "camelCase")]
     Payment {
@@ -181,7 +181,7 @@ impl FeeLedgerEvent {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FeeLedgerInput {
     pub version: String,
     pub loan_id: String,
@@ -268,7 +268,7 @@ pub struct RetroactiveInterestAudit {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ServicerFeeStatement {
     pub source: String,
     pub reported_ending_principal_cents: i64,
@@ -1737,10 +1737,16 @@ pub fn replay_fee_ledger(input: &FeeLedgerInput) -> Value {
                         None,
                     );
                 };
-                let Some(drift) = primary
+                let primary_total_owed = primary
                     .totals
                     .ending_principal_cents
-                    .checked_sub(clean.totals.ending_principal_cents)
+                    .checked_add(primary.totals.unpaid_interest_cents);
+                let clean_total_owed = clean
+                    .totals
+                    .ending_principal_cents
+                    .checked_add(clean.totals.unpaid_interest_cents);
+                let Some(drift) = primary_total_owed
+                    .and_then(|p| clean_total_owed.and_then(|c| p.checked_sub(c)))
                 else {
                     return fail_value(
                         "INVALID_INPUT",

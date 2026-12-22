@@ -8,7 +8,7 @@ This document tracks post-`v0.1.x` features (including items raised in [Issue #1
 - **Sub-basis-point rate precision in `verifyLoan` / `verifyPortfolio`** (`10^-9` scale, e.g., `0.07125` = `7.125%`).
 
 ## Intentional `v1` Design Boundaries (Not Bugs)
-- **Frozen `v1` versioned contracts (`fixed-monthly.v1`, `transaction-log.v1`, `fee-ledger.v1`):** Term caps (`12` / `60` months) and 1st-of-month start-date rules are frozen by the published `@samemathco/specs@0.1.0` JSON Schemas and conformance suite. Broadening them requires `v2` contract versions rather than mutating `v1`. Use the general calculators (`calculateLoanSchedule`, `evaluateServicingLoan`, `replayDsiLoan`) for up to 360–600 months and arbitrary civil dates.
+- **Frozen `v1` versioned contracts (`fixed-monthly.v1`, `transaction-log.v1`, `fee-ledger.v1`):** Term caps (`12` / `60` months) and 1st-of-month start-date rules are frozen by the published `@samemathco/specs@0.1.0` JSON Schemas and conformance suite. Broadening them requires `v2` contract versions rather than mutating `v1`. Use the general calculators (`calculateLoanSchedule`, `evaluateServicingLoan`, `replayDsiLoan`) for up to 360 periods and arbitrary civil dates.
 - **No bundled IANA `tzdata` inside the zero-dependency WASM kernel:** Shipping a multi-hundred-KB timezone database conflicts with keeping `@samemathco/twinpencils-core` compact and zero-dependency. Callers should resolve local civil offsets via standard host APIs (`Intl.DateTimeFormat` / `Temporal` / OS tzdb) and pass `ledgerTzOffsetMinutes`.
 
 ## Planned for `v0.2.0`+

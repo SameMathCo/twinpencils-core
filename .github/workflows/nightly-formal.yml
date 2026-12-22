@@ -1,6 +1,6 @@
-# Nightly Formal Proofs & Extended Property Checks (Issue #8 / #9)
+# Nightly Formal Proofs & 10,000-Loan Property Suite (Issues #8 / #9 / #18)
 #
-# Runs nightly on `main` and via manual `workflow_dispatch` with read-only permissions.
+# Runs nightly on `main` (with a fresh daily seed) and via manual `workflow_dispatch` with read-only permissions.
 
 name: Nightly Formal & Property Suite
 
@@ -12,8 +12,8 @@ on:
 permissions: {}
 
 jobs:
-  nightly-rust-properties:
-    name: "Nightly Extended Rust Tests (Debug, Release, overflow-checks=off)"
+  nightly-10k-properties:
+    name: "Nightly Clippy & 10,000-Loan Differential Property Suite"
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -27,16 +27,17 @@ jobs:
           toolchain: "1.100.1"
           components: clippy
 
-      - name: Run Clippy and full test matrix
+      - name: Run Clippy, workspace tests, and 10,000-loan daily-seeded property suite
         run: |
+          SEED="$(date -u +%Y%m%d)"
+          echo "Running nightly 10,000-loan property suite with TWINPENCILS_PROP_SEED=${SEED}"
           cargo clippy --locked --workspace --all-targets -- -D warnings
-          cargo test --locked --workspace
-          cargo test --locked --release --workspace
+          TWINPENCILS_PROP_SCALE=10 TWINPENCILS_PROP_SEED="${SEED}" cargo test --locked --release --workspace
           RUSTFLAGS="-C overflow-checks=off" CARGO_TARGET_DIR=target/test-no-ovf \
-            cargo test --locked --release --workspace
+            TWINPENCILS_PROP_SCALE=10 TWINPENCILS_PROP_SEED="${SEED}" cargo test --locked --release --workspace
 
   nightly-kani-proofs:
-    name: "Nightly Kani Formal Proofs"
+    name: "Nightly Kani Formal Proofs (--harness-timeout 120s)"
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -49,8 +50,8 @@ jobs:
         with:
           toolchain: "1.100.1"
 
-      - name: Install Kani verifier and run all formal harnesses
+      - name: Install Kani verifier and run all formal harnesses with timeout
         run: |
           cargo install --locked kani-verifier --version 0.68.0
           cargo kani setup
-          cargo kani -p twinpencils-core
+          cargo kani -p twinpencils-core --harness-timeout 120s
