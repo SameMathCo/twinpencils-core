@@ -166,7 +166,9 @@ const cert = core.certifyServicingLoan({
 });
 assert.equal(cert.status, 'CERTIFIED');
 assert.equal(cert.allInvariantsProved, true);
-assert.equal(cert.invariants.length, 5);
+assert.equal(cert.invariants.length, 7);
+assert.equal(cert.invariants.find((i) => i.id === 'INV_PAYOFF_CONSERVATION').passed, true);
+assert.equal(cert.invariants.find((i) => i.id === 'INV_SCHEDULE_CONSERVATION').passed, true);
 
 console.log(
   JSON.stringify(
