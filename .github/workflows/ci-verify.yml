@@ -74,7 +74,7 @@ jobs:
           cargo package --locked --exclude-lockfile --manifest-path crates/twinpencils-core/Cargo.toml
           cargo package --locked --no-verify --exclude-lockfile --manifest-path crates/twinpencils-wasm/Cargo.toml
           cargo package --locked --no-verify --exclude-lockfile --manifest-path crates/twinpencils-cli/Cargo.toml
-          cp target/pkg-dist/package/twinpencils-*-0.1.0.crate dist/tarballs/
+          cp target/pkg-dist/package/twinpencils-*.crate dist/tarballs/
 
       - name: Verify unpacked standalone crates in separate target dir (preserves remapped CLI)
         run: |
@@ -213,8 +213,8 @@ jobs:
       - name: Unpack npm tarballs and verify runtime <-> schema <-> .d.ts key parity
         run: |
           mkdir -p dist/unpacked/npm-core dist/unpacked/npm-specs
-          tar -xzf dist/tarballs/samemathco-twinpencils-core-0.1.0.tgz --strip-components=1 -C dist/unpacked/npm-core
-          tar -xzf dist/tarballs/samemathco-specs-0.1.0.tgz --strip-components=1 -C dist/unpacked/npm-specs
+          tar -xzf dist/tarballs/samemathco-twinpencils-core-*.tgz --strip-components=1 -C dist/unpacked/npm-core
+          tar -xzf dist/tarballs/samemathco-specs-*.tgz --strip-components=1 -C dist/unpacked/npm-specs
           node scripts/ci/test-declaration-parity.mjs --npm-core dist/unpacked/npm-core --npm-specs dist/unpacked/npm-specs
 
       - name: Run strict tsc --noEmit (Node16 & Bundler, skipLibCheck=false, removed-key checks)
@@ -250,11 +250,11 @@ jobs:
       - name: Unpack all 5 tarballs and run binary-path, secret, link, notice & overflow audits
         run: |
           mkdir -p dist/unpacked/{rust-core,rust-wasm,rust-cli,npm-core,npm-specs}
-          tar -xzf dist/downloaded/rust-dist-artifacts/dist/tarballs/twinpencils-core-0.1.0.crate --strip-components=1 -C dist/unpacked/rust-core
-          tar -xzf dist/downloaded/rust-dist-artifacts/dist/tarballs/twinpencils-wasm-0.1.0.crate --strip-components=1 -C dist/unpacked/rust-wasm
-          tar -xzf dist/downloaded/rust-dist-artifacts/dist/tarballs/twinpencils-cli-0.1.0.crate --strip-components=1 -C dist/unpacked/rust-cli
-          tar -xzf dist/downloaded/npm-dist-artifacts/samemathco-twinpencils-core-0.1.0.tgz --strip-components=1 -C dist/unpacked/npm-core
-          tar -xzf dist/downloaded/npm-dist-artifacts/samemathco-specs-0.1.0.tgz --strip-components=1 -C dist/unpacked/npm-specs
+          tar -xzf dist/downloaded/rust-dist-artifacts/dist/tarballs/twinpencils-core-*.crate --strip-components=1 -C dist/unpacked/rust-core
+          tar -xzf dist/downloaded/rust-dist-artifacts/dist/tarballs/twinpencils-wasm-*.crate --strip-components=1 -C dist/unpacked/rust-wasm
+          tar -xzf dist/downloaded/rust-dist-artifacts/dist/tarballs/twinpencils-cli-*.crate --strip-components=1 -C dist/unpacked/rust-cli
+          tar -xzf dist/downloaded/npm-dist-artifacts/samemathco-twinpencils-core-*.tgz --strip-components=1 -C dist/unpacked/npm-core
+          tar -xzf dist/downloaded/npm-dist-artifacts/samemathco-specs-*.tgz --strip-components=1 -C dist/unpacked/npm-specs
           CLI_BIN="dist/downloaded/rust-dist-artifacts/target/release-dist/release/twinpencils-cli"
           chmod +x "$CLI_BIN"
           node scripts/ci/test-binary-paths.mjs --repo . --unpacked dist/unpacked --cli-bin "$CLI_BIN"
@@ -293,7 +293,7 @@ jobs:
       - name: Unpack and test Node auto/explicit/worker_threads WASM init modes
         run: |
           mkdir -p dist/unpacked/npm-core
-          tar -xzf dist/tarballs/samemathco-twinpencils-core-0.1.0.tgz --strip-components=1 -C dist/unpacked/npm-core
+          tar -xzf dist/tarballs/samemathco-twinpencils-core-*.tgz --strip-components=1 -C dist/unpacked/npm-core
           node scripts/ci/test-js-runtime-modes.mjs --npm-core dist/unpacked/npm-core
 
   # ---------------------------------------------------------------------------

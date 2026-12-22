@@ -35,12 +35,17 @@ assert.ok(
   'Refusing to run standalone crate check inside release-dist target dir (would overwrite remapped CLI binary)',
 );
 
+const coreCargoToml = fs.readFileSync(path.join(repoDir, 'crates/twinpencils-core/Cargo.toml'), 'utf8');
+const verMatch = coreCargoToml.match(/^version\s*=\s*"([^"]+)"/m);
+assert.ok(verMatch, 'Could not parse version from crates/twinpencils-core/Cargo.toml');
+const crateVersion = verMatch[1];
+
 const harnessDir = fs.mkdtempSync(path.join(os.tmpdir(), 'twinpencils-standalone-'));
 try {
   for (const [sub, arch] of [
-    ['rust-core', 'twinpencils-core-0.1.0.crate'],
-    ['rust-wasm', 'twinpencils-wasm-0.1.0.crate'],
-    ['rust-cli', 'twinpencils-cli-0.1.0.crate'],
+    ['rust-core', `twinpencils-core-${crateVersion}.crate`],
+    ['rust-wasm', `twinpencils-wasm-${crateVersion}.crate`],
+    ['rust-cli', `twinpencils-cli-${crateVersion}.crate`],
   ]) {
     const dst = path.join(harnessDir, sub);
     fs.mkdirSync(dst, { recursive: true });
@@ -73,7 +78,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-twinpencils-core = "0.1.0"
+twinpencils-core = "${crateVersion}"
 
 [workspace]
 

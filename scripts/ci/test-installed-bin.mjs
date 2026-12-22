@@ -22,8 +22,12 @@ const args = parseArgs(process.argv.slice(2));
 const tarballsDir = args.tarballs ? path.resolve(args.tarballs) : null;
 assert(tarballsDir, 'Usage: node scripts/ci/test-installed-bin.mjs --tarballs <dir>');
 
-const tgzPath = path.join(tarballsDir, 'samemathco-specs-0.1.0.tgz');
-assert.ok(fs.existsSync(tgzPath), `Missing tarball: ${tgzPath}`);
+const specsFiles = fs
+  .readdirSync(tarballsDir)
+  .filter((f) => /^samemathco-specs-.*\.tgz$/.test(f))
+  .sort();
+assert.equal(specsFiles.length, 1, `Expected 1 samemathco-specs-*.tgz tarball in ${tarballsDir}, found: ${specsFiles.join(', ')}`);
+const tgzPath = path.join(tarballsDir, specsFiles[0]);
 
 const tarList = execFileSync('tar', ['-tvzf', tgzPath], { encoding: 'utf8' });
 const compareLine = tarList.split('\n').find((l) => l.endsWith('package/conformance/compare.mjs'));
