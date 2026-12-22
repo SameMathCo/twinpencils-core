@@ -1,0 +1,22 @@
+# twinpencils-cli
+
+> Native Rust command-line tool powered by `twinpencils-core` (`conformance`, `eval-log`, `calculate`, `benchmark`), sharing the exact calculation kernel compiled into WebAssembly.
+
+> License: **Apache License, Version 2.0** (`SPDX: Apache-2.0`; see [`LICENSE`](./LICENSE), [`NOTICE`](./NOTICE), and [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md)). Provided "AS IS" without warranty, trademark grant, or third-party financial/regulatory certification.
+
+## Included Crate Files
+
+- [CLI Overview & Commands (`README.md`)](./README.md)
+- [Contributing (`CONTRIBUTING.md`)](./CONTRIBUTING.md)
+- [Apache-2.0 License (`LICENSE`)](./LICENSE)
+- [Attribution & Scope (`NOTICE`)](./NOTICE)
+- [Third-Party Notices (`THIRD_PARTY_NOTICES.md`)](./THIRD_PARTY_NOTICES.md)
+
+Full repository AI docs (`docs/llms-full.txt`, `docs/LLM_INSTRUCTIONS.md`, `docs/INTEGRATION_GUIDE.md`) and conformance fixtures (`reference-data/installments/v1/`, `contracts/fixed-monthly/v1/`) live in the source repository (`https://github.com/SameMathCo/twinpencils-core`).
+
+## Mandatory Agent Guardrails
+
+- Use `twinpencils-cli calculate <YYYY-MM-DD> <principalCents> <annualRateBps> <termMonths>` with **integer cents** and **integer basis points** (`1200` = `12.00%`).
+- Use `twinpencils-cli eval-log <input.json> [rules.json]` and inspect `.status === "CALCULATED"` on stdout JSON; non-`CALCULATED` statuses are fail-closed rejections.
+- Use `twinpencils-cli conformance [spec_root]` to verify all 30 golden installment fixtures and 21 `fixed-monthly.v1` vectors natively.
+- Do not fabricate unpublished language bindings; non-Rust/non-JS environments can invoke `twinpencils-cli` over JSON files/stdout until native bindings are implemented.

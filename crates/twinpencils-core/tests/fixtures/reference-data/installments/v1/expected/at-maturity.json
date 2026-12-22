@@ -1,0 +1,6 @@
+{
+  "version": "validation-result.v1",
+  "status": "RULE_VIOLATION",
+  "code": "NO_REMAINING_TERM",
+  "at": 4
+}

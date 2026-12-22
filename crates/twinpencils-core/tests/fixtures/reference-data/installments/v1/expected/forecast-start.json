@@ -1,0 +1,26 @@
+{
+  "version": "validation-result.v1",
+  "status": "CALCULATED",
+  "productId": "synthetic-relief.v1",
+  "asOf": "2024-07-01",
+  "currency": "USD",
+  "originalPaymentCents": 10344,
+  "maturityDate": "2024-08-01",
+  "change": null,
+  "schedule": [
+    {
+      "period": 1,
+      "dueDate": "2024-08-01",
+      "paymentId": null,
+      "annualRateBps": 800,
+      "openingCents": 10275,
+      "interestCents": 68,
+      "principalCents": 10275,
+      "paymentCents": 10343,
+      "closingCents": 0
+    }
+  ],
+  "asOfBalanceCents": 10275,
+  "totalInterestCents": 68,
+  "totalPaymentCents": 10343
+}

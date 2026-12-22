@@ -1,0 +1,64 @@
+{
+  "name": "@samemathco/twinpencils-core",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Deterministic Rust/WebAssembly financial calculation engine (exact i128 rational math, 6 day-count conventions, 12 rounding modes, DSI, fees, TILA APR, servicing, verification, proof checks).",
+  "type": "module",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/SameMathCo/twinpencils-core.git",
+    "directory": "packages/twinpencils-core"
+  },
+  "homepage": "https://github.com/SameMathCo/twinpencils-core#readme",
+  "bugs": {
+    "url": "https://github.com/SameMathCo/twinpencils-core/issues"
+  },
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs"
+    },
+    "./wasm": {
+      "types": "./wasm/twinpencils_wasm.d.ts",
+      "import": "./wasm/twinpencils_wasm.js"
+    },
+    "./wasm/twinpencils_wasm_bg.wasm": "./wasm/twinpencils_wasm_bg.wasm",
+    "./llms.txt": "./llms.txt",
+    "./package.json": "./package.json"
+  },
+  "main": "./index.mjs",
+  "types": "./index.d.ts",
+  "files": [
+    "index.mjs",
+    "index.d.ts",
+    "wasm/twinpencils_wasm.js",
+    "wasm/twinpencils_wasm.d.ts",
+    "wasm/twinpencils_wasm_bg.wasm",
+    "wasm/twinpencils_wasm_bg.wasm.d.ts",
+    "README.md",
+    "llms.txt",
+    "LICENSE",
+    "NOTICE",
+    "THIRD_PARTY_NOTICES.md",
+    "CONTRIBUTING.md"
+  ],
+  "keywords": [
+    "lending",
+    "loan",
+    "amortization",
+    "financial-math",
+    "wasm",
+    "webassembly",
+    "rust",
+    "deterministic",
+    "tila",
+    "day-count",
+    "rounding",
+    "servicing"
+  ]
+}

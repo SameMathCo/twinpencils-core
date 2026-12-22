@@ -1,0 +1,265 @@
+# SameMath / TwinPencils Core — Full LLM Reference (`llms-full.txt`)
+
+> License: **Apache License, Version 2.0** (`SPDX: Apache-2.0`; see `LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.md`). Provided "AS IS" without warranty, trademark grant, or third-party financial/regulatory certification.
+
+---
+
+## 1. What TwinPencils Core Is (and Is Not)
+
+- **What it is:** A single deterministic Rust library (`crates/twinpencils-core`, 14 modules, ~7,700 LOC) with only two direct dependencies (`serde`, `serde_json`), compiling to:
+  1. Native Rust crate (`twinpencils-core`)
+  2. WebAssembly (`crates/twinpencils-wasm`, 20 `wasm-bindgen` exports, ~550 KiB raw / ~206 KiB gzipped `.wasm`)
+  3. Native CLI (`crates/twinpencils-cli`, commands: `conformance`, `eval-log`, `calculate`, `benchmark`)
+- **Arithmetic guarantees:**
+  - Exact integer (`i128` + custom `BigUint`) rational arithmetic across all schedule, calendar, rounding, timing, DSI, fee-ledger, servicing, and transaction-log calculations.
+  - **Two explicitly bounded `f64` sites (documented honestly):**
+    1. `tila::generate_tila_disclosure` solves the transcendental Regulation Z Appendix J APR equation via 80-iteration bracketed bisection in `f64`, rounded to `0.0001%` (4 decimal places) and integer basis points.
+    2. `verify::{verify_loan, verify_portfolio, reconstruct_loan}` accept/emit USD dollar `f64` values for compatibility with portfolio variance reports, strictly validating whole-cent inputs via `usd_to_cents` before running all math in exact integer cents.
+- **What it is NOT:**
+  - Not third-party legal/regulatory certification; synthetic product rules (`synthetic-relief.v1`, `synthetic-locked.v1`) are reference conformance profiles.
+  - Does NOT yet include native Python (PyO3/PyPI), Go, Java, .NET, C ABI, or MCP server packages in source (see Section 8).
+  - Any older legacy TypeScript reference engines are retired and excluded from public core distribution.
+
+---
+
+## 2. Units, Dates, and Fail-Closed Conventions
+
+| Concept | Wire Representation | Examples | Notes |
+| --- | --- | --- | --- |
+| Money | Signed integer cents (`i64` / JS safe int) | `100000` = `$1,000.00` | Exception: `verifyLoan` / `verifyPortfolio` use whole-cent USD numbers (`1000.00`) |
+| Interest Rate | Integer basis points (`i64`) | `1200` = `12.00%`, `777` = `7.77%` | Exception: `verifyLoan` / `verifyPortfolio` use decimal rate (`0.12` = `12%`) |
+| Micro-cents | `1_000_000` micro-cents = `1` cent (`10^-8` USD) | `1_000_000_000` = `$10.00/day` | Used uniformly in `perDiemMicroCents`, `reAmortizedPerDiemMicroCents` (corrected pre-v0.1 from centi-cents), `exactInterestMicroCents`, `residueMicroCents` |
+| Civil Date | ISO-8601 `YYYY-MM-DD` (no zone) | `"2025-01-01"` | Proleptic Gregorian; validated strictly before range checks |
+| Timestamp | RFC 3339 with offset (`Z` or `±HH:MM`) | `"2025-07-03T18:30:00-05:00"` | Used only in `TimingEvaluationInput.paymentCapturedAt` |
+
+**Fail-closed rule:** Versioned contracts (`fixed-monthly.v1`, `transaction-log.v1`, `fee-ledger.v1`) reject unknown fields, bad versions, invalid dates, out-of-range integers, or rule violations with structured failure objects and **never** emit partial schedules alongside an error.
+
+---
+
+## 3. Exact Enum Literals (JSON / TypeScript / Serde)
+
+All Rust enums serialize as `SCREAMING_SNAKE_CASE` JSON strings:
+
+- **`DayCountConvention`** (`calendar.rs`):
+  `ACTUAL_ACTUAL`, `ACTUAL_360`, `ACTUAL_365`, `THIRTY_360` (30E/360), `THIRTY_360_US` (ISDA 30U/360 with Feb EOM rule), `THIRTY_ACTUAL`
+- **`RoundingMode`** (`rounding.rs`):
+  `ROUND_UP`, `ROUND_DOWN`, `ROUND_CEIL`, `ROUND_FLOOR`, `ROUND_HALF_UP`, `ROUND_HALF_DOWN`, `ROUND_HALF_EVEN`, `ROUND_HALF_ODD`, `ROUND_HALF_CEIL`, `ROUND_HALF_FLOOR`, `ROUND_TO_EVEN`, `ROUND_TO_ODD`
+- **`ResiduePolicy`** (`rounding.rs`):
+  `SWALLOWED`, `FLUSH_AT_THRESHOLD`, `FLUSH_AT_MATURITY`, `COMPOUND_IN_BALANCE`
+- **`EffectiveDateRule`** (`timing.rs`):
+  `SAME_DAY_ZEROTH_HOUR`, `SAME_DAY_END_OF_DAY`, `INTRADAY_PRO_RATA`, `NEXT_CALENDAR_DAY`, `NEXT_BUSINESS_DAY`, `CUTOFF_TIME_ROLLOVER`
+- **`AccrualStartConvention`** (`timing.rs`):
+  `DAY0_INCLUSIVE_HALF_OPEN`, `DAY1_EXCLUSIVE_HALF_OPEN`, `BOTH_ENDPOINTS_INCLUSIVE`, `BOTH_ENDPOINTS_EXCLUSIVE`
+- **`BillingModel`** (`servicing.rs`):
+  `AMORTIZED`, `DAILY_SIMPLE_INTEREST`
+- **`AllocationStrategy`** (`servicing.rs`):
+  `FIFO`, `LIFO`, `CUSTOM_ORDER`, `EQUAL_DISTRIBUTION`
+- **`PaymentFrequency`** (`servicing.rs`):
+  `MONTHLY`, `SEMI_MONTHLY`, `BI_WEEKLY`, `WEEKLY`
+- **Fee Ledger enums** (`fee_ledger.rs` string literals):
+  - `waterfall`: `INTEREST_FEES_PRINCIPAL`, `FEES_INTEREST_PRINCIPAL`, `INTEREST_PRINCIPAL_FEES`
+  - `calculation.mode`: `FLAT_CENTS`, `PERCENT_OF_INSTALLMENT`, `PERCENT_OF_PRINCIPAL`, `TIERED_BY_BALANCE`
+  - `policy`: `PERMIT`, `PROHIBIT`
+  - `event.type`: `payment`, `fee_assess`, `fee_waive`, `fee_refund`, `interest_adjust`
+  - `fee_refund.mode`: `CASH_REFUND`, `CREDIT_TO_PRINCIPAL`, `BACKDATED_REVERSAL`
+  - `interest_adjust.reason`: `FEE_REVERSAL_RETRO_INTEREST`, `RATE_CORRECTION`, `GOODWILL_CREDIT`, `ACCRUAL_CORRECTION`
+
+---
+
+## 4. Complete API Map (Rust `twinpencils_core` <-> WASM/JS `@samemathco/twinpencils-core`)
+
+| Domain | Rust Module & Function | WASM Export (`twinpencils-wasm`) | JS/TS Wrapper (`@samemathco/twinpencils-core`) |
+| --- | --- | --- | --- |
+| Version | `env!("CARGO_PKG_VERSION")` | `core_version()` | `coreVersion()` |
+| Fixed Monthly Contract | `fixed_monthly::calculate_fixed_monthly_value(&Value)` | `calculate_fixed_monthly_json(req)` | `calculateFixedMonthly(req)` |
+| General Fixed Schedule | `fixed_monthly::build_fixed_monthly_schedule(start, p, bps, term)` | `calculate_loan_schedule_json(date, p, bps, term)` | `calculateLoanSchedule(date, p, bps, term)` |
+| Transaction Log | `transaction_log::validate_transaction_log(&log, &catalog)` | `validate_transaction_log_json(log, catalog)` | `validateTransactionLog(log, catalog)` |
+| Single Loan Audit | `verify::verify_loan(&case, as_of)` | `verify_loan_json(case, as_of)` | `verifyLoan(case, asOf)` |
+| Portfolio Tape Audit | `verify::verify_portfolio(&cases, as_of)` | `verify_portfolio_json(cases, as_of)` | `verifyPortfolio(cases, asOf)` |
+| Fee Ledger Replay | `fee_ledger::replay_fee_ledger(&input)` | `replay_fee_ledger_json(input)` | `replayFeeLedger(input)` |
+| Fee Statement Audit | `fee_ledger::compare_fee_ledger(&res, stmt.as_ref())` | `compare_fee_ledger_json(res, stmt?)` | `compareFeeLedger(res, stmt?)` |
+| Calendar Comparison | `calendar::compare_calendars(start, end, p, bps, mode)` | `compare_calendars_json(start, end, p, bps, modeJson)` | `compareCalendars(start, end, p, bps, mode?)` |
+| Calendar Additivity | `calendar::check_calendar_additivity(start, mid, end)` | `check_calendar_additivity_json(start, mid, end)` | `checkCalendarAdditivity(start, mid, end)` |
+| Payoff Quote | `calendar::calculate_payoff_quote(p, bps, last, payoff, conv, mode, fees)` | `calculate_payoff_quote_json(...)` | `calculatePayoffQuote(p, bps, last, payoff, conv, mode, fees?)` |
+| Rounding Matrix | `rounding::compare_all_rounding_modes(decimal_str, decimals)` | `compare_rounding_modes_json(dec, decimals)` | `compareRoundingModes(dec, decimals)` |
+| Rounding Lifecycle | `rounding::simulate_rounding_lifecycle(&input)` | `simulate_rounding_lifecycle_json(input)` | `simulateRoundingLifecycle(input)` |
+| Rounding Forensics | `rounding::infer_rounding_policy(p, bps, term, &obs)` | `infer_rounding_policy_json(p, bps, term, obsJson)` | `inferRoundingPolicy(p, bps, term, obs)` |
+| Payment Timing | `timing::evaluate_payment_timing(&input)` | `evaluate_payment_timing_json(input)` | `evaluatePaymentTiming(input)` |
+| Timing Forensics | `timing::infer_payment_timing_rule(&input, obs_cents)` | `infer_payment_timing_json(input, obs)` | `inferPaymentTiming(input, obs)` |
+| DSI Replay | `dsi::replay_dsi_loan(&input)` | `replay_dsi_loan_json(input)` | `replayDsiLoan(input)` |
+| DSI 3-View Re-Amort | `dsi::evaluate_dsi_three_view(&input)` | `evaluate_dsi_three_view_json(input)` | `evaluateDsiThreeView(input)` |
+| Full Loan Servicing | `servicing::evaluate_servicing_loan(&input)` | `evaluate_servicing_loan_json(input)` | `evaluateServicingLoan(input)` |
+| Runtime Invariants | `formal_proofs::certify_servicing_loan(&input)` | `certify_servicing_loan_json(input)` | `certifyServicingLoan(input)` |
+
+Additional Rust-only primitives in `twinpencils-core` (not separately exposed in WASM):
+- `bigint::BigUint` (arbitrary-precision unsigned integer arithmetic for high-term rational powers)
+- `date::{Ymd, is_leap_year, days_in_year, days_in_month}` (prefer `Ymd::try_from_epoch_days`, `Ymd::try_add_months`, `Ymd::try_months_between`)
+- `calendar::{days_30e_360, days_30u_360, days_between_convention, year_fraction, interest_cents_for_interval}`
+- `rounding::{round_rational, parse_decimal_rational}`
+- `timing::parse_timestamp`
+- `fixed_monthly::{monthly_interest_cents, level_payment_cents}`
+- `fee_ledger::{validate_fee_rule, calculate_expected_fee_cents}`
+- `tila::{generate_tila_disclosure, generate_tila_disclosure_with_frequency}` (also embedded inside `evaluate_servicing_loan` output under `.tila`)
+- `verify::{reconstruct_loan, dashboard_totals}`
+- `formal_proofs::verify_fixed_schedule_conservation` + `#[cfg(kani)]` harnesses
+
+---
+
+## 5. Wire Contracts Reference
+
+### 5.1 `fixed-monthly.v1`
+Strict closed object (`additionalProperties: false`):
+```json
+{
+  "version": "fixed-monthly.v1",
+  "currency": "USD",
+  "dayCount": "30E/360",
+  "rounding": "HALF_EVEN",
+  "startDate": "2024-01-01",
+  "principalCents": 100000,
+  "annualRateBps": 1200,
+  "termMonths": 3
+}
+```
+- Bounds: `startDate` must be `YYYY-MM-01` in `2000..=2099`; `principalCents` in `10_000..=100_000_000`; `annualRateBps` in `0..=3000`; `termMonths` in `1..=12`. (For broader schedules up to 360 months and 10,000 bps, use `calculateLoanSchedule` or `evaluateServicingLoan`.)
+- Error codes (first failure wins): `INVALID_OBJECT`, `REQUIRED`, `UNSUPPORTED_VERSION`, `UNKNOWN_FIELD`, `UNSUPPORTED_VALUE`, `INVALID_DATE`, `INVALID_INTEGER`, `OUT_OF_RANGE`.
+
+### 5.2 `transaction-log.v1` -> `validation-result.v1`
+Takes `(log, catalog)` where `catalog` is a `fixed-installment-rules.v1` object supplied by the trusted operator (never embedded inside `log`):
+```json
+{
+  "version": "fixed-installment-rules.v1",
+  "contractVersion": "fixed-monthly.v1",
+  "receipts": "FULL_ON_DUE_DATE",
+  "effective": "AFTER_SAME_DAY_PAYMENT",
+  "recalculation": "RECAST_REMAINING_KEEP_MATURITY",
+  "profiles": [
+    { "id": "synthetic-relief.v1", "rateToZero": "PERMIT_ONCE" },
+    { "id": "synthetic-locked.v1", "rateToZero": "PROHIBIT" }
+  ]
+}
+```
+- Failure statuses: `INVALID_INPUT`, `AMBIGUOUS`, `RULE_VIOLATION`, `UNSUPPORTED`, `INDETERMINATE`, always with `{ "version": "validation-result.v1", "status": "...", "code": "...", "at": <0 or 1-based event index> }`.
+- Success status: `CALCULATED` with `productId`, `asOf`, `currency`, `originalPaymentCents`, `maturityDate`, `asOfBalanceCents`, `totalInterestCents`, `totalPaymentCents`, `change` (containing `regularPaymentCents` when non-null), and `schedule`.
+
+### 5.3 `fee-ledger.v1`
+Replays ordered `payment`, `fee_assess`, `fee_waive`, `fee_refund`, and `interest_adjust` events against explicit `FeeRuleDefinition` policies (caps, grace days, per-period/lifetime limits, anti-pyramiding, exempt channels, capitalization). Computes `retroactiveAudit` by running a counterfactual replay when a capitalized/interest-bearing fee is refunded, quantifying exact `phantomInterestCents` and `endingBalanceDriftCents`.
+
+### 5.4 `proof-certificate.v1`
+`certifyServicingLoan(input)` runs 5 live runtime mathematical invariant checks (`INV_BILL_CONSERVATION`, `INV_CASH_CONSERVATION`, `INV_NO_SILENT_NEG_AMORT`, `INV_ROUNDING_12_MODE_BOUND`, `INV_CALENDAR_ADDITIVITY`) and returns `status: "CERTIFIED"` or `"INVARIANT_FAILED"`. Note: this is an **unsigned** runtime invariant report, not a cryptographic signature or third-party audit certificate; static Kani harnesses live in `crates/twinpencils-core/src/formal_proofs.rs` (`#[cfg(kani)]`) and Verus specs in `proofs/verus/loan_invariants.rs`.
+
+---
+
+## 6. Verified Runnable Examples
+
+### JavaScript / TypeScript (Node.js & Browser)
+```js
+import {
+  init,
+  calculateFixedMonthly,
+  calculatePayoffQuote,
+  evaluateServicingLoan,
+  certifyServicingLoan,
+} from '@samemathco/twinpencils-core';
+
+await init();
+
+// 1. Fixed-monthly v1 (verified output: regularPaymentCents = 34002, totalInterestCents = 2007)
+const fm = calculateFixedMonthly({
+  version: 'fixed-monthly.v1',
+  currency: 'USD',
+  dayCount: '30E/360',
+  rounding: 'HALF_EVEN',
+  startDate: '2024-01-01',
+  principalCents: 100_000,
+  annualRateBps: 1200,
+  termMonths: 3,
+});
+if (!fm.ok) throw new Error(`${fm.error.code} at ${fm.error.field}`);
+
+// 2. Leap-year ACTUAL/ACTUAL payoff quote (verified output: accruedInterestCents = 31000, totalPayoffCents = 3693500)
+const payoff = calculatePayoffQuote(
+  3_660_000,
+  1000,
+  '2024-01-01',
+  '2024-02-01',
+  'ACTUAL_ACTUAL',
+  'ROUND_HALF_EVEN',
+  2500,
+);
+
+// 3. Full servicing + TILA APR + 5-invariant proof check
+const loan = {
+  id: 'LOAN-1',
+  name: 'Example Installment Loan',
+  startDate: '2025-01-01',
+  snapshotDate: '2025-03-01',
+  principalCents: 1_000_000,
+  annualRateBps: 1200,
+  termMonths: 12,
+  billingModel: 'AMORTIZED',
+  allocationStrategy: 'FIFO',
+  convention: 'THIRTY_360',
+  roundingMode: 'ROUND_HALF_EVEN',
+  deposits: [{ id: 'D1', effectiveDate: '2025-02-01', amountCents: 88_849 }],
+};
+const servicing = evaluateServicingLoan(loan);
+const cert = certifyServicingLoan(loan);
+// cert.status === 'CERTIFIED' && cert.allInvariantsProved === true
+```
+
+### Rust (`twinpencils-core`)
+```rust
+use twinpencils_core::calendar::{calculate_payoff_quote, DayCountConvention};
+use twinpencils_core::date::Ymd;
+use twinpencils_core::fixed_monthly::build_fixed_monthly_schedule;
+use twinpencils_core::rounding::RoundingMode;
+
+let sched = build_fixed_monthly_schedule(Ymd::parse("2025-01-01").unwrap(), 1_200_000, 1200, 12);
+assert_eq!(sched.regular_payment_cents, 106_619);
+assert_eq!(sched.schedule.last().unwrap().closing_cents, 0);
+
+let quote = calculate_payoff_quote(
+    3_660_000,
+    1000,
+    "2024-01-01",
+    "2024-02-01",
+    DayCountConvention::ActualActual,
+    RoundingMode::RoundHalfEven,
+    2500,
+).unwrap();
+assert_eq!(quote.total_payoff_cents, 3_693_500);
+```
+
+---
+
+## 7. Known Gotchas for AI Agents
+
+1. **Do not confuse `calculateFixedMonthly` vs `calculateLoanSchedule`:**
+   - `calculateFixedMonthly` enforces the strict `fixed-monthly.v1` profile (`termMonths` 1..=12, `annualRateBps` 0..=3000, `startDate` `YYYY-MM-01` in 2000..=2099, `30E/360`, `HALF_EVEN`).
+   - `calculateLoanSchedule` supports broader schedules (`termMonths` 1..=360, `annualRateBps` 0..=10000, any valid `YYYY-MM-DD`).
+   - For multi-frequency, interest-only, balloon, rate collars, skipped periods, due-date overrides, or TILA APR, use `evaluateServicingLoan`.
+2. **Do not mix up `THIRTY_360` vs `THIRTY_360_US`:**
+   - `THIRTY_360` is European 30E/360 (both 31sts -> 30).
+   - `THIRTY_360_US` is ISDA 30U/360 (Feb EOM rule: Feb 28 in non-leap year or Feb 29 in leap year maps to 30, while Feb 28 in leap year 2024 stays 28).
+3. **WASM init in browsers vs Node.js:**
+   - In Node.js 20.16+ / 22+ reading from disk, `@samemathco/twinpencils-core` auto-initializes synchronously via `process.getBuiltinModule`, while calling `await init()` at startup works across Node.js (verified on Node 24; Node 20/22 targeted) and browsers/Web Workers (verified in Chrome); Deno, Bun, and Cloudflare Workers are currently unverified.
+4. **Schema `$id` preservation in `v1`:**
+   - `contracts/transaction-log/v1/request.schema.json` freezes `"$id": "https://lendpeak.invalid/contracts/transaction-log/v1/request.schema.json"` so offline JSON Schema draft-07 validators keep resolving `../../fixed-monthly/v1/request.schema.json` without breakage.
+
+---
+
+## 8. Availability Matrix (Working Today vs Planned Bindings)
+
+| Language / Target | Target Ecosystem | Implementation Status | Notes |
+| --- | --- | --- | --- |
+| Rust library (`twinpencils-core`) | Rust / Cargo | **Implemented in source** | `crates/twinpencils-core` (`serde` + `serde_json` only) |
+| JS / TS + WebAssembly (`@samemathco/twinpencils-core`) | JavaScript / TypeScript (ESM + WASM) | **Implemented in source** | `crates/twinpencils-wasm` + zero-dependency ESM wrapper and `.d.ts` declarations |
+| JSON Specs & Conformance (`@samemathco/specs`) | JSON Schema / Node.js | **Implemented in source** | Versioned draft-07 contracts, 51 golden vectors, zero-dependency comparator CLI (`twinpencils-conformance`) |
+| Native CLI (`twinpencils-cli`) | Native binary | **Implemented in source** | `crates/twinpencils-cli` (`conformance`, `eval-log`, `calculate`, `benchmark`) |
+| Python | PyPI | **Not yet implemented** | Needs `crates/twinpencils-py` (`PyO3` + `maturin` abi3 wheels) |
+| WASI Component (WIT) | OCI / wa.dev | **Not yet implemented** | Needs `crates/twinpencils-wasi` (`wit-bindgen`) — unlocks Go/Java/.NET cleanly |
+| Go | pkg.go.dev | **Not yet implemented** | Best delivered via pure-Go `wazero` embedding WASI binary or CGo + `twinpencils-ffi` |
+| Java / Kotlin | Maven Central | **Not yet implemented** | Best delivered via pure-JVM `Chicory` (WASM) or JNI/FFM + `twinpencils-ffi` |
+| C# / .NET | NuGet | **Not yet implemented** | Best delivered via `Wasmtime.NET` or P/Invoke + `twinpencils-ffi` |
+| MCP Server | npm / crates.io | **Not yet implemented** | Recommended thin stdio MCP wrapper over `twinpencils-core` for AI tool use |

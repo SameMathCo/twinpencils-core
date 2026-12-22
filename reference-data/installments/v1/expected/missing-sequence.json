@@ -1,0 +1,6 @@
+{
+  "version": "validation-result.v1",
+  "status": "AMBIGUOUS",
+  "code": "SEQUENCE_REQUIRED",
+  "at": 2
+}

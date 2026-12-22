@@ -1,0 +1,6 @@
+{
+  "version": "validation-result.v1",
+  "status": "INVALID_INPUT",
+  "code": "DUPLICATE_ID",
+  "at": 2
+}

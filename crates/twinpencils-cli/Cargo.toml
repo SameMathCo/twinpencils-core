@@ -1,0 +1,26 @@
+[package]
+name = "twinpencils-cli"
+version = "0.1.0"
+edition = "2021"
+description = "Native high-throughput CLI & batch verifier powered by twinpencils-core"
+license = "Apache-2.0"
+repository = "https://github.com/SameMathCo/twinpencils-core"
+documentation = "https://github.com/SameMathCo/twinpencils-core#readme"
+readme = "README.md"
+publish = false
+keywords = ["finance", "lending", "cli", "conformance", "deterministic"]
+categories = ["command-line-utilities", "finance"]
+include = [
+    "src/**",
+    "README.md",
+    "llms.txt",
+    "LICENSE",
+    "NOTICE",
+    "THIRD_PARTY_NOTICES.md",
+    "CONTRIBUTING.md",
+    "Cargo.toml",
+]
+
+[dependencies]
+twinpencils-core = { version = "0.1.0", path = "../twinpencils-core" }
+serde_json = "1.0"

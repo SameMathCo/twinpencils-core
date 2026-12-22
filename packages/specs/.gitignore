@@ -1,0 +1,5 @@
+# Staged from repository root by `node scripts/stage-npm-packages.mjs`
+contracts/
+products/
+reference-data/
+conformance/

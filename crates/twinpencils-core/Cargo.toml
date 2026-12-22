@@ -1,0 +1,30 @@
+[package]
+name = "twinpencils-core"
+version = "0.1.0"
+edition = "2021"
+description = "Deterministic Rust financial calculation engine for TwinPencils by SameMath (native + WebAssembly)"
+license = "Apache-2.0"
+repository = "https://github.com/SameMathCo/twinpencils-core"
+documentation = "https://docs.rs/twinpencils-core"
+readme = "README.md"
+publish = false
+keywords = ["finance", "lending", "amortization", "loan", "deterministic"]
+categories = ["finance", "mathematics", "wasm"]
+include = [
+    "src/**",
+    "tests/fixtures/**",
+    "README.md",
+    "llms.txt",
+    "LICENSE",
+    "NOTICE",
+    "THIRD_PARTY_NOTICES.md",
+    "CONTRIBUTING.md",
+    "Cargo.toml",
+]
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

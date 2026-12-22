@@ -1,0 +1,6 @@
+{
+  "version": "validation-result.v1",
+  "status": "RULE_VIOLATION",
+  "code": "ZERO_PROHIBITED",
+  "at": 2
+}

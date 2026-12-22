@@ -1,0 +1,212 @@
+import {
+  FEE_LEDGER_VERSION,
+  FIXED_MONTHLY_VERSION,
+  TRANSACTION_LOG_VERSION,
+  VALIDATION_RESULT_VERSION,
+  PROOF_CERTIFICATE_VERSION,
+  BUILT_IN_FEE_CATALOG,
+  mergeFeeRules,
+  isCoreReady,
+  init,
+  initSync,
+  coreVersion,
+  calculateFixedMonthly,
+  calculateLoanSchedule,
+  validateTransactionLog,
+  verifyLoan,
+  verifyPortfolio,
+  replayFeeLedger,
+  compareFeeLedger,
+  compareCalendars,
+  compareRoundingModes,
+  simulateRoundingLifecycle,
+  inferRoundingPolicy,
+  evaluatePaymentTiming,
+  inferPaymentTiming,
+  checkCalendarAdditivity,
+  calculatePayoffQuote,
+  replayDsiLoan,
+  evaluateDsiThreeView,
+  evaluateServicingLoan,
+  certifyServicingLoan,
+  type FixedMonthlyInput,
+  type FixedMonthlySchedule,
+  type FixedMonthlyError,
+  type TransactionLogResult,
+  type TransactionLogChange,
+  type LoanCase,
+  type FeeLedgerInput,
+  type FeeLedgerResult,
+  type TimingEvaluationInput,
+  type DsiInput,
+  type DsiReamortInput,
+  type ServicingLoanInput,
+  type ProofCertificateV1,
+} from '@samemathco/twinpencils-core';
+
+import type { InitInput, SyncInitInput } from '@samemathco/twinpencils-core/wasm';
+
+async function checkAllApiTypes(bytes: Uint8Array, wasmMod: WebAssembly.Module): Promise<void> {
+  const ready: boolean = isCoreReady();
+  const initIn: InitInput = bytes;
+  const syncIn: SyncInitInput = wasmMod;
+  await init(initIn);
+  initSync(syncIn);
+  const ver: string = coreVersion();
+  void [ready, ver];
+
+  const v1: 'fee-ledger.v1' = FEE_LEDGER_VERSION;
+  const v2: 'fixed-monthly.v1' = FIXED_MONTHLY_VERSION;
+  const v3: 'transaction-log.v1' = TRANSACTION_LOG_VERSION;
+  const v4: 'validation-result.v1' = VALIDATION_RESULT_VERSION;
+  const v5: 'proof-certificate.v1' = PROOF_CERTIFICATE_VERSION;
+  void [v1, v2, v3, v4, v5];
+
+  const fmIn: FixedMonthlyInput = {
+    version: 'fixed-monthly.v1',
+    currency: 'USD',
+    dayCount: '30E/360',
+    rounding: 'HALF_EVEN',
+    startDate: '2024-01-01',
+    principalCents: 100_000,
+    annualRateBps: 1200,
+    termMonths: 3,
+  };
+  const fmOut: FixedMonthlySchedule | FixedMonthlyError = calculateFixedMonthly(fmIn);
+  if (fmOut.ok) {
+    const p: number = fmOut.regularPaymentCents;
+    const c: number = fmOut.schedule[0].closingCents;
+    void [p, c];
+  } else {
+    const code: string = fmOut.error.code;
+    void code;
+  }
+
+  const sched: FixedMonthlySchedule = calculateLoanSchedule('2025-01-01', 1_200_000, 1200, 12);
+  void sched.totalInterestCents;
+
+  const txRes: TransactionLogResult = validateTransactionLog({}, {});
+  if (txRes.status === 'CALCULATED') {
+    const orig: number = txRes.originalPaymentCents;
+    const bal: number = txRes.asOfBalanceCents;
+    const ch: TransactionLogChange | null = txRes.change;
+    if (ch !== null) {
+      const reg: number = ch.regularPaymentCents;
+      // @ts-expect-error recastPaymentCents was removed in favor of regularPaymentCents
+      const badRecast = ch.recastPaymentCents;
+      void [reg, badRecast];
+    }
+    // @ts-expect-error regularPaymentCents does not exist on TransactionLogResult (use originalPaymentCents)
+    const badReg = txRes.regularPaymentCents;
+    // @ts-expect-error appliedCount does not exist on TransactionLogResult
+    const badCount = txRes.appliedCount;
+    void [orig, bal, badReg, badCount];
+  } else {
+    const code: string = txRes.code;
+    const at: number = txRes.at;
+    void [code, at];
+  }
+
+  const loanCase: LoanCase = {
+    loan: {
+      id: 'L1',
+      loanAmount: 1000,
+      annualInterestRate: 0.12,
+      term: 3,
+      startDate: '2024-01-01',
+      payments: [{ id: 'P1', date: '2024-02-01', amount: 340.02 }],
+    },
+    reported: { P1: { interest: 10, fees: 0, principal: 330.02, balance: 669.98 } },
+  };
+  const vl = verifyLoan(loanCase, '2024-02-01');
+  const vp = verifyPortfolio([loanCase], '2024-02-01');
+  void [vl.endingBalanceDelta, vp.flagged];
+
+  const rules = mergeFeeRules([...BUILT_IN_FEE_CATALOG]);
+  const feeIn: FeeLedgerInput = {
+    version: 'fee-ledger.v1',
+    loanId: 'F1',
+    asOf: '2025-03-01',
+    contract: {
+      startDate: '2025-01-01',
+      principalCents: 100_000,
+      annualRateBps: 1200,
+      termMonths: 3,
+      waterfall: 'INTEREST_FEES_PRINCIPAL',
+      feeRules: rules,
+    },
+    events: [{ id: 'E1', sequence: 1, effectiveDate: '2025-02-01', period: 1, type: 'payment', amountCents: 34_002 }],
+  };
+  const feeOut: FeeLedgerResult = replayFeeLedger(feeIn);
+  const feeCmp = compareFeeLedger(feeOut);
+  void feeCmp.status;
+
+  const cal = compareCalendars('2024-01-01', '2024-02-01', 100_000, 1200, 'ROUND_HALF_EVEN');
+  const add = checkCalendarAdditivity('2024-01-01', '2024-01-15', '2024-02-01');
+  const po = calculatePayoffQuote(3_660_000, 1000, '2024-01-01', '2024-02-01', 'ACTUAL_ACTUAL', 'ROUND_HALF_EVEN', 2500);
+  const rc = compareRoundingModes('2.505', 2);
+  const rs = simulateRoundingLifecycle({
+    principalCents: 100_000,
+    annualRateBps: 777,
+    termMonths: 6,
+    mode: 'ROUND_HALF_EVEN',
+    residuePolicy: 'SWALLOWED',
+  });
+  const ri = inferRoundingPolicy(100_000, 777, 6, [648]);
+  void [cal.actualDays, add.rows, po.totalPayoffCents, rc.rows, rs.totalInterestCents, ri.diagnosis];
+
+  const tIn: TimingEvaluationInput = {
+    originationDate: '2025-07-01',
+    periodEndDate: '2025-08-01',
+    paymentCapturedAt: '2025-07-03T18:30:00-05:00',
+    principalCents: 1_000_000,
+    paymentAmountCents: 500_000,
+    annualRateBps: 1200,
+    cutoffHour: 17,
+    cutoffMinute: 0,
+    accrualStart: 'DAY0_INCLUSIVE_HALF_OPEN',
+  };
+  const tOut = evaluatePaymentTiming(tIn);
+  const tInf = inferPaymentTiming(tIn, 1000);
+  void [tOut.outcomes, tInf.exactMatches];
+
+  const dsiIn: DsiInput = {
+    startDate: '2025-01-01',
+    principalCents: 1_000_000,
+    annualRateBps: 1200,
+    convention: 'ACTUAL_365',
+    roundingMode: 'ROUND_HALF_EVEN',
+    payments: [{ id: 'P1', date: '2025-02-01', amountCents: 90_000 }],
+  };
+  const dsiOut = replayDsiLoan(dsiIn);
+  const dsi3In: DsiReamortInput = {
+    startDate: '2025-01-01',
+    asOfDate: '2025-03-01',
+    principalCents: 1_000_000,
+    annualRateBps: 1200,
+    termMonths: 6,
+    convention: 'ACTUAL_365',
+    roundingMode: 'ROUND_HALF_EVEN',
+  };
+  const dsi3Out = evaluateDsiThreeView(dsi3In);
+  void [dsiOut.payoffAsOfCents, dsi3Out.rows];
+
+  const servIn: ServicingLoanInput = {
+    id: 'SRV-1',
+    name: 'TS Check',
+    startDate: '2025-01-01',
+    snapshotDate: '2025-03-01',
+    principalCents: 1_000_000,
+    annualRateBps: 1200,
+    termMonths: 12,
+    billingModel: 'AMORTIZED',
+    allocationStrategy: 'FIFO',
+    convention: 'THIRTY_360',
+    roundingMode: 'ROUND_HALF_EVEN',
+  };
+  const servOut = evaluateServicingLoan(servIn);
+  const cert: ProofCertificateV1 = certifyServicingLoan(servIn);
+  void [servOut.tila.annualPercentageRateBps, cert.allInvariantsProved];
+}
+
+void checkAllApiTypes;

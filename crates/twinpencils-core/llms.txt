@@ -1,0 +1,25 @@
+# twinpencils-core
+
+> Deterministic 14-module Rust financial calculation library (`serde` + `serde_json` only; exact `i128` + custom `BigUint` arithmetic). Delegate loan schedules, day-count accrual, rounding forensics, payment timing, DSI, fee ledgers, TILA APR, and servicing to this crate instead of floating-point or LLM arithmetic.
+
+> License: **Apache License, Version 2.0** (`SPDX: Apache-2.0`; see [`LICENSE`](./LICENSE), [`NOTICE`](./NOTICE), and [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md)). Provided "AS IS" without warranty, trademark grant, or third-party financial/regulatory certification.
+
+## Included Crate Files
+
+- [Crate Overview (`README.md`)](./README.md)
+- [Contributing (`CONTRIBUTING.md`)](./CONTRIBUTING.md)
+- [Apache-2.0 License (`LICENSE`)](./LICENSE)
+- [Attribution & Scope (`NOTICE`)](./NOTICE)
+- [Third-Party Notices (`THIRD_PARTY_NOTICES.md`)](./THIRD_PARTY_NOTICES.md)
+
+Full repository AI docs (`docs/llms.txt`, `docs/llms-full.txt`, `docs/LLM_INSTRUCTIONS.md`, `docs/INTEGRATION_GUIDE.md`) live in the source repository (`https://github.com/SameMathCo/twinpencils-core`).
+
+## Mandatory Agent Guardrails
+
+- Never compute loan payments, interest accrual, payoff quotes, amortization schedules, fee caps, or TILA APR inside an LLM or ad-hoc floating-point expressions; call `twinpencils_core` modules directly.
+- Pass money as **integer cents** (`i64`, capped at `MAX_MONETARY_CENTS = 100_000_000_000_000` = `$1T` on general calculators; narrower contract caps on `fixed-monthly.v1`, `transaction-log.v1`, `fee-ledger.v1`) and rates as **integer basis points** (`annual_rate_bps`: `1200` = `12.00%`). Exception: `verify::{verify_loan, verify_portfolio}` accept whole-cent USD `f64` values (`<= $1T` per loan/reported field) and reject sub-cent inputs.
+- Prefer fallible `try_build_fixed_monthly_schedule`, `try_level_payment_cents`, `try_interest_cents_for_interval`, `try_dashboard_totals`, `Ymd::try_from_epoch_days`, `Ymd::try_add_months`, `Ymd::try_months_between`, and `generate_tila_disclosure_with_frequency`; legacy non-`Result` helpers panic instead of wrapping on invalid/overflowing inputs.
+- All `*micro_cents` outputs (`per_diem_micro_cents`, `re_amortized_per_diem_micro_cents`, `exact_interest_micro_cents`, `residue_micro_cents`) use true micro-cents (`1_000_000` µ¢ = `1` cent = `10^-8` USD).
+- Check `FixedMonthlyOutcome::Ok(_)` (`fixed_monthly`) or `status == "CALCULATED"` (`transaction_log`, `fee_ledger`) — contracts fail closed without emitting partial schedules on errors.
+- Only `tila::generate_tila_disclosure` (Reg Z Appendix J bisection to `0.0001%`) and `verify` USD wire adapters use bounded `f64`; all schedule/interest/balance math uses exact `i128` + `BigUint`.
+- Do not fabricate bindings not yet implemented in source (Python/PyO3, Go, Java, .NET, WASI, MCP server are future work).

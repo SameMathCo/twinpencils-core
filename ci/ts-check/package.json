@@ -1,0 +1,9 @@
+{
+  "name": "twinpencils-ci-ts-check",
+  "private": true,
+  "type": "module",
+  "description": "Isolated CI-only TypeScript strict consumer verification harness (never bundled into published packages).",
+  "devDependencies": {
+    "typescript": "5.6.2"
+  }
+}

@@ -1,0 +1,33 @@
+# @samemathco/twinpencils-core
+
+> Deterministic Rust/WASM lending math engine. Use this package instead of LLM arithmetic or floating-point JS math for loan schedules, day-count accrual, rounding forensics, DSI, fee ledgers, TILA APR, and loan servicing.
+
+## Critical Agent Rules
+- Always pass money as **integer cents** (`principalCents`, `amountCents`, `unpaidFeesCents`, capped at `MAX_MONETARY_CENTS = 100_000_000_000_000` = `$1T` on general calculators; narrower contract caps on `fixed-monthly.v1`/`transaction-log.v1`/`fee-ledger.v1`) and rates as **integer basis points** (`annualRateBps`: `1200` = 12%). All scalar WASM numbers reject `NaN`, `±Infinity`, fractional floats, and `u32` wrap/truncation.
+- Exception: `verifyLoan` / `verifyPortfolio` accept whole-cent USD floats (`12000.0`, `0.12`, `<= $1T` per loan/reported field) and reject sub-cent fractional values.
+- Precision note: `JSON.parse` rounds integers above `Number.MAX_SAFE_INTEGER` (`2^53 - 1`); all micro-cent fields (`perDiemMicroCents`, `reAmortizedPerDiemMicroCents`, `exactInterestMicroCents`, `residueMicroCents` — uniformly `1_000_000` µ¢ = `1` cent = `10^-8` USD) and extreme high-APR multi-decade totals can exceed `2^53 - 1` on multi-billion-dollar principals — parse raw `./wasm` JSON with `BigInt` if exact micro-cents are needed at that scale.
+- Always call `await init()` before calling functions in browsers, Web Workers, or Node.js environments without `process.getBuiltinModule` (verified in Node 24 and Chrome; Node 20/22, Deno, Bun, and Cloudflare Workers are unverified).
+- Check `.ok` (for `calculateFixedMonthly`) or `.status === 'CALCULATED'` (for `validateTransactionLog` and `replayFeeLedger`) — contracts fail closed without throwing on domain/policy errors.
+- Dates are `YYYY-MM-DD` strings; `paymentCapturedAt` is RFC 3339 with offset (e.g. `2025-07-03T18:30:00-05:00`).
+
+## Exported Functions (20 WASM-backed + 2 Catalog Helpers)
+- Initialization: `init(moduleOrPath?)`, `initSync(module)`, `isCoreReady()`, `coreVersion()`
+- Fixed Monthly: `calculateFixedMonthly(req)`, `calculateLoanSchedule(startDate, principalCents, annualRateBps, termMonths)`
+- Transaction Log Conformance: `validateTransactionLog(log, catalog)`
+- Portfolio Verification: `verifyLoan(loanCase, asOf)`, `verifyPortfolio(cases, asOf)`
+- Fee Ledger & Audit: `replayFeeLedger(input)`, `compareFeeLedger(result, statement?)`, `BUILT_IN_FEE_CATALOG`, `mergeFeeRules(overrides?)`
+- Calendars & Payoff: `compareCalendars(startDate, endDate, principalCents, annualRateBps, roundingMode?)`, `checkCalendarAdditivity(startDate, midDate, endDate)`, `calculatePayoffQuote(principalCents, annualRateBps, lastPaymentDate, payoffDate, convention, roundingMode, unpaidFeesCents?)`
+- Rounding & Forensics: `compareRoundingModes(inputDecimal, decimals)`, `simulateRoundingLifecycle(input)`, `inferRoundingPolicy(principalCents, annualRateBps, termMonths, observedInterestCents)`
+- Payment Timing & Forensics: `evaluatePaymentTiming(input)`, `inferPaymentTiming(input, observedInterestCents)`
+- Daily Simple Interest (DSI): `replayDsiLoan(input)`, `evaluateDsiThreeView(input)`
+- Servicing & Runtime Invariants: `evaluateServicingLoan(input)`, `certifyServicingLoan(input)`
+
+## Enum Literals (Exact SCREAMING_SNAKE_CASE)
+- `DayCountConvention`: `ACTUAL_ACTUAL`, `ACTUAL_360`, `ACTUAL_365`, `THIRTY_360`, `THIRTY_360_US`, `THIRTY_ACTUAL`
+- `RoundingMode`: `ROUND_UP`, `ROUND_DOWN`, `ROUND_CEIL`, `ROUND_FLOOR`, `ROUND_HALF_UP`, `ROUND_HALF_DOWN`, `ROUND_HALF_EVEN`, `ROUND_HALF_ODD`, `ROUND_HALF_CEIL`, `ROUND_HALF_FLOOR`, `ROUND_TO_EVEN`, `ROUND_TO_ODD`
+- `ResiduePolicy`: `SWALLOWED`, `FLUSH_AT_THRESHOLD`, `FLUSH_AT_MATURITY`, `COMPOUND_IN_BALANCE`
+- `BillingModel`: `AMORTIZED`, `DAILY_SIMPLE_INTEREST`
+- `AllocationStrategy`: `FIFO`, `LIFO`, `CUSTOM_ORDER`, `EQUAL_DISTRIBUTION`
+- `PaymentFrequency`: `MONTHLY`, `SEMI_MONTHLY`, `BI_WEEKLY`, `WEEKLY`
+- `AccrualStartConvention`: `DAY0_INCLUSIVE_HALF_OPEN`, `DAY1_EXCLUSIVE_HALF_OPEN`, `BOTH_ENDPOINTS_INCLUSIVE`, `BOTH_ENDPOINTS_EXCLUSIVE`
+- `EffectiveDateRule`: `SAME_DAY_ZEROTH_HOUR`, `SAME_DAY_END_OF_DAY`, `INTRADAY_PRO_RATA`, `NEXT_CALENDAR_DAY`, `NEXT_BUSINESS_DAY`, `CUTOFF_TIME_ROLLOVER`

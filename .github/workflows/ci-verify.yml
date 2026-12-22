@@ -1,0 +1,326 @@
+# Core Verification CI (Non-Publishing, Least-Privilege)
+#
+# Security guarantees:
+# - Top-level permissions: {} (deny-all default); jobs request ONLY `contents: read`.
+# - ZERO secrets, ZERO write permissions, ZERO id-token/OIDC, ZERO registry publish.
+# - All third-party GitHub Actions are pinned to verified 40-char commit SHAs.
+
+name: Core Verification CI (Non-Publishing)
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-verify-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # G1: Rust Core (Debug, Release, overflow-checks=off), CLI & Standalone Crates
+  # ---------------------------------------------------------------------------
+  rust-core-and-cli:
+    name: "G1: Rust Core, CLI & Standalone Crates"
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup pinned Rust toolchain (1.100.1 + wasm32)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.100.1"
+          targets: wasm32-unknown-unknown
+
+      - name: Setup Node.js 24 (for standalone crate harness)
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+
+      - name: Run workspace Rust unit tests (debug, release, and overflow-checks=off)
+        run: |
+          cargo test --locked --workspace
+          cargo test --locked --release --workspace
+          RUSTFLAGS="-C overflow-checks=off" CARGO_TARGET_DIR=target/test-no-ovf \
+            cargo test --locked --release --workspace
+
+      - name: Build path-remapped release CLI binary into isolated target dir
+        env:
+          CARGO_TARGET_DIR: target/release-dist
+        run: |
+          RUSTFLAGS="--remap-path-prefix=${HOME}=/home-redacted --remap-path-prefix=${GITHUB_WORKSPACE}=/src --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/registry/src=/cargo-registry" \
+            cargo build --locked --release -p twinpencils-cli
+          ./target/release-dist/release/twinpencils-cli conformance .
+          ./target/release-dist/release/twinpencils-cli calculate 2025-01-01 1200000 1200 12 > /dev/null
+
+      - name: Package all 3 Rust crates (core verified; wasm/cli pre-crates.io --no-verify)
+        env:
+          CARGO_TARGET_DIR: target/pkg-dist
+        run: |
+          mkdir -p dist/tarballs
+          cargo package --locked --exclude-lockfile --manifest-path crates/twinpencils-core/Cargo.toml
+          cargo package --locked --no-verify --exclude-lockfile --manifest-path crates/twinpencils-wasm/Cargo.toml
+          cargo package --locked --no-verify --exclude-lockfile --manifest-path crates/twinpencils-cli/Cargo.toml
+          cp target/pkg-dist/package/twinpencils-*-0.1.0.crate dist/tarballs/
+
+      - name: Verify unpacked standalone crates in separate target dir (preserves remapped CLI)
+        run: |
+          node scripts/ci/test-standalone-crates.mjs --repo . --tarballs dist/tarballs --target-dir target/standalone-check
+
+      - name: Stage non-publishing Rust artifacts for downstream read-only audit jobs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: rust-dist-artifacts
+          retention-days: 1
+          path: |
+            dist/tarballs/*.crate
+            target/release-dist/release/twinpencils-cli
+
+  # ---------------------------------------------------------------------------
+  # G2: WASM Build (--no-opt), In-Repo npm Pack & Installed Bin Verification
+  # ---------------------------------------------------------------------------
+  wasm-and-npm-pack:
+    name: "G2: WASM Build, In-Repo npm Pack & Bin Check"
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup pinned Rust toolchain (1.100.1 + wasm32)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.100.1"
+          targets: wasm32-unknown-unknown
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+
+      - name: Install pinned wasm-bindgen-cli (exact Cargo.lock match 0.2.130) & wasm-pack (0.15.2)
+        run: |
+          cargo install --locked wasm-bindgen-cli --version 0.2.130
+          cargo install --locked wasm-pack --version 0.15.2
+
+      - name: Build path-remapped WASM package (--no-opt --mode no-install)
+        env:
+          CARGO_TARGET_DIR: target/wasm-dist
+        run: |
+          RUSTFLAGS="--remap-path-prefix=${HOME}=/home-redacted --remap-path-prefix=${GITHUB_WORKSPACE}=/src --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/registry/src=/cargo-registry" \
+            wasm-pack build crates/twinpencils-wasm --release --target web --no-opt --mode no-install --out-dir ../../dist/wasm-pkg-out
+
+      - name: Stage and pack both npm tarballs from inside repo
+        run: |
+          mkdir -p dist/tarballs
+          node scripts/stage-npm-packages.mjs --wasm-dir dist/wasm-pkg-out
+          (cd packages/twinpencils-core && npm pack --pack-destination ../../dist/tarballs)
+          (cd packages/specs && npm pack --pack-destination ../../dist/tarballs)
+
+      - name: Verify installed specs bin symlink (direct OS execution, exit 0/1/2)
+        run: node scripts/ci/test-installed-bin.mjs --tarballs dist/tarballs
+
+      - name: Stage non-publishing npm artifacts for downstream read-only audit jobs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: npm-dist-artifacts
+          retention-days: 1
+          path: |
+            dist/tarballs/*.tgz
+
+  # ---------------------------------------------------------------------------
+  # G3: Zero-Dep Conformance (Node 20/22/24) + Ajv 8 Schema Suite
+  # ---------------------------------------------------------------------------
+  conformance-and-ajv-schema:
+    name: "G3: Conformance & Ajv 8 Schema (Node ${{ matrix.node }})"
+    runs-on: ubuntu-24.04
+    needs: [wasm-and-npm-pack]
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ["20", "22", "24"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Node.js ${{ matrix.node }}
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: Download packed npm tarballs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: npm-dist-artifacts
+          path: dist/tarballs
+
+      - name: Run zero-dependency Node conformance tests (20 tests)
+        run: node --test conformance/comparator.test.mjs conformance/references.test.mjs conformance/schema-refs.test.mjs
+
+      - name: Install isolated CI-only Ajv 8 + ajv-formats (zero impact on packages/specs)
+        working-directory: ci/schema-check
+        run: npm ci --ignore-scripts
+
+      - name: Run Ajv 8 draft-07 schema suite (conformance/schema.test.cjs)
+        env:
+          NODE_PATH: ${{ github.workspace }}/ci/schema-check/node_modules
+        run: node --test conformance/schema.test.cjs
+
+  # ---------------------------------------------------------------------------
+  # G4: TypeScript 5.6.2 Strict Consumer (Node16 + Bundler) & Parity
+  # ---------------------------------------------------------------------------
+  typescript-strict-consumer:
+    name: "G4: TypeScript Strict Consumer & Declaration Parity"
+    runs-on: ubuntu-24.04
+    needs: [wasm-and-npm-pack]
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+
+      - name: Download packed npm tarballs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: npm-dist-artifacts
+          path: dist/tarballs
+
+      - name: Install isolated CI-only TypeScript 5.6.2
+        working-directory: ci/ts-check
+        run: npm ci --ignore-scripts
+
+      - name: Unpack npm tarballs and verify runtime <-> schema <-> .d.ts key parity
+        run: |
+          mkdir -p dist/unpacked/npm-core dist/unpacked/npm-specs
+          tar -xzf dist/tarballs/samemathco-twinpencils-core-0.1.0.tgz --strip-components=1 -C dist/unpacked/npm-core
+          tar -xzf dist/tarballs/samemathco-specs-0.1.0.tgz --strip-components=1 -C dist/unpacked/npm-specs
+          node scripts/ci/test-declaration-parity.mjs --npm-core dist/unpacked/npm-core --npm-specs dist/unpacked/npm-specs
+
+      - name: Run strict tsc --noEmit (Node16 & Bundler, skipLibCheck=false, removed-key checks)
+        run: |
+          mkdir -p ci/ts-check/node_modules/@samemathco/twinpencils-core
+          cp -R dist/unpacked/npm-core/. ci/ts-check/node_modules/@samemathco/twinpencils-core/
+          ./ci/ts-check/node_modules/.bin/tsc -p ci/ts-check/tsconfig.node16.json
+          ./ci/ts-check/node_modules/.bin/tsc -p ci/ts-check/tsconfig.bundler.json
+
+  # ---------------------------------------------------------------------------
+  # G5: Binary Paths, Secrets, Doc Links, Notices & Overflow/Boundary Suite
+  # ---------------------------------------------------------------------------
+  artifacts-paths-docs-notices:
+    name: "G5: Binary Paths, Doc Links, Notices & Overflow Suite"
+    runs-on: ubuntu-24.04
+    needs: [rust-core-and-cli, wasm-and-npm-pack]
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+
+      - name: Download all 5 staged tarballs & remapped CLI binary
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: dist/downloaded
+
+      - name: Unpack all 5 tarballs and run binary-path, secret, link, notice & overflow audits
+        run: |
+          mkdir -p dist/unpacked/{rust-core,rust-wasm,rust-cli,npm-core,npm-specs}
+          tar -xzf dist/downloaded/rust-dist-artifacts/dist/tarballs/twinpencils-core-0.1.0.crate --strip-components=1 -C dist/unpacked/rust-core
+          tar -xzf dist/downloaded/rust-dist-artifacts/dist/tarballs/twinpencils-wasm-0.1.0.crate --strip-components=1 -C dist/unpacked/rust-wasm
+          tar -xzf dist/downloaded/rust-dist-artifacts/dist/tarballs/twinpencils-cli-0.1.0.crate --strip-components=1 -C dist/unpacked/rust-cli
+          tar -xzf dist/downloaded/npm-dist-artifacts/samemathco-twinpencils-core-0.1.0.tgz --strip-components=1 -C dist/unpacked/npm-core
+          tar -xzf dist/downloaded/npm-dist-artifacts/samemathco-specs-0.1.0.tgz --strip-components=1 -C dist/unpacked/npm-specs
+          CLI_BIN="dist/downloaded/rust-dist-artifacts/target/release-dist/release/twinpencils-cli"
+          chmod +x "$CLI_BIN"
+          node scripts/ci/test-binary-paths.mjs --repo . --unpacked dist/unpacked --cli-bin "$CLI_BIN"
+          node scripts/ci/test-doc-links.mjs --repo . --unpacked dist/unpacked
+          node scripts/ci/verify-apache2-candidate.mjs --repo . --unpacked dist/unpacked
+          node scripts/ci/test-overflow-boundaries.mjs --npm-core dist/unpacked/npm-core --cli-bin "$CLI_BIN"
+
+  # ---------------------------------------------------------------------------
+  # G6: Node 20/22/24 Runtime Modes & Worker Threads
+  # ---------------------------------------------------------------------------
+  runtime-node-matrix:
+    name: "G6: JS Init Modes & Worker Threads (Node ${{ matrix.node }})"
+    runs-on: ubuntu-24.04
+    needs: [wasm-and-npm-pack]
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ["20", "22", "24"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Node.js ${{ matrix.node }}
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: Download packed npm tarballs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: npm-dist-artifacts
+          path: dist/tarballs
+
+      - name: Unpack and test Node auto/explicit/worker_threads WASM init modes
+        run: |
+          mkdir -p dist/unpacked/npm-core
+          tar -xzf dist/tarballs/samemathco-twinpencils-core-0.1.0.tgz --strip-components=1 -C dist/unpacked/npm-core
+          node scripts/ci/test-js-runtime-modes.mjs --npm-core dist/unpacked/npm-core
+
+  # ---------------------------------------------------------------------------
+  # G7: Cross-OS Native Rust & CLI Matrix (macOS ARM64 + Windows x64)
+  # ---------------------------------------------------------------------------
+  cross-os-rust:
+    name: "G7: Cross-OS Rust & CLI (${{ matrix.os }})"
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup pinned Rust toolchain (1.100.1)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Run release tests (overflow-checks=true and overflow-checks=off) & CLI conformance
+        shell: bash
+        run: |
+          cargo test --locked --release --workspace
+          RUSTFLAGS="-C overflow-checks=off" CARGO_TARGET_DIR=target/test-no-ovf \
+            cargo test --locked --release --workspace
+          cargo run --locked --release -p twinpencils-cli -- conformance .

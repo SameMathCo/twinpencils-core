@@ -1,0 +1,1037 @@
+// Complete standalone TypeScript declarations for `@samemathco/twinpencils-core` (WASM bridge).
+// Zero external dependencies.
+//
+// Numeric bounds & JS precision:
+// - Monetary cent inputs on general calculators are capped at MAX_MONETARY_CENTS = 100_000_000_000_000 ($1T);
+//   strict v1 contracts retain narrower contract bounds.
+// - All scalar numeric parameters reject NaN, ±Infinity, fractional floats, and u32 wrap/truncation.
+// - Scaled micro-cent fields (`perDiemMicroCents`, `exactInterestMicroCents`) and extreme high-APR multi-decade
+//   totals can exceed `Number.MAX_SAFE_INTEGER` (2^53 - 1) for multi-billion-dollar principals; use raw `./wasm`
+//   JSON string exports with `BigInt` parsing when exact representation above 2^53 - 1 is required.
+
+import type { InitInput, SyncInitInput } from './wasm/twinpencils_wasm.js';
+
+export declare const FEE_LEDGER_VERSION: 'fee-ledger.v1';
+export declare const FIXED_MONTHLY_VERSION: 'fixed-monthly.v1';
+export declare const TRANSACTION_LOG_VERSION: 'transaction-log.v1';
+export declare const VALIDATION_RESULT_VERSION: 'validation-result.v1';
+export declare const PROOF_CERTIFICATE_VERSION: 'proof-certificate.v1';
+
+// --- Core Enums ---
+
+export type RoundingMode =
+  | 'ROUND_UP'
+  | 'ROUND_DOWN'
+  | 'ROUND_CEIL'
+  | 'ROUND_FLOOR'
+  | 'ROUND_HALF_UP'
+  | 'ROUND_HALF_DOWN'
+  | 'ROUND_HALF_EVEN'
+  | 'ROUND_HALF_ODD'
+  | 'ROUND_HALF_CEIL'
+  | 'ROUND_HALF_FLOOR'
+  | 'ROUND_TO_EVEN'
+  | 'ROUND_TO_ODD';
+
+export type ResiduePolicy =
+  | 'SWALLOWED'
+  | 'FLUSH_AT_THRESHOLD'
+  | 'FLUSH_AT_MATURITY'
+  | 'COMPOUND_IN_BALANCE';
+
+export type DayCountConvention =
+  | 'ACTUAL_ACTUAL'
+  | 'ACTUAL_360'
+  | 'ACTUAL_365'
+  | 'THIRTY_360'
+  | 'THIRTY_360_US'
+  | 'THIRTY_ACTUAL';
+
+export type EffectiveDateRule =
+  | 'SAME_DAY_ZEROTH_HOUR'
+  | 'SAME_DAY_END_OF_DAY'
+  | 'INTRADAY_PRO_RATA'
+  | 'NEXT_CALENDAR_DAY'
+  | 'NEXT_BUSINESS_DAY'
+  | 'CUTOFF_TIME_ROLLOVER';
+
+export type AccrualStartConvention =
+  | 'DAY0_INCLUSIVE_HALF_OPEN'
+  | 'DAY1_EXCLUSIVE_HALF_OPEN'
+  | 'BOTH_ENDPOINTS_INCLUSIVE'
+  | 'BOTH_ENDPOINTS_EXCLUSIVE';
+
+export type BillingModel = 'AMORTIZED' | 'DAILY_SIMPLE_INTEREST';
+export type AllocationStrategy = 'FIFO' | 'LIFO' | 'CUSTOM_ORDER' | 'EQUAL_DISTRIBUTION';
+export type PaymentFrequency = 'MONTHLY' | 'SEMI_MONTHLY' | 'BI_WEEKLY' | 'WEEKLY';
+
+// --- fixed-monthly.v1 ---
+
+export interface FixedMonthlyInput {
+  readonly version: 'fixed-monthly.v1';
+  readonly currency: 'USD';
+  readonly dayCount: '30E/360';
+  readonly rounding: 'HALF_EVEN';
+  startDate: string;
+  principalCents: number;
+  annualRateBps: number;
+  termMonths: number;
+}
+
+export interface FixedMonthlyPeriod {
+  period: number;
+  dueDate: string;
+  openingCents: number;
+  interestCents: number;
+  principalCents: number;
+  paymentCents: number;
+  closingCents: number;
+}
+
+export interface FixedMonthlySchedule {
+  version: 'fixed-monthly.v1';
+  ok: true;
+  currency: 'USD';
+  regularPaymentCents: number;
+  totalInterestCents: number;
+  totalPaymentCents: number;
+  schedule: FixedMonthlyPeriod[];
+}
+
+export type FixedMonthlyErrorCode =
+  | 'INVALID_OBJECT'
+  | 'REQUIRED'
+  | 'UNSUPPORTED_VERSION'
+  | 'UNKNOWN_FIELD'
+  | 'UNSUPPORTED_VALUE'
+  | 'INVALID_DATE'
+  | 'INVALID_INTEGER'
+  | 'OUT_OF_RANGE';
+
+export interface FixedMonthlyError {
+  version: 'fixed-monthly.v1';
+  ok: false;
+  error: { code: FixedMonthlyErrorCode; field: keyof FixedMonthlyInput | '$' };
+}
+
+// --- transaction-log.v1 & validation-result.v1 ---
+
+export type TransactionLogFailureStatus =
+  | 'INVALID_INPUT'
+  | 'AMBIGUOUS'
+  | 'RULE_VIOLATION'
+  | 'UNSUPPORTED'
+  | 'INDETERMINATE';
+
+export interface TransactionLogRow extends FixedMonthlyPeriod {
+  paymentId: string | null;
+  annualRateBps: number;
+}
+
+export interface TransactionLogChange {
+  eventId: string;
+  effectiveDate: string;
+  afterPeriod: number;
+  fromBps: number;
+  toBps: 0;
+  remainingPrincipalCents: number;
+  remainingMonths: number;
+  regularPaymentCents: number;
+}
+
+export type TransactionLogResult =
+  | {
+      readonly version: 'validation-result.v1';
+      readonly status: TransactionLogFailureStatus;
+      readonly code: string;
+      readonly at: number;
+    }
+  | {
+      readonly version: 'validation-result.v1';
+      readonly status: 'CALCULATED';
+      readonly productId: string;
+      readonly asOf: string;
+      readonly currency: 'USD';
+      readonly originalPaymentCents: number;
+      readonly maturityDate: string;
+      readonly asOfBalanceCents: number;
+      readonly totalInterestCents: number;
+      readonly totalPaymentCents: number;
+      readonly change: TransactionLogChange | null;
+      readonly schedule: TransactionLogRow[];
+    };
+
+// --- Portfolio Verify ---
+
+export interface LoanPayment {
+  id: string;
+  date: string;
+  amount: number;
+}
+
+export interface Loan {
+  id: string;
+  loanAmount: number;
+  annualInterestRate: number;
+  term: number;
+  startDate: string;
+  payments: LoanPayment[];
+}
+
+export type PostingField = 'interest' | 'fees' | 'principal' | 'balance';
+export type Posting = Record<PostingField, number>;
+
+export interface SeedEvidence {
+  paymentId: string;
+  field: 'interest' | 'fees';
+  amount: number;
+  reason: string;
+}
+
+export interface LoanCase {
+  loan: Loan;
+  reported: Record<string, Posting>;
+  seed?: SeedEvidence;
+}
+
+export interface FieldComparison {
+  field: PostingField;
+  expected: number;
+  reported: number;
+  delta: number;
+}
+
+export interface VerifiedPaymentRow {
+  id: string;
+  date: string;
+  amount: number;
+  comparisons: FieldComparison[];
+  changes: FieldComparison[];
+}
+
+export interface VerifiedLoan {
+  loan: Loan;
+  rows: VerifiedPaymentRow[];
+  firstDifference?: VerifiedPaymentRow;
+  seed?: SeedEvidence;
+  endingBalance: FieldComparison;
+  endingBalanceDelta: number;
+}
+
+export interface DashboardTotals {
+  expected: number;
+  reported: number;
+  receipts: number;
+  received: number;
+  principal: number;
+  interest: number;
+  fees: number;
+  history: { month: string; gap: number }[];
+}
+
+export interface PortfolioReport {
+  asOf: string;
+  results: VerifiedLoan[];
+  flagged: number;
+  affected: number;
+  totals: DashboardTotals;
+}
+
+// --- Fee Ledger (fee-ledger.v1) ---
+
+export type FeeCategory =
+  | 'DELINQUENCY'
+  | 'PAYMENT_CHANNEL'
+  | 'RETURNED_PAYMENT'
+  | 'ORIGINATION'
+  | 'SERVICING'
+  | 'MODIFICATION'
+  | 'PAYOFF'
+  | 'DEFAULT'
+  | 'CUSTOM';
+
+export type PaymentChannel =
+  | 'ACH_AUTOPAY'
+  | 'ACH_ONE_TIME'
+  | 'DEBIT_CARD'
+  | 'PHONE_AGENT'
+  | 'CHECK'
+  | 'WIRE'
+  | 'PORTAL_FREE';
+
+export type WaterfallOrder =
+  | 'INTEREST_FEES_PRINCIPAL'
+  | 'FEES_INTEREST_PRINCIPAL'
+  | 'INTEREST_PRINCIPAL_FEES';
+
+export type FeeCalculationMode =
+  | 'FLAT_CENTS'
+  | 'PERCENT_OF_INSTALLMENT'
+  | 'PERCENT_OF_PRINCIPAL'
+  | 'TIERED_BY_BALANCE';
+
+export interface FeeTier {
+  upToBalanceCents: number | null;
+  feeCents: number;
+}
+
+export interface FeeCalculationRule {
+  mode: FeeCalculationMode;
+  flatCents?: number;
+  rateBps?: number;
+  minCents?: number;
+  maxCents?: number;
+  tiers?: FeeTier[];
+}
+
+export interface FeeRuleDefinition {
+  code: string;
+  label: string;
+  category: FeeCategory;
+  policy: 'PERMIT' | 'PROHIBIT';
+  calculation: FeeCalculationRule;
+  graceDays?: number;
+  maxOccurrencesPerPeriod?: number;
+  maxOccurrencesLifetime?: number;
+  antiPyramiding?: boolean;
+  exemptChannels?: PaymentChannel[];
+  capitalizesToPrincipal: boolean;
+  accruesInterest: boolean;
+  description?: string;
+}
+
+export interface FeeLedgerContract {
+  startDate: string;
+  principalCents: number;
+  annualRateBps: number;
+  termMonths: number;
+  waterfall: WaterfallOrder;
+  feeRules: FeeRuleDefinition[];
+}
+
+export type FeeRefundMode = 'CASH_REFUND' | 'CREDIT_TO_PRINCIPAL' | 'BACKDATED_REVERSAL';
+export type InterestAdjustReason =
+  | 'FEE_REVERSAL_RETRO_INTEREST'
+  | 'RATE_CORRECTION'
+  | 'GOODWILL_CREDIT'
+  | 'ACCRUAL_CORRECTION';
+
+export type FeeLedgerEvent = {
+  id: string;
+  sequence: number;
+  effectiveDate: string;
+  period: number;
+} & (
+  | { type: 'payment'; amountCents: number; channel?: PaymentChannel }
+  | { type: 'fee_assess'; feeCode: string; amountCents: number; channel?: PaymentChannel; reason?: string }
+  | { type: 'fee_waive'; feeId: string; amountCents: number; reason?: string }
+  | { type: 'fee_refund'; feeId: string; amountCents: number; mode: FeeRefundMode; reason?: string }
+  | { type: 'interest_adjust'; amountCents: number; referenceFeeId?: string; reason: InterestAdjustReason }
+);
+
+export interface FeeLedgerInput {
+  version: 'fee-ledger.v1';
+  loanId: string;
+  asOf: string;
+  contract: FeeLedgerContract;
+  events: FeeLedgerEvent[];
+}
+
+export interface FeeInstance {
+  feeId: string;
+  feeCode: string;
+  label: string;
+  category: FeeCategory;
+  period: number;
+  assessedDate: string;
+  assessedCents: number;
+  expectedCapCents: number;
+  capitalizesToPrincipal: boolean;
+  accruesInterest: boolean;
+  paidCents: number;
+  waivedCents: number;
+  refundedCents: number;
+  remainingUnpaidCents: number;
+  reversedDate: string | null;
+  refundMode: FeeRefundMode | null;
+}
+
+export interface FeeLedgerStep {
+  sequence: number;
+  eventId: string;
+  effectiveDate: string;
+  period: number;
+  type: FeeLedgerEvent['type'];
+  summary: string;
+  openingPrincipalCents: number;
+  accruedInterestCents: number;
+  allocatedInterestCents: number;
+  allocatedFeesCents: number;
+  allocatedPrincipalCents: number;
+  feeDeltaCents: number;
+  interestAdjustCents: number;
+  closingPrincipalCents: number;
+  closingUnpaidFeesCents: number;
+  siphonedPrincipalCents: number;
+}
+
+export interface RetroactiveInterestAudit {
+  triggered: boolean;
+  reversedFeeIds: string[];
+  actualInterestBeforeAdjustCents: number;
+  counterfactualInterestCents: number;
+  phantomInterestCents: number;
+  requiredInterestAdjustmentCents: number;
+  postedInterestAdjustmentCents: number;
+  unremediatedInterestDeltaCents: number;
+  actualEndingPrincipalCents: number;
+  counterfactualEndingPrincipalCents: number;
+  endingBalanceDriftCents: number;
+  fullyRemediated: boolean;
+}
+
+export type FeeFailureStatus = 'INVALID_INPUT' | 'RULE_VIOLATION' | 'UNSUPPORTED';
+
+export type FeeFailureCode =
+  | 'LOG_VERSION'
+  | 'CONTRACT'
+  | 'CUSTOM_RULE'
+  | 'EVENT_ORDER'
+  | 'EVENT_DATE'
+  | 'DUPLICATE_ID'
+  | 'UNKNOWN_FEE_CODE'
+  | 'UNKNOWN_FEE_REF'
+  | 'FEE_PROHIBITED'
+  | 'EXEMPT_CHANNEL_FEE'
+  | 'GRACE_PERIOD_ACTIVE'
+  | 'PERIOD_LIMIT_EXCEEDED'
+  | 'LIFETIME_LIMIT_EXCEEDED'
+  | 'FEE_PYRAMIDING'
+  | 'FEE_EXCEEDS_CAP'
+  | 'WAIVER_EXCEEDS_UNPAID'
+  | 'REFUND_EXCEEDS_PAID'
+  | 'NEGATIVE_BALANCE';
+
+export type FeeLedgerResult =
+  | {
+      version: 'fee-ledger.v1';
+      status: FeeFailureStatus;
+      code: FeeFailureCode;
+      at: number;
+      eventId?: string;
+      feeCode?: string;
+      message: string;
+      expectedCapCents?: number;
+      attemptedCents?: number;
+    }
+  | {
+      version: 'fee-ledger.v1';
+      status: 'CALCULATED';
+      loanId: string;
+      asOf: string;
+      regularPaymentCents: number;
+      waterfall: WaterfallOrder;
+      steps: FeeLedgerStep[];
+      fees: FeeInstance[];
+      totals: {
+        assessedFeesCents: number;
+        paidFeesCents: number;
+        waivedFeesCents: number;
+        refundedFeesCents: number;
+        unpaidFeesCents: number;
+        accruedInterestCents: number;
+        interestAdjustedCents: number;
+        netInterestCents: number;
+        principalPaidCents: number;
+        endingPrincipalCents: number;
+      };
+      retroactiveAudit: RetroactiveInterestAudit;
+    };
+
+export interface ServicerFeeStatement {
+  source: string;
+  reportedEndingPrincipalCents: number;
+  reportedTotalInterestCents: number;
+  reportedNetFeesCents: number;
+  reportedInterestAdjustCents: number;
+}
+
+export interface FeeComparisonVerdict {
+  status: 'CLEAN_MATCH' | 'RETRO_INTEREST_UNREMEDIATED' | 'SERVICER_DISCREPANCY' | 'POLICY_BLOCKED';
+  headline: string;
+  endingPrincipalDeltaCents: number | null;
+  interestDeltaCents: number | null;
+  netFeesDeltaCents: number | null;
+  unremediatedInterestDeltaCents: number | null;
+  findings: string[];
+}
+
+// --- Rounding, Calendar, Payoff, Timing, DSI, Servicing, Proofs ---
+
+export interface RoundingComparisonRow {
+  mode: RoundingMode;
+  label: string;
+  rounded: string;
+  delta: string;
+}
+
+export interface RoundingComparisonReport {
+  input: string;
+  decimals: number;
+  exactNumerator: string;
+  exactDenominator: string;
+  rows: RoundingComparisonRow[];
+}
+
+export interface RoundingSimulationInput {
+  principalCents: number;
+  annualRateBps: number;
+  termMonths: number;
+  mode: RoundingMode;
+  residuePolicy: ResiduePolicy;
+}
+
+export interface RoundingSimulationPeriod {
+  period: number;
+  openingCents: number;
+  exactInterestMicroCents: number;
+  billedInterestCents: number;
+  flushedCents: number;
+  residueMicroCents: number;
+  principalCents: number;
+  paymentCents: number;
+  closingCents: number;
+}
+
+export interface RoundingSimulationReport {
+  mode: RoundingMode;
+  residuePolicy: ResiduePolicy;
+  regularPaymentCents: number;
+  totalInterestCents: number;
+  totalFlushedCents: number;
+  endingResidueMicroCents: number;
+  periods: RoundingSimulationPeriod[];
+}
+
+export interface ForensicsCandidate {
+  mode: RoundingMode;
+  residuePolicy: ResiduePolicy;
+  exactMatch: boolean;
+  maxAbsDeltaCents: number;
+  totalAbsDeltaCents: number;
+}
+
+export interface RoundingForensicsReport {
+  observedInterestCents: number[];
+  exactMatches: ForensicsCandidate[];
+  closestCandidates: ForensicsCandidate[];
+  diagnosis: string;
+}
+
+export interface CalendarComparisonRow {
+  convention: DayCountConvention;
+  label: string;
+  days: number;
+  basisDays: string;
+  yearFractionDecimal: string;
+  interestCents: number;
+}
+
+export interface CalendarComparisonReport {
+  startDate: string;
+  endDate: string;
+  actualDays: number;
+  monthsBetween: number;
+  crossesLeapYear: boolean;
+  principalCents: number;
+  annualRateBps: number;
+  roundingMode: RoundingMode;
+  rows: CalendarComparisonRow[];
+  anchorSchedulePreview: string[];
+}
+
+export interface AdditivityRow {
+  convention: DayCountConvention;
+  label: string;
+  daysAb: number;
+  daysBc: number;
+  daysSum: number;
+  daysAc: number;
+  daysAdditive: boolean;
+  fractionAdditive: boolean;
+}
+
+export interface CalendarAdditivityReport {
+  startDate: string;
+  midDate: string;
+  endDate: string;
+  rows: AdditivityRow[];
+}
+
+export interface PayoffQuoteReport {
+  lastPaymentDate: string;
+  payoffDate: string;
+  convention: DayCountConvention;
+  roundingMode: RoundingMode;
+  accrualDays: number;
+  principalCents: number;
+  unpaidFeesCents: number;
+  accruedInterestCents: number;
+  perDiemMicroCents: number;
+  totalPayoffCents: number;
+}
+
+export interface TimingEvaluationInput {
+  originationDate: string;
+  periodEndDate: string;
+  paymentCapturedAt: string;
+  principalCents: number;
+  paymentAmountCents: number;
+  annualRateBps: number;
+  cutoffHour: number;
+  cutoffMinute: number;
+  accrualStart: AccrualStartConvention;
+  ledgerTzOffsetMinutes?: number;
+}
+
+export interface TimingRuleOutcome {
+  rule: EffectiveDateRule;
+  label: string;
+  effectiveDate: string;
+  intradayFractionPct: string;
+  prePaymentDays: string;
+  postPaymentDays: string;
+  totalInterestCents: number;
+  deltaVsZerothHourCents: number;
+  notes: string;
+}
+
+export interface AccrualConventionRow {
+  convention: AccrualStartConvention;
+  label: string;
+  totalDays: number;
+  zerothHourInterestCents: number;
+}
+
+export interface TimingEvaluationReport {
+  originationDate: string;
+  periodEndDate: string;
+  paymentCapturedAt: string;
+  ledgerLocalTimestamp: string;
+  timezoneShiftedDate: boolean;
+  capturedDateIsBusinessDay: boolean;
+  capturedDateIsHoliday: boolean;
+  accrualStart: AccrualStartConvention;
+  outcomes: TimingRuleOutcome[];
+  conventionMatrix: AccrualConventionRow[];
+}
+
+export interface TimingForensicsCandidate {
+  rule: EffectiveDateRule;
+  label: string;
+  effectiveDate: string;
+  expectedInterestCents: number;
+  deltaCents: number;
+  exactMatch: boolean;
+}
+
+export interface TimingForensicsReport {
+  observedInterestCents: number;
+  exactMatches: TimingForensicsCandidate[];
+  candidates: TimingForensicsCandidate[];
+  diagnosis: string;
+}
+
+export interface DsiRateSegment {
+  effectiveDate: string;
+  annualRateBps: number;
+}
+
+export interface DsiReceipt {
+  id: string;
+  date: string;
+  amountCents: number;
+}
+
+export interface DsiInput {
+  startDate: string;
+  principalCents: number;
+  annualRateBps: number;
+  convention: DayCountConvention;
+  roundingMode: RoundingMode;
+  rateChanges?: DsiRateSegment[];
+  payments: DsiReceipt[];
+  asOf?: string;
+}
+
+export interface DsiStep {
+  id: string;
+  date: string;
+  daysElapsed: number;
+  openingPrincipalCents: number;
+  openingUnpaidInterestCents: number;
+  accruedInterestCents: number;
+  paymentCents: number;
+  appliedInterestCents: number;
+  appliedPrincipalCents: number;
+  closingUnpaidInterestCents: number;
+  closingPrincipalCents: number;
+  effectiveRateBps: number;
+  shortfallCarried: boolean;
+}
+
+export interface DsiReport {
+  startDate: string;
+  asOf: string;
+  convention: DayCountConvention;
+  roundingMode: RoundingMode;
+  totalAccruedInterestCents: number;
+  totalPaidInterestCents: number;
+  totalPaidPrincipalCents: number;
+  endingUnpaidInterestCents: number;
+  endingPrincipalCents: number;
+  payoffAsOfCents: number;
+  steps: DsiStep[];
+}
+
+export interface DsiReamortInput {
+  startDate: string;
+  asOfDate: string;
+  principalCents: number;
+  annualRateBps: number;
+  termMonths: number;
+  convention: DayCountConvention;
+  roundingMode: RoundingMode;
+  rateChanges?: DsiRateSegment[];
+  payments?: DsiReceipt[];
+}
+
+export interface DsiThreeViewRow {
+  term: number;
+  periodStart: string;
+  dueDate: string;
+  origStartBalanceCents: number;
+  origInterestCents: number;
+  origPrincipalCents: number;
+  origPaymentCents: number;
+  origEndBalanceCents: number;
+  actualStartBalanceCents: number | null;
+  actualInterestCents: number | null;
+  actualPrincipalCents: number | null;
+  actualEndBalanceCents: number | null;
+  actualDsiDays: number | null;
+  lastPaymentDate: string | null;
+  reAmortizedStartBalanceCents: number;
+  reAmortizedInterestCents: number;
+  reAmortizedPrincipalCents: number;
+  reAmortizedTotalPaymentCents: number;
+  reAmortizedEndBalanceCents: number;
+  reAmortizedDsiDays: number;
+  /**
+   * Daily interest accrual in true micro-cents (`1_000_000` µ¢ = `1` cent = `10^-8` USD),
+   * rounded with `ROUND_HALF_EVEN`, using the period's active effective rate and leap-year-aware
+   * basis (`366`/`365`) for `ACTUAL_ACTUAL`/`THIRTY_ACTUAL` (matching `PayoffQuoteReport.perDiemMicroCents`).
+   * Can exceed `Number.MAX_SAFE_INTEGER` (`2^53 - 1`) for multi-billion-dollar balances at high rates.
+   */
+  reAmortizedPerDiemMicroCents: number;
+  isCurrentActiveTerm: boolean;
+  isDelinquent: boolean;
+  termStatus: 'PAID' | 'DELINQUENT' | 'CURRENT' | 'FUTURE';
+}
+
+export interface DsiReamortReport {
+  startDate: string;
+  asOfDate: string;
+  convention: DayCountConvention;
+  roundingMode: RoundingMode;
+  currentActiveTerm: number | null;
+  delinquentTermCount: number;
+  paidTermCount: number;
+  originalTotalInterestCents: number;
+  reAmortizedTotalInterestCents: number;
+  interestDeltaCents: number;
+  rows: DsiThreeViewRow[];
+}
+
+export interface ServicingDueDateOverride {
+  period: number;
+  dueDate: string;
+  reason?: string;
+}
+
+export interface ServicingRateOverride {
+  effectiveDate: string;
+  annualRateBps: number;
+  label?: string;
+}
+
+export interface ServicingPaymentOverride {
+  period: number;
+  paymentCents: number;
+  reason?: string;
+}
+
+export interface ServicingBalanceMod {
+  id: string;
+  effectiveDate: string;
+  amountCents: number;
+  reason?: string;
+}
+
+export interface ServicingFeeItem {
+  period: number;
+  feeCents: number;
+  label?: string;
+}
+
+export interface ServicingRefund {
+  id: string;
+  effectiveDate: string;
+  amountCents: number;
+  reason?: string;
+}
+
+export interface ServicingDeposit {
+  id: string;
+  effectiveDate: string;
+  clearingDate?: string;
+  amountCents: number;
+  channel?: string;
+  active?: boolean;
+  isAdhocRefund?: boolean;
+  refunds?: ServicingRefund[];
+  note?: string;
+}
+
+export interface ServicingLoanInput {
+  id: string;
+  name: string;
+  description?: string;
+  startDate: string;
+  snapshotDate: string;
+  principalCents: number;
+  annualRateBps: number;
+  termMonths: number;
+  termExtensionMonths?: number;
+  originationFeeCents?: number;
+  billingModel: BillingModel;
+  allocationStrategy: AllocationStrategy;
+  convention: DayCountConvention;
+  roundingMode: RoundingMode;
+  customWaterfall?: string[];
+  rateOverrides?: ServicingRateOverride[];
+  paymentOverrides?: ServicingPaymentOverride[];
+  balanceModifications?: ServicingBalanceMod[];
+  perTermFees?: ServicingFeeItem[];
+  deposits?: ServicingDeposit[];
+  paymentFrequency?: PaymentFrequency;
+  interestOnlyPeriods?: number;
+  balloonPaymentCents?: number | null;
+  rateFloorBps?: number | null;
+  rateCapBps?: number | null;
+  skippedPeriods?: number[];
+  dueDateOverrides?: ServicingDueDateOverride[];
+  convertExcessToPrincipal?: boolean;
+  preBillDays?: number;
+}
+
+export interface TilaPaymentRow {
+  paymentNumber: number;
+  paymentDate: string;
+  paymentAmountCents: number;
+  principalCents: number;
+  interestCents: number;
+  feesCents: number;
+  balanceCents: number;
+}
+
+export interface TilaDisclosure {
+  annualPercentageRatePct: number;
+  annualPercentageRateBps: number;
+  financeChargeCents: number;
+  amountFinancedCents: number;
+  totalOfPaymentsCents: number;
+  prepaidFinanceChargeCents: number;
+  paymentCount: number;
+  paymentSchedule: TilaPaymentRow[];
+  formattedDocument: string;
+}
+
+export interface BillPaymentSlice {
+  depositId: string;
+  effectiveDate: string;
+  allocatedFeesCents: number;
+  allocatedInterestCents: number;
+  allocatedPrincipalCents: number;
+  totalCents: number;
+}
+
+export interface ServicingBill {
+  billNo: number;
+  periodStart: string;
+  openDate: string;
+  dueDate: string;
+  annualRateBps: number;
+  openingBalanceCents: number;
+  balanceModCents: number;
+  scheduledInterestCents: number;
+  scheduledFeesCents: number;
+  scheduledPrincipalCents: number;
+  totalDueCents: number;
+  paidInterestCents: number;
+  paidFeesCents: number;
+  paidPrincipalCents: number;
+  totalPaidCents: number;
+  remainingDueCents: number;
+  closingBalanceCents: number;
+  status: 'PAID' | 'PARTIAL' | 'PAST_DUE' | 'OPEN' | 'UPCOMING';
+  daysPastDue: number;
+  splitPayment: boolean;
+  payments: BillPaymentSlice[];
+}
+
+export interface DepositBillAllocation {
+  billNo: number;
+  dueDate: string;
+  allocatedFeesCents: number;
+  allocatedInterestCents: number;
+  allocatedPrincipalCents: number;
+  totalCents: number;
+  billRemainingAfterCents: number;
+}
+
+export interface DepositAllocationTrace {
+  depositId: string;
+  effectiveDate: string;
+  channel: string;
+  note: string;
+  grossAmountCents: number;
+  refundedCents: number;
+  netAppliedCents: number;
+  excessToPrincipalCents: number;
+  unallocatedExcessCents: number;
+  allocatedFeesCents: number;
+  allocatedInterestCents: number;
+  allocatedPrincipalCents: number;
+  loanPrincipalBeforeCents: number;
+  loanPrincipalAfterCents: number;
+  billsTouched: number[];
+  billAllocations: DepositBillAllocation[];
+  refunds: ServicingRefund[];
+  active: boolean;
+  appliedAsOfSnapshot: boolean;
+}
+
+export interface ServicingHighlights {
+  billingModel: BillingModel;
+  allocationStrategy: AllocationStrategy;
+  isPaidInFull: boolean;
+  isPastDue: boolean;
+  daysPastDue: number;
+  hasOpenBills: boolean;
+  openBillCount: number;
+  hasOverpayment: boolean;
+  overpaymentCents: number;
+  hasRateOverrides: boolean;
+  hasPaymentOverrides: boolean;
+  hasBalanceModifications: boolean;
+  hasTermExtension: boolean;
+  hasFees: boolean;
+  hasRefunds: boolean;
+  paymentFrequency: PaymentFrequency;
+  hasInterestOnly: boolean;
+  hasBalloon: boolean;
+  hasSkippedPeriods: boolean;
+  hasDueDateOverrides: boolean;
+  hasPreBillDays: boolean;
+}
+
+export interface ServicingSummary {
+  regularPaymentCents: number;
+  remainingPrincipalCents: number;
+  totalScheduledInterestCents: number;
+  totalScheduledFeesCents: number;
+  totalPaidCents: number;
+  totalPaidPrincipalCents: number;
+  totalPaidInterestCents: number;
+  totalPaidFeesCents: number;
+  totalRefundedCents: number;
+  totalPastDueCents: number;
+  unallocatedOverpaymentCents: number;
+  payoffQuoteCents: number;
+  accruedInterestToSnapshotCents: number;
+  perDiemMicroCents: number;
+  lastSatisfiedBillNo: number | null;
+  nextUpcomingDueDate: string | null;
+  billsPaid: number;
+  billsTotal: number;
+}
+
+export interface ServicingEvaluationReport {
+  loanId: string;
+  loanName: string;
+  snapshotDate: string;
+  highlights: ServicingHighlights;
+  summary: ServicingSummary;
+  tila: TilaDisclosure;
+  bills: ServicingBill[];
+  depositTraces: DepositAllocationTrace[];
+  markdownExplanation: string;
+}
+
+export interface FormalInvariantCheck {
+  id: string;
+  law: string;
+  passed: boolean;
+  verifier: string;
+  detail: string;
+}
+
+export interface ProofEngineCapability {
+  engine: string;
+  tier: string;
+  status: string;
+  target: string;
+  notes: string;
+}
+
+export interface ProofCertificateV1 {
+  version: 'proof-certificate.v1';
+  loanId: string;
+  snapshotDate: string;
+  status: 'CERTIFIED' | 'INVARIANT_FAILED';
+  allInvariantsProved: boolean;
+  coreVersion: string;
+  invariants: FormalInvariantCheck[];
+  engines: ProofEngineCapability[];
+}
+
+// --- Initialization & Core Functions ---
+
+export declare function isCoreReady(): boolean;
+export declare function init(moduleOrPath?: InitInput | Promise<InitInput>): Promise<void>;
+export declare function initSync(module: SyncInitInput): void;
+
+export declare function coreVersion(): string;
+export declare function calculateFixedMonthly(request: FixedMonthlyInput | unknown): FixedMonthlySchedule | FixedMonthlyError;
+export declare function calculateLoanSchedule(startDate: string, principalCents: number, annualRateBps: number, termMonths: number): FixedMonthlySchedule;
+export declare function validateTransactionLog(log: unknown, catalog: unknown): TransactionLogResult;
+export declare function verifyLoan(loanCase: LoanCase, asOf: string): VerifiedLoan;
+export declare function verifyPortfolio(cases: LoanCase[], asOf: string): PortfolioReport;
+export declare function replayFeeLedger(input: FeeLedgerInput): FeeLedgerResult;
+export declare function compareFeeLedger(result: FeeLedgerResult, statement?: ServicerFeeStatement): FeeComparisonVerdict;
+export declare function compareCalendars(startDate: string, endDate: string, principalCents: number, annualRateBps: number, roundingMode?: RoundingMode): CalendarComparisonReport;
+export declare function compareRoundingModes(inputDecimal: string, decimals: number): RoundingComparisonReport;
+export declare function simulateRoundingLifecycle(input: RoundingSimulationInput): RoundingSimulationReport;
+export declare function inferRoundingPolicy(principalCents: number, annualRateBps: number, termMonths: number, observedInterestCents: number[]): RoundingForensicsReport;
+export declare function evaluatePaymentTiming(input: TimingEvaluationInput): TimingEvaluationReport;
+export declare function inferPaymentTiming(input: TimingEvaluationInput, observedInterestCents: number): TimingForensicsReport;
+export declare function checkCalendarAdditivity(startDate: string, midDate: string, endDate: string): CalendarAdditivityReport;
+export declare function calculatePayoffQuote(principalCents: number, annualRateBps: number, lastPaymentDate: string, payoffDate: string, convention: DayCountConvention, roundingMode: RoundingMode, unpaidFeesCents?: number): PayoffQuoteReport;
+export declare function replayDsiLoan(input: DsiInput): DsiReport;
+export declare function evaluateDsiThreeView(input: DsiReamortInput): DsiReamortReport;
+export declare function evaluateServicingLoan(input: ServicingLoanInput): ServicingEvaluationReport;
+export declare function certifyServicingLoan(input: ServicingLoanInput): ProofCertificateV1;
+
+export declare const BUILT_IN_FEE_CATALOG: readonly FeeRuleDefinition[];
+export declare function mergeFeeRules(overrides?: FeeRuleDefinition[]): FeeRuleDefinition[];

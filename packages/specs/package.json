@@ -1,0 +1,47 @@
+{
+  "name": "@samemathco/specs",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Versioned JSON contracts (fixed-monthly.v1, transaction-log.v1, validation-result.v1), product rule catalogs, 30 golden installment fixtures, and zero-dependency conformance comparator.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/SameMathCo/twinpencils-core.git",
+    "directory": "packages/specs"
+  },
+  "homepage": "https://github.com/SameMathCo/twinpencils-core#readme",
+  "bugs": {
+    "url": "https://github.com/SameMathCo/twinpencils-core/issues"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "twinpencils-conformance": "./conformance/compare.mjs"
+  },
+  "exports": {
+    "./comparator": "./conformance/comparator.mjs",
+    "./contracts/*": "./contracts/*",
+    "./products/*": "./products/*",
+    "./reference-data/*": "./reference-data/*",
+    "./llms.txt": "./llms.txt",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "contracts/**",
+    "products/fixed-installment/v1/**",
+    "reference-data/installments/v1/**",
+    "conformance/README.md",
+    "conformance/comparator.mjs",
+    "conformance/compare.mjs",
+    "conformance/io.mjs",
+    "conformance/parse.mjs",
+    "conformance/result-shape.mjs",
+    "README.md",
+    "llms.txt",
+    "LICENSE",
+    "NOTICE",
+    "CONTRIBUTING.md"
+  ]
+}

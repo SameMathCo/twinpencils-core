@@ -1,0 +1,402 @@
+[
+  {
+    "name": "leap-february",
+    "input": {
+      "version": "fixed-monthly.v1",
+      "currency": "USD",
+      "dayCount": "30E/360",
+      "rounding": "HALF_EVEN",
+      "startDate": "2023-12-01",
+      "principalCents": 100000,
+      "annualRateBps": 1200,
+      "termMonths": 3
+    },
+    "expected": {
+      "version": "fixed-monthly.v1",
+      "ok": true,
+      "currency": "USD",
+      "regularPaymentCents": 34002,
+      "totalInterestCents": 2007,
+      "totalPaymentCents": 102007,
+      "schedule": [
+        {
+          "period": 1,
+          "dueDate": "2024-01-01",
+          "openingCents": 100000,
+          "interestCents": 1000,
+          "principalCents": 33002,
+          "paymentCents": 34002,
+          "closingCents": 66998
+        },
+        {
+          "period": 2,
+          "dueDate": "2024-02-01",
+          "openingCents": 66998,
+          "interestCents": 670,
+          "principalCents": 33332,
+          "paymentCents": 34002,
+          "closingCents": 33666
+        },
+        {
+          "period": 3,
+          "dueDate": "2024-03-01",
+          "openingCents": 33666,
+          "interestCents": 337,
+          "principalCents": 33666,
+          "paymentCents": 34003,
+          "closingCents": 0
+        }
+      ]
+    }
+  },
+  {
+    "name": "zero-rate-even",
+    "input": {
+      "version": "fixed-monthly.v1",
+      "currency": "USD",
+      "dayCount": "30E/360",
+      "rounding": "HALF_EVEN",
+      "startDate": "2023-12-01",
+      "principalCents": 10001,
+      "annualRateBps": 0,
+      "termMonths": 2
+    },
+    "expected": {
+      "version": "fixed-monthly.v1",
+      "ok": true,
+      "currency": "USD",
+      "regularPaymentCents": 5000,
+      "totalInterestCents": 0,
+      "totalPaymentCents": 10001,
+      "schedule": [
+        {
+          "period": 1,
+          "dueDate": "2024-01-01",
+          "openingCents": 10001,
+          "interestCents": 0,
+          "principalCents": 5000,
+          "paymentCents": 5000,
+          "closingCents": 5001
+        },
+        {
+          "period": 2,
+          "dueDate": "2024-02-01",
+          "openingCents": 5001,
+          "interestCents": 0,
+          "principalCents": 5001,
+          "paymentCents": 5001,
+          "closingCents": 0
+        }
+      ]
+    }
+  },
+  {
+    "name": "daily-division-tie",
+    "input": {
+      "version": "fixed-monthly.v1",
+      "currency": "USD",
+      "dayCount": "30E/360",
+      "rounding": "HALF_EVEN",
+      "startDate": "2023-12-01",
+      "principalCents": 12000,
+      "annualRateBps": 5,
+      "termMonths": 1
+    },
+    "expected": {
+      "version": "fixed-monthly.v1",
+      "ok": true,
+      "currency": "USD",
+      "regularPaymentCents": 12000,
+      "totalInterestCents": 0,
+      "totalPaymentCents": 12000,
+      "schedule": [
+        {
+          "period": 1,
+          "dueDate": "2024-01-01",
+          "openingCents": 12000,
+          "interestCents": 0,
+          "principalCents": 12000,
+          "paymentCents": 12000,
+          "closingCents": 0
+        }
+      ]
+    }
+  },
+  {
+    "name": "interest-up-payment-down",
+    "input": {
+      "version": "fixed-monthly.v1",
+      "currency": "USD",
+      "dayCount": "30E/360",
+      "rounding": "HALF_EVEN",
+      "startDate": "2023-12-01",
+      "principalCents": 10125,
+      "annualRateBps": 800,
+      "termMonths": 1
+    },
+    "expected": {
+      "version": "fixed-monthly.v1",
+      "ok": true,
+      "currency": "USD",
+      "regularPaymentCents": 10192,
+      "totalInterestCents": 68,
+      "totalPaymentCents": 10193,
+      "schedule": [
+        {
+          "period": 1,
+          "dueDate": "2024-01-01",
+          "openingCents": 10125,
+          "interestCents": 68,
+          "principalCents": 10125,
+          "paymentCents": 10193,
+          "closingCents": 0
+        }
+      ]
+    }
+  },
+  {
+    "name": "two-period-tie",
+    "input": {
+      "version": "fixed-monthly.v1",
+      "currency": "USD",
+      "dayCount": "30E/360",
+      "rounding": "HALF_EVEN",
+      "startDate": "2023-12-01",
+      "principalCents": 10050,
+      "annualRateBps": 1200,
+      "termMonths": 2
+    },
+    "expected": {
+      "version": "fixed-monthly.v1",
+      "ok": true,
+      "currency": "USD",
+      "regularPaymentCents": 5100,
+      "totalInterestCents": 150,
+      "totalPaymentCents": 10200,
+      "schedule": [
+        {
+          "period": 1,
+          "dueDate": "2024-01-01",
+          "openingCents": 10050,
+          "interestCents": 100,
+          "principalCents": 5000,
+          "paymentCents": 5100,
+          "closingCents": 5050
+        },
+        {
+          "period": 2,
+          "dueDate": "2024-02-01",
+          "openingCents": 5050,
+          "interestCents": 50,
+          "principalCents": 5050,
+          "paymentCents": 5100,
+          "closingCents": 0
+        }
+      ]
+    }
+  },
+  {
+    "name": "verify-101",
+    "input": {
+      "version": "fixed-monthly.v1",
+      "currency": "USD",
+      "dayCount": "30E/360",
+      "rounding": "HALF_EVEN",
+      "startDate": "2025-01-01",
+      "principalCents": 1200000,
+      "annualRateBps": 1200,
+      "termMonths": 12
+    },
+    "expected": {
+      "version": "fixed-monthly.v1",
+      "ok": true,
+      "currency": "USD",
+      "regularPaymentCents": 106619,
+      "totalInterestCents": 79423,
+      "totalPaymentCents": 1279423,
+      "schedule": [
+        {
+          "period": 1,
+          "dueDate": "2025-02-01",
+          "openingCents": 1200000,
+          "interestCents": 12000,
+          "principalCents": 94619,
+          "paymentCents": 106619,
+          "closingCents": 1105381
+        },
+        {
+          "period": 2,
+          "dueDate": "2025-03-01",
+          "openingCents": 1105381,
+          "interestCents": 11054,
+          "principalCents": 95565,
+          "paymentCents": 106619,
+          "closingCents": 1009816
+        },
+        {
+          "period": 3,
+          "dueDate": "2025-04-01",
+          "openingCents": 1009816,
+          "interestCents": 10098,
+          "principalCents": 96521,
+          "paymentCents": 106619,
+          "closingCents": 913295
+        },
+        {
+          "period": 4,
+          "dueDate": "2025-05-01",
+          "openingCents": 913295,
+          "interestCents": 9133,
+          "principalCents": 97486,
+          "paymentCents": 106619,
+          "closingCents": 815809
+        },
+        {
+          "period": 5,
+          "dueDate": "2025-06-01",
+          "openingCents": 815809,
+          "interestCents": 8158,
+          "principalCents": 98461,
+          "paymentCents": 106619,
+          "closingCents": 717348
+        },
+        {
+          "period": 6,
+          "dueDate": "2025-07-01",
+          "openingCents": 717348,
+          "interestCents": 7173,
+          "principalCents": 99446,
+          "paymentCents": 106619,
+          "closingCents": 617902
+        },
+        {
+          "period": 7,
+          "dueDate": "2025-08-01",
+          "openingCents": 617902,
+          "interestCents": 6179,
+          "principalCents": 100440,
+          "paymentCents": 106619,
+          "closingCents": 517462
+        },
+        {
+          "period": 8,
+          "dueDate": "2025-09-01",
+          "openingCents": 517462,
+          "interestCents": 5175,
+          "principalCents": 101444,
+          "paymentCents": 106619,
+          "closingCents": 416018
+        },
+        {
+          "period": 9,
+          "dueDate": "2025-10-01",
+          "openingCents": 416018,
+          "interestCents": 4160,
+          "principalCents": 102459,
+          "paymentCents": 106619,
+          "closingCents": 313559
+        },
+        {
+          "period": 10,
+          "dueDate": "2025-11-01",
+          "openingCents": 313559,
+          "interestCents": 3136,
+          "principalCents": 103483,
+          "paymentCents": 106619,
+          "closingCents": 210076
+        },
+        {
+          "period": 11,
+          "dueDate": "2025-12-01",
+          "openingCents": 210076,
+          "interestCents": 2101,
+          "principalCents": 104518,
+          "paymentCents": 106619,
+          "closingCents": 105558
+        },
+        {
+          "period": 12,
+          "dueDate": "2026-01-01",
+          "openingCents": 105558,
+          "interestCents": 1056,
+          "principalCents": 105558,
+          "paymentCents": 106614,
+          "closingCents": 0
+        }
+      ]
+    }
+  },
+  {
+    "name": "interest-down-payment-up",
+    "input": {
+      "version": "fixed-monthly.v1",
+      "currency": "USD",
+      "dayCount": "30E/360",
+      "rounding": "HALF_EVEN",
+      "startDate": "2023-12-01",
+      "principalCents": 10275,
+      "annualRateBps": 800,
+      "termMonths": 1
+    },
+    "expected": {
+      "version": "fixed-monthly.v1",
+      "ok": true,
+      "currency": "USD",
+      "regularPaymentCents": 10344,
+      "totalInterestCents": 68,
+      "totalPaymentCents": 10343,
+      "schedule": [
+        {
+          "period": 1,
+          "dueDate": "2024-01-01",
+          "openingCents": 10275,
+          "interestCents": 68,
+          "principalCents": 10275,
+          "paymentCents": 10343,
+          "closingCents": 0
+        }
+      ]
+    }
+  },
+  {
+    "name": "zero-rate-tie-up",
+    "input": {
+      "version": "fixed-monthly.v1",
+      "currency": "USD",
+      "dayCount": "30E/360",
+      "rounding": "HALF_EVEN",
+      "startDate": "2023-12-01",
+      "principalCents": 10003,
+      "annualRateBps": 0,
+      "termMonths": 2
+    },
+    "expected": {
+      "version": "fixed-monthly.v1",
+      "ok": true,
+      "currency": "USD",
+      "regularPaymentCents": 5002,
+      "totalInterestCents": 0,
+      "totalPaymentCents": 10003,
+      "schedule": [
+        {
+          "period": 1,
+          "dueDate": "2024-01-01",
+          "openingCents": 10003,
+          "interestCents": 0,
+          "principalCents": 5002,
+          "paymentCents": 5002,
+          "closingCents": 5001
+        },
+        {
+          "period": 2,
+          "dueDate": "2024-02-01",
+          "openingCents": 5001,
+          "interestCents": 0,
+          "principalCents": 5001,
+          "paymentCents": 5001,
+          "closingCents": 0
+        }
+      ]
+    }
+  }
+]

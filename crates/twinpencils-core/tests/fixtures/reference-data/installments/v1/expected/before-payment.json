@@ -1,0 +1,6 @@
+{
+  "version": "validation-result.v1",
+  "status": "RULE_VIOLATION",
+  "code": "AFTER_PAYMENT_REQUIRED",
+  "at": 1
+}

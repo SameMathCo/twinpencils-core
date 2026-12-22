@@ -1,0 +1,9 @@
+{
+  "name": "twinpencils-ci-schema-check",
+  "private": true,
+  "description": "Isolated CI-only Ajv 8 JSON Schema validator harness (never bundled into published packages).",
+  "devDependencies": {
+    "ajv": "8.17.1",
+    "ajv-formats": "3.0.1"
+  }
+}

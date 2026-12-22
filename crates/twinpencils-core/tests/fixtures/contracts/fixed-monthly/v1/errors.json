@@ -1,0 +1,260 @@
+[
+  {
+    "name": "non-object",
+    "input": null,
+    "expected": {
+      "version": "fixed-monthly.v1",
+      "ok": false,
+      "error": {
+        "code": "INVALID_OBJECT",
+        "field": "$"
+      }
+    }
+  },
+  {
+    "name": "future-version",
+    "input": {
+      "version": "fixed-monthly.v2",
+      "currency": "USD",
+      "dayCount": "30E/360",
+      "rounding": "HALF_EVEN",
+      "startDate": "2023-12-01",
+      "principalCents": 100000,
+      "annualRateBps": 1200,
+      "termMonths": 3
+    },
+    "expected": {
+      "version": "fixed-monthly.v1",
+      "ok": false,
+      "error": {
+        "code": "UNSUPPORTED_VERSION",
+        "field": "version"
+      }
+    }
+  },
+  {
+    "name": "fee",
+    "input": {
+      "version": "fixed-monthly.v1",
+      "currency": "USD",
+      "dayCount": "30E/360",
+      "rounding": "HALF_EVEN",
+      "startDate": "2023-12-01",
+      "principalCents": 100000,
+      "annualRateBps": 1200,
+      "termMonths": 3,
+      "feesCents": 50
+    },
+    "expected": {
+      "version": "fixed-monthly.v1",
+      "ok": false,
+      "error": {
+        "code": "UNKNOWN_FIELD",
+        "field": "$"
+      }
+    }
+  },
+  {
+    "name": "missing-rate",
+    "input": {
+      "version": "fixed-monthly.v1",
+      "currency": "USD",
+      "dayCount": "30E/360",
+      "rounding": "HALF_EVEN",
+      "startDate": "2023-12-01",
+      "principalCents": 100000,
+      "termMonths": 3
+    },
+    "expected": {
+      "version": "fixed-monthly.v1",
+      "ok": false,
+      "error": {
+        "code": "REQUIRED",
+        "field": "annualRateBps"
+      }
+    }
+  },
+  {
+    "name": "wrong-unit",
+    "input": {
+      "version": "fixed-monthly.v1",
+      "currency": "EUR",
+      "dayCount": "30E/360",
+      "rounding": "HALF_EVEN",
+      "startDate": "2023-12-01",
+      "principalCents": 100000,
+      "annualRateBps": 1200,
+      "termMonths": 3
+    },
+    "expected": {
+      "version": "fixed-monthly.v1",
+      "ok": false,
+      "error": {
+        "code": "UNSUPPORTED_VALUE",
+        "field": "currency"
+      }
+    }
+  },
+  {
+    "name": "invalid-date",
+    "input": {
+      "version": "fixed-monthly.v1",
+      "currency": "USD",
+      "dayCount": "30E/360",
+      "rounding": "HALF_EVEN",
+      "startDate": "2025-02-29",
+      "principalCents": 100000,
+      "annualRateBps": 1200,
+      "termMonths": 3
+    },
+    "expected": {
+      "version": "fixed-monthly.v1",
+      "ok": false,
+      "error": {
+        "code": "INVALID_DATE",
+        "field": "startDate"
+      }
+    }
+  },
+  {
+    "name": "mid-month",
+    "input": {
+      "version": "fixed-monthly.v1",
+      "currency": "USD",
+      "dayCount": "30E/360",
+      "rounding": "HALF_EVEN",
+      "startDate": "2024-02-29",
+      "principalCents": 100000,
+      "annualRateBps": 1200,
+      "termMonths": 3
+    },
+    "expected": {
+      "version": "fixed-monthly.v1",
+      "ok": false,
+      "error": {
+        "code": "UNSUPPORTED_VALUE",
+        "field": "startDate"
+      }
+    }
+  },
+  {
+    "name": "fractional-cent",
+    "input": {
+      "version": "fixed-monthly.v1",
+      "currency": "USD",
+      "dayCount": "30E/360",
+      "rounding": "HALF_EVEN",
+      "startDate": "2023-12-01",
+      "principalCents": 10000.5,
+      "annualRateBps": 1200,
+      "termMonths": 3
+    },
+    "expected": {
+      "version": "fixed-monthly.v1",
+      "ok": false,
+      "error": {
+        "code": "INVALID_INTEGER",
+        "field": "principalCents"
+      }
+    }
+  },
+  {
+    "name": "too-long",
+    "input": {
+      "version": "fixed-monthly.v1",
+      "currency": "USD",
+      "dayCount": "30E/360",
+      "rounding": "HALF_EVEN",
+      "startDate": "2023-12-01",
+      "principalCents": 100000,
+      "annualRateBps": 1200,
+      "termMonths": 13
+    },
+    "expected": {
+      "version": "fixed-monthly.v1",
+      "ok": false,
+      "error": {
+        "code": "OUT_OF_RANGE",
+        "field": "termMonths"
+      }
+    }
+  },
+  {
+    "name": "year-zero",
+    "input": {
+      "version": "fixed-monthly.v1",
+      "currency": "USD",
+      "dayCount": "30E/360",
+      "rounding": "HALF_EVEN",
+      "startDate": "0000-01-01",
+      "principalCents": 100000,
+      "annualRateBps": 1200,
+      "termMonths": 3
+    },
+    "expected": {
+      "version": "fixed-monthly.v1",
+      "ok": false,
+      "error": {
+        "code": "UNSUPPORTED_VALUE",
+        "field": "startDate"
+      }
+    }
+  },
+  {
+    "name": "impossible-year-zero-date",
+    "input": {
+      "version": "fixed-monthly.v1",
+      "currency": "USD",
+      "dayCount": "30E/360",
+      "rounding": "HALF_EVEN",
+      "startDate": "0000-02-30",
+      "principalCents": 100000,
+      "annualRateBps": 1200,
+      "termMonths": 3
+    },
+    "expected": {
+      "version": "fixed-monthly.v1",
+      "ok": false,
+      "error": {
+        "code": "INVALID_DATE",
+        "field": "startDate"
+      }
+    }
+  },
+  {
+    "name": "extra-before-missing",
+    "input": {
+      "version": "fixed-monthly.v1",
+      "feesCents": 0
+    },
+    "expected": {
+      "version": "fixed-monthly.v1",
+      "ok": false,
+      "error": {
+        "code": "UNKNOWN_FIELD",
+        "field": "$"
+      }
+    }
+  },
+  {
+    "name": "principal-before-rate-and-term",
+    "input": {
+      "version": "fixed-monthly.v1",
+      "currency": "USD",
+      "dayCount": "30E/360",
+      "rounding": "HALF_EVEN",
+      "startDate": "2023-12-01",
+      "principalCents": 0,
+      "annualRateBps": "1200",
+      "termMonths": 13
+    },
+    "expected": {
+      "version": "fixed-monthly.v1",
+      "ok": false,
+      "error": {
+        "code": "OUT_OF_RANGE",
+        "field": "principalCents"
+      }
+    }
+  }
+]

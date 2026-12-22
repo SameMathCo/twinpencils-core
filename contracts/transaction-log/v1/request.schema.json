@@ -1,0 +1,37 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://lendpeak.invalid/contracts/transaction-log/v1/request.schema.json",
+  "title": "Synthetic installment event log, structural constraints for supported requests",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "productId", "contract", "asOf", "events"],
+  "properties": {
+    "version": { "const": "transaction-log.v1" },
+    "productId": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,39}\\.v[1-9][0-9]{0,2}$" },
+    "contract": { "$ref": "../../fixed-monthly/v1/request.schema.json" },
+    "asOf": { "$ref": "#/definitions/date" },
+    "events": {
+      "type": "array", "maxItems": 13,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "sequence", "effectiveDate", "type"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^[A-Z][A-Z0-9-]{0,23}$" },
+          "sequence": { "type": "integer", "minimum": 1, "maximum": 13 },
+          "effectiveDate": { "$ref": "#/definitions/date" },
+          "type": { "enum": ["payment", "rate_change"] },
+          "amountCents": { "type": "integer", "minimum": 1, "maximum": 130000000 },
+          "annualRateBps": { "type": "integer", "minimum": -9007199254740991, "maximum": 9007199254740991 }
+        },
+        "oneOf": [
+          { "properties": { "type": { "const": "payment" }, "amountCents": true, "annualRateBps": false }, "required": ["amountCents"] },
+          { "properties": { "type": { "const": "rate_change" }, "annualRateBps": true, "amountCents": false }, "required": ["annualRateBps"] }
+        ]
+      }
+    }
+  },
+  "definitions": {
+    "date": { "type": "string", "format": "date", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" }
+  }
+}

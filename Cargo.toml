@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/twinpencils-core",
+    "crates/twinpencils-wasm",
+    "crates/twinpencils-cli",
+]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+overflow-checks = true

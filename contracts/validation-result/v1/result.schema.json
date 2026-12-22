@@ -1,0 +1,79 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Synthetic installment validation result",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "status", "productId", "asOf", "currency", "originalPaymentCents", "maturityDate", "change", "schedule", "asOfBalanceCents", "totalInterestCents", "totalPaymentCents"],
+      "properties": {
+        "version": { "const": "validation-result.v1" },
+        "status": { "const": "CALCULATED" },
+        "productId": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,39}\\.v[1-9][0-9]{0,2}$" },
+        "asOf": { "$ref": "#/definitions/date" },
+        "currency": { "const": "USD" },
+        "originalPaymentCents": { "$ref": "#/definitions/cents" },
+        "maturityDate": { "$ref": "#/definitions/date" },
+        "change": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/change" }] },
+        "schedule": { "type": "array", "minItems": 1, "maxItems": 12, "items": { "$ref": "#/definitions/row" } },
+        "asOfBalanceCents": { "$ref": "#/definitions/cents" },
+        "totalInterestCents": { "$ref": "#/definitions/cents" },
+        "totalPaymentCents": { "$ref": "#/definitions/cents" }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "status", "code", "at"],
+      "properties": {
+        "version": { "const": "validation-result.v1" },
+        "at": { "type": "integer", "minimum": 0, "maximum": 13 },
+        "status": { "type": "string" },
+        "code": { "type": "string" }
+      },
+      "oneOf": [
+        { "properties": { "status": { "const": "INVALID_INPUT" }, "code": { "enum": ["LOG", "CONTRACT", "AS_OF", "EVENT", "DUPLICATE_ID", "SEQUENCE_ORDER", "EVENT_DATE", "DATE_ORDER", "OUTSIDE_WINDOW"] } } },
+        { "properties": { "status": { "const": "AMBIGUOUS" }, "code": { "enum": ["SEQUENCE_REQUIRED", "DUPLICATE_SEQUENCE"] } } },
+        { "properties": { "status": { "const": "RULE_VIOLATION" }, "code": { "enum": ["ZERO_PROHIBITED", "AFTER_PAYMENT_REQUIRED", "NO_REMAINING_TERM", "REPEAT_CHANGE", "NO_RATE_REDUCTION"] } } },
+        { "properties": { "status": { "const": "UNSUPPORTED" }, "code": { "enum": ["LOG_VERSION", "RULES_VERSION", "PRODUCT", "CONTRACT_SCOPE", "EVENT_TYPE", "PAYMENT_TIMING", "PAYMENT_AMOUNT", "RATE_TARGET", "RECAST_SCOPE"] } } },
+        { "properties": { "status": { "const": "INDETERMINATE" }, "code": { "enum": ["MISSING_PRODUCT", "RULES_UNAVAILABLE", "MISSING_PAYMENT", "REPLAY_CONFLICT"] } } }
+      ]
+    }
+  ],
+  "definitions": {
+    "date": { "type": "string", "format": "date", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+    "id": { "type": "string", "pattern": "^[A-Z][A-Z0-9-]{0,23}$" },
+    "cents": { "type": "integer", "minimum": 0, "maximum": 130000000 },
+    "period": { "type": "integer", "minimum": 1, "maximum": 12 },
+    "rate": { "type": "integer", "minimum": 0, "maximum": 3000 },
+    "change": {
+      "type": "object", "additionalProperties": false,
+      "required": ["eventId", "effectiveDate", "afterPeriod", "fromBps", "toBps", "remainingPrincipalCents", "remainingMonths", "regularPaymentCents"],
+      "properties": {
+        "eventId": { "$ref": "#/definitions/id" },
+        "effectiveDate": { "$ref": "#/definitions/date" },
+        "afterPeriod": { "$ref": "#/definitions/period" },
+        "fromBps": { "$ref": "#/definitions/rate" },
+        "toBps": { "$ref": "#/definitions/rate" },
+        "remainingPrincipalCents": { "$ref": "#/definitions/cents" },
+        "remainingMonths": { "$ref": "#/definitions/period" },
+        "regularPaymentCents": { "$ref": "#/definitions/cents" }
+      }
+    },
+    "row": {
+      "type": "object", "additionalProperties": false,
+      "required": ["period", "dueDate", "paymentId", "annualRateBps", "openingCents", "interestCents", "principalCents", "paymentCents", "closingCents"],
+      "properties": {
+        "period": { "$ref": "#/definitions/period" },
+        "dueDate": { "$ref": "#/definitions/date" },
+        "paymentId": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/id" }] },
+        "annualRateBps": { "$ref": "#/definitions/rate" },
+        "openingCents": { "$ref": "#/definitions/cents" },
+        "interestCents": { "$ref": "#/definitions/cents" },
+        "principalCents": { "$ref": "#/definitions/cents" },
+        "paymentCents": { "$ref": "#/definitions/cents" },
+        "closingCents": { "$ref": "#/definitions/cents" }
+      }
+    }
+  }
+}

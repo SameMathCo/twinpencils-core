@@ -1,0 +1,57 @@
+{
+  "version": "validation-result.v1",
+  "status": "CALCULATED",
+  "productId": "synthetic-relief.v1",
+  "asOf": "2024-03-01",
+  "currency": "USD",
+  "originalPaymentCents": 34003,
+  "maturityDate": "2024-03-01",
+  "change": {
+    "eventId": "M01",
+    "effectiveDate": "2024-01-01",
+    "afterPeriod": 1,
+    "fromBps": 1200,
+    "toBps": 0,
+    "remainingPrincipalCents": 66999,
+    "remainingMonths": 2,
+    "regularPaymentCents": 33500
+  },
+  "schedule": [
+    {
+      "period": 1,
+      "dueDate": "2024-01-01",
+      "paymentId": "P01",
+      "annualRateBps": 1200,
+      "openingCents": 100002,
+      "interestCents": 1000,
+      "principalCents": 33003,
+      "paymentCents": 34003,
+      "closingCents": 66999
+    },
+    {
+      "period": 2,
+      "dueDate": "2024-02-01",
+      "paymentId": "P02",
+      "annualRateBps": 0,
+      "openingCents": 66999,
+      "interestCents": 0,
+      "principalCents": 33500,
+      "paymentCents": 33500,
+      "closingCents": 33499
+    },
+    {
+      "period": 3,
+      "dueDate": "2024-03-01",
+      "paymentId": "P03",
+      "annualRateBps": 0,
+      "openingCents": 33499,
+      "interestCents": 0,
+      "principalCents": 33499,
+      "paymentCents": 33499,
+      "closingCents": 0
+    }
+  ],
+  "asOfBalanceCents": 0,
+  "totalInterestCents": 1000,
+  "totalPaymentCents": 101002
+}

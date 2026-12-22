@@ -1,0 +1,11 @@
+/target/
+/dist/
+node_modules/
+/packages/twinpencils-core/wasm/
+/packages/specs/contracts/
+/packages/specs/products/
+/packages/specs/reference-data/
+/packages/specs/conformance/
+*.crate
+*.tgz
+.DS_Store

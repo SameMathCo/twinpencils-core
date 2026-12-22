@@ -1,0 +1,11 @@
+{
+  "version": "fixed-installment-rules.v1",
+  "contractVersion": "fixed-monthly.v1",
+  "receipts": "FULL_ON_DUE_DATE",
+  "effective": "AFTER_SAME_DAY_PAYMENT",
+  "recalculation": "RECAST_REMAINING_KEEP_MATURITY",
+  "profiles": [
+    { "id": "synthetic-relief.v1", "rateToZero": "PERMIT_ONCE" },
+    { "id": "synthetic-locked.v1", "rateToZero": "PROHIBIT" }
+  ]
+}

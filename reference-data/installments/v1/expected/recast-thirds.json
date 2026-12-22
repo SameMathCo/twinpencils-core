@@ -1,0 +1,79 @@
+{
+  "version": "validation-result.v1",
+  "status": "CALCULATED",
+  "productId": "synthetic-relief.v1",
+  "asOf": "2025-03-01",
+  "currency": "USD",
+  "originalPaymentCents": 25063,
+  "maturityDate": "2025-03-01",
+  "change": {
+    "eventId": "M01",
+    "effectiveDate": "2024-12-01",
+    "afterPeriod": 2,
+    "fromBps": 600,
+    "toBps": 0,
+    "remainingPrincipalCents": 74443,
+    "remainingMonths": 3,
+    "regularPaymentCents": 24814
+  },
+  "schedule": [
+    {
+      "period": 1,
+      "dueDate": "2024-11-01",
+      "paymentId": "P01",
+      "annualRateBps": 600,
+      "openingCents": 123457,
+      "interestCents": 617,
+      "principalCents": 24446,
+      "paymentCents": 25063,
+      "closingCents": 99011
+    },
+    {
+      "period": 2,
+      "dueDate": "2024-12-01",
+      "paymentId": "P02",
+      "annualRateBps": 600,
+      "openingCents": 99011,
+      "interestCents": 495,
+      "principalCents": 24568,
+      "paymentCents": 25063,
+      "closingCents": 74443
+    },
+    {
+      "period": 3,
+      "dueDate": "2025-01-01",
+      "paymentId": "P03",
+      "annualRateBps": 0,
+      "openingCents": 74443,
+      "interestCents": 0,
+      "principalCents": 24814,
+      "paymentCents": 24814,
+      "closingCents": 49629
+    },
+    {
+      "period": 4,
+      "dueDate": "2025-02-01",
+      "paymentId": "P04",
+      "annualRateBps": 0,
+      "openingCents": 49629,
+      "interestCents": 0,
+      "principalCents": 24814,
+      "paymentCents": 24814,
+      "closingCents": 24815
+    },
+    {
+      "period": 5,
+      "dueDate": "2025-03-01",
+      "paymentId": "P05",
+      "annualRateBps": 0,
+      "openingCents": 24815,
+      "interestCents": 0,
+      "principalCents": 24815,
+      "paymentCents": 24815,
+      "closingCents": 0
+    }
+  ],
+  "asOfBalanceCents": 0,
+  "totalInterestCents": 1112,
+  "totalPaymentCents": 124569
+}

@@ -1,0 +1,59 @@
+{
+  "version": "validation-result.v1",
+  "status": "CALCULATED",
+  "productId": "synthetic-locked.v1",
+  "asOf": "2025-08-01",
+  "currency": "USD",
+  "originalPaymentCents": 10000,
+  "maturityDate": "2025-08-01",
+  "change": null,
+  "schedule": [
+    {
+      "period": 1,
+      "dueDate": "2025-05-01",
+      "paymentId": "P01",
+      "annualRateBps": 0,
+      "openingCents": 40001,
+      "interestCents": 0,
+      "principalCents": 10000,
+      "paymentCents": 10000,
+      "closingCents": 30001
+    },
+    {
+      "period": 2,
+      "dueDate": "2025-06-01",
+      "paymentId": "P02",
+      "annualRateBps": 0,
+      "openingCents": 30001,
+      "interestCents": 0,
+      "principalCents": 10000,
+      "paymentCents": 10000,
+      "closingCents": 20001
+    },
+    {
+      "period": 3,
+      "dueDate": "2025-07-01",
+      "paymentId": "P03",
+      "annualRateBps": 0,
+      "openingCents": 20001,
+      "interestCents": 0,
+      "principalCents": 10000,
+      "paymentCents": 10000,
+      "closingCents": 10001
+    },
+    {
+      "period": 4,
+      "dueDate": "2025-08-01",
+      "paymentId": "P04",
+      "annualRateBps": 0,
+      "openingCents": 10001,
+      "interestCents": 0,
+      "principalCents": 10001,
+      "paymentCents": 10001,
+      "closingCents": 0
+    }
+  ],
+  "asOfBalanceCents": 0,
+  "totalInterestCents": 0,
+  "totalPaymentCents": 40001
+}
