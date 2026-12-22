@@ -627,6 +627,80 @@ fn prop_family_3_servicing_amortized_allocations_and_invariance_oracle() {
         let rep_mod_tila = evaluate_servicing_loan(&mod_tila).unwrap();
         assert_eq!(rep.tila.annual_percentage_rate_bps, rep_mod_tila.tila.annual_percentage_rate_bps);
         assert_eq!(rep.tila.finance_charge_cents, rep_mod_tila.tila.finance_charge_cents);
+
+        // Issue #20: Amortized early payoff overpayment conservation (100%..125% principal)
+        if i % 5 == 0 {
+            let pay_pct = rng.range_i64(100, 125);
+            let pay_amt = principal * pay_pct / 100;
+            let ep_start = Ymd::new(2026, 1, rng.range_u32(1, 31) as u8).unwrap();
+            let ep_snap = ep_start.add_days(rng.range_i64(10, 120));
+            let ep_pay_date = ep_start.add_days(rng.range_i64(1, 10));
+            let ep_loan = ServicingLoanInput {
+                id: format!("F3-EP-{}", i),
+                name: "EarlyPayoff".into(),
+                description: String::new(),
+                start_date: ep_start.to_iso(),
+                snapshot_date: ep_snap.to_iso(),
+                principal_cents: principal,
+                annual_rate_bps: rate_bps,
+                term_months: rng.range_u32(6, 36),
+                term_extension_months: 0,
+                origination_fee_cents: 0,
+                billing_model: BillingModel::Amortized,
+                allocation_strategy: AllocationStrategy::Fifo,
+                convention: DayCountConvention::Thirty360,
+                rounding_mode: RoundingMode::RoundHalfEven,
+                custom_waterfall: vec![],
+                rate_overrides: vec![],
+                payment_overrides: vec![],
+                balance_modifications: vec![],
+                per_term_fees: vec![],
+                deposits: vec![ServicingDeposit {
+                    id: "EP1".into(),
+                    effective_date: ep_pay_date.to_iso(),
+                    clearing_date: None,
+                    amount_cents: pay_amt,
+                    channel: "ACH".into(),
+                    active: true,
+                    is_adhoc_refund: false,
+                    refunds: vec![],
+                    note: String::new(),
+                }],
+                payment_frequency: PaymentFrequency::Monthly,
+                interest_only_periods: 0,
+                balloon_payment_cents: None,
+                rate_floor_bps: None,
+                rate_cap_bps: None,
+                skipped_periods: vec![],
+                due_date_overrides: vec![],
+                convert_excess_to_principal: false,
+                pre_bill_days: 0,
+            };
+            let ep_rep = evaluate_servicing_loan(&ep_loan).unwrap();
+            let ep_cert = certify_servicing_loan(&ep_loan).unwrap();
+            assert_eq!(ep_cert.status, "CERTIFIED", "F3 early payoff {} cert failed", i);
+            assert_eq!(
+                ep_rep.highlights.overpayment_cents,
+                ep_rep.summary.unallocated_overpayment_cents
+            );
+            if ep_rep.highlights.is_paid_in_full {
+                // Every dollar above principal + earned interest must surface in unallocated_overpayment_cents
+                let due_int: i64 = ep_rep
+                    .bills
+                    .iter()
+                    .filter(|b| Ymd::parse(&b.due_date).unwrap() <= ep_snap)
+                    .map(|b| b.scheduled_interest_cents)
+                    .sum();
+                let max_earned = principal + due_int + (principal * rate_bps / 10_000) / 6;
+                if pay_amt > max_earned {
+                    assert!(
+                        ep_rep.summary.unallocated_overpayment_cents > 0,
+                        "F3 early payoff {} hid borrower overpayment (paid={}, principal={}, due_int={})",
+                        i, pay_amt, principal, due_int
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -894,6 +968,46 @@ fn prop_family_6_dsi_three_view_partial_payment_and_boundary_oracle() {
                 tv_two.rows[0].re_amortized_interest_cents, dsi_two.total_accrued_interest_cents,
                 "F6 case {}: two partial payments term-1 interest {} != replay_dsi_loan {}",
                 i, tv_two.rows[0].re_amortized_interest_cents, dsi_two.total_accrued_interest_cents
+            );
+        }
+
+        // 4. Issue #20: missed + resumed payments delinquency count matches evaluate_servicing_loan
+        if term >= 12 && i % 5 == 0 {
+            let sched_m = try_build_fixed_monthly_schedule(start, principal, rate_bps, term).unwrap();
+            let miss_start = rng.range_u32(2, 5) as usize;
+            let miss_count = rng.range_u32(2, 5) as usize;
+            let paid_resumed: Vec<DsiReceipt> = sched_m
+                .schedule
+                .iter()
+                .take(10)
+                .enumerate()
+                .filter(|(idx, _)| {
+                    let pno = idx + 1;
+                    pno < miss_start || pno >= miss_start + miss_count
+                })
+                .map(|(_, r)| DsiReceipt {
+                    id: r.due_date.clone(),
+                    date: r.due_date.clone(),
+                    amount_cents: sched_m.regular_payment_cents,
+                })
+                .collect();
+            let as_of_resumed = start.add_months(10, Some(start.day)).add_days(10);
+            let tv_res = evaluate_dsi_three_view(&DsiReamortInput {
+                start_date: start.to_iso(),
+                as_of_date: as_of_resumed.to_iso(),
+                principal_cents: principal,
+                annual_rate_bps: rate_bps,
+                term_months: term,
+                convention: conv,
+                rounding_mode: RoundingMode::RoundHalfEven,
+                rate_changes: vec![],
+                payments: paid_resumed,
+            })
+            .unwrap();
+            assert_eq!(
+                tv_res.delinquent_term_count, miss_count,
+                "F6 case {}: missed {} payments (from #{}) reported {} delinquent terms",
+                i, miss_count, miss_start, tv_res.delinquent_term_count
             );
         }
     }
