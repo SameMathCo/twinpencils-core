@@ -815,6 +815,7 @@ export interface ServicingLoanInput {
   snapshotDate: string;
   principalCents: number;
   annualRateBps: number;
+  /** Number of scheduled payment periods (months for MONTHLY; payment count for SEMI_MONTHLY, BI_WEEKLY, and WEEKLY). */
   termMonths: number;
   termExtensionMonths?: number;
   originationFeeCents?: number;

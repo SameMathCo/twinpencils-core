@@ -11,7 +11,7 @@
 use crate::calendar::{
     calculate_payoff_quote, days_between_convention, try_interest_cents_for_interval, DayCountConvention,
 };
-use crate::date::Ymd;
+use crate::date::{days_in_month, Ymd};
 use crate::dsi::accrue_across_rates;
 use crate::fixed_monthly::level_payment_cents;
 use crate::rounding::RoundingMode;
@@ -59,7 +59,21 @@ impl PaymentFrequency {
     pub fn due_date_for_period(self, start: Ymd, period: u32) -> Ymd {
         match self {
             PaymentFrequency::Monthly => start.add_months(period as i32, Some(start.day)),
-            PaymentFrequency::SemiMonthly => start.add_days(period as i64 * 15),
+            PaymentFrequency::SemiMonthly => {
+                // Calendar half-months: 2 payments per month (no 15-day drift over 12+ months)
+                let whole_months = (period / 2) as i32;
+                if period % 2 == 0 {
+                    start.add_months(whole_months, Some(start.day))
+                } else {
+                    let base = start.add_months(whole_months, Some(start.day));
+                    if base.day <= 15 {
+                        let max_d = days_in_month(base.year, base.month);
+                        Ymd::new(base.year, base.month, (base.day + 15).min(max_d)).unwrap()
+                    } else {
+                        base.add_months(1, Some(base.day - 15))
+                    }
+                }
+            }
             PaymentFrequency::BiWeekly => start.add_days(period as i64 * 14),
             PaymentFrequency::Weekly => start.add_days(period as i64 * 7),
         }
@@ -570,7 +584,7 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
             } else {
                 md > period_start && md <= due
             };
-            if in_window {
+            if in_window && md <= snapshot {
                 mod_delta = checked_add_i64(mod_delta, amt, "balanceModCents")?;
                 period_mods.push((md, amt));
             }
@@ -582,17 +596,19 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
         let mut seg_cursor = period_start;
         let mut period_accrued = 0i64;
         for &(md, amt) in &period_mods {
-            if md > seg_cursor && seg_bal > 0 {
-                let (seg_int, _) = accrue_across_rates(
-                    seg_bal,
-                    seg_cursor,
-                    md,
-                    base_rate,
-                    &rate_overrides,
-                    input.convention,
-                    input.rounding_mode,
-                )?;
-                period_accrued = checked_add_i64(period_accrued, seg_int, "periodAccruedInterestCents")?;
+            if md > seg_cursor {
+                if seg_bal > 0 {
+                    let (seg_int, _) = accrue_across_rates(
+                        seg_bal,
+                        seg_cursor,
+                        md,
+                        base_rate,
+                        &rate_overrides,
+                        input.convention,
+                        input.rounding_mode,
+                    )?;
+                    period_accrued = checked_add_i64(period_accrued, seg_int, "periodAccruedInterestCents")?;
+                }
                 seg_cursor = md;
             }
             seg_bal = checked_add_i64(seg_bal, amt, "openingBalanceCents")?.max(0);
@@ -828,17 +844,19 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
          -> Result<(), String> {
             while *mod_idx < bal_mods.len() && bal_mods[*mod_idx].0 <= target {
                 let (md, amt) = bal_mods[*mod_idx];
-                if md > *cursor && *principal > 0 {
-                    let (acc, _) = accrue_across_rates(
-                        *principal,
-                        *cursor,
-                        md,
-                        base_rate,
-                        &rate_overrides,
-                        input.convention,
-                        input.rounding_mode,
-                    )?;
-                    *unpaid_interest = checked_add_i64(*unpaid_interest, acc, "dsiUnpaidInterestCents")?;
+                if md > *cursor {
+                    if *principal > 0 {
+                        let (acc, _) = accrue_across_rates(
+                            *principal,
+                            *cursor,
+                            md,
+                            base_rate,
+                            &rate_overrides,
+                            input.convention,
+                            input.rounding_mode,
+                        )?;
+                        *unpaid_interest = checked_add_i64(*unpaid_interest, acc, "dsiUnpaidInterestCents")?;
+                    }
                     *cursor = md;
                 }
                 let next_p = checked_add_i64(*principal, amt, "dsiPrincipalCents")?.max(0);
@@ -1530,27 +1548,33 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
                     last_billed_idx = Some(idx);
                 }
             }
-            // Include any payment-holiday deferred interest carried across the last billed period
-            let inflight_bill_idx = bill_dates.iter().position(|&(_, due_ymd)| due_ymd > snapshot);
+            // Credit ALL unearned interest paid ahead across ALL bills due > snapshot (Issue #15 Case 3)
             let mut deferred_unpaid = if let Some(li) = last_billed_idx {
                 deferred_carried_after[li]
             } else {
                 0
             };
-            let mut inflight_prepaid_interest = inflight_bill_idx
-                .map(|i| bills[i].paid_interest_cents)
-                .unwrap_or(0);
-            if deferred_unpaid > 0 && inflight_prepaid_interest > 0 {
-                let offset = deferred_unpaid.min(inflight_prepaid_interest);
+            let mut remaining_future_prepaid = 0i64;
+            for (b, &(_, due_ymd)) in bills.iter().zip(bill_dates.iter()) {
+                if due_ymd > snapshot {
+                    remaining_future_prepaid = checked_add_i64(
+                        remaining_future_prepaid,
+                        b.paid_interest_cents,
+                        "futurePrepaidInterestCents",
+                    )?;
+                }
+            }
+            if deferred_unpaid > 0 && remaining_future_prepaid > 0 {
+                let offset = deferred_unpaid.min(remaining_future_prepaid);
                 deferred_unpaid -= offset;
-                inflight_prepaid_interest -= offset;
+                remaining_future_prepaid -= offset;
             }
             unpaid_billed_interest =
                 checked_add_i64(unpaid_billed_interest, deferred_unpaid, "unpaidBilledInterestCents")?;
 
-            // Accrue stub interest from last billed due date (or start) to snapshot, net of any prepaid interest on the in-flight bill
+            // Accrue stub interest from last billed due date (or start) to snapshot, net of prepaid future interest
             let accrual_anchor = last_billed_idx.map(|i| bill_dates[i].1).unwrap_or(start);
-            let stub_unpaid = if snapshot > accrual_anchor && rem_prin > 0 {
+            let (stub_unpaid, excess_future_prepaid) = if snapshot > accrual_anchor && rem_prin > 0 {
                 let (stub_gross, _) = accrue_across_rates(
                     rem_prin,
                     accrual_anchor,
@@ -1560,15 +1584,17 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
                     input.convention,
                     input.rounding_mode,
                 )?;
-                (stub_gross - inflight_prepaid_interest).max(0)
+                let offset = stub_gross.min(remaining_future_prepaid);
+                (stub_gross - offset, remaining_future_prepaid - offset)
             } else {
-                0
+                (0, remaining_future_prepaid)
             };
 
+            let effective_rem_prin = (rem_prin - excess_future_prepaid).max(0);
             let total_accrued_unpaid =
                 checked_add_i64(unpaid_billed_interest, stub_unpaid, "accruedInterestToSnapshotCents")?;
             let per_diem = calculate_payoff_quote(
-                rem_prin,
+                effective_rem_prin,
                 active_rate_at_snapshot,
                 &snapshot.to_iso(),
                 &snapshot.to_iso(),
@@ -1578,18 +1604,116 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
             )?
             .per_diem_micro_cents;
             let payoff_total = checked_add_i64(
-                checked_add_i64(rem_prin, total_accrued_unpaid, "payoffQuoteCents")?,
+                checked_add_i64(effective_rem_prin, total_accrued_unpaid, "payoffQuoteCents")?,
                 unpaid_fees_now,
                 "payoffQuoteCents",
             )?;
-            (rem_prin, total_accrued_unpaid, payoff_total, per_diem)
+            (effective_rem_prin, total_accrued_unpaid, payoff_total, per_diem)
         };
 
     let is_paid_in_full = if input.billing_model == BillingModel::DailySimpleInterest {
         remaining_principal == 0 && accrued_interest_to_snapshot_cents == 0 && unpaid_fees_now == 0
     } else {
-        remaining_principal == 0 && open_bill_count == 0 && accrued_interest_to_snapshot_cents == 0 && unpaid_fees_now == 0
+        payoff_quote_cents == 0 && unpaid_fees_now == 0
     };
+
+    // Issue #15 Case 4: Close remaining bills cleanly when the loan is paid off early so no bill shows PAST_DUE
+    if is_paid_in_full {
+        for b in &mut bills {
+            if b.remaining_due_cents > 0 || b.days_past_due > 0 || b.status != "PAID" {
+                b.remaining_due_cents = 0;
+                b.days_past_due = 0;
+                b.status = "PAID".into();
+            }
+        }
+        bills_paid = bills.len();
+        open_bill_count = 0;
+        total_past_due_cents = 0;
+        max_days_past_due = 0;
+        last_satisfied_bill_no = bills.last().map(|b| b.bill_no);
+        next_upcoming_due_date = None;
+    } else if input.billing_model == BillingModel::DailySimpleInterest {
+        // Issue #15 Case 1: At or past maturity, let the final bill carry any remaining DSI balance
+        // (extra late-payment interest above the original schedule left owed after all bills were satisfied).
+        if let Some(&(_, last_due)) = bill_dates.last() {
+            if last_due <= snapshot {
+                let mut sum_unpaid_bill_total = 0i64;
+                for b in &bills {
+                    sum_unpaid_bill_total = checked_add_i64(
+                        sum_unpaid_bill_total,
+                        b.remaining_due_cents,
+                        "unpaidBillTotalCents",
+                    )?;
+                }
+                let extra_total = (payoff_quote_cents - sum_unpaid_bill_total).max(0);
+                if extra_total > 0 {
+                    if let Some(last_bill) = bills.last_mut() {
+                        let was_paid = last_bill.remaining_due_cents == 0;
+                        last_bill.scheduled_interest_cents = checked_add_i64(
+                            last_bill.scheduled_interest_cents,
+                            extra_total,
+                            "lastBillScheduledInterestCents",
+                        )?;
+                        last_bill.total_due_cents = checked_add_i64(
+                            last_bill.total_due_cents,
+                            extra_total,
+                            "lastBillTotalDueCents",
+                        )?;
+                        last_bill.remaining_due_cents = checked_add_i64(
+                            last_bill.remaining_due_cents,
+                            extra_total,
+                            "lastBillRemainingDueCents",
+                        )?;
+                        total_scheduled_interest_cents = checked_add_i64(
+                            total_scheduled_interest_cents,
+                            extra_total,
+                            "totalScheduledInterestCents",
+                        )?;
+                        if last_due < snapshot {
+                            let dpd = days_between_convention(
+                                last_due,
+                                snapshot,
+                                DayCountConvention::ActualActual,
+                            )
+                            .max(0);
+                            last_bill.days_past_due = dpd;
+                            if dpd > max_days_past_due {
+                                max_days_past_due = dpd;
+                            }
+                            total_past_due_cents = checked_add_i64(
+                                total_past_due_cents,
+                                extra_total,
+                                "totalPastDueCents",
+                            )?;
+                            last_bill.status = if last_bill.total_paid_cents > 0 {
+                                "PARTIAL".into()
+                            } else {
+                                "PAST_DUE".into()
+                            };
+                        } else {
+                            last_bill.status = if last_bill.total_paid_cents > 0 {
+                                "PARTIAL".into()
+                            } else {
+                                "OPEN".into()
+                            };
+                            if next_upcoming_due_date.is_none() {
+                                next_upcoming_due_date = Some(last_bill.due_date.clone());
+                            }
+                        }
+                        if was_paid {
+                            bills_paid = bills_paid.saturating_sub(1);
+                            open_bill_count += 1;
+                            last_satisfied_bill_no = bills
+                                .iter()
+                                .rev()
+                                .find(|b| b.remaining_due_cents == 0)
+                                .map(|b| b.bill_no);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     let highlights = ServicingHighlights {
         billing_model: input.billing_model,

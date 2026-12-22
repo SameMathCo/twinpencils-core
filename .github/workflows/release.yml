@@ -1,11 +1,20 @@
-# Automated Release Workflow (Tag-Triggered, OIDC Provenance, Environment-Gated)
+# Automated Release Workflow (Tag-Triggered, Full-Matrix Verified, OIDC Provenance, Environment-Gated)
 #
-# Guarantees (Issue #8):
-# 1. Runs full Rust/WASM/Schema/TypeScript/Overflow verification BEFORE publishing.
-# 2. Enforces exact version agreement across Git tag, Cargo.toml, package.json, and coreVersion().
-# 3. Builds once and publishes the EXACT CI-verified artifacts (zero local-vs-CI drift).
-# 4. Requires manual approval on the GitHub `release` environment before touching registries.
-# 5. Uses npm OIDC trusted publishing (`id-token: write`, `--provenance`) and crates.io trusted/token auth.
+# Guarantees (Issues #8 & #17):
+# 1. Checks out the exact requested tag (`inputs.tag` on manual dispatch, `github.ref` on tag push).
+# 2. Runs the COMPLETE verification matrix BEFORE publishing:
+#    - Clippy (`-D warnings`), Rust debug/release/`overflow-checks=off`, 10,000-loan property suite, standalone crates
+#    - Path-remapped WASM build (`--no-opt`), in-repo npm pack, installed specs bin check
+#    - Node 20/22/24 conformance + Ajv 8 JSON Schema suite
+#    - Strict TypeScript 5.6.2 consumer (Node16 + Bundler) & declaration parity
+#    - Binary path/secret scan, doc links, license/notices, and overflow/boundary suite
+#    - Node 20/22/24 JS init modes & CJS require()
+#    - Cross-OS Rust & CLI tests on Windows + macOS
+# 3. Enforces exact version agreement across Git tag, Cargo.toml, package.json, and coreVersion().
+# 4. Gates publishing behind the protected GitHub `release` environment (configured with required reviewer approval).
+# 5. Publishes the exact CI-built npm artifact via OIDC trusted publishing (`--provenance`, no stored NPM_TOKEN)
+#    and crates.io in dependency order, then downloads the LIVE files from both registries, smoke-tests them,
+#    and uploads the verified live SHA-256 checksums to the GitHub Release.
 
 name: Release (crates.io + npm + GitHub)
 
@@ -16,21 +25,23 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to verify (dry-run only when dispatched manually)"
+        description: "Exact release tag to verify (dry-run only; never publishes on manual dispatch)"
         required: true
         type: string
 
 permissions: {}
 
 jobs:
-  build-and-verify:
-    name: "Build & Verify Release Artifacts"
+  verify-rust-and-crates:
+    name: "Release Gate 1: Rust Clippy, 10k Properties, CLI & Standalone Crates"
     runs-on: ubuntu-24.04
     permissions:
       contents: read
     steps:
       - name: Checkout exact tag
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Setup pinned Rust toolchain (1.100.1 + wasm32 + clippy)
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -44,7 +55,7 @@ jobs:
         with:
           node-version: "24"
 
-      - name: Verify tag matches Cargo.toml and package.json versions
+      - name: Verify exact tag == Cargo.toml == package.json agreement
         run: |
           TAG="${{ inputs.tag || github.ref_name }}"
           VER="${TAG#v}"
@@ -60,26 +71,103 @@ jobs:
             console.log(`Version agreement verified: ${ver}`);
           ' "$VER"
 
-      - name: Run Clippy, Rust tests (debug, release, overflow-checks=off)
+      - name: Run Clippy, debug/release/overflow-off tests, and 10,000-loan property suite
         run: |
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo test --locked --workspace
-          cargo test --locked --release --workspace
+          TWINPENCILS_PROP_SCALE=10 cargo test --locked --release --workspace
           RUSTFLAGS="-C overflow-checks=off" CARGO_TARGET_DIR=target/test-no-ovf \
             cargo test --locked --release --workspace
 
-      - name: Install pinned wasm-bindgen-cli & wasm-pack and build path-remapped WASM + npm tarball
+      - name: Build path-remapped CLI & package/verify standalone crates
+        run: |
+          mkdir -p dist/tarballs
+          RUSTFLAGS="--remap-path-prefix=${HOME}=/home-redacted --remap-path-prefix=${GITHUB_WORKSPACE}=/src --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/registry/src=/cargo-registry" \
+            CARGO_TARGET_DIR=target/release-dist cargo build --locked --release -p twinpencils-cli
+          ./target/release-dist/release/twinpencils-cli conformance .
+          CARGO_TARGET_DIR=target/pkg-dist cargo package --locked --exclude-lockfile --manifest-path crates/twinpencils-core/Cargo.toml
+          CARGO_TARGET_DIR=target/pkg-dist cargo package --locked --no-verify --exclude-lockfile --manifest-path crates/twinpencils-wasm/Cargo.toml
+          CARGO_TARGET_DIR=target/pkg-dist cargo package --locked --no-verify --exclude-lockfile --manifest-path crates/twinpencils-cli/Cargo.toml
+          cp target/pkg-dist/package/twinpencils-*.crate dist/tarballs/
+          node scripts/ci/test-standalone-crates.mjs --repo . --tarballs dist/tarballs --target-dir target/standalone-check
+
+      - name: Upload verified Rust release artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-rust-artifacts
+          retention-days: 7
+          path: |
+            dist/tarballs/*.crate
+            target/release-dist/release/twinpencils-cli
+
+  verify-wasm-and-npm:
+    name: "Release Gate 2: WASM Build, npm Pack, Schema, TypeScript & Runtime Checks"
+    runs-on: ubuntu-24.04
+    needs: [verify-rust-and-crates]
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout exact tag
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Setup pinned Rust toolchain (1.100.1 + wasm32)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.100.1"
+          targets: wasm32-unknown-unknown
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+
+      - name: Download Rust release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-rust-artifacts
+          path: dist/rust-in
+
+      - name: Build path-remapped WASM and pack npm tarballs
         run: |
           cargo install --locked wasm-bindgen-cli --version 0.2.130
           cargo install --locked wasm-pack --version 0.15.2
-          mkdir -p dist/tarballs dist/unpacked/npm-core
+          mkdir -p dist/tarballs
           RUSTFLAGS="--remap-path-prefix=${HOME}=/home-redacted --remap-path-prefix=${GITHUB_WORKSPACE}=/src --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/registry/src=/cargo-registry" \
             CARGO_TARGET_DIR=target/wasm-dist \
             wasm-pack build crates/twinpencils-wasm --release --target web --no-opt --mode no-install --out-dir ../../dist/wasm-pkg-out
           node scripts/stage-npm-packages.mjs --wasm-dir dist/wasm-pkg-out
           (cd packages/twinpencils-core && npm pack --pack-destination ../../dist/tarballs)
+          (cd packages/specs && npm pack --pack-destination ../../dist/tarballs)
+
+      - name: Run Ajv 8 schema suite, strict TypeScript 5.6.2, binary path, doc link, overflow & runtime checks
+        run: |
+          mkdir -p dist/unpacked/{rust-core,rust-wasm,rust-cli,npm-core,npm-specs}
+          tar -xzf dist/rust-in/dist/tarballs/twinpencils-core-*.crate --strip-components=1 -C dist/unpacked/rust-core
+          tar -xzf dist/rust-in/dist/tarballs/twinpencils-wasm-*.crate --strip-components=1 -C dist/unpacked/rust-wasm
+          tar -xzf dist/rust-in/dist/tarballs/twinpencils-cli-*.crate --strip-components=1 -C dist/unpacked/rust-cli
           tar -xzf dist/tarballs/samemathco-twinpencils-core-*.tgz --strip-components=1 -C dist/unpacked/npm-core
-          node scripts/ci/test-overflow-boundaries.mjs --npm-core dist/unpacked/npm-core
+          tar -xzf dist/tarballs/samemathco-specs-*.tgz --strip-components=1 -C dist/unpacked/npm-specs
+          CLI_BIN="dist/rust-in/target/release-dist/release/twinpencils-cli"
+          chmod +x "$CLI_BIN"
+
+          node --test conformance/comparator.test.mjs conformance/references.test.mjs conformance/schema-refs.test.mjs
+          (cd ci/schema-check && npm ci --ignore-scripts)
+          NODE_PATH="${GITHUB_WORKSPACE}/ci/schema-check/node_modules" node --test conformance/schema.test.cjs
+
+          (cd ci/ts-check && npm ci --ignore-scripts)
+          mkdir -p ci/ts-check/node_modules/@samemathco/twinpencils-core
+          cp -R dist/unpacked/npm-core/. ci/ts-check/node_modules/@samemathco/twinpencils-core/
+          ./ci/ts-check/node_modules/.bin/tsc -p ci/ts-check/tsconfig.node16.json
+          ./ci/ts-check/node_modules/.bin/tsc -p ci/ts-check/tsconfig.bundler.json
+
+          node scripts/ci/test-installed-bin.mjs --tarballs dist/tarballs
+          node scripts/ci/test-declaration-parity.mjs --npm-core dist/unpacked/npm-core --npm-specs dist/unpacked/npm-specs
+          node scripts/ci/test-binary-paths.mjs --repo . --unpacked dist/unpacked --cli-bin "$CLI_BIN"
+          node scripts/ci/test-doc-links.mjs --repo . --unpacked dist/unpacked
+          node scripts/ci/verify-apache2-candidate.mjs --repo . --unpacked dist/unpacked --allow-publish-enabled
+          node scripts/ci/test-overflow-boundaries.mjs --npm-core dist/unpacked/npm-core --cli-bin "$CLI_BIN"
           node scripts/ci/test-js-runtime-modes.mjs --npm-core dist/unpacked/npm-core
 
       - name: Upload verified npm release artifact
@@ -89,10 +177,38 @@ jobs:
           retention-days: 7
           path: dist/tarballs/samemathco-twinpencils-core-*.tgz
 
+  verify-cross-os:
+    name: "Release Gate 3: Cross-OS Rust & CLI (${{ matrix.os }})"
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+      - name: Checkout exact tag
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Setup pinned Rust toolchain (1.100.1)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Run release tests (overflow-checks=true and overflow-checks=off) & CLI conformance
+        shell: bash
+        run: |
+          cargo test --locked --release --workspace
+          RUSTFLAGS="-C overflow-checks=off" CARGO_TARGET_DIR=target/test-no-ovf \
+            cargo test --locked --release --workspace
+          cargo run --locked --release -p twinpencils-cli -- conformance .
+
   publish-registries:
-    name: "Publish to crates.io & npm (OIDC Provenance)"
+    name: "Publish to crates.io & npm (OIDC Trusted Publishing + Live Verification)"
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [build-and-verify]
+    needs: [verify-rust-and-crates, verify-wasm-and-npm, verify-cross-os]
     runs-on: ubuntu-24.04
     environment: release
     permissions:
@@ -101,13 +217,15 @@ jobs:
     steps:
       - name: Checkout exact tag
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.ref }}
 
       - name: Setup pinned Rust toolchain (1.100.1)
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.100.1"
 
-      - name: Setup Node.js 24 (npm registry)
+      - name: Setup Node.js 24 (npm OIDC Trusted Publishing)
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
@@ -119,23 +237,43 @@ jobs:
           name: verified-release-npm
           path: dist/tarballs
 
-      - name: Publish Rust crates in dependency order
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: |
-          cargo publish --locked --manifest-path crates/twinpencils-core/Cargo.toml
-          cargo publish --locked --manifest-path crates/twinpencils-wasm/Cargo.toml
-          cargo publish --locked --manifest-path crates/twinpencils-cli/Cargo.toml
+      - name: Publish Rust crates in dependency order (crates.io OIDC Trusted Publishing)
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1
+        id: crates-auth
 
-      - name: Publish exact CI-verified npm tarball with OIDC provenance
+      - name: Upload crates to crates.io
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          npm publish dist/tarballs/samemathco-twinpencils-core-*.tgz --access public --provenance
-
-      - name: Record live registry checksums
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-auth.outputs.token }}
         run: |
           TAG="${GITHUB_REF_NAME}"
           VER="${TAG#v}"
-          shasum -a 256 dist/tarballs/samemathco-twinpencils-core-*.tgz > "release-${TAG}-npm.sha256"
-          cat "release-${TAG}-npm.sha256"
+          cargo publish --locked --manifest-path crates/twinpencils-core/Cargo.toml
+          for _ in $(seq 1 18); do
+            curl -fsSI "https://static.crates.io/crates/twinpencils-core/twinpencils-core-${VER}.crate" >/dev/null && break
+            sleep 5
+          done
+          cargo publish --locked --manifest-path crates/twinpencils-wasm/Cargo.toml
+          cargo publish --locked --manifest-path crates/twinpencils-cli/Cargo.toml
+
+      - name: Publish exact CI-verified npm tarball via OIDC Trusted Publishing (--provenance)
+        run: |
+          npm publish dist/tarballs/samemathco-twinpencils-core-*.tgz --access public --provenance
+
+      - name: Download live registry artifacts, smoke-test, and attach checksums to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#v}"
+          mkdir -p dist/live-verify/npm-unpacked
+          curl -fsSL "https://static.crates.io/crates/twinpencils-core/twinpencils-core-${VER}.crate" -o "dist/live-verify/twinpencils-core-${VER}.crate"
+          curl -fsSL "https://static.crates.io/crates/twinpencils-wasm/twinpencils-wasm-${VER}.crate" -o "dist/live-verify/twinpencils-wasm-${VER}.crate"
+          curl -fsSL "https://static.crates.io/crates/twinpencils-cli/twinpencils-cli-${VER}.crate" -o "dist/live-verify/twinpencils-cli-${VER}.crate"
+          NPM_URL="$(npm view "@samemathco/twinpencils-core@${VER}" dist.tarball)"
+          curl -fsSL "$NPM_URL" -o "dist/live-verify/samemathco-twinpencils-core-${VER}.tgz"
+          tar -xzf "dist/live-verify/samemathco-twinpencils-core-${VER}.tgz" --strip-components=1 -C dist/live-verify/npm-unpacked
+          node scripts/ci/test-js-runtime-modes.mjs --npm-core dist/live-verify/npm-unpacked
+          (cd dist/live-verify && shasum -a 256 *.crate *.tgz > "release-${TAG}-tarballs.sha256")
+          cat "dist/live-verify/release-${TAG}-tarballs.sha256"
+          gh release view "${TAG}" >/dev/null 2>&1 || gh release create "${TAG}" --title "${TAG}" --generate-notes
+          gh release upload "${TAG}" "dist/live-verify/release-${TAG}-tarballs.sha256" --clobber

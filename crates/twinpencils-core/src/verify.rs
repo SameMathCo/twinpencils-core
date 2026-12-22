@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LoanPayment {
     pub id: String,
     pub date: String,
@@ -15,7 +15,7 @@ pub struct LoanPayment {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Loan {
     pub id: String,
     pub loan_amount: f64,
@@ -26,6 +26,7 @@ pub struct Loan {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Posting {
     pub interest: f64,
     pub fees: f64,
@@ -34,7 +35,7 @@ pub struct Posting {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SeedEvidence {
     pub payment_id: String,
     pub field: String,
@@ -43,7 +44,7 @@ pub struct SeedEvidence {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LoanCase {
     pub loan: Loan,
     pub reported: HashMap<String, Posting>,

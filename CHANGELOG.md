@@ -4,24 +4,27 @@ All notable changes to `twinpencils-core`, `twinpencils-wasm`, `twinpencils-cli`
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.1.2] - 2026-12-22
 
 ### Added
-- Minimum Supported Rust Version (`rust-version = "1.85"`) across all three crates.
-- `CHANGELOG.md` and `ROADMAP.md` (documenting `v1` scope boundaries and `v0.2.0` consumer-lending roadmap).
-- `cargo clippy --locked --workspace --all-targets -- -D warnings` enforcement in `ci-verify.yml`, with fast PR verification (<5 min) and full cross-OS Windows/macOS runs on `main` pushes.
-- Tag-triggered `.github/workflows/release.yml` supporting OIDC trusted publishing (`--provenance`), version-agreement checks (`tag == Cargo.toml == package.json == coreVersion()`), and post-publish registry smoke verification.
-- `.github/workflows/nightly-formal.yml` for nightly extended property testing and Kani formal proof checks.
-- Rust unit test suites in `twinpencils-cli` and `twinpencils-wasm`, plus cross-engine parity and randomized property tests in `twinpencils-core`.
-- Tractable, per-mode Kani proof harnesses in `crates/twinpencils-core/src/formal_proofs.rs`.
+- Scaled 7-family differential & property-based test suite (`crates/twinpencils-core/tests/property_scale_suite.rs`, 1,000 loans default / 10,000 loans via `TWINPENCILS_PROP_SCALE=10` with daily randomized `TWINPENCILS_PROP_SEED` in `nightly-formal.yml`).
+- Golden test vectors for all 18 single-advance Regulation Z Appendix J `(c)` examples plus targeted regression tests killing all 13 remaining planted mutations (#18).
+- Minimum Supported Rust Version (`rust-version = "1.85"`), `CHANGELOG.md`, `ROADMAP.md`, Clippy `-D warnings` CI gate, Rust unit tests in `twinpencils-cli` and `twinpencils-wasm`, and full-matrix OIDC `release.yml` workflow (#17).
 
 ### Fixed
-- Replaced hardcoded `"0.1.0"` banner in `twinpencils-cli` usage output with `env!("CARGO_PKG_VERSION")`.
+- **Fee Ledger & Verify strictness (#14):** Added `#[serde(deny_unknown_fields)]` to all `fee_ledger.rs` and `verify.rs` input structs so misspelled optional rule caps/limits fail closed; fixed `retroactiveAudit` drift comparison to compare `endingPrincipal + unpaidInterest` so missed-month credits achieve `fullyRemediated: true`.
+- **Servicing maturity, zero-balance accrual, amortized prepay, early payoff & semi-monthly (#15):**
+  - Final bill now carries remaining DSI maturity balance (`totalPastDueCents` & `daysPastDue`) when late payments leave an unpaid balance at/past maturity.
+  - Zero-balance accrual cursors now always advance across modifications in `servicing.rs` and `formal_proofs.rs` so balances added back after payoff accrue only from the re-advance date.
+  - Amortized payoffs now credit unearned interest paid ahead across all bills due after `snapshotDate`, and early payoffs cleanly close all remaining bills (`remainingDueCents = 0`, `daysPastDue = 0`, `status = "PAID"`).
+  - `SEMI_MONTHLY` schedules now use calendar half-months instead of fixed 15-day steps (eliminating year-end drift).
+- **DSI Three-View (#16):** Allocated receipts FIFO to the oldest unpaid term (fixing late and catch-up borrowers marked delinquent) and accrued day-by-day between individual receipts within partial terms (matching `replayDsiLoan` bit-exact).
+- **Kani & docs accuracy (#17, #18):** Covered all 12 rounding modes in bounded Kani harnesses with `--harness-timeout 120s`, corrected `README.md` / `ROADMAP.md` / `CHANGELOG.md` metadata, and replaced hardcoded `"0.1.0"` in `twinpencils-cli` usage output with `env!("CARGO_PKG_VERSION")`.
 
 ## [0.1.1] - 2026-12-22
 
 ### Fixed
-- **Servicing & `ProofCertificate` (#1, #2):** Fixed `evaluateServicingLoan` payoff dropping unpaid interest on deposits/refunds, implemented true `DAILY_SIMPLE_INTEREST` replay, split bill accrual day-by-day across mid-period rate/balance modifications, excluded future balance modifications from earlier `snapshotDate` views, and upgraded `certifyServicingLoan` to 7 independent runtime invariants (`INV_PAYOFF_CONSERVATION`, `INV_DSI_MODEL_CONSISTENCY`).
+- **Servicing & `ProofCertificate` (#1, #2):** Fixed `evaluateServicingLoan` payoff dropping unpaid interest on deposits/refunds, implemented true `DAILY_SIMPLE_INTEREST` replay, split bill accrual day-by-day across mid-period rate/balance modifications, excluded future balance modifications from earlier `snapshotDate` views, and upgraded `certifyServicingLoan` to 7 independent runtime invariants (`INV_BILL_CONSERVATION`, `INV_CASH_CONSERVATION`, `INV_NO_SILENT_NEG_AMORT`, `INV_PAYOFF_CONSERVATION`, `INV_SCHEDULE_CONSERVATION`, `INV_ROUNDING_12_MODE_BOUND`, `INV_CALENDAR_ADDITIVITY`).
 - **TILA / Reg Z Appendix J (#3):** Implemented exact dated Appendix J unit-period APR across all payment frequencies, computed disclosures strictly from origination terms (`12 CFR § 1026.4(c)(2)`, `§ 1026.17(b)`), and fixed Markdown label to `initial note rate`.
 - **Fee Ledger (#4):** Added chronological accrual across missed periods through `asOf`, `unpaidInterestCents`, `unappliedCashCents`, proportional counterfactual replay for partial refunds/waivers, and corrected `graceDays` (`<=`) boundary.
 - **DSI Three-View (#5):** Added `endingUnpaidInterestCents` and `PARTIAL` status so partial payments never mark terms `PAID` or drop unpaid interest; aligned due-date delinquency boundary to `p_end < as_of`.

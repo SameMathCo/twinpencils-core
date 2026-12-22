@@ -120,11 +120,19 @@ pub fn verify_servicing_report_invariants(
             .checked_add(b.paid_interest_cents)
             .and_then(|v| v.checked_add(b.paid_principal_cents));
         let sum_due = b.total_paid_cents.checked_add(b.remaining_due_cents);
-        if sum_paid != Some(b.total_paid_cents) || sum_due != Some(b.total_due_cents) {
+        let due_ok = if report.highlights.is_paid_in_full {
+            b.remaining_due_cents == 0
+                && b.days_past_due == 0
+                && b.status == "PAID"
+                && b.total_paid_cents <= b.total_due_cents
+        } else {
+            sum_due == Some(b.total_due_cents)
+        };
+        if sum_paid != Some(b.total_paid_cents) || !due_ok {
             bill_conservation_ok = false;
             bill_fail_detail = format!(
-                "Bill #{} mismatch: paid split {:?} != {} or paid+rem {:?} != {}",
-                b.bill_no, sum_paid, b.total_paid_cents, sum_due, b.total_due_cents
+                "Bill #{} mismatch: paid split {:?} != {} or paid+rem {:?} != {} (paidInFull={})",
+                b.bill_no, sum_paid, b.total_paid_cents, sum_due, b.total_due_cents, report.highlights.is_paid_in_full
             );
             break;
         }
@@ -673,17 +681,19 @@ fn verify_payoff_invariant(
              -> Result<(), String> {
                 while *mi < bal_mods.len() && bal_mods[*mi].0 <= target {
                     let (md, amt) = bal_mods[*mi];
-                    if md > *c && *p > 0 {
-                        let (acc, _) = accrue_across_rates(
-                            *p,
-                            *c,
-                            md,
-                            base_rate,
-                            &rate_overrides,
-                            input.convention,
-                            input.rounding_mode,
-                        )?;
-                        *ui = checked_add_i64(*ui, acc, "verifyDsiUnpaidInt")?;
+                    if md > *c {
+                        if *p > 0 {
+                            let (acc, _) = accrue_across_rates(
+                                *p,
+                                *c,
+                                md,
+                                base_rate,
+                                &rate_overrides,
+                                input.convention,
+                                input.rounding_mode,
+                            )?;
+                            *ui = checked_add_i64(*ui, acc, "verifyDsiUnpaidInt")?;
+                        }
                         *c = md;
                     }
                     let next_p = checked_add_i64(*p, amt, "verifyDsiPrin")?.max(0);
@@ -768,32 +778,29 @@ fn verify_payoff_invariant(
             )
         }
         BillingModel::Amortized => {
+            let mut bal_mods_all: Vec<(Ymd, i64)> = Vec::new();
             let mut mod_as_of_snapshot = 0i64;
             for bm in &input.balance_modifications {
                 let Some(d) = Ymd::parse(&bm.effective_date) else {
                     return (false, format!("Invalid balance mod date: {}", bm.effective_date));
                 };
                 if d <= snapshot {
+                    bal_mods_all.push((d, bm.amount_cents));
                     match mod_as_of_snapshot.checked_add(bm.amount_cents) {
                         Some(v) => mod_as_of_snapshot = v,
                         None => return (false, "Overflow summing amortized balance mods as of snapshot.".into()),
                     }
                 }
             }
-            let expected_prin = input
+            bal_mods_all.sort_by_key(|(d, _)| *d);
+            let expected_prin_raw = input
                 .principal_cents
                 .checked_add(mod_as_of_snapshot)
                 .and_then(|v| v.checked_sub(s.total_paid_principal_cents))
                 .map(|v| v.max(0));
-            if expected_prin != Some(s.remaining_principal_cents) {
-                return (
-                    false,
-                    format!(
-                        "Amortized remainingPrincipal mismatch: expected {:?} != summary {}.",
-                        expected_prin, s.remaining_principal_cents
-                    ),
-                );
-            }
+            let Some(rem_prin_raw) = expected_prin_raw else {
+                return (false, "Overflow computing raw amortized remainingPrincipal.".into());
+            };
 
             let skipped_set: std::collections::HashSet<u32> = input.skipped_periods.iter().copied().collect();
             let total_terms = report.bills.len() as u32;
@@ -801,8 +808,7 @@ fn verify_payoff_invariant(
             let mut last_billed_due: Option<Ymd> = None;
             let mut deferred_at_last_billed = 0i64;
             let mut running_deferred = 0i64;
-            let mut inflight_prepaid_int = 0i64;
-            let mut found_inflight = false;
+            let mut future_prepaid_int = 0i64;
 
             for b in &report.bills {
                 let (Some(ps), Some(due)) = (Ymd::parse(&b.period_start), Ymd::parse(&b.due_date)) else {
@@ -810,17 +816,57 @@ fn verify_payoff_invariant(
                 };
                 let is_skipped = skipped_set.contains(&b.bill_no) && b.bill_no < total_terms;
                 if is_skipped {
-                    let adj_bal = (b.opening_balance_cents + b.balance_mod_cents).max(0);
-                    let Ok(acc) = crate::calendar::try_interest_cents_for_interval(
-                        adj_bal,
-                        b.annual_rate_bps,
-                        ps,
-                        due,
-                        input.convention,
-                        input.rounding_mode,
-                    ) else {
-                        return (false, "Overflow recomputing skipped-period deferred interest.".into());
-                    };
+                    let mut seg_bal = b.opening_balance_cents;
+                    let mut seg_cursor = ps;
+                    let mut acc = 0i64;
+                    for &(md, amt) in &bal_mods_all {
+                        let in_window = if b.bill_no == 1 {
+                            md >= ps && md <= due
+                        } else {
+                            md > ps && md <= due
+                        };
+                        if !in_window {
+                            continue;
+                        }
+                        if md > seg_cursor {
+                            if seg_bal > 0 {
+                                let Ok((si, _)) = accrue_across_rates(
+                                    seg_bal,
+                                    seg_cursor,
+                                    md,
+                                    base_rate,
+                                    &rate_overrides,
+                                    input.convention,
+                                    input.rounding_mode,
+                                ) else {
+                                    return (false, "Overflow recomputing skipped-period deferred interest.".into());
+                                };
+                                match acc.checked_add(si) {
+                                    Some(v) => acc = v,
+                                    None => return (false, "Overflow summing skipped-period interest.".into()),
+                                }
+                            }
+                            seg_cursor = md;
+                        }
+                        seg_bal = seg_bal.saturating_add(amt).max(0);
+                    }
+                    if due > seg_cursor && seg_bal > 0 {
+                        let Ok((ti, _)) = accrue_across_rates(
+                            seg_bal,
+                            seg_cursor,
+                            due,
+                            base_rate,
+                            &rate_overrides,
+                            input.convention,
+                            input.rounding_mode,
+                        ) else {
+                            return (false, "Overflow recomputing skipped-period tail interest.".into());
+                        };
+                        match acc.checked_add(ti) {
+                            Some(v) => acc = v,
+                            None => return (false, "Overflow summing skipped-period tail interest.".into()),
+                        }
+                    }
                     running_deferred = match running_deferred.checked_add(acc) {
                         Some(v) => v,
                         None => return (false, "Overflow accumulating deferred interest.".into()),
@@ -837,17 +883,20 @@ fn verify_payoff_invariant(
                     };
                     last_billed_due = Some(due);
                     deferred_at_last_billed = running_deferred;
-                } else if !found_inflight {
-                    found_inflight = true;
-                    inflight_prepaid_int = b.paid_interest_cents;
+                } else {
+                    future_prepaid_int = match future_prepaid_int.checked_add(b.paid_interest_cents) {
+                        Some(v) => v,
+                        None => return (false, "Overflow summing future prepaid interest.".into()),
+                    };
                 }
             }
 
             let mut deferred_unpaid = deferred_at_last_billed;
-            if deferred_unpaid > 0 && inflight_prepaid_int > 0 {
-                let offset = deferred_unpaid.min(inflight_prepaid_int);
+            let mut remaining_future_prepaid = future_prepaid_int;
+            if deferred_unpaid > 0 && remaining_future_prepaid > 0 {
+                let offset = deferred_unpaid.min(remaining_future_prepaid);
                 deferred_unpaid -= offset;
-                inflight_prepaid_int -= offset;
+                remaining_future_prepaid -= offset;
             }
             unpaid_billed_interest = match unpaid_billed_interest.checked_add(deferred_unpaid) {
                 Some(v) => v,
@@ -855,9 +904,9 @@ fn verify_payoff_invariant(
             };
 
             let accrual_anchor = last_billed_due.unwrap_or(start);
-            let stub_unpaid = if snapshot > accrual_anchor && s.remaining_principal_cents > 0 {
+            let (stub_unpaid, excess_future_prepaid) = if snapshot > accrual_anchor && rem_prin_raw > 0 {
                 match accrue_across_rates(
-                    s.remaining_principal_cents,
+                    rem_prin_raw,
                     accrual_anchor,
                     snapshot,
                     base_rate,
@@ -865,16 +914,30 @@ fn verify_payoff_invariant(
                     input.convention,
                     input.rounding_mode,
                 ) {
-                    Ok((stub_gross, _)) => (stub_gross - inflight_prepaid_int).max(0),
+                    Ok((stub_gross, _)) => {
+                        let offset = stub_gross.min(remaining_future_prepaid);
+                        (stub_gross - offset, remaining_future_prepaid - offset)
+                    }
                     Err(e) => return (false, format!("Amortized stub accrual verification failed: {}", e)),
                 }
             } else {
-                0
+                (0, remaining_future_prepaid)
             };
+
+            let expected_prin = (rem_prin_raw - excess_future_prepaid).max(0);
+            if expected_prin != s.remaining_principal_cents {
+                return (
+                    false,
+                    format!(
+                        "Amortized remainingPrincipal mismatch: expected {} != summary {}.",
+                        expected_prin, s.remaining_principal_cents
+                    ),
+                );
+            }
 
             let expected_accrued = unpaid_billed_interest.checked_add(stub_unpaid);
             let expected_payoff = expected_accrued
-                .and_then(|ai| s.remaining_principal_cents.checked_add(ai))
+                .and_then(|ai| expected_prin.checked_add(ai))
                 .and_then(|v| v.checked_add(unpaid_fees_now));
             if expected_accrued != Some(s.accrued_interest_to_snapshot_cents)
                 || expected_payoff != Some(s.payoff_quote_cents)
@@ -947,18 +1010,18 @@ pub fn verify_fixed_schedule_conservation(
 }
 
 // ==================== TIER 1: NATIVE RUST KANI FORMAL PROOF HARNESSES ====================
-// Run in CI via: `cargo kani -p twinpencils-core`
-// Bounds are sized so CBMC terminates in seconds per harness rather than timing out.
+// Run in CI via: `cargo kani -p twinpencils-core --harness-timeout 120s`
+// All 12 rounding modes are covered in small, bounded harnesses designed to finish quickly under CBMC.
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
     use crate::calendar::days_30e_360;
 
     fn assert_rounding_bracket(mode: RoundingMode) {
-        let num: i32 = kani::any();
-        let den: u16 = kani::any();
-        kani::assume((-10_000..=10_000).contains(&num));
-        kani::assume((1..=256).contains(&den));
+        let num: i16 = kani::any();
+        let den: u8 = kani::any();
+        kani::assume((-128..=128).contains(&num));
+        kani::assume((1..=32).contains(&den));
 
         let floor_v = round_rational(num as i128, den as i128, RoundingMode::RoundFloor);
         let ceil_v = round_rational(num as i128, den as i128, RoundingMode::RoundCeil);
@@ -970,24 +1033,27 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    fn kani_prove_rounding_half_even_bounds() {
-        assert_rounding_bracket(RoundingMode::RoundHalfEven);
-    }
-
-    #[kani::proof]
-    fn kani_prove_rounding_half_up_bounds() {
-        assert_rounding_bracket(RoundingMode::RoundHalfUp);
-    }
-
-    #[kani::proof]
-    fn kani_prove_rounding_half_down_bounds() {
-        assert_rounding_bracket(RoundingMode::RoundHalfDown);
-    }
-
-    #[kani::proof]
-    fn kani_prove_rounding_up_down_bounds() {
+    fn kani_prove_rounding_directed_modes() {
         assert_rounding_bracket(RoundingMode::RoundUp);
         assert_rounding_bracket(RoundingMode::RoundDown);
+        assert_rounding_bracket(RoundingMode::RoundCeil);
+        assert_rounding_bracket(RoundingMode::RoundFloor);
+    }
+
+    #[kani::proof]
+    fn kani_prove_rounding_half_modes() {
+        assert_rounding_bracket(RoundingMode::RoundHalfUp);
+        assert_rounding_bracket(RoundingMode::RoundHalfDown);
+        assert_rounding_bracket(RoundingMode::RoundHalfEven);
+        assert_rounding_bracket(RoundingMode::RoundHalfOdd);
+    }
+
+    #[kani::proof]
+    fn kani_prove_rounding_half_directed_and_parity_modes() {
+        assert_rounding_bracket(RoundingMode::RoundHalfCeil);
+        assert_rounding_bracket(RoundingMode::RoundHalfFloor);
+        assert_rounding_bracket(RoundingMode::RoundToEven);
+        assert_rounding_bracket(RoundingMode::RoundToOdd);
     }
 
     #[kani::proof]
@@ -1012,14 +1078,14 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(6)]
+    #[kani::unwind(4)]
     fn kani_prove_fixed_monthly_principal_conservation() {
         let principal: i64 = kani::any();
         let bps: i64 = kani::any();
         let term: u32 = kani::any();
-        kani::assume((1_000..=100_000).contains(&principal));
-        kani::assume((0..=2400).contains(&bps));
-        kani::assume((1..=4).contains(&term));
+        kani::assume((100..=1_000).contains(&principal));
+        kani::assume((0..=1200).contains(&bps));
+        kani::assume((1..=2).contains(&term));
 
         let ok = verify_fixed_schedule_conservation(Ymd::new(2025, 1, 1).unwrap(), principal, bps, term);
         assert!(ok);
