@@ -1,0 +1,639 @@
+#!/usr/bin/env node
+/**
+ * Unified single-command release orchestrator for `SameMathCo/twinpencils-core`.
+ *
+ * Designed so an entire release (CI artifact download -> PR merge -> tag ->
+ * crates.io dependency-order publish -> yank superseded crates -> CI-exact npm
+ * publish -> npm deprecate -> live registry download + byte-for-byte SHA-256
+ * verification + JS runtime smoke test -> GitHub Release with live checksums ->
+ * issue comments & closing) executes under ONE approval of this executable.
+ *
+ * Safe by default: runs in --dry-run mode unless --execute is explicitly passed.
+ * Zero external dependencies (Node.js >= 20 built-ins only).
+ */
+
+import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const REPO_ROOT = path.resolve(__dirname, '../..');
+
+const CRATES_IN_ORDER = ['twinpencils-core', 'twinpencils-wasm', 'twinpencils-cli'];
+const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+
+function printHelp() {
+  console.log(`twinpencils release-all — Unified single-approval release executable
+
+Usage:
+  ./scripts/release/release-all.mjs --version <X.Y.Z> [options]
+
+Modes:
+  --dry-run                    Run preflight checks and print exact plan (default)
+  --execute                    Execute the full end-to-end release pipeline
+  --self-test                  Run offline argument/version-agreement self-checks
+  -h, --help                   Show this help text
+
+Options:
+  --version <X.Y.Z>            Target release version (required, e.g. 0.1.4)
+  --pr <number>                Green PR number to verify, download CI npm artifact from, and squash-merge
+  --ci-run <id>                Explicit green GitHub Actions run ID (when not using --pr)
+  --supersede <X.Y.Z>          Previous version to yank on crates.io and deprecate on npm
+  --deprecation-reason <text>  Message passed to \`npm deprecate\` when --supersede is set
+  --notes-file <path>          Markdown release notes file for \`gh release create\`
+  --close-issues <csv>         Comma-separated issue numbers to comment on and close (e.g. 20,21)
+  --issue-summary-file <path>  Optional Markdown summary included in issue resolution comments
+  --repo <owner/name>          GitHub repository (default: SameMathCo/twinpencils-core)
+  --specs-version <X.Y.Z>      @samemathco/specs version included in checksum manifest (default: 0.1.0)
+  --work-dir <path>            Working directory for staged/live artifacts (default: temp dir)
+  --skip-crates                Skip crates.io publish/yank steps
+  --skip-npm                   Skip npm publish/deprecate steps
+  --skip-github-release        Skip GitHub Release creation/upload
+
+Examples:
+  # Preview plan & verify manifests + green PR CI (read-only):
+  ./scripts/release/release-all.mjs --version 0.1.4 --pr 22 --supersede 0.1.3 --close-issues 20
+
+  # Execute full release end-to-end with one approval:
+  ./scripts/release/release-all.mjs --version 0.1.4 --pr 22 --supersede 0.1.3 --close-issues 20 --execute
+`);
+}
+
+function parseArgs(argv) {
+  const opts = {
+    dryRun: true,
+    execute: false,
+    selfTest: false,
+    help: false,
+    version: null,
+    pr: null,
+    ciRun: null,
+    supersede: null,
+    deprecationReason: null,
+    notesFile: null,
+    closeIssues: [],
+    issueSummaryFile: null,
+    repo: 'SameMathCo/twinpencils-core',
+    specsVersion: '0.1.0',
+    workDir: null,
+    skipCrates: false,
+    skipNpm: false,
+    skipGithubRelease: false,
+  };
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i];
+    const next = () => {
+      if (i + 1 >= argv.length) {
+        throw new Error(`Missing value for option ${a}`);
+      }
+      i += 1;
+      return argv[i];
+    };
+    switch (a) {
+      case '-h':
+      case '--help':
+        opts.help = true;
+        break;
+      case '--dry-run':
+        opts.dryRun = true;
+        opts.execute = false;
+        break;
+      case '--execute':
+        opts.execute = true;
+        opts.dryRun = false;
+        break;
+      case '--self-test':
+        opts.selfTest = true;
+        break;
+      case '--version':
+        opts.version = next();
+        break;
+      case '--pr':
+        opts.pr = next();
+        break;
+      case '--ci-run':
+        opts.ciRun = next();
+        break;
+      case '--supersede':
+        opts.supersede = next();
+        break;
+      case '--deprecation-reason':
+        opts.deprecationReason = next();
+        break;
+      case '--notes-file':
+        opts.notesFile = path.resolve(next());
+        break;
+      case '--close-issues':
+        opts.closeIssues = next()
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
+        break;
+      case '--issue-summary-file':
+        opts.issueSummaryFile = path.resolve(next());
+        break;
+      case '--repo':
+        opts.repo = next();
+        break;
+      case '--specs-version':
+        opts.specsVersion = next();
+        break;
+      case '--work-dir':
+        opts.workDir = path.resolve(next());
+        break;
+      case '--skip-crates':
+        opts.skipCrates = true;
+        break;
+      case '--skip-npm':
+        opts.skipNpm = true;
+        break;
+      case '--skip-github-release':
+        opts.skipGithubRelease = true;
+        break;
+      default:
+        throw new Error(`Unknown option: ${a}`);
+    }
+  }
+
+  if (!opts.help && !opts.selfTest) {
+    if (!opts.version || !SEMVER_RE.test(opts.version)) {
+      throw new Error(`--version must be a valid semver string (got: ${opts.version ?? 'none'})`);
+    }
+    if (opts.supersede && !SEMVER_RE.test(opts.supersede)) {
+      throw new Error(`--supersede must be a valid semver string (got: ${opts.supersede})`);
+    }
+    if (opts.pr && !/^\d+$/.test(opts.pr)) {
+      throw new Error(`--pr must be a positive integer (got: ${opts.pr})`);
+    }
+    if (opts.ciRun && !/^\d+$/.test(opts.ciRun)) {
+      throw new Error(`--ci-run must be a numeric Actions run ID (got: ${opts.ciRun})`);
+    }
+    for (const num of opts.closeIssues) {
+      if (!/^\d+$/.test(num)) {
+        throw new Error(`--close-issues entries must be numeric (got: ${num})`);
+      }
+    }
+    if (opts.notesFile && !fs.existsSync(opts.notesFile)) {
+      throw new Error(`--notes-file not found: ${opts.notesFile}`);
+    }
+    if (opts.issueSummaryFile && !fs.existsSync(opts.issueSummaryFile)) {
+      throw new Error(`--issue-summary-file not found: ${opts.issueSummaryFile}`);
+    }
+  }
+  return opts;
+}
+
+function run(cmd, args, { cwd = REPO_ROOT, capture = true, allowFail = false } = {}) {
+  try {
+    const out = execFileSync(cmd, args, {
+      cwd,
+      encoding: 'utf8',
+      stdio: capture ? ['ignore', 'pipe', 'pipe'] : 'inherit',
+    });
+    return { ok: true, stdout: (out ?? '').trim() };
+  } catch (err) {
+    if (allowFail) {
+      return {
+        ok: false,
+        stdout: (err.stdout ?? '').toString().trim(),
+        stderr: (err.stderr ?? '').toString().trim(),
+        status: err.status ?? 1,
+      };
+    }
+    const detail = [err.stdout, err.stderr].filter(Boolean).join('\n').trim();
+    throw new Error(`Command failed: ${cmd} ${args.join(' ')}${detail ? `\n${detail}` : ''}`);
+  }
+}
+
+function sha256File(filePath) {
+  const hash = crypto.createHash('sha256');
+  hash.update(fs.readFileSync(filePath));
+  return hash.digest('hex');
+}
+
+function sleepMs(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function verifyRepoVersionAgreement(rootDir, expectedVersion) {
+  const mismatches = [];
+  for (const crate of CRATES_IN_ORDER) {
+    const tomlPath = path.join(rootDir, 'crates', crate, 'Cargo.toml');
+    const content = fs.readFileSync(tomlPath, 'utf8');
+    const pkgMatch = content.match(/^version\s*=\s*"([^"]+)"/m);
+    if (!pkgMatch || pkgMatch[1] !== expectedVersion) {
+      mismatches.push(`${tomlPath}: package version ${pkgMatch?.[1] ?? 'missing'} != ${expectedVersion}`);
+    }
+    if (crate !== 'twinpencils-core') {
+      const depMatch = content.match(/twinpencils-core\s*=\s*\{\s*version\s*=\s*"([^"]+)"/);
+      if (!depMatch || depMatch[1] !== expectedVersion) {
+        mismatches.push(`${tomlPath}: twinpencils-core dep ${depMatch?.[1] ?? 'missing'} != ${expectedVersion}`);
+      }
+    }
+  }
+
+  const pkgJsonPath = path.join(rootDir, 'packages', 'twinpencils-core', 'package.json');
+  const pkgJson = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8'));
+  if (pkgJson.version !== expectedVersion) {
+    mismatches.push(`${pkgJsonPath}: version ${pkgJson.version} != ${expectedVersion}`);
+  }
+
+  const lockPath = path.join(rootDir, 'Cargo.lock');
+  const lockContent = fs.readFileSync(lockPath, 'utf8');
+  for (const crate of CRATES_IN_ORDER) {
+    const re = new RegExp(`name = "${crate}"\\nversion = "${expectedVersion.replaceAll('.', '\\.')}"`);
+    if (!re.test(lockContent)) {
+      mismatches.push(`${lockPath}: missing ${crate} = ${expectedVersion}`);
+    }
+  }
+
+  if (mismatches.length > 0) {
+    throw new Error(`Version agreement check failed:\n- ${mismatches.join('\n- ')}`);
+  }
+}
+
+function verifyToolsAvailable(opts) {
+  const required = ['git', 'gh', 'curl', 'tar', 'node'];
+  if (!opts.skipCrates) required.push('cargo');
+  if (!opts.skipNpm) required.push('npm');
+  for (const bin of required) {
+    const res = run(bin, ['--version'], { allowFail: true });
+    if (!res.ok) {
+      throw new Error(`Required executable not available on PATH: ${bin}`);
+    }
+  }
+}
+
+function resolveGreenCiRun(opts) {
+  if (opts.ciRun) {
+    const raw = run('gh', [
+      'run', 'view', opts.ciRun,
+      '--repo', opts.repo,
+      '--json', 'databaseId,status,conclusion,headSha,headBranch',
+    ]).stdout;
+    const info = JSON.parse(raw);
+    if (info.status !== 'completed' || info.conclusion !== 'success') {
+      throw new Error(`CI run ${opts.ciRun} is not green (status=${info.status}, conclusion=${info.conclusion})`);
+    }
+    return { runId: String(info.databaseId), headSha: info.headSha, headBranch: info.headBranch, prState: null };
+  }
+
+  if (!opts.pr) {
+    throw new Error('Provide either --pr <number> or --ci-run <id> so npm publishes an exact CI-verified artifact.');
+  }
+
+  const prRaw = run('gh', [
+    'pr', 'view', opts.pr,
+    '--repo', opts.repo,
+    '--json', 'number,state,headRefName,headRefOid,mergeCommit',
+  ]).stdout;
+  const pr = JSON.parse(prRaw);
+  const runsRaw = run('gh', [
+    'run', 'list',
+    '--repo', opts.repo,
+    '--branch', pr.headRefName,
+    '--limit', '5',
+    '--json', 'databaseId,status,conclusion,headSha,workflowName',
+  ]).stdout;
+  const runs = JSON.parse(runsRaw);
+  const green = runs.find(
+    (r) =>
+      r.status === 'completed' &&
+      r.conclusion === 'success' &&
+      r.headSha === pr.headRefOid,
+  );
+  if (!green) {
+    throw new Error(
+      `No completed green CI run found for PR #${opts.pr} head ${pr.headRefOid} (branch ${pr.headRefName}).`,
+    );
+  }
+  return {
+    runId: String(green.databaseId),
+    headSha: pr.headRefOid,
+    headBranch: pr.headRefName,
+    prState: pr.state,
+  };
+}
+
+function isCratePublished(crate, version) {
+  const res = run(
+    'curl',
+    ['-fsSI', `https://static.crates.io/crates/${crate}/${crate}-${version}.crate`],
+    { allowFail: true },
+  );
+  return res.ok;
+}
+
+function waitForCrateLive(crate, version, maxAttempts = 24, delayMs = 5000) {
+  for (let i = 0; i < maxAttempts; i += 1) {
+    if (isCratePublished(crate, version)) {
+      return;
+    }
+    sleepMs(delayMs);
+  }
+  throw new Error(`Timed out waiting for ${crate}@${version} on static.crates.io`);
+}
+
+function waitForNpmTarballUrl(pkg, version, npmCache, maxAttempts = 30, delayMs = 5000) {
+  for (let i = 0; i < maxAttempts; i += 1) {
+    const res = run(
+      'npm',
+      ['view', `${pkg}@${version}`, 'dist.tarball', '--cache', npmCache],
+      { allowFail: true },
+    );
+    if (res.ok && res.stdout.startsWith('https://')) {
+      return res.stdout;
+    }
+    sleepMs(delayMs);
+  }
+  throw new Error(`Timed out waiting for ${pkg}@${version} on registry.npmjs.org`);
+}
+
+function runSelfTest() {
+  const pkg = JSON.parse(
+    fs.readFileSync(path.join(REPO_ROOT, 'packages', 'twinpencils-core', 'package.json'), 'utf8'),
+  );
+  verifyRepoVersionAgreement(REPO_ROOT, pkg.version);
+  const parsed = parseArgs([
+    '--version', pkg.version,
+    '--pr', '21',
+    '--supersede', '0.1.2',
+    '--close-issues', '20,21',
+    '--dry-run',
+  ]);
+  if (!parsed.dryRun || parsed.execute || parsed.closeIssues.length !== 2) {
+    throw new Error('Self-test failed: parseArgs produced unexpected result');
+  }
+  let threw = false;
+  try {
+    parseArgs(['--version', 'not-a-semver']);
+  } catch {
+    threw = true;
+  }
+  if (!threw) {
+    throw new Error('Self-test failed: invalid semver did not throw');
+  }
+  console.log(
+    JSON.stringify(
+      {
+        test: 'release-all-self-test',
+        status: 'PASS',
+        repoVersionVerified: pkg.version,
+        cratesChecked: CRATES_IN_ORDER,
+      },
+      null,
+      2,
+    ),
+  );
+}
+
+function main() {
+  const opts = parseArgs(process.argv.slice(2));
+  if (opts.help) {
+    printHelp();
+    return;
+  }
+  if (opts.selfTest) {
+    runSelfTest();
+    return;
+  }
+
+  const tag = `v${opts.version}`;
+  console.log(`=== TwinPencils Unified Release (${opts.execute ? 'EXECUTE' : 'DRY-RUN'}) ===`);
+  console.log(`Repo: ${opts.repo} | Target: ${tag} | Supersede: ${opts.supersede ?? 'none'}`);
+
+  // 1. Preflight checks (read-only)
+  verifyToolsAvailable(opts);
+  const dirty = run('git', ['status', '--porcelain']).stdout;
+  if (dirty) {
+    throw new Error(`Working tree is not clean. Commit or stash changes before releasing:\n${dirty}`);
+  }
+  const ci = resolveGreenCiRun(opts);
+  console.log(`Verified green CI run: ${ci.runId} (head ${ci.headSha}, branch ${ci.headBranch})`);
+
+  // Verify version agreement on current checkout if already on target branch/main
+  const currentHead = run('git', ['rev-parse', 'HEAD']).stdout;
+  if (currentHead === ci.headSha || !opts.pr) {
+    verifyRepoVersionAgreement(REPO_ROOT, opts.version);
+    console.log(`Verified local manifest/Cargo.lock version agreement: ${opts.version}`);
+  } else {
+    console.log(`Local HEAD (${currentHead.slice(0, 7)}) differs from PR head (${ci.headSha.slice(0, 7)}); will re-verify after merge & pull.`);
+  }
+
+  if (opts.dryRun) {
+    console.log('\n[DRY-RUN] Preflight succeeded. Planned steps when run with --execute:');
+    console.log(`  1. Download CI artifact \`npm-dist-artifacts\` from run ${ci.runId}`);
+    if (opts.pr) {
+      console.log(`  2. Squash-merge PR #${opts.pr} (currently ${ci.prState}) and fast-forward local main`);
+    }
+    console.log(`  3. Verify version agreement (${opts.version}), create & push annotated tag ${tag}`);
+    if (!opts.skipCrates) {
+      console.log(`  4. Publish crates.io in order: ${CRATES_IN_ORDER.join(' -> ')} (${opts.version})`);
+      if (opts.supersede) {
+        console.log(`     Yank ${opts.supersede} on crates.io across all 3 crates`);
+      }
+    }
+    if (!opts.skipNpm) {
+      console.log(`  5. Publish exact CI-verified @samemathco/twinpencils-core@${opts.version} to npm`);
+      if (opts.supersede) {
+        console.log(`     Deprecate @samemathco/twinpencils-core@${opts.supersede} on npm`);
+      }
+    }
+    console.log(`  6. Download live registry tarballs, verify LIVE_NPM_SHA256 === CI_NPM_SHA256, run JS runtime smoke test`);
+    if (!opts.skipGithubRelease) {
+      console.log(`  7. Create/update GitHub Release ${tag} with release-${tag}-tarballs.sha256 attached`);
+    }
+    if (opts.closeIssues.length > 0) {
+      console.log(`  8. Comment on & close GitHub issues: ${opts.closeIssues.map((n) => `#${n}`).join(', ')}`);
+    }
+    console.log('\nNo remote or local mutations performed.');
+    return;
+  }
+
+  // 2. Stage isolated working directories
+  const workDir = opts.workDir ?? fs.mkdtempSync(path.join(os.tmpdir(), `twinpencils-release-${tag}-`));
+  const ciNpmDir = path.join(workDir, 'ci-npm');
+  const liveDir = path.join(workDir, 'live');
+  const liveUnpackedDir = path.join(liveDir, 'npm-unpacked');
+  const npmCacheDir = path.join(workDir, 'npm-cache');
+  fs.mkdirSync(ciNpmDir, { recursive: true });
+  fs.mkdirSync(liveUnpackedDir, { recursive: true });
+  fs.mkdirSync(npmCacheDir, { recursive: true });
+  console.log(`Staging directory: ${workDir}`);
+
+  // 3. Download exact CI-built npm tarball
+  console.log(`\n[1/8] Downloading CI npm-dist-artifacts from run ${ci.runId}...`);
+  run('gh', ['run', 'download', ci.runId, '--repo', opts.repo, '-n', 'npm-dist-artifacts', '-D', ciNpmDir], {
+    capture: false,
+  });
+  const ciTgzPath = path.join(ciNpmDir, `samemathco-twinpencils-core-${opts.version}.tgz`);
+  if (!fs.existsSync(ciTgzPath)) {
+    throw new Error(`Expected CI artifact not found: ${ciTgzPath}`);
+  }
+  const ciNpmSha = sha256File(ciTgzPath);
+  console.log(`CI npm tarball SHA-256: ${ciNpmSha}`);
+
+  // 4. Merge PR (if provided and still open), pull main, verify versions, and push tag
+  console.log(`\n[2/8] Synchronizing main and tagging ${tag}...`);
+  if (opts.pr && ci.prState === 'OPEN') {
+    run('gh', ['pr', 'merge', opts.pr, '--repo', opts.repo, '--squash', '--delete-branch'], {
+      capture: false,
+    });
+  }
+  run('git', ['checkout', 'main'], { capture: false });
+  run('git', ['pull', '--ff-only', 'origin', 'main'], { capture: false });
+  verifyRepoVersionAgreement(REPO_ROOT, opts.version);
+  const mainSha = run('git', ['rev-parse', 'HEAD']).stdout;
+  console.log(`main HEAD verified at ${mainSha} (version ${opts.version})`);
+
+  const tagExistsLocal = run('git', ['rev-parse', '--verify', '--quiet', `refs/tags/${tag}`], {
+    allowFail: true,
+  }).ok;
+  if (!tagExistsLocal) {
+    run('git', ['tag', '-a', tag, '-m', `Release ${tag}`], { capture: false });
+  }
+  run('git', ['push', 'origin', tag], { capture: false });
+
+  // 5. Publish crates.io in dependency order + yank superseded version
+  if (!opts.skipCrates) {
+    console.log(`\n[3/8] Publishing Rust crates (${opts.version}) to crates.io...`);
+    for (const crate of CRATES_IN_ORDER) {
+      if (isCratePublished(crate, opts.version)) {
+        console.log(`  ${crate}@${opts.version} already published on crates.io; skipping.`);
+      } else {
+        run('cargo', ['publish', '--locked', '--manifest-path', `crates/${crate}/Cargo.toml`], {
+          capture: false,
+        });
+        waitForCrateLive(crate, opts.version);
+        if (crate === 'twinpencils-core') {
+          sleepMs(5000);
+        }
+      }
+    }
+    if (opts.supersede) {
+      console.log(`\n[4/8] Yanking superseded crates (${opts.supersede}) on crates.io...`);
+      for (const crate of CRATES_IN_ORDER) {
+        run('cargo', ['yank', '--version', opts.supersede, crate], { capture: false });
+      }
+    }
+  }
+
+  // 6. Publish CI-verified npm tarball + deprecate superseded version
+  if (!opts.skipNpm) {
+    console.log(`\n[5/8] Publishing CI-verified @samemathco/twinpencils-core@${opts.version} to npm...`);
+    const alreadyOnNpm = run(
+      'npm',
+      ['view', `@samemathco/twinpencils-core@${opts.version}`, 'version', '--cache', npmCacheDir],
+      { allowFail: true },
+    );
+    if (alreadyOnNpm.ok && alreadyOnNpm.stdout === opts.version) {
+      console.log(`  @samemathco/twinpencils-core@${opts.version} already published on npm; skipping.`);
+    } else {
+      run('npm', ['publish', ciTgzPath, '--access', 'public', '--cache', npmCacheDir], {
+        capture: false,
+      });
+    }
+    if (opts.supersede) {
+      const reason =
+        opts.deprecationReason ??
+        `Superseded by @samemathco/twinpencils-core@${opts.version}; upgrade to >=${opts.version}.`;
+      run(
+        'npm',
+        ['deprecate', `@samemathco/twinpencils-core@${opts.supersede}`, reason, '--cache', npmCacheDir],
+        { capture: false },
+      );
+    }
+  }
+
+  // 7. Live registry download, byte-for-byte SHA-256 verification & JS runtime smoke test
+  console.log(`\n[6/8] Downloading live registry artifacts and verifying SHA-256 checksums...`);
+  const checksumEntries = [];
+  for (const crate of CRATES_IN_ORDER) {
+    waitForCrateLive(crate, opts.version, 12, 5000);
+    const dest = path.join(liveDir, `${crate}-${opts.version}.crate`);
+    run('curl', ['-fsSL', `https://static.crates.io/crates/${crate}/${crate}-${opts.version}.crate`, '-o', dest]);
+    checksumEntries.push(`${sha256File(dest)}  ${path.basename(dest)}`);
+  }
+
+  const liveCoreUrl = waitForNpmTarballUrl('@samemathco/twinpencils-core', opts.version, npmCacheDir);
+  const liveSpecsUrl = waitForNpmTarballUrl('@samemathco/specs', opts.specsVersion, npmCacheDir);
+  const liveCorePath = path.join(liveDir, `samemathco-twinpencils-core-${opts.version}.tgz`);
+  const liveSpecsPath = path.join(liveDir, `samemathco-specs-${opts.specsVersion}.tgz`);
+  run('curl', ['-fsSL', liveCoreUrl, '-o', liveCorePath]);
+  run('curl', ['-fsSL', liveSpecsUrl, '-o', liveSpecsPath]);
+
+  const liveNpmSha = sha256File(liveCorePath);
+  if (liveNpmSha !== ciNpmSha) {
+    throw new Error(`CRITICAL MISMATCH: live npm SHA-256 (${liveNpmSha}) != CI artifact SHA-256 (${ciNpmSha})`);
+  }
+  checksumEntries.push(`${liveNpmSha}  ${path.basename(liveCorePath)}`);
+  checksumEntries.push(`${sha256File(liveSpecsPath)}  ${path.basename(liveSpecsPath)}`);
+
+  run('tar', ['-xzf', liveCorePath, '--strip-components=1', '-C', liveUnpackedDir]);
+  run('node', ['scripts/ci/test-js-runtime-modes.mjs', '--npm-core', liveUnpackedDir], { capture: false });
+
+  const shaManifestPath = path.join(liveDir, `release-${tag}-tarballs.sha256`);
+  const shaManifestBody = `${checksumEntries.join('\n')}\n`;
+  fs.writeFileSync(shaManifestPath, shaManifestBody);
+  console.log(`\nVerified live checksums (${shaManifestPath}):\n${shaManifestBody}`);
+
+  // 8. Create or update GitHub Release with live checksums attached
+  if (!opts.skipGithubRelease) {
+    console.log(`[7/8] Creating/updating GitHub Release ${tag}...`);
+    const releaseExists = run('gh', ['release', 'view', tag, '--repo', opts.repo], { allowFail: true }).ok;
+    if (releaseExists) {
+      run('gh', ['release', 'upload', tag, shaManifestPath, '--repo', opts.repo, '--clobber'], {
+        capture: false,
+      });
+    } else {
+      const args = ['release', 'create', tag, shaManifestPath, '--repo', opts.repo, '--title', tag];
+      if (opts.notesFile) {
+        args.push('--notes-file', opts.notesFile);
+      } else {
+        args.push('--generate-notes');
+      }
+      run('gh', args, { capture: false });
+    }
+  }
+
+  // 9. Comment on & close issues (idempotent if PR merge already auto-closed them)
+  if (opts.closeIssues.length > 0) {
+    console.log(`\n[8/8] Posting resolution comments and closing issues...`);
+    const summaryText = opts.issueSummaryFile
+      ? `${fs.readFileSync(opts.issueSummaryFile, 'utf8').trim()}\n\n`
+      : '';
+    const commentBody = `Fixed on \`main\` (\`${mainSha}\`, CI run \`${ci.runId}\` green) and shipped live in **[${tag}](https://github.com/${opts.repo}/releases/tag/${tag})** (\`twinpencils-core@${opts.version}\`, \`twinpencils-wasm@${opts.version}\`, \`twinpencils-cli@${opts.version}\`, \`@samemathco/twinpencils-core@${opts.version}\`${opts.supersede ? `; \`${opts.supersede}\` yanked on crates.io and deprecated on npm` : ''}).
+
+${summaryText}### Verified Live ${tag} Registry Checksums (npm matches CI run \`${ci.runId}\` byte-for-byte)
+\`\`\`text
+${shaManifestBody.trim()}
+\`\`\``;
+
+    for (const num of opts.closeIssues) {
+      const state = run('gh', ['issue', 'view', num, '--repo', opts.repo, '--json', 'state', '--jq', '.state']).stdout;
+      run('gh', ['issue', 'comment', num, '--repo', opts.repo, '--body', commentBody], { capture: false });
+      if (state !== 'CLOSED') {
+        run('gh', ['issue', 'close', num, '--repo', opts.repo, '--reason', 'completed'], { capture: false });
+      }
+    }
+  }
+
+  const openIssues = run('gh', ['issue', 'list', '--repo', opts.repo, '--state', 'open', '--json', 'number,title']).stdout;
+  console.log(`\n=== Release ${tag} Complete ===`);
+  console.log(`main SHA:    ${mainSha}`);
+  console.log(`CI run ID:   ${ci.runId}`);
+  console.log(`npm SHA-256: ${liveNpmSha} (verified == CI artifact)`);
+  console.log(`Open issues: ${openIssues}`);
+}
+
+try {
+  main();
+} catch (err) {
+  console.error(`ERROR: ${err.message}`);
+  process.exit(1);
+}
