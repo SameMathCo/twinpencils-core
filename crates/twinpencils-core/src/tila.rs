@@ -51,19 +51,21 @@ fn unit_periods_appendix_j(start: Ymd, payment_date: Ymd, periods_per_year: f64)
     }
     if (periods_per_year - 12.0).abs() < 1e-9 {
         let due_is_eom = payment_date.day == days_in_month(payment_date.year, payment_date.month);
+        let start_is_eom = start.day == days_in_month(start.year, start.month);
+        let preserve_eom = due_is_eom && start_is_eom && start.day >= payment_date.day;
         let mut m = (payment_date.year - start.year) * 12 + (payment_date.month as i32 - start.month as i32);
         if m < 0 {
             m = 0;
         }
         while m > 0 {
-            if let Some(cand) = step_back_months(payment_date, m, due_is_eom) {
+            if let Some(cand) = step_back_months(payment_date, m, preserve_eom) {
                 if cand >= start {
                     break;
                 }
             }
             m -= 1;
         }
-        let anchor = step_back_months(payment_date, m, due_is_eom).unwrap_or(payment_date);
+        let anchor = step_back_months(payment_date, m, preserve_eom).unwrap_or(payment_date);
         let odd_days = start.days_between(anchor).max(0);
         let extra_m = (odd_days / 30) as i32;
         let rem_days = odd_days % 30;

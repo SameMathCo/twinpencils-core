@@ -2503,5 +2503,15 @@ mod tests {
         let rep_apr_long1 = evaluate_servicing_loan(&apr_long1).unwrap();
         assert_eq!(rep_apr_long1.tila.annual_percentage_rate_pct, 15.5986);
         assert!(rep_apr_long1.tila.annual_percentage_rate_pct < rep_apr_reg.tila.annual_percentage_rate_pct);
+
+        // Feb-EOM anchor edge case: 2025-01-01 -> 2025-02-28 (1m + 27d = 1.9m, NOT 2.0m!) vs 2025-01-31 -> 2025-02-28 (exact 1.0m)
+        let mut apr_feb28_from_jan1 = apr_reg.clone();
+        apr_feb28_from_jan1.due_date_overrides = vec![ServicingDueDateOverride {
+            period: 1,
+            due_date: "2025-02-28".into(),
+            reason: "58-day first period".into(),
+        }];
+        let rep_feb28 = evaluate_servicing_loan(&apr_feb28_from_jan1).unwrap();
+        assert!(rep_feb28.tila.annual_percentage_rate_pct < rep_apr_long1.tila.annual_percentage_rate_pct);
     }
 }
