@@ -1,6 +1,6 @@
 # @samemathco/twinpencils-core
 
-Deterministic financial calculation kernel compiled from `twinpencils-core` (Rust) into a zero-dependency WebAssembly module (~1.0 MiB raw / ~240 KiB gzipped) with TypeScript declarations. Verified in **Node.js 20, 22, and 24** (ESM + CommonJS `require()` on Node 22.12+/24+, main thread and worker threads, Linux/macOS/Windows CI) and **Chrome** (main thread and module Web Workers). Targets standard ESM + WebAssembly hosts (**Node.js 20+**, modern browsers, Web Workers, and custom `initSync(WebAssembly.Module)` loaders); **Deno, Bun, and Cloudflare Workers are currently unverified**.
+Deterministic financial calculation kernel compiled from `twinpencils-core` (Rust) into a zero-dependency WebAssembly module (~1.05 MiB raw / ~258 KiB gzipped) with TypeScript declarations. Verified in **Node.js 20, 22, and 24** (ESM + CommonJS `require()` on Node 22.12+/24+, main thread and worker threads, Linux/macOS/Windows CI) and **Chrome** (main thread and module Web Workers). Targets standard ESM + WebAssembly hosts (**Node.js 20+**, modern browsers, Web Workers, and custom `initSync(WebAssembly.Module)` loaders); **Deno, Bun, and Cloudflare Workers are currently unverified**.
 
 ## Capabilities
 

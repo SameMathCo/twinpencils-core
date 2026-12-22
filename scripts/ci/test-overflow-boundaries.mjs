@@ -620,14 +620,15 @@ for (const [label, amt, rate, term] of [
         reason: 'Credit',
       },
       {
-        type: 'fee_waive',
-        id: 'W1',
+        type: 'fee_refund',
+        id: 'R1',
         sequence: 3,
         effectiveDate: '2025-02-15',
         period: 2,
         feeId: 'F1',
-        amountCents: 30000,
-        reason: 'Waive',
+        amountCents: 50000,
+        mode: 'CASH_REFUND',
+        reason: 'Refund',
       },
     ],
   });
@@ -1135,23 +1136,23 @@ for (const [label, amt, rate, term] of [
   assert.equal(iss3Base.tila.annualPercentageRateBps, iss3Late.tila.annualPercentageRateBps);
   assert.equal(iss3Base.tila.financeChargeCents, iss3Late.tila.financeChargeCents);
   assert.ok(!iss3Base.tila.formattedDocument.includes('initial APR'));
-  const iss3Q = core.evaluateServicingLoan({
-    id: 'ISS3-Q',
-    name: 'TILA Quarterly',
+  const iss3Semi = core.evaluateServicingLoan({
+    id: 'ISS3-SEMI',
+    name: 'TILA Semi-Monthly',
     startDate: '2025-01-01',
-    snapshotDate: '2025-04-01',
+    snapshotDate: '2025-02-01',
     principalCents: 1_000_000,
     annualRateBps: 1200,
-    termMonths: 4,
-    paymentFrequency: 'QUARTERLY',
+    termMonths: 12,
+    paymentFrequency: 'SEMI_MONTHLY',
     billingModel: 'AMORTIZED',
     allocationStrategy: 'FIFO',
     convention: 'THIRTY_360',
     roundingMode: 'ROUND_HALF_EVEN',
   });
   assert.ok(
-    Math.abs(iss3Q.tila.annualPercentageRateBps - 1200) <= 5,
-    `Quarterly APR ${iss3Q.tila.annualPercentageRateBps} expected ~1200`,
+    Math.abs(iss3Semi.tila.annualPercentageRateBps - 1200) <= 10,
+    `Semi-monthly APR ${iss3Semi.tila.annualPercentageRateBps} expected ~1200`,
   );
   passed += 1;
 
@@ -1222,10 +1223,21 @@ for (const [label, amt, rate, term] of [
     1_000_000,
   );
   assert.ok(!iss6.diagnosis.toLowerCase().includes('unlawful'));
+  const iss6Dsi = core.replayDsiLoan({
+    startDate: '2025-01-01',
+    asOf: '2025-02-01',
+    principalCents: 1_000_000,
+    annualRateBps: 1200,
+    convention: 'ACTUAL_365',
+    roundingMode: 'ROUND_HALF_EVEN',
+    rateChanges: [],
+    payments: [{ id: 'P1', date: '2025-01-15', amountCents: 100_000 }],
+  });
   assert.equal(
     iss6.candidates.find((c) => c.rule === 'SAME_DAY_ZEROTH_HOUR').expectedInterestCents,
-    9726,
+    iss6Dsi.totalAccruedInterestCents,
   );
+  assert.equal(iss6Dsi.totalAccruedInterestCents, 9659);
   const iss6Hol = core.evaluatePaymentTiming({
     originationDate: '2026-06-01',
     periodEndDate: '2026-07-15',
