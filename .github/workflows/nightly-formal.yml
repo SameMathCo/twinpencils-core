@@ -1,0 +1,56 @@
+# Nightly Formal Proofs & Extended Property Checks (Issue #8 / #9)
+#
+# Runs nightly on `main` and via manual `workflow_dispatch` with read-only permissions.
+
+name: Nightly Formal & Property Suite
+
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  nightly-rust-properties:
+    name: "Nightly Extended Rust Tests (Debug, Release, overflow-checks=off)"
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup pinned Rust toolchain (1.100.1 + clippy)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.100.1"
+          components: clippy
+
+      - name: Run Clippy and full test matrix
+        run: |
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace
+          cargo test --locked --release --workspace
+          RUSTFLAGS="-C overflow-checks=off" CARGO_TARGET_DIR=target/test-no-ovf \
+            cargo test --locked --release --workspace
+
+  nightly-kani-proofs:
+    name: "Nightly Kani Formal Proofs"
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup pinned Rust toolchain (1.100.1)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Install Kani verifier and run all formal harnesses
+        run: |
+          cargo install --locked kani-verifier --version 0.68.0
+          cargo kani setup
+          cargo kani -p twinpencils-core

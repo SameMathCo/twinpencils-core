@@ -39,16 +39,20 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Setup pinned Rust toolchain (1.100.1 + wasm32)
+      - name: Setup pinned Rust toolchain (1.100.1 + wasm32 + clippy)
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.100.1"
           targets: wasm32-unknown-unknown
+          components: clippy
 
       - name: Setup Node.js 24 (for standalone crate harness)
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
+
+      - name: Lint workspace with Clippy (-D warnings)
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Run workspace Rust unit tests (debug, release, and overflow-checks=off)
         run: |
@@ -298,9 +302,12 @@ jobs:
 
   # ---------------------------------------------------------------------------
   # G7: Cross-OS Native Rust & CLI Matrix (macOS ARM64 + Windows x64)
+  # Runs on main pushes & manual dispatch so PRs complete in <5m without
+  # blocking on GitHub's hosted macOS runner queue (Issue #8).
   # ---------------------------------------------------------------------------
   cross-os-rust:
     name: "G7: Cross-OS Rust & CLI (${{ matrix.os }})"
+    if: github.event_name != 'pull_request'
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read

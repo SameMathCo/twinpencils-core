@@ -255,7 +255,7 @@ fn main() {
             }
         }
         _ => {
-            println!("twinpencils-cli 0.1.0 (native Rust binary powered by twinpencils-core)");
+            println!("twinpencils-cli {} (native Rust binary powered by twinpencils-core)", env!("CARGO_PKG_VERSION"));
             println!("Commands:");
             println!("  conformance [repo_root]                        Verify all 30 golden fixtures + fixed-monthly cases");
             println!("  eval-log <input.json> [rules.json]             Evaluate one transaction-log.v1 file to JSON stdout");
@@ -267,5 +267,32 @@ fn main() {
     if let Err(e) = res {
         eprintln!("ERROR: {}", e);
         process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_sample_templates_and_benchmark_verify_cleanly() {
+        let (seeded, clean) = sample_templates();
+        assert_eq!(seeded.len(), 3);
+        assert_eq!(clean.len(), 3);
+        let seeded_rep = verify_portfolio(&seeded, "2025-05-01").unwrap();
+        assert_eq!(seeded_rep.flagged, 2);
+        let clean_rep = verify_portfolio(&clean, "2025-05-01").unwrap();
+        assert_eq!(clean_rep.flagged, 0);
+        assert!(run_benchmark(5).is_ok());
+    }
+
+    #[test]
+    fn cli_calculate_boundary_guards_fail_closed() {
+        let d = Ymd::parse("2025-01-01").unwrap();
+        let ok = try_build_fixed_monthly_schedule(d, 1_200_000, 1200, 12).unwrap();
+        assert_eq!(ok.regular_payment_cents, 106_619);
+        assert!(try_build_fixed_monthly_schedule(d, -100, 1200, 12).is_err());
+        assert!(try_build_fixed_monthly_schedule(d, 1_200_000, 1200, 0).is_err());
+        assert!(try_build_fixed_monthly_schedule(d, i64::MAX, 1200, 12).is_err());
     }
 }

@@ -3086,4 +3086,223 @@ mod tests {
         tam_cash.deposit_traces[0].unallocated_excess_cents += 1;
         assert!(!verify_servicing_report_invariants(&cust_l, &tam_cash).unwrap().invariants.iter().find(|i| i.id == "INV_CASH_CONSERVATION").unwrap().passed);
     }
+
+    #[test]
+    fn issue_9_cross_engine_and_property_invariants() {
+        use crate::calendar::{calculate_payoff_quote, DayCountConvention};
+        use crate::dsi::{replay_dsi_loan, DsiInput, DsiReceipt};
+        use crate::fee_ledger::{
+            replay_fee_ledger, FeeLedgerContract, FeeLedgerEvent, FeeLedgerInput,
+        };
+        use crate::rounding::RoundingMode;
+        use crate::servicing::{
+            evaluate_servicing_loan, AllocationStrategy, BillingModel, PaymentFrequency,
+            ServicingBalanceMod, ServicingDeposit, ServicingLoanInput, ServicingRateOverride,
+        };
+
+        // Deterministic LCG PRNG (zero external deps, reproducible across all platforms)
+        let mut seed: u64 = 0x5A1E_9A74_0009_u64;
+        let mut next_u64 = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed
+        };
+
+        let convs = [
+            DayCountConvention::ActualActual,
+            DayCountConvention::Actual360,
+            DayCountConvention::Actual365,
+            DayCountConvention::Thirty360,
+            DayCountConvention::Thirty360Us,
+            DayCountConvention::ThirtyActual,
+        ];
+
+        // Property 1 + 2 + 3 (Issue #9):
+        // (a) A deposit never lowers payoff by more than deposit + saved interest
+        // (b) Events after snapshotDate change nothing (deposits, rateOverrides, balanceModifications)
+        // (c) Cross-engine exact parity: evaluateServicingLoan (DSI) == replayDsiLoan == calculatePayoffQuote (no-payment baseline)
+        for i in 0..120u32 {
+            let principal = 50_000 + ((next_u64() % 2_000_000) as i64);
+            let rate_bps = 100 + ((next_u64() % 2900) as i64);
+            let term = 6 + ((next_u64() % 30) as u32);
+            let conv = convs[(next_u64() as usize) % convs.len()];
+            let snap_month = 2 + ((next_u64() % 4) as u32);
+            let snap_day = 1 + ((next_u64() % 27) as u32);
+            let snapshot = format!("2025-{:02}-{:02}", snap_month, snap_day);
+            let dep_amount = 100 + ((next_u64() % (principal as u64 / 2)) as i64);
+            let dep_date = format!("2025-01-{:02}", 2 + ((next_u64() % 26) as u32));
+
+            let base_loan = ServicingLoanInput {
+                id: format!("P9-{}", i),
+                name: "Prop9".into(),
+                description: String::new(),
+                start_date: "2025-01-01".into(),
+                snapshot_date: snapshot.clone(),
+                principal_cents: principal,
+                annual_rate_bps: rate_bps,
+                term_months: term,
+                term_extension_months: 0,
+                origination_fee_cents: 0,
+                billing_model: BillingModel::DailySimpleInterest,
+                allocation_strategy: AllocationStrategy::Fifo,
+                convention: conv,
+                rounding_mode: RoundingMode::RoundHalfEven,
+                custom_waterfall: vec![],
+                rate_overrides: vec![],
+                payment_overrides: vec![],
+                balance_modifications: vec![],
+                per_term_fees: vec![],
+                deposits: vec![],
+                payment_frequency: PaymentFrequency::Monthly,
+                interest_only_periods: 0,
+                balloon_payment_cents: None,
+                rate_floor_bps: None,
+                rate_cap_bps: None,
+                skipped_periods: vec![],
+                due_date_overrides: vec![],
+                convert_excess_to_principal: false,
+                pre_bill_days: 0,
+            };
+
+            let r_base = evaluate_servicing_loan(&base_loan).unwrap();
+
+            // Cross-engine parity on zero-payment baseline: servicing == replay_dsi_loan == calculate_payoff_quote
+            let dsi_base = replay_dsi_loan(&DsiInput {
+                start_date: "2025-01-01".into(),
+                principal_cents: principal,
+                annual_rate_bps: rate_bps,
+                convention: conv,
+                rounding_mode: RoundingMode::RoundHalfEven,
+                rate_changes: vec![],
+                payments: vec![],
+                as_of: Some(snapshot.clone()),
+            })
+            .unwrap();
+            let quote = calculate_payoff_quote(
+                principal,
+                rate_bps,
+                "2025-01-01",
+                &snapshot,
+                conv,
+                RoundingMode::RoundHalfEven,
+                0,
+            )
+            .unwrap();
+            assert_eq!(r_base.summary.payoff_quote_cents, dsi_base.payoff_as_of_cents);
+            assert_eq!(r_base.summary.payoff_quote_cents, quote.total_payoff_cents);
+
+            // Deposit payoff reduction bound: payoff_base - payoff_with_dep <= dep + max_interest_saved
+            let mut with_dep = base_loan.clone();
+            with_dep.deposits.push(ServicingDeposit {
+                id: "D1".into(),
+                effective_date: dep_date.clone(),
+                clearing_date: None,
+                amount_cents: dep_amount,
+                channel: "ACH".into(),
+                active: true,
+                is_adhoc_refund: false,
+                refunds: vec![],
+                note: String::new(),
+            });
+            let r_dep = evaluate_servicing_loan(&with_dep).unwrap();
+            let dsi_dep = replay_dsi_loan(&DsiInput {
+                start_date: "2025-01-01".into(),
+                principal_cents: principal,
+                annual_rate_bps: rate_bps,
+                convention: conv,
+                rounding_mode: RoundingMode::RoundHalfEven,
+                rate_changes: vec![],
+                payments: vec![DsiReceipt {
+                    id: "D1".into(),
+                    date: dep_date.clone(),
+                    amount_cents: dep_amount,
+                }],
+                as_of: Some(snapshot.clone()),
+            })
+            .unwrap();
+            assert_eq!(r_dep.summary.payoff_quote_cents, dsi_dep.payoff_as_of_cents);
+            let max_saved_int = ((dep_amount as i128) * (rate_bps as i128) * 185) / (10_000 * 360) + 5;
+            let drop = r_base.summary.payoff_quote_cents - r_dep.summary.payoff_quote_cents;
+            assert!(
+                drop >= 0 && (drop as i128) <= (dep_amount as i128) + max_saved_int,
+                "case {}: payoff drop {} exceeded bound for deposit {} (max_saved_int {})",
+                i,
+                drop,
+                dep_amount,
+                max_saved_int
+            );
+
+            // Post-snapshotDate invariance across BOTH DSI and Amortized models
+            for model in [BillingModel::DailySimpleInterest, BillingModel::Amortized] {
+                let mut m_clean = base_loan.clone();
+                m_clean.billing_model = model;
+                let mut m_future = m_clean.clone();
+                m_future.deposits.push(ServicingDeposit {
+                    id: "FUT_D".into(),
+                    effective_date: "2025-09-15".into(),
+                    clearing_date: None,
+                    amount_cents: 50_000,
+                    channel: "ACH".into(),
+                    active: true,
+                    is_adhoc_refund: false,
+                    refunds: vec![],
+                    note: String::new(),
+                });
+                m_future.rate_overrides.push(ServicingRateOverride {
+                    effective_date: "2025-09-15".into(),
+                    annual_rate_bps: 0,
+                    label: "Future rate".into(),
+                });
+                m_future.balance_modifications.push(ServicingBalanceMod {
+                    id: "FUT_BM".into(),
+                    effective_date: "2025-09-15".into(),
+                    amount_cents: -(principal / 4),
+                    reason: "Future write-down".into(),
+                });
+                let rc = evaluate_servicing_loan(&m_clean).unwrap();
+                let rf = evaluate_servicing_loan(&m_future).unwrap();
+                assert_eq!(rc.summary.remaining_principal_cents, rf.summary.remaining_principal_cents);
+                assert_eq!(rc.summary.payoff_quote_cents, rf.summary.payoff_quote_cents);
+                assert_eq!(
+                    rc.summary.accrued_interest_to_snapshot_cents,
+                    rf.summary.accrued_interest_to_snapshot_cents
+                );
+            }
+        }
+
+        // Property 4 (Issue #9): Fee-ledger exact cash conservation:
+        // total received == allocated interest + allocated fees + allocated principal + unapplied cash
+        for amount in [100i64, 10_000, 33_214, 1_500_000] {
+            let res = replay_fee_ledger(&FeeLedgerInput {
+                version: "fee-ledger.v1".into(),
+                loan_id: format!("FL-CONS-{}", amount),
+                as_of: "2025-02-01".into(),
+                contract: FeeLedgerContract {
+                    start_date: "2025-01-01".into(),
+                    principal_cents: 1_000_000,
+                    annual_rate_bps: 1200,
+                    term_months: 12,
+                    waterfall: "INTEREST_FEES_PRINCIPAL".into(),
+                    fee_rules: vec![],
+                },
+                events: vec![FeeLedgerEvent::Payment {
+                    id: "P1".into(),
+                    sequence: 1,
+                    effective_date: "2025-02-01".into(),
+                    period: 1,
+                    amount_cents: amount,
+                    channel: None,
+                }],
+            });
+            assert_eq!(res["status"], "CALCULATED");
+            let t = &res["totals"];
+            let paid_int = t["accruedInterestCents"].as_i64().unwrap()
+                - t["unpaidInterestCents"].as_i64().unwrap();
+            assert_eq!(paid_int, res["steps"][0]["allocatedInterestCents"].as_i64().unwrap());
+            let accounted = paid_int
+                + t["paidFeesCents"].as_i64().unwrap()
+                + t["principalPaidCents"].as_i64().unwrap()
+                + t["unappliedCashCents"].as_i64().unwrap();
+            assert_eq!(accounted, amount, "fee-ledger cash conservation violated for {}", amount);
+        }
+    }
 }

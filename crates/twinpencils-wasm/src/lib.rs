@@ -240,3 +240,37 @@ pub fn calculate_payoff_quote_json(
         .map_err(to_js_err)?;
     serde_json::to_string(&out).map_err(to_js_err)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wasm_core_version_matches_cargo_pkg_version() {
+        let v = core_version();
+        assert!(v.contains(env!("CARGO_PKG_VERSION")), "unexpected core_version: {}", v);
+    }
+
+    #[test]
+    fn wasm_safe_numeric_conversions_and_json_bridges_work() {
+        assert_eq!(f64_to_safe_i64(1_200_000.0, "p").unwrap(), 1_200_000);
+        assert_eq!(f64_to_safe_u32(360.0, "t").unwrap(), 360);
+
+        let sched_json = calculate_loan_schedule_json("2025-01-01", 1_200_000.0, 1200.0, 12.0).unwrap();
+        let sched: Value = serde_json::from_str(&sched_json).unwrap();
+        assert_eq!(sched["regularPaymentCents"], 106_619);
+
+        let payoff_json = calculate_payoff_quote_json(
+            3_660_000.0,
+            1000.0,
+            "2024-01-01",
+            "2024-02-01",
+            "\"ACTUAL_ACTUAL\"",
+            "\"ROUND_HALF_EVEN\"",
+            2500.0,
+        )
+        .unwrap();
+        let payoff: Value = serde_json::from_str(&payoff_json).unwrap();
+        assert_eq!(payoff["totalPayoffCents"], 3_693_500);
+    }
+}
