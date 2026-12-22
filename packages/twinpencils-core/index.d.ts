@@ -440,10 +440,12 @@ export type FeeLedgerResult =
         refundedFeesCents: number;
         unpaidFeesCents: number;
         accruedInterestCents: number;
+        unpaidInterestCents: number;
         interestAdjustedCents: number;
         netInterestCents: number;
         principalPaidCents: number;
         endingPrincipalCents: number;
+        unappliedCashCents: number;
       };
       retroactiveAudit: RetroactiveInterestAudit;
     };
@@ -592,6 +594,7 @@ export interface TimingEvaluationInput {
   cutoffMinute: number;
   accrualStart: AccrualStartConvention;
   ledgerTzOffsetMinutes?: number;
+  customHolidays?: string[];
 }
 
 export interface TimingRuleOutcome {
@@ -736,7 +739,7 @@ export interface DsiThreeViewRow {
   reAmortizedPerDiemMicroCents: number;
   isCurrentActiveTerm: boolean;
   isDelinquent: boolean;
-  termStatus: 'PAID' | 'DELINQUENT' | 'CURRENT' | 'FUTURE';
+  termStatus: 'PAID' | 'PARTIAL' | 'DELINQUENT' | 'CURRENT' | 'FUTURE';
 }
 
 export interface DsiReamortReport {
@@ -747,6 +750,7 @@ export interface DsiReamortReport {
   currentActiveTerm: number | null;
   delinquentTermCount: number;
   paidTermCount: number;
+  endingUnpaidInterestCents: number;
   originalTotalInterestCents: number;
   reAmortizedTotalInterestCents: number;
   interestDeltaCents: number;

@@ -288,6 +288,7 @@ mod tests {
             cutoff_minute: 0,
             accrual_start: AccrualStartConvention::Day0InclusiveHalfOpen,
             ledger_tz_offset_minutes: None,
+            custom_holidays: vec![],
         })
         .unwrap();
         let cutoff = report.outcomes.iter().find(|o| format!("{:?}", o.rule) == "CutoffTimeRollover").unwrap();
@@ -408,6 +409,7 @@ mod tests {
             cutoff_minute: 0,
             accrual_start: AccrualStartConvention::Day0InclusiveHalfOpen,
             ledger_tz_offset_minutes: Some(-300), // EST (-05:00)
+            custom_holidays: vec![],
         };
         let tz_rep = evaluate_payment_timing(&tz_input).unwrap();
         assert!(tz_rep.timezone_shifted_date);
@@ -421,7 +423,8 @@ mod tests {
         assert!(!foren_ok.exact_matches.is_empty());
         let foren_hold = infer_payment_timing_rule(&tz_input, cutoff.total_interest_cents + 5000).unwrap();
         assert!(foren_hold.exact_matches.is_empty());
-        assert!(foren_hold.diagnosis.contains("unlawful ACH clearing hold"));
+        assert!(!foren_hold.diagnosis.to_lowercase().contains("unlawful"));
+        assert!(foren_hold.diagnosis.contains("higher than all six modeled posting rules"));
 
         // 5. Interval additivity across Jan 31 AND across leap/common Dec 31 -> Jan 1 boundary
         let add_31 = check_calendar_additivity("2025-01-30", "2025-01-31", "2025-02-01").unwrap();
@@ -668,8 +671,9 @@ mod tests {
         };
 
         let rep = evaluate_servicing_loan(&base).unwrap();
-        // Net principal ($12,000 - $500 curtailment) minus $240 origination fee = $11,260 amount financed
-        assert_eq!(rep.tila.amount_financed_cents, 1_126_000);
+        // Per 12 CFR § 1026.17(b) (Issue #3), TILA disclosure reflects origination terms only:
+        // $12,000 origination principal minus $240 origination fee = $11,760 amount financed (post-origination mods & late fees excluded).
+        assert_eq!(rep.tila.amount_financed_cents, 1_176_000);
         assert!(rep.tila.finance_charge_cents > 0);
         assert!(rep.tila.annual_percentage_rate_pct > 10.0);
         // Highlights & Time Travel at 2025-04-15: Bill 1 PAID, Bill 2 partial/past due, Bill 3 past due
@@ -1027,6 +1031,7 @@ mod tests {
                     cutoff_hour: 17,
                     cutoff_minute: 0,
                     accrual_start: AccrualStartConvention::Day0InclusiveHalfOpen,
+                    custom_holidays: vec![],
                 })
                 .is_err(),
                 "evaluate_payment_timing must reject {}",
@@ -1136,6 +1141,7 @@ mod tests {
             cutoff_hour: 17,
             cutoff_minute: 0,
             accrual_start: AccrualStartConvention::Day0InclusiveHalfOpen,
+            custom_holidays: vec![],
         };
         assert!(infer_payment_timing_rule(&valid_timing, i64::MIN).is_err());
 
@@ -1642,8 +1648,8 @@ mod tests {
         }
 
         // C4b (D-10): retroactiveAudit must propagate clean-pass error instead of returning triggered=false/fullyRemediated=true
-        // Main pass succeeds (principal 100k + capitalized fee 50k = 150k, interest_adjust -110k -> 40k, waive 30k -> 10k);
-        // reversing F1 triggers clean counterfactual pass without F1/W1 where -110k exceeds 100k -> NEGATIVE_BALANCE.
+        // Main pass succeeds (principal 100k + capitalized fee 50k = 150k, interest_adjust -110k -> 40k, CASH_CHECK refund of 50k leaves principal at 40k);
+        // reversing F1 in full triggers clean counterfactual pass without F1 where -110k exceeds 100k -> NEGATIVE_BALANCE.
         let clean_fail = replay_fee_ledger(&FeeLedgerInput {
             version: "fee-ledger.v1".into(),
             loan_id: "FL-CLEAN-FAIL".into(),
@@ -1697,14 +1703,15 @@ mod tests {
                     reference_fee_id: None,
                     reason: "Credit".into(),
                 },
-                FeeLedgerEvent::FeeWaive {
-                    id: "W1".into(),
+                FeeLedgerEvent::FeeRefund {
+                    id: "R1".into(),
                     sequence: 3,
                     effective_date: "2025-02-15".into(),
                     period: 2,
                     fee_id: "F1".into(),
-                    amount_cents: 30_000,
-                    reason: Some("Waive".into()),
+                    amount_cents: 50_000,
+                    mode: "CASH_REFUND".into(),
+                    reason: Some("Refund".into()),
                 },
             ],
         });
@@ -1731,6 +1738,7 @@ mod tests {
                 cutoff_hour: 17,
                 cutoff_minute: 0,
                 accrual_start: AccrualStartConvention::Day0InclusiveHalfOpen,
+                custom_holidays: vec![],
             });
             assert!(timing_res.is_err(), "timestamp {} must return Err", bad_ts);
         }
@@ -2513,5 +2521,569 @@ mod tests {
         }];
         let rep_feb28 = evaluate_servicing_loan(&apr_feb28_from_jan1).unwrap();
         assert!(rep_feb28.tila.annual_percentage_rate_pct < rep_apr_long1.tila.annual_percentage_rate_pct);
+    }
+
+    #[test]
+    fn issues_2_to_9_regressions_and_mutation_killers() {
+        use crate::calendar::interest_cents_for_interval;
+        use crate::dsi::{evaluate_dsi_three_view, replay_dsi_loan, DsiInput, DsiReamortInput, DsiReceipt};
+        use crate::fee_ledger::{
+            replay_fee_ledger, FeeCalculationRule, FeeLedgerContract, FeeLedgerEvent, FeeLedgerInput,
+            FeeRuleDefinition,
+        };
+        use crate::formal_proofs::{certify_servicing_loan, verify_servicing_report_invariants};
+        use crate::servicing::{
+            evaluate_servicing_loan, AllocationStrategy, BillingModel, PaymentFrequency,
+            ServicingBalanceMod, ServicingDeposit, ServicingFeeItem, ServicingLoanInput,
+            ServicingRateOverride, ServicingRefund,
+        };
+        use crate::tila::{generate_tila_disclosure_dated, TilaPaymentRow};
+        use crate::timing::{
+            evaluate_payment_timing, infer_payment_timing_rule, AccrualStartConvention,
+            EffectiveDateRule, TimingEvaluationInput,
+        };
+        use crate::verify::{verify_loan, Loan, LoanCase, LoanPayment, Posting};
+
+        let mk_loan = |model: BillingModel, snapshot: &str| ServicingLoanInput {
+            id: "ISS2-9".into(),
+            name: "Regression Loan".into(),
+            description: String::new(),
+            start_date: "2025-01-01".into(),
+            snapshot_date: snapshot.into(),
+            principal_cents: 1_000_000,
+            annual_rate_bps: 1200,
+            term_months: 36,
+            term_extension_months: 0,
+            origination_fee_cents: 0,
+            billing_model: model,
+            allocation_strategy: AllocationStrategy::Fifo,
+            convention: DayCountConvention::Actual365,
+            rounding_mode: RoundingMode::RoundHalfEven,
+            custom_waterfall: vec![],
+            rate_overrides: vec![],
+            payment_overrides: vec![],
+            balance_modifications: vec![],
+            per_term_fees: vec![],
+            deposits: vec![],
+            payment_frequency: PaymentFrequency::Monthly,
+            interest_only_periods: 0,
+            balloon_payment_cents: None,
+            rate_floor_bps: None,
+            rate_cap_bps: None,
+            skipped_periods: vec![],
+            due_date_overrides: vec![],
+            convert_excess_to_principal: false,
+            pre_bill_days: 0,
+        };
+        let mk_dep = |id: &str, date: &str, amt: i64| ServicingDeposit {
+            id: id.into(),
+            effective_date: date.into(),
+            clearing_date: None,
+            amount_cents: amt,
+            channel: "ACH".into(),
+            active: true,
+            is_adhoc_refund: false,
+            refunds: vec![],
+            note: String::new(),
+        };
+
+        // --- Issue #1 returned payment ---
+        let mut ret_loan = mk_loan(BillingModel::DailySimpleInterest, "2025-02-10");
+        let ret_none = evaluate_servicing_loan(&ret_loan).unwrap().summary.payoff_quote_cents;
+        let mut dep_ret = mk_dep("D1", "2025-02-01", 33_214);
+        dep_ret.refunds.push(ServicingRefund {
+            id: "RF1".into(),
+            effective_date: "2025-02-06".into(),
+            amount_cents: 33_214,
+            reason: "NSF return".into(),
+        });
+        ret_loan.deposits.push(dep_ret);
+        let ret_after = evaluate_servicing_loan(&ret_loan).unwrap().summary.payoff_quote_cents;
+        assert_eq!(ret_none, 1_013_151);
+        assert_eq!(ret_after, ret_none);
+
+        // --- Issue #2: mid-period rate/principal splits & Amortized future cut isolation ---
+        let mut mid_rate = mk_loan(BillingModel::DailySimpleInterest, "2025-07-01");
+        mid_rate.rate_overrides.push(ServicingRateOverride {
+            effective_date: "2025-01-15".into(),
+            annual_rate_bps: 600,
+            label: "Mid-month drop".into(),
+        });
+        let mid_rep = evaluate_servicing_loan(&mid_rate).unwrap();
+        assert_eq!(mid_rep.bills[0].scheduled_interest_cents, 7_398);
+
+        let mut rate_zero = mk_loan(BillingModel::DailySimpleInterest, "2025-07-01");
+        rate_zero.rate_overrides.push(ServicingRateOverride {
+            effective_date: "2025-06-30".into(),
+            annual_rate_bps: 0,
+            label: "0% step".into(),
+        });
+        assert_eq!(evaluate_servicing_loan(&rate_zero).unwrap().summary.payoff_quote_cents, 1_059_178);
+
+        let mut prin_cut = mk_loan(BillingModel::DailySimpleInterest, "2025-07-01");
+        prin_cut.balance_modifications.push(ServicingBalanceMod {
+            id: "M1".into(),
+            effective_date: "2025-06-30".into(),
+            amount_cents: -500_000,
+            reason: "Cut".into(),
+        });
+        assert_eq!(evaluate_servicing_loan(&prin_cut).unwrap().summary.payoff_quote_cents, 559_342);
+
+        let mut prepay = mk_loan(BillingModel::DailySimpleInterest, "2025-01-11");
+        prepay.deposits.push(mk_dep("D1", "2025-01-10", 500_000));
+        assert_eq!(evaluate_servicing_loan(&prepay).unwrap().summary.payoff_quote_cents, 503_124);
+
+        // Future balance cut after snapshotDate must NOT affect snapshot in EITHER DSI or AMORTIZED
+        for model in [BillingModel::DailySimpleInterest, BillingModel::Amortized] {
+            let mut base_snap = mk_loan(model, "2025-03-15");
+            base_snap.deposits.push(mk_dep("D1", "2025-02-01", 33_214));
+            let mut with_future = base_snap.clone();
+            with_future.balance_modifications.push(ServicingBalanceMod {
+                id: "M-FUT".into(),
+                effective_date: "2025-09-10".into(),
+                amount_cents: -500_000,
+                reason: "Future cut".into(),
+            });
+            let r_base = evaluate_servicing_loan(&base_snap).unwrap();
+            let r_fut = evaluate_servicing_loan(&with_future).unwrap();
+            assert_eq!(r_base.summary.payoff_quote_cents, r_fut.summary.payoff_quote_cents, "model {:?}", model);
+            assert_eq!(r_base.summary.remaining_principal_cents, r_fut.summary.remaining_principal_cents);
+            assert_eq!(certify_servicing_loan(&with_future).unwrap().status, "CERTIFIED");
+        }
+
+        // --- Issue #3: Reg Z origination-only TILA disclosure, late fees excluded, Markdown wording, Appendix J (c) ---
+        let mut r3_base = mk_loan(BillingModel::Amortized, "2025-01-01");
+        r3_base.convention = DayCountConvention::Thirty360;
+        r3_base.origination_fee_cents = 50_000;
+        let rep3_base = evaluate_servicing_loan(&r3_base).unwrap();
+        assert_eq!(rep3_base.tila.annual_percentage_rate_pct, 15.6052);
+        assert!(rep3_base.markdown_explanation.contains("initial note rate"));
+        assert!(!rep3_base.markdown_explanation.contains("initial APR"));
+
+        let mut r3_late = r3_base.clone();
+        r3_late.per_term_fees.push(ServicingFeeItem { period: 3, fee_cents: 2_500, label: "Late fee".into() });
+        let rep3_late = evaluate_servicing_loan(&r3_late).unwrap();
+        assert_eq!(rep3_late.tila.annual_percentage_rate_pct, rep3_base.tila.annual_percentage_rate_pct);
+        assert_eq!(rep3_late.tila.finance_charge_cents, rep3_base.tila.finance_charge_cents);
+
+        let mut r3_cut = r3_base.clone();
+        r3_cut.rate_overrides.push(ServicingRateOverride { effective_date: "2026-01-01".into(), annual_rate_bps: 0, label: "Relief".into() });
+        let rep3_cut = evaluate_servicing_loan(&r3_cut).unwrap();
+        assert_eq!(rep3_cut.tila.annual_percentage_rate_pct, rep3_base.tila.annual_percentage_rate_pct);
+
+        // Appendix J (c)(1)(v): $500 advanced 1978-03-20, 30 weekly $17.60 from 1978-04-21 -> published 14.96%
+        let w_start = Ymd::new(1978, 3, 20).unwrap();
+        let w_first = Ymd::new(1978, 4, 21).unwrap();
+        let weekly_rows: Vec<TilaPaymentRow> = (0..30)
+            .map(|k| TilaPaymentRow {
+                payment_number: (k + 1) as u32,
+                payment_date: w_first.add_days(7 * k).to_iso(),
+                payment_amount_cents: 1_760,
+                principal_cents: 0,
+                interest_cents: 0,
+                fees_cents: 0,
+                balance_cents: 0,
+            })
+            .collect();
+        let disc_v = generate_tila_disclosure_dated(w_start, 50_000, 0, weekly_rows, 52.0).unwrap();
+        assert!((disc_v.annual_percentage_rate_pct - 14.96).abs() < 0.01, "got {}", disc_v.annual_percentage_rate_pct);
+
+        // Appendix J (c)(1)(i): $5,000 advanced 1978-01-10, 24 monthly $230 from 1978-02-10 -> published 9.69%
+        let m_start = Ymd::new(1978, 1, 10).unwrap();
+        let m_rows: Vec<TilaPaymentRow> = (1..=24)
+            .map(|n| TilaPaymentRow {
+                payment_number: n,
+                payment_date: m_start.add_months(n as i32, Some(10)).to_iso(),
+                payment_amount_cents: 23_000,
+                principal_cents: 0,
+                interest_cents: 0,
+                fees_cents: 0,
+                balance_cents: 0,
+            })
+            .collect();
+        let disc_i = generate_tila_disclosure_dated(m_start, 500_000, 0, m_rows, 12.0).unwrap();
+        assert!((disc_i.annual_percentage_rate_pct - 9.69).abs() < 0.01, "got {}", disc_i.annual_percentage_rate_pct);
+
+        // Appendix J (c)(1)(ii): Monthly long first period ($6,000 advanced 1978-01-10, 1st pmt 1978-03-01, 24x $290 -> ~14.07% / check dated < equal)
+        let long_start = Ymd::new(1978, 1, 10).unwrap();
+        let long_rows: Vec<TilaPaymentRow> = (0..24)
+            .map(|k| TilaPaymentRow {
+                payment_number: (k + 1) as u32,
+                payment_date: Ymd::new(1978, 3, 1).unwrap().add_months(k as i32, Some(1)).to_iso(),
+                payment_amount_cents: 29_000,
+                principal_cents: 0,
+                interest_cents: 0,
+                fees_cents: 0,
+                balance_cents: 0,
+            })
+            .collect();
+        let disc_long_dated = generate_tila_disclosure_dated(long_start, 600_000, 0, long_rows.clone(), 12.0).unwrap();
+        let disc_long_eq = crate::tila::generate_tila_disclosure_with_frequency(600_000, 0, long_rows, 12.0).unwrap();
+        assert!(disc_long_dated.annual_percentage_rate_pct < disc_long_eq.annual_percentage_rate_pct);
+
+        // --- Issue #4: replay_fee_ledger missed/short/overpayment/partial-refund/graceDays ---
+        let fl_contract = |rules: Vec<FeeRuleDefinition>| FeeLedgerContract {
+            start_date: "2025-01-01".into(),
+            principal_cents: 1_000_000,
+            annual_rate_bps: 1200,
+            term_months: 36,
+            waterfall: "INTEREST_FEES_PRINCIPAL".into(),
+            fee_rules: rules,
+        };
+        let fl_no_pay = replay_fee_ledger(&FeeLedgerInput {
+            version: "fee-ledger.v1".into(),
+            loan_id: "FL-NOPAY".into(),
+            as_of: "2025-12-31".into(),
+            contract: fl_contract(vec![]),
+            events: vec![],
+        });
+        assert_eq!(fl_no_pay["totals"]["accruedInterestCents"], 110_000);
+        assert_eq!(fl_no_pay["totals"]["unpaidInterestCents"], 110_000);
+
+        // Missed M2..M5, paid M1 & M6 (asOf 2025-07-01): accrued 58_840, unpaid 15_626, principal 976_786
+        let fl_missed = replay_fee_ledger(&FeeLedgerInput {
+            version: "fee-ledger.v1".into(),
+            loan_id: "FL-MISS".into(),
+            as_of: "2025-07-01".into(),
+            contract: fl_contract(vec![]),
+            events: vec![
+                FeeLedgerEvent::Payment { id: "P1".into(), sequence: 1, effective_date: "2025-02-01".into(), period: 1, amount_cents: 33_214, channel: None },
+                FeeLedgerEvent::Payment { id: "P6".into(), sequence: 2, effective_date: "2025-07-01".into(), period: 6, amount_cents: 33_214, channel: None },
+            ],
+        });
+        assert_eq!(fl_missed["totals"]["accruedInterestCents"], 58_840);
+        assert_eq!(fl_missed["totals"]["unpaidInterestCents"], 15_626);
+        assert_eq!(fl_missed["totals"]["endingPrincipalCents"], 976_786);
+
+        // Short M1 ($50), then M2 ($332.14) -> principal 981_786 (not 976_786!)
+        let fl_short = replay_fee_ledger(&FeeLedgerInput {
+            version: "fee-ledger.v1".into(),
+            loan_id: "FL-SHORT".into(),
+            as_of: "2025-03-01".into(),
+            contract: fl_contract(vec![]),
+            events: vec![
+                FeeLedgerEvent::Payment { id: "P1".into(), sequence: 1, effective_date: "2025-02-01".into(), period: 1, amount_cents: 5_000, channel: None },
+                FeeLedgerEvent::Payment { id: "P2".into(), sequence: 2, effective_date: "2025-03-01".into(), period: 2, amount_cents: 33_214, channel: None },
+            ],
+        });
+        assert_eq!(fl_short["totals"]["endingPrincipalCents"], 981_786);
+        assert_eq!(fl_short["totals"]["unpaidInterestCents"], 0);
+
+        // Overpayment ($20,000 in M1) -> unappliedCashCents == 990_000, endingPrincipal == 0
+        let fl_over = replay_fee_ledger(&FeeLedgerInput {
+            version: "fee-ledger.v1".into(),
+            loan_id: "FL-OVER".into(),
+            as_of: "2025-12-31".into(),
+            contract: fl_contract(vec![]),
+            events: vec![
+                FeeLedgerEvent::Payment { id: "P1".into(), sequence: 1, effective_date: "2025-02-01".into(), period: 1, amount_cents: 2_000_000, channel: None },
+            ],
+        });
+        assert_eq!(fl_over["totals"]["endingPrincipalCents"], 0);
+        assert_eq!(fl_over["totals"]["unappliedCashCents"], 990_000);
+
+        // Partial $1 refund of $100 capitalized fee -> phantomInterestCents == 2 (NOT 201!)
+        let cap_rule = FeeRuleDefinition {
+            code: "MODIFICATION_FEE".into(),
+            label: "Mod Fee".into(),
+            category: "SERVICING".into(),
+            policy: "PERMIT".into(),
+            calculation: FeeCalculationRule { mode: "FLAT_CENTS".into(), flat_cents: Some(10_000), rate_bps: None, min_cents: None, max_cents: Some(10_000), tiers: None },
+            grace_days: None,
+            max_occurrences_per_period: Some(1),
+            max_occurrences_lifetime: Some(1),
+            anti_pyramiding: None,
+            exempt_channels: None,
+            capitalizes_to_principal: true,
+            accrues_interest: true,
+            description: None,
+        };
+        let fl_part = replay_fee_ledger(&FeeLedgerInput {
+            version: "fee-ledger.v1".into(),
+            loan_id: "FL-PART".into(),
+            as_of: "2025-03-02".into(),
+            contract: fl_contract(vec![cap_rule.clone()]),
+            events: vec![
+                FeeLedgerEvent::FeeAssess { id: "E1".into(), sequence: 1, effective_date: "2025-01-15".into(), period: 1, fee_code: "MODIFICATION_FEE".into(), amount_cents: 10_000, channel: None, reason: None },
+                FeeLedgerEvent::Payment { id: "E2".into(), sequence: 2, effective_date: "2025-02-01".into(), period: 1, amount_cents: 33_214, channel: None },
+                FeeLedgerEvent::Payment { id: "E3".into(), sequence: 3, effective_date: "2025-03-01".into(), period: 2, amount_cents: 33_214, channel: None },
+                FeeLedgerEvent::FeeRefund { id: "E4".into(), sequence: 4, effective_date: "2025-03-02".into(), period: 2, fee_id: "E1".into(), amount_cents: 100, mode: "CREDIT_TO_PRINCIPAL".into(), reason: None },
+            ],
+        });
+        assert_eq!(fl_part["retroactiveAudit"]["phantomInterestCents"], 2);
+        assert_eq!(fl_part["retroactiveAudit"]["endingBalanceDriftCents"], 2);
+
+        // Grace period + anti-pyramiding + cap + lifetime limit (Issues #4 & #9)
+        let late_rule = FeeRuleDefinition {
+            code: "LATE_FEE".into(),
+            label: "Late Fee".into(),
+            category: "DELINQUENCY".into(),
+            policy: "PERMIT".into(),
+            calculation: FeeCalculationRule { mode: "FLAT_CENTS".into(), flat_cents: Some(2_500), rate_bps: None, min_cents: None, max_cents: Some(2_500), tiers: None },
+            grace_days: Some(10),
+            max_occurrences_per_period: Some(1),
+            max_occurrences_lifetime: Some(1),
+            anti_pyramiding: Some(true),
+            exempt_channels: None,
+            capitalizes_to_principal: false,
+            accrues_interest: false,
+            description: None,
+        };
+        let fl_grace_day10 = replay_fee_ledger(&FeeLedgerInput {
+            version: "fee-ledger.v1".into(),
+            loan_id: "FL-G10".into(),
+            as_of: "2025-02-15".into(),
+            contract: fl_contract(vec![late_rule.clone()]),
+            events: vec![
+                FeeLedgerEvent::FeeAssess { id: "E1".into(), sequence: 1, effective_date: "2025-02-11".into(), period: 1, fee_code: "LATE_FEE".into(), amount_cents: 2_500, channel: None, reason: None },
+            ],
+        });
+        assert_eq!(fl_grace_day10["code"], "GRACE_PERIOD_ACTIVE");
+        let fl_grace_day11 = replay_fee_ledger(&FeeLedgerInput {
+            version: "fee-ledger.v1".into(),
+            loan_id: "FL-G11".into(),
+            as_of: "2025-02-15".into(),
+            contract: fl_contract(vec![late_rule.clone()]),
+            events: vec![
+                FeeLedgerEvent::FeeAssess { id: "E1".into(), sequence: 1, effective_date: "2025-02-12".into(), period: 1, fee_code: "LATE_FEE".into(), amount_cents: 2_500, channel: None, reason: None },
+            ],
+        });
+        assert_eq!(fl_grace_day11["status"], "CALCULATED");
+        let fl_lifetime = replay_fee_ledger(&FeeLedgerInput {
+            version: "fee-ledger.v1".into(),
+            loan_id: "FL-LIFE".into(),
+            as_of: "2025-03-20".into(),
+            contract: fl_contract(vec![late_rule.clone()]),
+            events: vec![
+                FeeLedgerEvent::FeeAssess { id: "E1".into(), sequence: 1, effective_date: "2025-02-12".into(), period: 1, fee_code: "LATE_FEE".into(), amount_cents: 2_500, channel: None, reason: None },
+                FeeLedgerEvent::FeeAssess { id: "E2".into(), sequence: 2, effective_date: "2025-03-15".into(), period: 2, fee_code: "LATE_FEE".into(), amount_cents: 2_500, channel: None, reason: None },
+            ],
+        });
+        assert_eq!(fl_lifetime["status"], "RULE_VIOLATION");
+        let fl_over_cap = replay_fee_ledger(&FeeLedgerInput {
+            version: "fee-ledger.v1".into(),
+            loan_id: "FL-CAP".into(),
+            as_of: "2025-02-15".into(),
+            contract: fl_contract(vec![late_rule.clone()]),
+            events: vec![
+                FeeLedgerEvent::FeeAssess { id: "E1".into(), sequence: 1, effective_date: "2025-02-12".into(), period: 1, fee_code: "LATE_FEE".into(), amount_cents: 3_000, channel: None, reason: None },
+            ],
+        });
+        assert_eq!(fl_over_cap["status"], "RULE_VIOLATION");
+        // Fee pyramiding blocked when borrower tendered full installment in M2 but prior M1 fee siphoned it
+        let mut pyr_contract = fl_contract(vec![late_rule.clone()]);
+        pyr_contract.waterfall = "FEES_INTEREST_PRINCIPAL".into();
+        let mut pyr_rule = late_rule.clone();
+        pyr_rule.max_occurrences_lifetime = Some(5);
+        pyr_contract.fee_rules = vec![pyr_rule];
+        let fl_pyr = replay_fee_ledger(&FeeLedgerInput {
+            version: "fee-ledger.v1".into(),
+            loan_id: "FL-PYR".into(),
+            as_of: "2025-03-20".into(),
+            contract: pyr_contract,
+            events: vec![
+                FeeLedgerEvent::FeeAssess { id: "E1".into(), sequence: 1, effective_date: "2025-02-12".into(), period: 1, fee_code: "LATE_FEE".into(), amount_cents: 2_500, channel: None, reason: None },
+                FeeLedgerEvent::Payment { id: "E2".into(), sequence: 2, effective_date: "2025-03-01".into(), period: 2, amount_cents: 33_214, channel: None },
+                FeeLedgerEvent::FeeAssess { id: "E3".into(), sequence: 3, effective_date: "2025-03-15".into(), period: 2, fee_code: "LATE_FEE".into(), amount_cents: 2_500, channel: None, reason: None },
+            ],
+        });
+        assert_eq!(fl_pyr["code"], "FEE_PYRAMIDING");
+
+        // --- Issue #5: evaluate_dsi_three_view $1 payment never marks PAID & due date not DELINQUENT ---
+        let one_dollar_payments: Vec<DsiReceipt> = (1..=5)
+            .map(|m| DsiReceipt { id: format!("P{}", m), date: format!("2025-0{}-20", m), amount_cents: 100 })
+            .collect();
+        let d3_none = evaluate_dsi_three_view(&DsiReamortInput {
+            start_date: "2025-01-01".into(),
+            as_of_date: "2025-06-15".into(),
+            principal_cents: 1_000_000,
+            annual_rate_bps: 1200,
+            term_months: 12,
+            convention: DayCountConvention::Actual365,
+            rounding_mode: RoundingMode::RoundHalfEven,
+            rate_changes: vec![],
+            payments: vec![],
+        })
+        .unwrap();
+        let d3_one = evaluate_dsi_three_view(&DsiReamortInput {
+            start_date: "2025-01-01".into(),
+            as_of_date: "2025-06-15".into(),
+            principal_cents: 1_000_000,
+            annual_rate_bps: 1200,
+            term_months: 12,
+            convention: DayCountConvention::Actual365,
+            rounding_mode: RoundingMode::RoundHalfEven,
+            rate_changes: vec![],
+            payments: one_dollar_payments,
+        })
+        .unwrap();
+        assert_eq!(d3_one.paid_term_count, 0);
+        assert_eq!(d3_one.delinquent_term_count, 5);
+        assert!((d3_one.re_amortized_total_interest_cents - d3_none.re_amortized_total_interest_cents).abs() <= 5);
+        assert!(d3_one.ending_unpaid_interest_cents > 50_000);
+        let d3_due = evaluate_dsi_three_view(&DsiReamortInput {
+            start_date: "2025-01-01".into(),
+            as_of_date: "2025-02-01".into(),
+            principal_cents: 1_000_000,
+            annual_rate_bps: 1200,
+            term_months: 12,
+            convention: DayCountConvention::Actual365,
+            rounding_mode: RoundingMode::RoundHalfEven,
+            rate_changes: vec![],
+            payments: vec![],
+        })
+        .unwrap();
+        assert_eq!(d3_due.rows[0].term_status, "CURRENT");
+        assert!(!d3_due.rows[0].is_delinquent);
+
+        // --- Issue #6: timing interest-first waterfall, neutral wording, Fed Reserve holiday calendar ---
+        let dsi_int = replay_dsi_loan(&DsiInput {
+            start_date: "2025-01-01".into(),
+            principal_cents: 1_000_000,
+            annual_rate_bps: 1200,
+            convention: DayCountConvention::ActualActual,
+            rounding_mode: RoundingMode::RoundHalfEven,
+            rate_changes: vec![],
+            payments: vec![DsiReceipt { id: "P1".into(), date: "2025-01-05".into(), amount_cents: 33_214 }],
+            as_of: Some("2025-02-01".into()),
+        })
+        .unwrap()
+        .total_accrued_interest_cents;
+        let t_in = TimingEvaluationInput {
+            origination_date: "2025-01-01".into(),
+            period_end_date: "2025-02-01".into(),
+            payment_captured_at: "2025-01-05T10:00:00-05:00".into(),
+            principal_cents: 1_000_000,
+            payment_amount_cents: 33_214,
+            annual_rate_bps: 1200,
+            cutoff_hour: 17,
+            cutoff_minute: 0,
+            accrual_start: AccrualStartConvention::Day0InclusiveHalfOpen,
+            ledger_tz_offset_minutes: None,
+            custom_holidays: vec![],
+        };
+        let t_inf = infer_payment_timing_rule(&t_in, dsi_int).unwrap();
+        assert!(t_inf.exact_matches.iter().any(|m| m.rule == EffectiveDateRule::SameDayZerothHour));
+        let t_high = infer_payment_timing_rule(&t_in, dsi_int + 500).unwrap();
+        assert!(!t_high.diagnosis.contains("unlawful"));
+        assert!(t_high.diagnosis.contains("higher than all six modeled posting rules"));
+
+        // Federal Reserve Banks OPEN on Fridays before Saturday holidays (2026-2030) & Juneteenth >= 2021
+        for open_fri in ["2026-07-03", "2027-06-18", "2027-12-24", "2027-12-31", "2028-11-10", "2020-06-19"] {
+            let d = Ymd::parse(open_fri).unwrap();
+            assert!(d.is_business_day(&[]), "{} must be OPEN under Federal Reserve Bank calendar", open_fri);
+        }
+        assert!(!Ymd::new(2021, 6, 19).unwrap().is_business_day(&[]));
+        assert!(Ymd::new(2025, 11, 11).unwrap().is_us_federal_holiday()); // Veterans Day
+        assert!(Ymd::new(2025, 11, 27).unwrap().is_us_federal_holiday()); // Thanksgiving
+        assert!(Ymd::new(2025, 5, 26).unwrap().is_us_federal_holiday());  // Memorial Day
+        // Custom holiday honored in TimingEvaluationInput
+        let mut t_custom = t_in.clone();
+        t_custom.payment_captured_at = "2025-01-06T10:00:00-05:00".into();
+        t_custom.custom_holidays = vec!["2025-01-06".into()];
+        let t_custom_rep = evaluate_payment_timing(&t_custom).unwrap();
+        assert!(!t_custom_rep.captured_date_is_business_day);
+        assert!(t_custom_rep.captured_date_is_holiday);
+
+        // --- Issue #7: verify_loan sub-bp 7.125% rate & infer_rounding_policy extra period rejection ---
+        let mut rep7 = HashMap::new();
+        rep7.insert("P1".into(), Posting { interest: 59.38, fees: 0.0, principal: 440.62, balance: 9559.38 });
+        let v7 = verify_loan(
+            &LoanCase {
+                loan: Loan {
+                    id: "L-7125".into(),
+                    loan_amount: 10_000.0,
+                    annual_interest_rate: 0.07125,
+                    term: 12,
+                    start_date: "2025-01-01".into(),
+                    payments: vec![LoanPayment { id: "P1".into(), date: "2025-02-01".into(), amount: 500.0 }],
+                },
+                reported: rep7,
+                seed: None,
+            },
+            "2025-02-01",
+        )
+        .unwrap();
+        assert!(v7.first_difference.is_none());
+        assert_eq!(v7.rows[0].comparisons[0].expected, 59.38);
+
+        // verify_loan DOES flag real discrepancy (Issue #9 mutation killer)
+        let mut rep7_bad = HashMap::new();
+        rep7_bad.insert("P1".into(), Posting { interest: 59.43, fees: 0.0, principal: 440.57, balance: 9559.43 });
+        let v7_bad = verify_loan(
+            &LoanCase {
+                loan: Loan {
+                    id: "L-BAD".into(),
+                    loan_amount: 10_000.0,
+                    annual_interest_rate: 0.07125,
+                    term: 12,
+                    start_date: "2025-01-01".into(),
+                    payments: vec![LoanPayment { id: "P1".into(), date: "2025-02-01".into(), amount: 500.0 }],
+                },
+                reported: rep7_bad,
+                seed: None,
+            },
+            "2025-02-01",
+        )
+        .unwrap();
+        assert!(v7_bad.first_difference.is_some());
+
+        // infer_rounding_policy rejects observed.len() > term_months
+        assert!(infer_rounding_policy(1_000_000, 777, 3, &[6475, 4345, 2180, 999_999, 123_456]).is_err());
+
+        // --- Issue #9 remaining mutation killers ---
+        // Exact ACTUAL_360 vs ACTUAL_365 distinction
+        let int_360 = interest_cents_for_interval(1_000_000, 1200, Ymd::new(2025, 1, 1).unwrap(), Ymd::new(2025, 2, 1).unwrap(), DayCountConvention::Actual360, RoundingMode::RoundHalfEven);
+        let int_365 = interest_cents_for_interval(1_000_000, 1200, Ymd::new(2025, 1, 1).unwrap(), Ymd::new(2025, 2, 1).unwrap(), DayCountConvention::Actual365, RoundingMode::RoundHalfEven);
+        assert_eq!(int_360, 10_333);
+        assert_eq!(int_365, 10_192);
+
+        // Exact LIFO, EqualDistribution, CustomOrder, SemiMonthly (24/yr), unpaid fees in payoff, days_past_due
+        assert_eq!(PaymentFrequency::SemiMonthly.periods_per_year(), 24.0);
+        let mut lifo_l = mk_loan(BillingModel::Amortized, "2025-04-15");
+        lifo_l.allocation_strategy = AllocationStrategy::Lifo;
+        lifo_l.per_term_fees.push(ServicingFeeItem { period: 1, fee_cents: 2_500, label: "Fee".into() });
+        lifo_l.deposits.push(mk_dep("D1", "2025-04-05", 33_214));
+        let lifo_r = evaluate_servicing_loan(&lifo_l).unwrap();
+        assert_eq!(lifo_r.deposit_traces[0].bills_touched[0], 3); // newest due bill first!
+        assert_eq!(lifo_r.bills[0].days_past_due, 73); // 2025-02-01 -> 2025-04-15 = 73d
+        assert!(lifo_r.summary.payoff_quote_cents > lifo_r.summary.remaining_principal_cents + lifo_r.summary.accrued_interest_to_snapshot_cents); // includes unpaid fee!
+
+        let mut eq_l = mk_loan(BillingModel::Amortized, "2025-04-15");
+        eq_l.allocation_strategy = AllocationStrategy::EqualDistribution;
+        eq_l.deposits.push(mk_dep("D1", "2025-04-05", 30_000));
+        let eq_r = evaluate_servicing_loan(&eq_l).unwrap();
+        assert_eq!(eq_r.bills[0].total_paid_cents, 10_000);
+        assert_eq!(eq_r.bills[1].total_paid_cents, 10_000);
+        assert_eq!(eq_r.bills[2].total_paid_cents, 10_000);
+
+        let mut cust_l = mk_loan(BillingModel::Amortized, "2025-02-05");
+        cust_l.allocation_strategy = AllocationStrategy::CustomOrder;
+        cust_l.custom_waterfall = vec!["PRINCIPAL".into(), "INTEREST".into(), "FEES".into()];
+        cust_l.deposits.push(mk_dep("D1", "2025-02-01", 10_000));
+        let cust_r = evaluate_servicing_loan(&cust_l).unwrap();
+        assert_eq!(cust_r.deposit_traces[0].allocated_principal_cents, 10_000);
+        assert_eq!(cust_r.deposit_traces[0].allocated_interest_cents, 0);
+
+        // Timing: EndOfDay > IntradayProRata > ZerothHour & Day1 < Day0
+        let t_rep = evaluate_payment_timing(&t_in).unwrap();
+        let z0 = t_rep.outcomes.iter().find(|o| o.rule == EffectiveDateRule::SameDayZerothHour).unwrap().total_interest_cents;
+        let intra = t_rep.outcomes.iter().find(|o| o.rule == EffectiveDateRule::IntradayProRata).unwrap().total_interest_cents;
+        let eod = t_rep.outcomes.iter().find(|o| o.rule == EffectiveDateRule::SameDayEndOfDay).unwrap().total_interest_cents;
+        assert!(eod > z0);
+        assert!(intra >= z0 && intra <= eod);
+        let d0_row = t_rep.convention_matrix.iter().find(|c| c.convention == AccrualStartConvention::Day0InclusiveHalfOpen).unwrap();
+        let bi_row = t_rep.convention_matrix.iter().find(|c| c.convention == AccrualStartConvention::BothEndpointsInclusive).unwrap();
+        let be_row = t_rep.convention_matrix.iter().find(|c| c.convention == AccrualStartConvention::BothEndpointsExclusive).unwrap();
+        assert_eq!(bi_row.total_days - d0_row.total_days, 1);
+        assert_eq!(d0_row.total_days - be_row.total_days, 1);
+
+        // Certificate tamper killers for INV_BILL_CONSERVATION & INV_CASH_CONSERVATION
+        let mut tam_bill = cust_r.clone();
+        tam_bill.bills[0].remaining_due_cents += 1;
+        assert!(!verify_servicing_report_invariants(&cust_l, &tam_bill).unwrap().invariants.iter().find(|i| i.id == "INV_BILL_CONSERVATION").unwrap().passed);
+        let mut tam_cash = cust_r.clone();
+        tam_cash.deposit_traces[0].unallocated_excess_cents += 1;
+        assert!(!verify_servicing_report_invariants(&cust_l, &tam_cash).unwrap().invariants.iter().find(|i| i.id == "INV_CASH_CONSERVATION").unwrap().passed);
     }
 }

@@ -23,11 +23,13 @@
   "exports": {
     ".": {
       "types": "./index.d.ts",
-      "import": "./index.mjs"
+      "import": "./index.mjs",
+      "default": "./index.mjs"
     },
     "./wasm": {
       "types": "./wasm/twinpencils_wasm.d.ts",
-      "import": "./wasm/twinpencils_wasm.js"
+      "import": "./wasm/twinpencils_wasm.js",
+      "default": "./wasm/twinpencils_wasm.js"
     },
     "./wasm/twinpencils_wasm_bg.wasm": "./wasm/twinpencils_wasm_bg.wasm",
     "./llms.txt": "./llms.txt",

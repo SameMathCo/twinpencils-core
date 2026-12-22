@@ -8,6 +8,7 @@
 //
 // Node 20+ compatible. Read-only (writes nothing).
 import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
@@ -42,6 +43,20 @@ if (!core.isCoreReady()) {
 assert.equal(core.isCoreReady(), true);
 const mainSchedule = core.calculateLoanSchedule('2025-01-01', 1_200_000, 1200, 12);
 assert.equal(mainSchedule.regularPaymentCents, 106_619);
+
+// Verify CommonJS require() compatibility on Node 22.12+ / 24+ via package.json "default" export
+const nodeMajor = Number(process.versions.node.split('.')[0]);
+const nodeMinor = Number(process.versions.node.split('.')[1]);
+const supportsRequireEsm = nodeMajor > 22 || (nodeMajor === 22 && nodeMinor >= 12);
+let cjsRequireVerified = false;
+if (supportsRequireEsm) {
+  const req = createRequire(import.meta.url);
+  const cjsCore = req(npmCoreDir);
+  assert.equal(cjsCore.isCoreReady(), true, 'Expected require() ESM module to be ready on Node 22.12+/24+');
+  const cjsSched = cjsCore.calculateLoanSchedule('2025-01-01', 1_200_000, 1200, 12);
+  assert.deepEqual(cjsSched, mainSchedule, 'CJS require() schedule must match ESM import');
+  cjsRequireVerified = true;
+}
 
 function runWorkerMode(mode) {
   return new Promise((resolve, reject) => {
@@ -98,6 +113,7 @@ console.log(
       hasGetBuiltinModule,
       initModesVerified: [
         hasGetBuiltinModule ? 'node-auto-sync-bootstrap' : 'node-async-init-bootstrap',
+        ...(cjsRequireVerified ? ['cjs-require-esm'] : []),
         'explicit-init(Uint8Array)',
         'explicit-initSync(WebAssembly.Module)',
         'async-init()-file-fallback',

@@ -160,13 +160,17 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
     if !loan.annual_interest_rate.is_finite() || loan.annual_interest_rate < 0.0 || loan.annual_interest_rate > 10.0 {
         return Err(format!("{} needs a finite non-negative annual interest rate", loan.id));
     }
-    let annual_rate_bps = (loan.annual_interest_rate * 10_000.0).round() as i64;
     if loan.term == 0 || loan.term > 360 {
         return Err(format!("{} needs a positive term (1..360)", loan.id));
     }
 
+    // Preserve sub-basis-point rates (e.g. 7.125% = 0.07125) at 10^-9 scale instead of rounding to whole bps
+    let rate_nano = (loan.annual_interest_rate * 1_000_000_000.0).round() as i128;
+    let exact_whole_bps = rate_nano % 100_000 == 0;
+    let annual_rate_bps = (rate_nano / 100_000) as i64;
+
     // Build contractual monthly bills (30E/360 HALF_EVEN)
-    let sched = if start_date.day == 1 && loan.term <= 360 {
+    let sched = if exact_whole_bps && start_date.day == 1 && loan.term <= 360 {
         crate::fixed_monthly::try_build_fixed_monthly_schedule_with_max_rate(
             start_date,
             principal_cents,
@@ -175,12 +179,39 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
             100_000,
         )?
     } else {
-        let pmt = crate::fixed_monthly::try_level_payment_cents(principal_cents, annual_rate_bps, loan.term)?;
+        let pmt = if exact_whole_bps {
+            crate::fixed_monthly::try_level_payment_cents(principal_cents, annual_rate_bps, loan.term)?
+        } else if rate_nano == 0 {
+            (principal_cents + loan.term as i64 - 1) / (loan.term as i64)
+        } else {
+            let r = loan.annual_interest_rate / 12.0;
+            let n = loan.term as f64;
+            let factor = (1.0 + r).powf(n);
+            let raw = if factor.is_finite() {
+                (principal_cents as f64) * (r * factor) / (factor - 1.0)
+            } else {
+                (principal_cents as f64) * r
+            };
+            if !raw.is_finite() || raw < 0.0 || raw > (i64::MAX as f64) {
+                return Err("Level payment calculation overflowed finite bounds".into());
+            }
+            raw.round() as i64
+        };
         let mut bal = principal_cents;
         let mut rows = Vec::with_capacity(loan.term as usize);
         let mut tot_int = 0i64;
         for p in 1..=loan.term {
-            let int = monthly_interest_cents(bal, annual_rate_bps);
+            let int = if exact_whole_bps {
+                monthly_interest_cents(bal, annual_rate_bps)
+            } else {
+                let num = (bal as i128)
+                    .checked_mul(rate_nano)
+                    .ok_or_else(|| "Sub-bp monthly interest overflow".to_string())?;
+                crate::i128_to_i64_checked(
+                    crate::rounding::round_rational(num, 12_000_000_000i128, crate::rounding::RoundingMode::RoundHalfEven),
+                    "interestCents",
+                )?
+            };
             let prin = if p == loan.term { bal } else { (pmt - int).max(0).min(bal) };
             let payment_cents = crate::checked_add_i64(prin, int, "paymentCents")?;
             rows.push(crate::fixed_monthly::FixedMonthlyPeriod {

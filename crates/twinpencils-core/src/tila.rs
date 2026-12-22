@@ -76,7 +76,62 @@ fn unit_periods_appendix_j(start: Ymd, payment_date: Ymd, periods_per_year: f64)
 
     let days = start.days_between(payment_date).max(0);
     if (periods_per_year - 24.0).abs() < 1e-9 {
-        return ((days / 15) as u32, ((days % 15) as f64) / 15.0);
+        // Appendix J (b)(5): semi-monthly unit period is 1/2 calendar month (15-day odd fraction)
+        let due_is_eom = payment_date.day == days_in_month(payment_date.year, payment_date.month);
+        let start_is_eom = start.day == days_in_month(start.year, start.month);
+        let preserve_eom = due_is_eom && start_is_eom && start.day >= payment_date.day;
+        let mut m = (payment_date.year - start.year) * 12 + (payment_date.month as i32 - start.month as i32);
+        if m < 0 {
+            m = 0;
+        }
+        while m > 0 {
+            if let Some(cand) = step_back_months(payment_date, m, preserve_eom) {
+                if cand >= start {
+                    break;
+                }
+            }
+            m -= 1;
+        }
+        let anchor = step_back_months(payment_date, m, preserve_eom).unwrap_or(payment_date);
+        let odd_days = start.days_between(anchor).max(0);
+        let half_months = (m * 2) + (odd_days / 15) as i32;
+        let rem_days = odd_days % 15;
+        return (half_months.max(0) as u32, (rem_days as f64) / 15.0);
+    }
+    if (periods_per_year - 4.0).abs() < 1e-9
+        || (periods_per_year - 2.0).abs() < 1e-9
+        || (periods_per_year - 1.0).abs() < 1e-9
+    {
+        // Multi-month unit periods (quarterly=3m, semi-annual=6m, annual=12m) per Appendix J (b)(5)(iv)
+        let step_m: i32 = if (periods_per_year - 4.0).abs() < 1e-9 {
+            3
+        } else if (periods_per_year - 2.0).abs() < 1e-9 {
+            6
+        } else {
+            12
+        };
+        let unit_denom = if step_m == 12 { 365.0 } else { (step_m as f64) * 30.0 };
+        let due_is_eom = payment_date.day == days_in_month(payment_date.year, payment_date.month);
+        let start_is_eom = start.day == days_in_month(start.year, start.month);
+        let preserve_eom = due_is_eom && start_is_eom && start.day >= payment_date.day;
+        let total_m = (payment_date.year - start.year) * 12 + (payment_date.month as i32 - start.month as i32);
+        let mut q = (total_m / step_m).max(0);
+        while q > 0 {
+            if let Some(cand) = step_back_months(payment_date, q * step_m, preserve_eom) {
+                if cand >= start {
+                    break;
+                }
+            }
+            q -= 1;
+        }
+        let anchor = step_back_months(payment_date, q * step_m, preserve_eom).unwrap_or(payment_date);
+        let odd_days = start.days_between(anchor).max(0);
+        let f = (odd_days as f64) / unit_denom;
+        let extra = f.floor() as i32;
+        return ((q + extra).max(0) as u32, (f - (extra as f64)).clamp(0.0, 1.0 - 1e-12));
+    }
+    if (periods_per_year - 13.0).abs() < 1e-9 {
+        return ((days / 28) as u32, ((days % 28) as f64) / 28.0);
     }
     if (periods_per_year - 26.0).abs() < 1e-9 {
         return ((days / 14) as u32, ((days % 14) as f64) / 14.0);

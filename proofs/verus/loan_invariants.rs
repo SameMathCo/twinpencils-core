@@ -4,7 +4,7 @@
 //! - These are standalone Z3-backed reference specifications modeling isolated waterfall and
 //!   non-negative half-even rounding formulas. They are NOT compiled directly against
 //!   `crates/twinpencils-core` and are NOT executed automatically in GitHub Actions CI.
-//! - Run manually with the Verus toolchain (`verus proofs/verus/loan_invariants.rs`).
+//! - Run manually with the Verus toolchain (`verus --crate-type=lib proofs/verus/loan_invariants.rs`).
 //!
 //! Proves unbounded mathematical laws on the modeled reference functions below:
 //! 1. Exact payment-allocation conservation (`fees + interest + principal + excess == cash`).
@@ -61,6 +61,15 @@ pub fn round_half_even_nonneg(num: u128, den: u128) -> (r: u128)
 {
     let q = num / den;
     let rem = num % den;
+    proof {
+        assert(num == q * den + rem && rem < den) by (nonlinear_arith)
+            requires q == num / den, rem == num % den, den > 0;
+        assert(q <= num) by (nonlinear_arith)
+            requires q == num / den, den > 0;
+        assert((q + 1) * den == q * den + den) by (nonlinear_arith);
+        assert(2 * (q * den) == 2 * num - 2 * rem) by (nonlinear_arith)
+            requires num == q * den + rem;
+    }
     let twice_rem = 2 * rem;
     if twice_rem > den || (twice_rem == den && (q % 2 == 1)) {
         q + 1

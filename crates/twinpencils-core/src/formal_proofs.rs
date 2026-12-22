@@ -768,16 +768,21 @@ fn verify_payoff_invariant(
             )
         }
         BillingModel::Amortized => {
-            let mut total_mod = 0i64;
-            for b in &report.bills {
-                match total_mod.checked_add(b.balance_mod_cents) {
-                    Some(v) => total_mod = v,
-                    None => return (false, "Overflow summing amortized balance mods.".into()),
+            let mut mod_as_of_snapshot = 0i64;
+            for bm in &input.balance_modifications {
+                let Some(d) = Ymd::parse(&bm.effective_date) else {
+                    return (false, format!("Invalid balance mod date: {}", bm.effective_date));
+                };
+                if d <= snapshot {
+                    match mod_as_of_snapshot.checked_add(bm.amount_cents) {
+                        Some(v) => mod_as_of_snapshot = v,
+                        None => return (false, "Overflow summing amortized balance mods as of snapshot.".into()),
+                    }
                 }
             }
             let expected_prin = input
                 .principal_cents
-                .checked_add(total_mod)
+                .checked_add(mod_as_of_snapshot)
                 .and_then(|v| v.checked_sub(s.total_paid_principal_cents))
                 .map(|v| v.max(0));
             if expected_prin != Some(s.remaining_principal_cents) {

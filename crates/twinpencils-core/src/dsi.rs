@@ -322,7 +322,7 @@ pub struct DsiThreeViewRow {
     pub re_amortized_per_diem_micro_cents: i64,
     pub is_current_active_term: bool,
     pub is_delinquent: bool,
-    /// PAID | DELINQUENT | CURRENT | FUTURE
+    /// PAID | PARTIAL | DELINQUENT | CURRENT | FUTURE
     pub term_status: String,
 }
 
@@ -336,6 +336,7 @@ pub struct DsiReamortReport {
     pub current_active_term: Option<u32>,
     pub delinquent_term_count: usize,
     pub paid_term_count: usize,
+    pub ending_unpaid_interest_cents: i64,
     pub original_total_interest_cents: i64,
     pub re_amortized_total_interest_cents: i64,
     pub interest_delta_cents: i64,
@@ -439,9 +440,9 @@ pub fn evaluate_dsi_three_view(input: &DsiReamortInput) -> Result<DsiReamortRepo
     }
 
     // View 2: Actual DSI history mapped onto the periods in which receipts landed
-    // Each receipt is associated with the first term whose due_date >= receipt_date (or last term)
-    // and accumulates actual DSI accrual from previous payment date (or loan start).
-    let mut actual_per_term: Vec<Option<(i64, i64, i64, i64, i64, Ymd, i64)>> = vec![None; periods.len()];
+    // Tuple: (opening_bal, paid_int, paid_prin, end_bal, days, last_pay_date, eff_rate, total_paid, end_unpaid_int)
+    let mut actual_per_term: Vec<Option<(i64, i64, i64, i64, i64, Ymd, i64, i64, i64)>> =
+        vec![None; periods.len()];
     let mut act_bal = input.principal_cents;
     let mut act_unpaid_int = 0i64;
     let mut prev_pay_date = start;
@@ -488,13 +489,40 @@ pub fn evaluate_dsi_three_view(input: &DsiReamortInput) -> Result<DsiReamortRepo
                 entry.4 = checked_add_i64(entry.4, days, "actualDsiDays")?;
                 entry.5 = *pay_date;
                 entry.6 = act_eff_rate;
+                entry.7 = checked_add_i64(entry.7, p.amount_cents, "actualTotalPaidCents")?;
+                entry.8 = act_unpaid_int;
             }
             None => {
-                actual_per_term[target_idx] =
-                    Some((opening, paid_int, paid_prin, act_bal, days, *pay_date, act_eff_rate));
+                actual_per_term[target_idx] = Some((
+                    opening,
+                    paid_int,
+                    paid_prin,
+                    act_bal,
+                    days,
+                    *pay_date,
+                    act_eff_rate,
+                    p.amount_cents,
+                    act_unpaid_int,
+                ));
             }
         }
     }
+
+    // Trailing unpaid interest as of `as_of`
+    let ending_unpaid_interest_cents = if as_of > prev_pay_date && act_bal > 0 {
+        let (trail, _) = accrue_across_rates(
+            act_bal,
+            prev_pay_date,
+            as_of,
+            input.annual_rate_bps,
+            &rates,
+            input.convention,
+            input.rounding_mode,
+        )?;
+        checked_add_i64(act_unpaid_int, trail, "endingUnpaidInterestCents")?
+    } else {
+        act_unpaid_int
+    };
 
     // View 3: DSI Re-Amortized View
     let mut rows = Vec::with_capacity(periods.len());
@@ -513,13 +541,61 @@ pub fn evaluate_dsi_three_view(input: &DsiReamortInput) -> Result<DsiReamortRepo
         let actual_opt = actual_per_term[idx];
 
         let (re_start, re_int, re_prin, re_end, re_days, is_delinquent, status, row_eff_rate, per_diem_date) =
-            if let Some((a_start, a_int, a_prin, a_end, a_days, a_date, a_rate)) = actual_opt {
-                paid_term_count += 1;
-                re_bal = a_end;
-                last_pay_anchor = Some(a_date);
-                used_extended_first_unpaid = false;
-                (a_start, a_int, a_prin, a_end, a_days, false, "PAID".to_string(), a_rate, a_date)
-            } else if p_end <= as_of && (active_t == 0 || t <= active_t) {
+            if let Some((a_start, a_int, a_prin, a_end, a_days, a_date, a_rate, a_total_paid, a_unpaid_int)) = actual_opt {
+                let is_full_paid = a_end == 0 || (a_unpaid_int == 0 && a_total_paid >= o_pmt);
+                if is_full_paid {
+                    paid_term_count += 1;
+                    re_bal = a_end;
+                    last_pay_anchor = Some(a_date);
+                    used_extended_first_unpaid = false;
+                    (a_start, a_int, a_prin, a_end, a_days, false, "PAID".to_string(), a_rate, a_date)
+                } else {
+                    // Partial payment: never mark PAID and never drop unpaid interest!
+                    let past_due = p_end < as_of && (active_t == 0 || t <= active_t);
+                    if past_due {
+                        delinquent_term_count += 1;
+                    }
+                    let anchor_from = if !used_extended_first_unpaid {
+                        last_pay_anchor.unwrap_or(p_start)
+                    } else {
+                        p_start
+                    };
+                    // Full period interest accrued across [anchor_from, a_date) at a_start + [a_date, p_end) at a_end
+                    let (seg1, r1) = if a_date > anchor_from {
+                        accrue_across_rates(
+                            a_start,
+                            anchor_from,
+                            a_date,
+                            input.annual_rate_bps,
+                            &rates,
+                            input.convention,
+                            input.rounding_mode,
+                        )?
+                    } else {
+                        (0, a_rate)
+                    };
+                    let (seg2, r2) = if p_end > a_date && a_end > 0 {
+                        accrue_across_rates(
+                            a_end,
+                            a_date,
+                            p_end,
+                            input.annual_rate_bps,
+                            &rates,
+                            input.convention,
+                            input.rounding_mode,
+                        )?
+                    } else {
+                        (0, r1)
+                    };
+                    let full_term_int = checked_add_i64(seg1, seg2, "partialTermInterestCents")?;
+                    let dsi_days = days_between_convention(anchor_from, p_end, input.convention);
+                    re_bal = a_end;
+                    last_pay_anchor = None;
+                    used_extended_first_unpaid = false;
+                    let st = if past_due { "DELINQUENT" } else { "PARTIAL" };
+                    (a_start, full_term_int, a_prin, a_end, dsi_days, past_due, st.to_string(), r2, p_end)
+                }
+            } else if p_end < as_of && (active_t == 0 || t <= active_t) {
                 // Delinquent unpaid term: hold balance flat, zero principal reduction
                 delinquent_term_count += 1;
                 let (anchor_from, dsi_days) = if !used_extended_first_unpaid {
@@ -658,6 +734,7 @@ pub fn evaluate_dsi_three_view(input: &DsiReamortInput) -> Result<DsiReamortRepo
         current_active_term,
         delinquent_term_count,
         paid_term_count,
+        ending_unpaid_interest_cents,
         original_total_interest_cents,
         re_amortized_total_interest_cents,
         interest_delta_cents,

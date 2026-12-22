@@ -25,7 +25,7 @@ use serde_json::Value;
 use wasm_bindgen::prelude::*;
 
 fn to_js_err(msg: impl ToString) -> JsValue {
-    JsValue::from_str(&msg.to_string())
+    JsError::new(&msg.to_string()).into()
 }
 
 fn f64_to_safe_i64(value: f64, name: &str) -> Result<i64, JsValue> {
@@ -51,7 +51,7 @@ fn f64_to_safe_u32(value: f64, name: &str) -> Result<u32, JsValue> {
 
 #[wasm_bindgen]
 pub fn core_version() -> String {
-    "twinpencils-core 0.1.0 (Rust/WASM)".into()
+    format!("twinpencils-core {} (Rust/WASM)", env!("CARGO_PKG_VERSION"))
 }
 
 #[wasm_bindgen]

@@ -531,14 +531,15 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
         };
         base_pmt + balloon_int
     };
-    let initial_pmt = calc_pmt(input.principal_cents, clamp_rate(input.annual_rate_bps), amortizing_terms);
+    let base_rate = clamp_rate(input.annual_rate_bps);
+    let initial_pmt = calc_pmt(input.principal_cents, base_rate, amortizing_terms);
     let mut current_pmt = initial_pmt;
-    let mut current_rate = clamp_rate(input.annual_rate_bps);
+    let mut current_rate = base_rate;
     let mut balance = input.principal_cents;
     let mut deferred_interest = 0i64;
     let _ = amortizing_principal;
 
-    // 1. Generate schedule & bills
+    // 1. Generate schedule & bills (splitting accrual day-by-day across any mid-period rate or balance changes)
     let mut bills: Vec<ServicingBill> = Vec::with_capacity(total_terms as usize);
     let mut bill_dates: Vec<(Ymd, Ymd)> = Vec::with_capacity(total_terms as usize);
     let mut deferred_carried_after: Vec<i64> = Vec::with_capacity(total_terms as usize);
@@ -560,7 +561,8 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
             ));
         }
 
-        // Apply any balance modifications falling in [period_start, due) (or on period 1 at start)
+        // Collect balance modifications falling in this period window, sorted chronologically
+        let mut period_mods: Vec<(Ymd, i64)> = Vec::new();
         let mut mod_delta = 0i64;
         for &(md, amt) in &bal_mods {
             let in_window = if period == 1 {
@@ -570,10 +572,51 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
             };
             if in_window {
                 mod_delta = checked_add_i64(mod_delta, amt, "balanceModCents")?;
+                period_mods.push((md, amt));
             }
         }
         let opening_before_mod = balance;
-        let adjusted_balance = checked_add_i64(balance, mod_delta, "openingBalanceCents")?.max(0);
+
+        // Accrue period interest day-by-day across both mid-period balance modifications and rate overrides
+        let mut seg_bal = opening_before_mod;
+        let mut seg_cursor = period_start;
+        let mut period_accrued = 0i64;
+        for &(md, amt) in &period_mods {
+            if md > seg_cursor && seg_bal > 0 {
+                let (seg_int, _) = accrue_across_rates(
+                    seg_bal,
+                    seg_cursor,
+                    md,
+                    base_rate,
+                    &rate_overrides,
+                    input.convention,
+                    input.rounding_mode,
+                )?;
+                period_accrued = checked_add_i64(period_accrued, seg_int, "periodAccruedInterestCents")?;
+                seg_cursor = md;
+            }
+            seg_bal = checked_add_i64(seg_bal, amt, "openingBalanceCents")?.max(0);
+            if seg_bal > MAX_MONETARY_CENTS {
+                return Err(format!(
+                    "Adjusted principal balance exceeds {}",
+                    MAX_MONETARY_CENTS
+                ));
+            }
+        }
+        if due > seg_cursor && seg_bal > 0 {
+            let (tail_int, _) = accrue_across_rates(
+                seg_bal,
+                seg_cursor,
+                due,
+                base_rate,
+                &rate_overrides,
+                input.convention,
+                input.rounding_mode,
+            )?;
+            period_accrued = checked_add_i64(period_accrued, tail_int, "periodAccruedInterestCents")?;
+        }
+
+        let adjusted_balance = checked_add_i64(opening_before_mod, mod_delta, "openingBalanceCents")?.max(0);
         if adjusted_balance > MAX_MONETARY_CENTS {
             return Err(format!(
                 "Adjusted principal balance exceeds {}",
@@ -582,13 +625,13 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
         }
         balance = adjusted_balance;
 
-        // Check if a rate override takes effect on or before period_start
+        // Effective rate at period start (and re-amortize if rate or balance changed)
         let new_rate = rate_overrides
             .iter()
             .rev()
             .find(|(d, _)| *d <= period_start)
             .map(|(_, r)| *r)
-            .unwrap_or(clamp_rate(input.annual_rate_bps));
+            .unwrap_or(base_rate);
         if new_rate != current_rate || mod_delta != 0 {
             current_rate = new_rate;
             let rem_amort_terms = total_terms.saturating_sub(period.max(input.interest_only_periods + 1)) + 1;
@@ -596,15 +639,6 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
                 current_pmt = calc_pmt(balance, current_rate, rem_amort_terms);
             }
         }
-
-        let period_accrued = try_interest_cents_for_interval(
-            balance,
-            current_rate,
-            period_start,
-            due,
-            input.convention,
-            input.rounding_mode,
-        )?;
         let scheduled_fees = *fee_map.get(&period).unwrap_or(&0);
         let is_skipped = skipped_set.contains(&period) && period < total_terms;
         let is_io = period <= input.interest_only_periods;
@@ -679,31 +713,65 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
         period_start = due;
     }
 
-    // Build TILA disclosure from generated schedule (accounting for net principal advances/curtailments)
-    let mut total_mod_cents = 0i64;
-    for b in &bills {
-        total_mod_cents = checked_add_i64(total_mod_cents, b.balance_mod_cents, "totalModCents")?;
+    // Build TILA disclosure from ORIGINATION terms ONLY per 12 CFR § 1026.17(b) & § 1026.4(c)(2):
+    // excludes late/default fees (`per_term_fees`) and post-origination servicing changes
+    // (`rate_overrides`, `balance_modifications`, `skipped_periods`, `term_extension_months`).
+    let orig_terms = input.term_months.max(1);
+    let orig_amort_terms = orig_terms.saturating_sub(input.interest_only_periods).max(1);
+    let orig_pmt = calc_pmt(input.principal_cents, base_rate, orig_amort_terms);
+    let mut tila_bal = input.principal_cents;
+    let mut tila_pstart = start;
+    let mut tila_rows: Vec<TilaPaymentRow> = Vec::with_capacity(orig_terms as usize);
+    for period in 1..=orig_terms {
+        let default_due = input.payment_frequency.due_date_for_period(start, period);
+        let due = *due_override_map.get(&period).unwrap_or(&default_due);
+        let int_c = try_interest_cents_for_interval(
+            tila_bal,
+            base_rate,
+            tila_pstart,
+            due,
+            input.convention,
+            input.rounding_mode,
+        )?;
+        let is_io = period <= input.interest_only_periods;
+        let prin_c = if period == orig_terms {
+            tila_bal
+        } else if is_io {
+            0
+        } else {
+            let max_non_balloon = (tila_bal - balloon_cents).max(0);
+            (orig_pmt - int_c).max(0).min(max_non_balloon)
+        };
+        let closing_c = (tila_bal - prin_c).max(0);
+        let pmt_c = checked_add_i64(int_c, prin_c, "tilaPaymentCents")?;
+        tila_rows.push(TilaPaymentRow {
+            payment_number: period,
+            payment_date: due.to_iso(),
+            payment_amount_cents: pmt_c,
+            principal_cents: prin_c,
+            interest_cents: int_c,
+            fees_cents: 0,
+            balance_cents: closing_c,
+        });
+        tila_bal = closing_c;
+        tila_pstart = due;
     }
-    let effective_principal = checked_add_i64(input.principal_cents, total_mod_cents, "effectivePrincipalCents")?.max(1);
-    let tila_rows: Vec<TilaPaymentRow> = bills
-        .iter()
-        .map(|b| TilaPaymentRow {
-            payment_number: b.bill_no,
-            payment_date: b.due_date.clone(),
-            payment_amount_cents: b.total_due_cents,
-            principal_cents: b.scheduled_principal_cents,
-            interest_cents: b.scheduled_interest_cents,
-            fees_cents: b.scheduled_fees_cents,
-            balance_cents: b.closing_balance_cents,
-        })
-        .collect();
     let tila = generate_tila_disclosure_dated(
         start,
-        effective_principal,
+        input.principal_cents,
         input.origination_fee_cents,
         tila_rows,
         input.payment_frequency.periods_per_year(),
     )?;
+
+    // Sum ONLY balance modifications effective on or before `snapshot` so future events never leak into past snapshots
+    let mut mod_cents_as_of_snapshot = 0i64;
+    for &(md, amt) in &bal_mods {
+        if md <= snapshot {
+            mod_cents_as_of_snapshot =
+                checked_add_i64(mod_cents_as_of_snapshot, amt, "modCentsAsOfSnapshot")?;
+        }
+    }
 
     // 2. Sort active deposits chronologically and apply up to snapshot_date
     let mut indexed_deposits: Vec<(Ymd, usize, &ServicingDeposit)> = Vec::new();
@@ -740,7 +808,6 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
         input.custom_waterfall.clone()
     };
 
-    let base_rate = clamp_rate(input.annual_rate_bps);
     let mut deposit_traces: Vec<DepositAllocationTrace> = Vec::with_capacity(indexed_deposits.len());
     let mut total_refunded_cents = 0i64;
     let mut total_overpayment_cents = 0i64;
@@ -1045,7 +1112,7 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
         }
     } else {
         let mut running_loan_principal =
-            checked_add_i64(input.principal_cents, total_mod_cents, "runningLoanPrincipalCents")?.max(0);
+            checked_add_i64(input.principal_cents, mod_cents_as_of_snapshot, "runningLoanPrincipalCents")?.max(0);
 
         for (eff, _, dep) in indexed_deposits {
             let active_refunds_as_of: Vec<ServicingRefund> = dep
@@ -1299,7 +1366,7 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
                     already_paid_prin =
                         checked_add_i64(already_paid_prin, b.paid_principal_cents, "alreadyPaidPrincipalCents")?;
                 }
-                let base_prin = checked_add_i64(input.principal_cents, total_mod_cents, "excessPrincipalBase")?;
+                let base_prin = checked_add_i64(input.principal_cents, mod_cents_as_of_snapshot, "excessPrincipalBase")?;
                 let paid_so_far = checked_add_i64(already_paid_prin, total_excess_principal, "excessPrincipalPaid")?;
                 let rem_prin_now = checked_sub_i64(base_prin, paid_so_far, "remainingPrincipalForExcess")?.max(0);
                 dep_excess_prin = remaining.min(rem_prin_now);
@@ -1446,7 +1513,7 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
             (dsi_principal, dsi_unpaid_interest, payoff_total, per_diem)
         } else {
             let rem_prin = checked_sub_i64(
-                checked_add_i64(input.principal_cents, total_mod_cents, "remainingPrincipalCents")?,
+                checked_add_i64(input.principal_cents, mod_cents_as_of_snapshot, "remainingPrincipalCents")?,
                 total_paid_principal,
                 "remainingPrincipalCents",
             )?
@@ -1577,7 +1644,7 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
     let markdown_explanation = format!(
         "# Loan Servicing Summary — {} ({})\n\n\
         - **Snapshot Date:** `{}`\n\
-        - **Contract Terms:** {} principal · {:.2}% initial APR · {} months (+{} extension) · `{:?}` / `{:?}`\n\
+        - **Contract Terms:** {} principal · {:.2}% initial note rate · {} months (+{} extension) · `{:?}` / `{:?}`\n\
         - **Allocation Strategy:** `{:?}` · **Day-Count:** `{:?}` · **Rounding:** `{:?}`\n\
         - **TILA Disclosure:** APR **{:.2}%** · Amount Financed **{}** · Finance Charge **{}** · Total of Payments **{}**\n\
         - **Current Status:** Remaining Principal **{}** · Bills Paid **{}/{}** · Past Due **{} ({}d)** · Payoff Quote **{}**\n",

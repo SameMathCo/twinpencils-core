@@ -5,7 +5,7 @@
 
 use crate::date::{is_leap_year, Ymd};
 use crate::rounding::{round_rational, RoundingMode};
-use crate::{checked_sub_i64, i128_to_i64_checked, MAX_MONETARY_CENTS};
+use crate::{checked_add_i64, checked_sub_i64, i128_to_i64_checked, MAX_MONETARY_CENTS};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,7 +181,7 @@ pub fn parse_timestamp(ts: &str) -> Result<ParsedTimestamp, String> {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TimingEvaluationInput {
     pub origination_date: String,
     pub period_end_date: String,
@@ -196,6 +196,9 @@ pub struct TimingEvaluationInput {
     /// When omitted, defaults to the capture timestamp's own offset.
     #[serde(default)]
     pub ledger_tz_offset_minutes: Option<i32>,
+    /// Optional additional custom non-business holiday dates (`YYYY-MM-DD`).
+    #[serde(default)]
+    pub custom_holidays: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -241,9 +244,9 @@ fn effective_moment_seconds(
     rule: EffectiveDateRule,
     cutoff_hour: u8,
     cutoff_minute: u8,
+    custom_holidays: &[Ymd],
 ) -> (Ymd, i64, String) {
     let cutoff_secs = (cutoff_hour as i64) * 3600 + (cutoff_minute as i64) * 60;
-    let empty_holidays: [Ymd; 0] = [];
     match rule {
         EffectiveDateRule::SameDayZerothHour => (
             parsed.local_date,
@@ -272,7 +275,7 @@ fn effective_moment_seconds(
             "Credited next calendar day at 00:00.".into(),
         ),
         EffectiveDateRule::NextBusinessDay => {
-            let next = parsed.local_date.next_business_day(&empty_holidays);
+            let next = parsed.local_date.next_business_day(custom_holidays);
             let skip = parsed.local_date.days_between(next);
             (
                 next,
@@ -281,7 +284,7 @@ fn effective_moment_seconds(
             )
         }
         EffectiveDateRule::CutoffTimeRollover => {
-            let is_biz = parsed.local_date.is_business_day(&empty_holidays);
+            let is_biz = parsed.local_date.is_business_day(custom_holidays);
             if is_biz && parsed.seconds_into_day < cutoff_secs {
                 (
                     parsed.local_date,
@@ -293,9 +296,9 @@ fn effective_moment_seconds(
                 )
             } else {
                 let rolled = if is_biz {
-                    parsed.local_date.next_business_day(&empty_holidays)
+                    parsed.local_date.next_business_day(custom_holidays)
                 } else {
-                    parsed.local_date.same_or_next_business_day(&empty_holidays)
+                    parsed.local_date.same_or_next_business_day(custom_holidays)
                 };
                 (
                     rolled,
@@ -385,12 +388,21 @@ pub fn evaluate_payment_timing(input: &TimingEvaluationInput) -> Result<TimingEv
         ));
     }
 
-    let post_principal = (input.principal_cents - input.payment_amount_cents).max(0);
+    let mut custom_holidays: Vec<Ymd> = Vec::with_capacity(input.custom_holidays.len());
+    for h in &input.custom_holidays {
+        let d = Ymd::parse(h).ok_or_else(|| format!("Invalid customHoliday date: {}", h))?;
+        custom_holidays.push(d);
+    }
 
     let compute_for_rule =
         |rule: EffectiveDateRule, conv: AccrualStartConvention| -> Result<(Ymd, i64, i64, i64, i64, String), String> {
-            let (eff_date, eff_sec, notes) =
-                effective_moment_seconds(&ledger_parsed, rule, input.cutoff_hour, input.cutoff_minute);
+            let (eff_date, eff_sec, notes) = effective_moment_seconds(
+                &ledger_parsed,
+                rule,
+                input.cutoff_hour,
+                input.cutoff_minute,
+                &custom_holidays,
+            );
             let (win_start, win_end) = accrual_window_epoch_secs(orig, end, conv);
             let eff_epoch_sec = (eff_date.to_epoch_days() * 86_400 + eff_sec).clamp(win_start, win_end);
 
@@ -400,29 +412,34 @@ pub fn evaluate_payment_timing(input: &TimingEvaluationInput) -> Result<TimingEv
             let (pre_leap, pre_common) = split_leap_common_seconds(win_start, eff_epoch_sec);
             let (post_leap, post_common) = split_leap_common_seconds(eff_epoch_sec, win_end);
 
-            // Exact cross-year rational interest:
-            // (P_pre * (pre_leap*365 + pre_common*366) + P_post * (post_leap*365 + post_common*366)) * bps / (10000 * 366 * 365 * 86400)
+            let den = 10_000i128 * 366 * 365 * 86_400;
             let pre_weight = pre_leap
                 .checked_mul(365)
                 .and_then(|a| pre_common.checked_mul(366).and_then(|b| a.checked_add(b)))
                 .ok_or_else(|| "timing interest pre-payment weight overflow".to_string())?;
+            let pre_num = (input.principal_cents as i128)
+                .checked_mul(pre_weight)
+                .and_then(|v| v.checked_mul(input.annual_rate_bps as i128))
+                .ok_or_else(|| "timing interest pre-payment numerator overflow".to_string())?;
+            let pre_interest =
+                i128_to_i64_checked(round_rational(pre_num, den, RoundingMode::RoundHalfEven), "preInterestCents")?;
+
+            // Apply payment to accrued pre-payment interest first, then principal (matching DSI waterfall)
+            let applied_interest = input.payment_amount_cents.min(pre_interest);
+            let applied_principal = (input.payment_amount_cents - applied_interest).min(input.principal_cents);
+            let post_principal = (input.principal_cents - applied_principal).max(0);
+
             let post_weight = post_leap
                 .checked_mul(365)
                 .and_then(|a| post_common.checked_mul(366).and_then(|b| a.checked_add(b)))
                 .ok_or_else(|| "timing interest post-payment weight overflow".to_string())?;
-            let weighted_pre = (input.principal_cents as i128)
-                .checked_mul(pre_weight)
-                .ok_or_else(|| "timing interest pre-payment numerator overflow".to_string())?;
-            let weighted_post = (post_principal as i128)
+            let post_num = (post_principal as i128)
                 .checked_mul(post_weight)
-                .ok_or_else(|| "timing interest post-payment numerator overflow".to_string())?;
-            let num = weighted_pre
-                .checked_add(weighted_post)
                 .and_then(|v| v.checked_mul(input.annual_rate_bps as i128))
-                .ok_or_else(|| "timing interest numerator overflow".to_string())?;
-            let den = 10_000i128 * 366 * 365 * 86_400;
-            let interest =
-                i128_to_i64_checked(round_rational(num, den, RoundingMode::RoundHalfEven), "totalInterestCents")?;
+                .ok_or_else(|| "timing interest post-payment numerator overflow".to_string())?;
+            let post_interest =
+                i128_to_i64_checked(round_rational(post_num, den, RoundingMode::RoundHalfEven), "postInterestCents")?;
+            let interest = checked_add_i64(pre_interest, post_interest, "totalInterestCents")?;
             Ok((eff_date, eff_sec, pre_secs, post_secs, interest, notes))
         };
 
@@ -466,15 +483,15 @@ pub fn evaluate_payment_timing(input: &TimingEvaluationInput) -> Result<TimingEv
         })
         .collect::<Result<Vec<_>, String>>()?;
 
-    let empty_holidays: [Ymd; 0] = [];
     Ok(TimingEvaluationReport {
         origination_date: orig.to_iso(),
         period_end_date: end.to_iso(),
         payment_captured_at: input.payment_captured_at.clone(),
         ledger_local_timestamp: ledger_parsed.format_iso(),
         timezone_shifted_date,
-        captured_date_is_business_day: ledger_parsed.local_date.is_business_day(&empty_holidays),
-        captured_date_is_holiday: ledger_parsed.local_date.is_us_federal_holiday(),
+        captured_date_is_business_day: ledger_parsed.local_date.is_business_day(&custom_holidays),
+        captured_date_is_holiday: ledger_parsed.local_date.is_us_federal_holiday()
+            || custom_holidays.contains(&ledger_parsed.local_date),
         accrual_start: input.accrual_start,
         outcomes,
         convention_matrix,
@@ -526,7 +543,7 @@ pub fn infer_payment_timing_rule(
     let exact_matches: Vec<TimingForensicsCandidate> =
         candidates.iter().filter(|c| c.exact_match).cloned().collect();
 
-    let max_lawful = report
+    let max_modeled = report
         .outcomes
         .iter()
         .map(|o| o.total_interest_cents)
@@ -550,12 +567,12 @@ pub fn infer_payment_timing_rule(
             observed_interest_cents,
             exact_matches[0].label
         )
-    } else if observed_interest_cents > max_lawful {
-        let excess = checked_sub_i64(observed_interest_cents, max_lawful, "excessInterestCents")?;
+    } else if observed_interest_cents > max_modeled {
+        let excess = checked_sub_i64(observed_interest_cents, max_modeled, "excessInterestCents")?;
         format!(
-            "Observed {}¢ exceeds the latest lawful cutoff/holiday rollover ({}¢ by +{}¢) — suspect unlawful ACH clearing hold or timezone misconfiguration.",
+            "Observed {}¢ is higher than all six modeled posting rules (highest modeled rule: {}¢ by +{}¢); check for delayed clearing, custom holidays, or timezone offset differences.",
             observed_interest_cents,
-            max_lawful,
+            max_modeled,
             excess
         )
     } else {

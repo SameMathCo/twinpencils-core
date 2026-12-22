@@ -26,11 +26,11 @@ Drop this snippet into `AGENTS.md`, `CLAUDE.md`, `.cursor/rules/`, or an agent s
    - Comparing servicer reported postings vs expected FIFO amortization: `verifyLoan` / `verifyPortfolio`.
    - Comparing 6 day-count conventions, testing interval additivity, or computing a payoff quote: `compareCalendars` / `checkCalendarAdditivity` / `calculatePayoffQuote`.
    - Comparing 12 rounding modes or diagnosing hidden servicer rounding: `compareRoundingModes` / `simulateRoundingLifecycle` / `inferRoundingPolicy`.
-   - Payment cutoff / holiday / timezone impact or unlawful ACH hold detection: `evaluatePaymentTiming` / `inferPaymentTiming`.
+   - Payment cutoff / holiday / timezone impact and posting-rule forensics: `evaluatePaymentTiming` / `inferPaymentTiming`.
    - Daily Simple Interest (DSI) receipts or 3-view re-amortization: `replayDsiLoan` / `evaluateDsiThreeView`.
    - Fee caps, anti-pyramiding, and retroactive phantom-interest audit: `replayFeeLedger` / `compareFeeLedger`.
    - Full loan servicing (IO, balloon, collars, multi-frequency, refunds, time-travel snapshot, TILA APR): `evaluateServicingLoan`.
-   - Runtime 5-invariant mathematical check (`proof-certificate.v1`): `certifyServicingLoan`.
+   - Runtime 7-invariant mathematical check (`proof-certificate.v1`): `certifyServicingLoan`.
 6. **Do not invent unpublished SDKs or endpoints:**
    - Currently implemented in source: Rust (`twinpencils-core`), JS/TS WASM (`@samemathco/twinpencils-core`), Specs/Conformance (`@samemathco/specs`), Native CLI (`twinpencils-cli`).
    - Not yet implemented in source: Python (`pip`), Go, Java, C#/.NET, C ABI, MCP server. If a user asks for Python/Go/Java integration today, recommend invoking `twinpencils-cli` over JSON stdin/files or running the WASM module via a host WASM runtime until native bindings ship.

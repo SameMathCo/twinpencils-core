@@ -161,7 +161,58 @@ impl Ymd {
         w == 0 || w == 6
     }
 
-    pub fn is_us_federal_holiday(self) -> bool {
+    /// Federal Reserve Bank holiday schedule (https://www.federalreserve.gov/aboutthefed/k8.htm):
+    /// - Holidays falling on Sunday are observed the following Monday.
+    /// - For holidays falling on Saturday, Federal Reserve Banks remain OPEN the preceding Friday.
+    /// - Historical effective years honored: MLK Day (`year >= 1986`), Juneteenth (`year >= 2021`).
+    pub fn is_us_federal_reserve_holiday(self) -> bool {
+        let y = self.year;
+        let observed_sun_only = |m: u8, d: u8| -> Ymd {
+            let dt = Ymd::new(y, m, d).unwrap();
+            match dt.weekday_sun0() {
+                0 => dt.add_days(1), // Sun -> Mon (Sat stays Sat; Fed Banks stay OPEN on Fri)
+                _ => dt,
+            }
+        };
+        let nth_weekday = |m: u8, weekday: u8, n: u8| -> Ymd {
+            let first = Ymd::new(y, m, 1).unwrap();
+            let offset = (weekday as i64 - first.weekday_sun0() as i64).rem_euclid(7);
+            first.add_days(offset + 7 * (n as i64 - 1))
+        };
+        let last_weekday = |m: u8, weekday: u8| -> Ymd {
+            let last = Ymd::new(y, m, days_in_month(y, m)).unwrap();
+            let offset = (last.weekday_sun0() as i64 - weekday as i64).rem_euclid(7);
+            last.add_days(-offset)
+        };
+
+        let mut fixed = vec![
+            observed_sun_only(1, 1),   // New Year's Day
+            observed_sun_only(7, 4),   // Independence Day
+            observed_sun_only(11, 11), // Veterans Day
+            observed_sun_only(12, 25), // Christmas Day
+        ];
+        if y >= 2021 {
+            fixed.push(observed_sun_only(6, 19)); // Juneteenth (enacted 2021)
+        }
+        if fixed.contains(&self) {
+            return true;
+        }
+        let mut floating = vec![
+            nth_weekday(2, 1, 3),  // Presidents' Day (3rd Mon Feb)
+            last_weekday(5, 1),    // Memorial Day (last Mon May)
+            nth_weekday(9, 1, 1),  // Labor Day (1st Mon Sep)
+            nth_weekday(10, 1, 2), // Columbus / Indigenous Peoples' Day (2nd Mon Oct)
+            nth_weekday(11, 4, 4), // Thanksgiving (4th Thu Nov)
+        ];
+        if y >= 1986 {
+            floating.push(nth_weekday(1, 1, 3)); // MLK Day (enacted 1986)
+        }
+        floating.contains(&self)
+    }
+
+    /// US Federal Office (OPM) holiday schedule: Saturday holidays close the preceding Friday,
+    /// Sunday holidays close the following Monday. Historical start years honored (MLK >= 1986, Juneteenth >= 2021).
+    pub fn is_us_federal_office_holiday(self) -> bool {
         let y = self.year;
         let observed = |m: u8, d: u8| -> Ymd {
             let dt = Ymd::new(y, m, d).unwrap();
@@ -182,17 +233,19 @@ impl Ymd {
             last.add_days(-offset)
         };
 
-        let fixed = [
+        let mut fixed = vec![
             observed(1, 1),   // New Year's Day
-            observed(6, 19),  // Juneteenth
             observed(7, 4),   // Independence Day
             observed(11, 11), // Veterans Day
             observed(12, 25), // Christmas Day
         ];
+        if y >= 2021 {
+            fixed.push(observed(6, 19)); // Juneteenth
+        }
         if fixed.contains(&self) {
             return true;
         }
-        // Also handle Dec 31 observing next year's New Year's Day when Jan 1 is Saturday
+        // Dec 31 observing next year's New Year's Day when Jan 1 is Saturday
         if self.month == 12
             && self.day == 31
             && y.checked_add(1)
@@ -201,15 +254,22 @@ impl Ymd {
         {
             return true;
         }
-        let floating = [
-            nth_weekday(1, 1, 3),  // MLK Day (3rd Mon Jan)
-            nth_weekday(2, 1, 3),  // Presidents' Day (3rd Mon Feb)
-            last_weekday(5, 1),    // Memorial Day (last Mon May)
-            nth_weekday(9, 1, 1),  // Labor Day (1st Mon Sep)
-            nth_weekday(10, 1, 2), // Columbus / Indigenous Peoples' Day (2nd Mon Oct)
-            nth_weekday(11, 4, 4), // Thanksgiving (4th Thu Nov)
+        let mut floating = vec![
+            nth_weekday(2, 1, 3),
+            last_weekday(5, 1),
+            nth_weekday(9, 1, 1),
+            nth_weekday(10, 1, 2),
+            nth_weekday(11, 4, 4),
         ];
+        if y >= 1986 {
+            floating.push(nth_weekday(1, 1, 3));
+        }
         floating.contains(&self)
+    }
+
+    /// Banking / ACH holiday check (uses Federal Reserve Bank calendar).
+    pub fn is_us_federal_holiday(self) -> bool {
+        self.is_us_federal_reserve_holiday()
     }
 
     pub fn is_business_day(self, custom_holidays: &[Ymd]) -> bool {

@@ -1,6 +1,6 @@
 # @samemathco/twinpencils-core
 
-Deterministic financial calculation kernel compiled from `twinpencils-core` (Rust) into a zero-dependency WebAssembly module (~206 KiB gzipped) with TypeScript declarations. Verified in **Node.js 24** (main thread and worker threads) and **Chrome** (main thread and module Web Workers). Targets standard ESM + WebAssembly hosts (**Node.js 20+**, modern browsers, Web Workers, and custom `initSync(WebAssembly.Module)` loaders); **Node.js 20/22, Deno, Bun, and Cloudflare Workers are currently unverified** pending CI matrix runs.
+Deterministic financial calculation kernel compiled from `twinpencils-core` (Rust) into a zero-dependency WebAssembly module (~1.0 MiB raw / ~240 KiB gzipped) with TypeScript declarations. Verified in **Node.js 20, 22, and 24** (ESM + CommonJS `require()` on Node 22.12+/24+, main thread and worker threads, Linux/macOS/Windows CI) and **Chrome** (main thread and module Web Workers). Targets standard ESM + WebAssembly hosts (**Node.js 20+**, modern browsers, Web Workers, and custom `initSync(WebAssembly.Module)` loaders); **Deno, Bun, and Cloudflare Workers are currently unverified**.
 
 ## Capabilities
 
@@ -51,7 +51,7 @@ const payoff = calculatePayoffQuote(
 - **JS `2^53 - 1` precision limit & micro-cent unit consistency:** Standard `JSON.parse` rounds integers above `Number.MAX_SAFE_INTEGER` (`9,007,199,254,740,991`). All `*MicroCents` outputs (`perDiemMicroCents`, `reAmortizedPerDiemMicroCents`, `exactInterestMicroCents`, `residueMicroCents`) use true micro-cents (`1_000_000` µ¢ = `1` cent = `10^-8` USD; pre-v0.1 drafts emitted centi-cents for `reAmortizedPerDiemMicroCents`, now corrected with half-even rounding, active effective rate, and leap-year basis). Scaled micro-cent outputs and extreme high-APR multi-decade totals can exceed `2^53 - 1` for multi-billion-dollar principals (e.g., per-diem micro-cents exceed `2^53 - 1` above `~$3.24B` at `100,000` bps or `~$32.4B` at `10,000` bps). Use the raw `./wasm` JSON string exports with `BigInt` parsing if exact JS representation above `2^53 - 1` is required.
 - **Rates:** Integer basis points (`annualRateBps`: `1200` = `12.00%`), except `verifyLoan`/`verifyPortfolio` (`annualInterestRate`: `0.12` = `12%`).
 - **Dates:** ISO-8601 civil dates `YYYY-MM-DD` (no time/timezone) unless a timestamp field (`paymentCapturedAt`) explicitly requires RFC 3339 offset format.
-- **TILA APR:** Solved via bracketed bisection in `f64` to `0.0001%` precision (Regulation Z Appendix J); all schedule/interest/balance math uses exact `i128` + arbitrary-precision integer arithmetic.
+- **TILA APR & non-monthly/balloon estimates:** TILA APR is solved via bracketed bisection in `f64` to `0.0001%` precision (Regulation Z Appendix J). Standard fixed-monthly schedules and all period interest/balance/allocation math use exact `i128` + arbitrary-precision integer arithmetic (`num-rational`/`num-bigint`); payment estimates for non-monthly frequencies or balloon loans in `evaluateServicingLoan` use `f64` annuity approximation for the regular payment while every period's actual interest accrual, allocation, and ending balance remain exact integer arithmetic.
 
 ## AI Agent Guidance & Contributing
 

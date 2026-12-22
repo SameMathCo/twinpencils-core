@@ -275,7 +275,7 @@ pub enum ResiduePolicy {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RoundingSimulationInput {
     pub principal_cents: i64,
     pub annual_rate_bps: i64,
@@ -469,6 +469,13 @@ pub fn infer_rounding_policy(
 ) -> Result<RoundingForensicsReport, String> {
     if observed_interest_cents.is_empty() {
         return Err("Provide at least one observed interest period in cents".into());
+    }
+    if observed_interest_cents.len() > term_months as usize {
+        return Err(format!(
+            "Observed interest length ({}) exceeds termMonths ({})",
+            observed_interest_cents.len(),
+            term_months
+        ));
     }
     let policies = [
         ResiduePolicy::Swallowed,

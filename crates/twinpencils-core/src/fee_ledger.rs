@@ -242,10 +242,12 @@ pub struct FeeTotals {
     pub refunded_fees_cents: i64,
     pub unpaid_fees_cents: i64,
     pub accrued_interest_cents: i64,
+    pub unpaid_interest_cents: i64,
     pub interest_adjusted_cents: i64,
     pub net_interest_cents: i64,
     pub principal_paid_cents: i64,
     pub ending_principal_cents: i64,
+    pub unapplied_cash_cents: i64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -515,6 +517,8 @@ fn run_single_pass(
 
     let mut principal_cents = contract.principal_cents;
     let mut accrued_interest_total = 0i64;
+    let mut unpaid_interest_cents = 0i64;
+    let mut unapplied_cash_total = 0i64;
     let mut interest_adjusted_total = 0i64;
     let mut principal_paid_total = 0i64;
     let mut assessed_fees_total = 0i64;
@@ -530,8 +534,7 @@ fn run_single_pass(
     let mut per_period_count: HashMap<(u32, String), i64> = HashMap::new();
     let mut lifetime_count: HashMap<String, i64> = HashMap::new();
 
-    let mut period_accrued: HashSet<u32> = HashSet::new();
-    let mut period_interest_due: HashMap<u32, i64> = HashMap::new();
+    let mut accrued_up_to_period: u32 = 0;
     let mut period_tender_paid: HashMap<u32, i64> = HashMap::new();
     let mut period_prior_fees_siphoned: HashMap<u32, i64> = HashMap::new();
     let mut period_on_time_full_paid: HashMap<u32, bool> = HashMap::new();
@@ -568,8 +571,65 @@ fn run_single_pass(
         }
         Ok(acc)
     };
+    let accrue_through = |target_period: u32,
+                          accrued_up_to: &mut u32,
+                          prin: i64,
+                          fees: &[FeeInstance],
+                          accrued_tot: &mut i64,
+                          unpaid_int: &mut i64,
+                          at: usize,
+                          eid: Option<&str>|
+     -> Result<i64, Value> {
+        let target = target_period.min(contract.term_months);
+        let mut newly_accrued = 0i64;
+        while *accrued_up_to < target {
+            *accrued_up_to += 1;
+            let ib_unpaid = interest_bearing_unpaid(fees, at, eid)?;
+            if prin <= 0 && ib_unpaid <= 0 {
+                continue;
+            }
+            let base = checked_add_ev(prin, ib_unpaid, at, eid, "accrualBaseCents")?;
+            if base > crate::MAX_MONETARY_CENTS {
+                return Err(fail_value(
+                    "INVALID_INPUT",
+                    "CONTRACT",
+                    at,
+                    format!("Accrual base exceeds {}.", crate::MAX_MONETARY_CENTS),
+                    eid,
+                    None,
+                    None,
+                    None,
+                ));
+            }
+            let int_c = monthly_interest_cents(base, contract.annual_rate_bps);
+            *accrued_tot = checked_add_ev(*accrued_tot, int_c, at, eid, "accruedInterestCents")?;
+            *unpaid_int = checked_add_ev(*unpaid_int, int_c, at, eid, "unpaidInterestCents")?;
+            newly_accrued = checked_add_ev(newly_accrued, int_c, at, eid, "newlyAccruedInterestCents")?;
+        }
+        Ok(newly_accrued)
+    };
 
     for ev in &input.events {
+        // Accrue any missed prior billing periods before applying events in a later period
+        let ev_period = match ev {
+            FeeLedgerEvent::Payment { period, .. }
+            | FeeLedgerEvent::FeeAssess { period, .. }
+            | FeeLedgerEvent::FeeWaive { period, .. }
+            | FeeLedgerEvent::FeeRefund { period, .. }
+            | FeeLedgerEvent::InterestAdjust { period, .. } => *period,
+        };
+        if ev_period > 1 {
+            let _ = accrue_through(
+                ev_period - 1,
+                &mut accrued_up_to_period,
+                principal_cents,
+                &fee_order,
+                &mut accrued_interest_total,
+                &mut unpaid_interest_cents,
+                ev.sequence(),
+                Some(ev.id()),
+            )?;
+        }
         let opening_principal = principal_cents;
         match ev {
             FeeLedgerEvent::FeeAssess {
@@ -643,14 +703,15 @@ fn run_single_pass(
                             })?;
                         let eff = Ymd::parse(effective_date).unwrap();
                         let days_past = due.days_between(eff);
-                        if days_past < grace {
+                        let in_grace = if grace > 0 { days_past <= grace } else { days_past < 0 };
+                        if in_grace {
                             return Err(fail_value(
                                 "RULE_VIOLATION",
                                 "GRACE_PERIOD_ACTIVE",
                                 at,
                                 format!(
-                                    "{} assessed {} days past {}; contract requires a {}-day grace period.",
-                                    rule.label, days_past, due, grace
+                                    "{} assessed {} days past {}; contract requires a {}-day grace period (fee permitted after day {}).",
+                                    rule.label, days_past, due, grace, grace
                                 ),
                                 Some(id),
                                 Some(&rule.code),
@@ -825,30 +886,17 @@ fn run_single_pass(
                 ..
             } => {
                 let at = *sequence;
-                let accrued_now = if period_accrued.insert(*period) {
-                    let ib_unpaid = interest_bearing_unpaid(&fee_order, at, Some(id))?;
-                    let base = checked_add_ev(principal_cents, ib_unpaid, at, Some(id), "accrualBaseCents")?;
-                    if base > crate::MAX_MONETARY_CENTS {
-                        return Err(fail_value(
-                            "INVALID_INPUT",
-                            "CONTRACT",
-                            at,
-                            format!("Accrual base exceeds {}.", crate::MAX_MONETARY_CENTS),
-                            Some(id),
-                            None,
-                            None,
-                            None,
-                        ));
-                    }
-                    let int_c = monthly_interest_cents(base, contract.annual_rate_bps);
-                    period_interest_due.insert(*period, int_c);
-                    accrued_interest_total = checked_add_ev(accrued_interest_total, int_c, at, Some(id), "accruedInterestCents")?;
-                    int_c
-                } else {
-                    0
-                };
+                let accrued_now = accrue_through(
+                    *period,
+                    &mut accrued_up_to_period,
+                    principal_cents,
+                    &fee_order,
+                    &mut accrued_interest_total,
+                    &mut unpaid_interest_cents,
+                    at,
+                    Some(id),
+                )?;
 
-                let mut interest_rem = *period_interest_due.get(period).unwrap_or(&0);
                 let mut cash_rem = *amount_cents;
                 let mut alloc_int = 0i64;
                 let mut alloc_fees = 0i64;
@@ -904,17 +952,17 @@ fn run_single_pass(
 
                 match contract.waterfall.as_str() {
                     "INTEREST_FEES_PRINCIPAL" => {
-                        pay_interest(&mut cash_rem, &mut interest_rem, &mut alloc_int);
+                        pay_interest(&mut cash_rem, &mut unpaid_interest_cents, &mut alloc_int);
                         pay_fees(&mut cash_rem, &mut fee_order, &mut alloc_fees, &mut paid_fees_total, &mut prior_fees_paid)?;
                         pay_principal(&mut cash_rem, &mut principal_cents, &mut alloc_prin, &mut principal_paid_total, None)?;
                     }
                     "FEES_INTEREST_PRINCIPAL" => {
                         pay_fees(&mut cash_rem, &mut fee_order, &mut alloc_fees, &mut paid_fees_total, &mut prior_fees_paid)?;
-                        pay_interest(&mut cash_rem, &mut interest_rem, &mut alloc_int);
+                        pay_interest(&mut cash_rem, &mut unpaid_interest_cents, &mut alloc_int);
                         pay_principal(&mut cash_rem, &mut principal_cents, &mut alloc_prin, &mut principal_paid_total, None)?;
                     }
                     _ => {
-                        pay_interest(&mut cash_rem, &mut interest_rem, &mut alloc_int);
+                        pay_interest(&mut cash_rem, &mut unpaid_interest_cents, &mut alloc_int);
                         let sched_p = (regular_payment_cents - alloc_int).max(0);
                         pay_principal(&mut cash_rem, &mut principal_cents, &mut alloc_prin, &mut principal_paid_total, Some(sched_p))?;
                         pay_fees(&mut cash_rem, &mut fee_order, &mut alloc_fees, &mut paid_fees_total, &mut prior_fees_paid)?;
@@ -922,7 +970,10 @@ fn run_single_pass(
                     }
                 }
 
-                period_interest_due.insert(*period, interest_rem);
+                if cash_rem > 0 {
+                    unapplied_cash_total =
+                        checked_add_ev(unapplied_cash_total, cash_rem, at, Some(id), "unappliedCashCents")?;
+                }
                 let tender_entry = period_tender_paid.entry(*period).or_insert(0);
                 *tender_entry = checked_add_ev(*tender_entry, *amount_cents, at, Some(id), "periodTenderPaidCents")?;
                 if prior_fees_paid > 0 {
@@ -1263,6 +1314,32 @@ fn run_single_pass(
         }
     }
 
+    // Accrue any remaining full monthly periods due on or before `asOf` (e.g. missed/no-payment months)
+    if let Some(as_of_ymd) = Ymd::parse(&input.as_of) {
+        let mut periods_due_as_of = 0u32;
+        for p in 1..=contract.term_months {
+            if let Some(due) = start_ymd.try_add_months(p as i32, Some(1)) {
+                if due <= as_of_ymd {
+                    periods_due_as_of = p;
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        let _ = accrue_through(
+            periods_due_as_of,
+            &mut accrued_up_to_period,
+            principal_cents,
+            &fee_order,
+            &mut accrued_interest_total,
+            &mut unpaid_interest_cents,
+            0,
+            None,
+        )?;
+    }
+
     let unpaid_fees_cents = total_unpaid(&fee_order, 0, None)?;
     let net_interest_cents = checked_add_ev(accrued_interest_total, interest_adjusted_total, 0, None, "netInterestCents")?;
     Ok(SinglePassOutcome {
@@ -1275,10 +1352,12 @@ fn run_single_pass(
             refunded_fees_cents: refunded_fees_total,
             unpaid_fees_cents,
             accrued_interest_cents: accrued_interest_total,
+            unpaid_interest_cents,
             interest_adjusted_cents: interest_adjusted_total,
             net_interest_cents,
             principal_paid_cents: principal_paid_total,
             ending_principal_cents: principal_cents,
+            unapplied_cash_cents: unapplied_cash_total,
         },
         fees: fee_order,
         reversed_fee_ids,
@@ -1552,29 +1631,59 @@ pub fn replay_fee_ledger(input: &FeeLedgerInput) -> Value {
 
     if !primary.reversed_fee_ids.is_empty() {
         let rev_set: HashSet<&str> = primary.reversed_fee_ids.iter().map(|s| s.as_str()).collect();
+        // Scale counterfactual strictly to the refunded/waived amount per reversed fee
+        let mut reversed_amount_by_fee: HashMap<&str, i64> = HashMap::new();
+        for f in &primary.fees {
+            if rev_set.contains(f.fee_id.as_str()) {
+                let rev_amt = f.refunded_cents.saturating_add(f.waived_cents);
+                reversed_amount_by_fee.insert(f.fee_id.as_str(), rev_amt);
+            }
+        }
         let mut clean_events = Vec::new();
         for ev in &input.events {
-            let skip = match ev {
-                FeeLedgerEvent::FeeAssess { id, .. } => rev_set.contains(id.as_str()),
-                FeeLedgerEvent::FeeRefund { fee_id, .. } | FeeLedgerEvent::FeeWaive { fee_id, .. } => {
-                    rev_set.contains(fee_id.as_str())
+            match ev {
+                FeeLedgerEvent::FeeAssess {
+                    id,
+                    sequence,
+                    effective_date,
+                    period,
+                    fee_code,
+                    amount_cents,
+                    channel,
+                    reason,
+                } if rev_set.contains(id.as_str()) => {
+                    let rev_amt = *reversed_amount_by_fee.get(id.as_str()).unwrap_or(&0);
+                    let remaining_amt = (*amount_cents - rev_amt).max(0);
+                    if remaining_amt > 0 {
+                        let next_seq = clean_events.len() + 1;
+                        let _ = sequence;
+                        clean_events.push(FeeLedgerEvent::FeeAssess {
+                            id: id.clone(),
+                            sequence: next_seq,
+                            effective_date: effective_date.clone(),
+                            period: *period,
+                            fee_code: fee_code.clone(),
+                            amount_cents: remaining_amt,
+                            channel: channel.clone(),
+                            reason: reason.clone(),
+                        });
+                    }
                 }
+                FeeLedgerEvent::FeeRefund { fee_id, .. } | FeeLedgerEvent::FeeWaive { fee_id, .. }
+                    if rev_set.contains(fee_id.as_str()) => {}
                 FeeLedgerEvent::InterestAdjust {
                     reason,
                     reference_fee_id,
                     ..
-                } => {
-                    reason == "FEE_REVERSAL_RETRO_INTEREST"
-                        || reference_fee_id
-                            .as_deref()
-                            .map(|r| rev_set.contains(r))
-                            .unwrap_or(false)
+                } if reason == "FEE_REVERSAL_RETRO_INTEREST"
+                    || reference_fee_id
+                        .as_deref()
+                        .map(|r| rev_set.contains(r))
+                        .unwrap_or(false) => {}
+                _ => {
+                    let next_seq = clean_events.len() + 1;
+                    clean_events.push(ev.with_sequence(next_seq));
                 }
-                _ => false,
-            };
-            if !skip {
-                let next_seq = clean_events.len() + 1;
-                clean_events.push(ev.with_sequence(next_seq));
             }
         }
         let clean_input = FeeLedgerInput {

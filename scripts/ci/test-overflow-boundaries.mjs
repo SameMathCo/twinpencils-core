@@ -52,7 +52,8 @@ function expectThrows(label, fn) {
     value = fn();
   } catch (err) {
     threw = true;
-    assert.ok(String(err).length > 0, `${label}: empty error`);
+    assert.ok(err instanceof Error, `${label}: expected Error instance, got ${typeof err}`);
+    assert.ok(String(err.message || err).length > 0, `${label}: empty error`);
   }
   assert.ok(threw, `${label}: expected fail-closed throw, instead returned ${JSON.stringify(value)}`);
   passed += 1;
@@ -66,7 +67,8 @@ function expectThrowsMatching(label, pattern, fn) {
     value = fn();
   } catch (err) {
     threw = true;
-    errText = String(err);
+    assert.ok(err instanceof Error, `${label}: expected Error instance, got ${typeof err}`);
+    errText = String(err.message || err);
     assert.match(errText, pattern, `${label}: error "${errText}" did not match ${pattern}`);
   }
   assert.ok(threw, `${label}: expected fail-closed throw, instead returned ${JSON.stringify(value)}`);
@@ -1055,6 +1057,215 @@ for (const [label, amt, rate, term] of [
   assert.equal(fl9999.status, 'INVALID_INPUT');
   assert.equal(fl9999.code, 'CONTRACT');
   passed += 1;
+
+  // Issues #2–#7 WASM regressions
+  const pkgJson = JSON.parse(fs.readFileSync(path.join(args.npmCoreDir, 'package.json'), 'utf8'));
+  assert.ok(
+    core.coreVersion().includes(pkgJson.version),
+    `coreVersion() "${core.coreVersion()}" must include package version ${pkgJson.version}`,
+  );
+  passed += 1;
+
+  // Issue #2: mid-period balance mod & rate override split bill scheduled interest; future cut excluded at earlier snapshot
+  const iss2 = core.evaluateServicingLoan({
+    id: 'ISS2-A',
+    name: 'Mid-period balance mod',
+    startDate: '2025-01-01',
+    snapshotDate: '2025-02-01',
+    principalCents: 1_000_000,
+    annualRateBps: 1200,
+    termMonths: 12,
+    paymentFrequency: 'MONTHLY',
+    billingModel: 'AMORTIZED',
+    allocationStrategy: 'FIFO',
+    convention: 'ACTUAL_365',
+    roundingMode: 'ROUND_HALF_EVEN',
+    balanceModifications: [{ id: 'BM1', effectiveDate: '2025-01-15', amountCents: -500_000, reason: 'Write-down' }],
+  });
+  assert.equal(iss2.bills[0].scheduledInterestCents, 7398);
+  const iss2Early = core.evaluateServicingLoan({
+    id: 'ISS2-B',
+    name: 'Future cut excluded',
+    startDate: '2025-01-01',
+    snapshotDate: '2025-02-01',
+    principalCents: 1_000_000,
+    annualRateBps: 1200,
+    termMonths: 12,
+    paymentFrequency: 'MONTHLY',
+    billingModel: 'AMORTIZED',
+    allocationStrategy: 'FIFO',
+    convention: 'ACTUAL_365',
+    roundingMode: 'ROUND_HALF_EVEN',
+    balanceModifications: [{ id: 'BM2', effectiveDate: '2025-06-01', amountCents: -500_000, reason: 'Future cut' }],
+  });
+  assert.equal(iss2Early.summary.remainingPrincipalCents, 1_000_000);
+  passed += 1;
+
+  // Issue #3: TILA origination-only invariance + quarterly APR
+  const iss3Base = core.evaluateServicingLoan({
+    id: 'ISS3-BASE',
+    name: 'TILA Base',
+    startDate: '2025-01-01',
+    snapshotDate: '2025-02-01',
+    principalCents: 1_000_000,
+    annualRateBps: 1200,
+    termMonths: 12,
+    paymentFrequency: 'MONTHLY',
+    billingModel: 'AMORTIZED',
+    allocationStrategy: 'FIFO',
+    convention: 'THIRTY_360',
+    roundingMode: 'ROUND_HALF_EVEN',
+  });
+  const iss3Late = core.evaluateServicingLoan({
+    id: 'ISS3-LATE',
+    name: 'TILA With Late Fee + Mod',
+    startDate: '2025-01-01',
+    snapshotDate: '2025-02-01',
+    principalCents: 1_000_000,
+    annualRateBps: 1200,
+    termMonths: 12,
+    paymentFrequency: 'MONTHLY',
+    billingModel: 'AMORTIZED',
+    allocationStrategy: 'FIFO',
+    convention: 'THIRTY_360',
+    roundingMode: 'ROUND_HALF_EVEN',
+    perTermFees: [{ period: 1, feeCents: 100_000, label: 'Late fee' }],
+    rateOverrides: [{ effectiveDate: '2025-03-01', annualRateBps: 0, label: 'Mod' }],
+  });
+  assert.equal(iss3Base.tila.annualPercentageRateBps, iss3Late.tila.annualPercentageRateBps);
+  assert.equal(iss3Base.tila.financeChargeCents, iss3Late.tila.financeChargeCents);
+  assert.ok(!iss3Base.tila.formattedDocument.includes('initial APR'));
+  const iss3Q = core.evaluateServicingLoan({
+    id: 'ISS3-Q',
+    name: 'TILA Quarterly',
+    startDate: '2025-01-01',
+    snapshotDate: '2025-04-01',
+    principalCents: 1_000_000,
+    annualRateBps: 1200,
+    termMonths: 4,
+    paymentFrequency: 'QUARTERLY',
+    billingModel: 'AMORTIZED',
+    allocationStrategy: 'FIFO',
+    convention: 'THIRTY_360',
+    roundingMode: 'ROUND_HALF_EVEN',
+  });
+  assert.ok(
+    Math.abs(iss3Q.tila.annualPercentageRateBps - 1200) <= 5,
+    `Quarterly APR ${iss3Q.tila.annualPercentageRateBps} expected ~1200`,
+  );
+  passed += 1;
+
+  // Issue #4: fee-ledger missed periods, short/overpaid, partial refund proportionality, grace day boundary
+  const iss4 = core.replayFeeLedger({
+    version: 'fee-ledger.v1',
+    loanId: 'ISS4-WASM',
+    asOf: '2025-03-02',
+    contract: {
+      startDate: '2025-01-01',
+      principalCents: 1_000_000,
+      annualRateBps: 1200,
+      termMonths: 12,
+      waterfall: 'INTEREST_FEES_PRINCIPAL',
+      feeRules: [
+        {
+          code: 'MODIFICATION_FEE',
+          label: 'Mod Fee',
+          category: 'SERVICING',
+          policy: 'PERMIT',
+          calculation: { mode: 'FLAT_CENTS', flatCents: 10000, maxCents: 10000 },
+          capitalizesToPrincipal: true,
+          accruesInterest: true,
+        },
+      ],
+    },
+    events: [
+      { type: 'fee_assess', id: 'E1', sequence: 1, effectiveDate: '2025-01-15', period: 1, feeCode: 'MODIFICATION_FEE', amountCents: 10000 },
+      { type: 'payment', id: 'E2', sequence: 2, effectiveDate: '2025-02-01', period: 1, amountCents: 33214 },
+      { type: 'payment', id: 'E3', sequence: 3, effectiveDate: '2025-03-01', period: 2, amountCents: 33214 },
+      { type: 'fee_refund', id: 'E4', sequence: 4, effectiveDate: '2025-03-02', period: 2, feeId: 'E1', amountCents: 100, mode: 'CREDIT_TO_PRINCIPAL' },
+    ],
+  });
+  assert.equal(iss4.status, 'CALCULATED');
+  assert.equal(iss4.retroactiveAudit.phantomInterestCents, 2);
+  passed += 1;
+
+  // Issue #5: DSI three-view $1 payment not PAID, unpaid interest preserved, due-date boundary
+  const iss5 = core.evaluateDsiThreeView({
+    startDate: '2025-01-01',
+    asOfDate: '2025-03-15',
+    principalCents: 1_000_000,
+    annualRateBps: 1200,
+    termMonths: 12,
+    convention: 'ACTUAL_365',
+    roundingMode: 'ROUND_HALF_EVEN',
+    rateChanges: [],
+    payments: [{ id: 'P1', date: '2025-02-01', amountCents: 100 }],
+  });
+  assert.equal(iss5.rows[0].termStatus, 'DELINQUENT');
+  assert.ok(iss5.endingUnpaidInterestCents > 0);
+  passed += 1;
+
+  // Issue #6: Fed holiday 2026-07-03 open + timing matches DSI replay + neutral wording
+  const iss6 = core.inferPaymentTiming(
+    {
+      originationDate: '2025-01-01',
+      periodEndDate: '2025-02-01',
+      paymentCapturedAt: '2025-01-15T18:30:00-05:00',
+      principalCents: 1_000_000,
+      paymentAmountCents: 100_000,
+      annualRateBps: 1200,
+      cutoffHour: 17,
+      cutoffMinute: 0,
+      accrualStart: 'DAY0_INCLUSIVE_HALF_OPEN',
+      ledgerTzOffsetMinutes: -300,
+    },
+    1_000_000,
+  );
+  assert.ok(!iss6.diagnosis.toLowerCase().includes('unlawful'));
+  assert.equal(
+    iss6.candidates.find((c) => c.rule === 'SAME_DAY_ZEROTH_HOUR').expectedInterestCents,
+    9726,
+  );
+  const iss6Hol = core.evaluatePaymentTiming({
+    originationDate: '2026-06-01',
+    periodEndDate: '2026-07-15',
+    paymentCapturedAt: '2026-07-02T18:30:00-04:00',
+    principalCents: 1_000_000,
+    paymentAmountCents: 100_000,
+    annualRateBps: 1200,
+    cutoffHour: 17,
+    cutoffMinute: 0,
+    accrualStart: 'DAY0_INCLUSIVE_HALF_OPEN',
+    ledgerTzOffsetMinutes: -240,
+  });
+  assert.equal(
+    iss6Hol.outcomes.find((o) => o.rule === 'NEXT_BUSINESS_DAY').effectiveDate,
+    '2026-07-03',
+  );
+  passed += 1;
+
+  // Issue #7: sub-basis-point verifyLoan + inferRoundingPolicy extra-values rejection
+  const iss7Verify = core.verifyLoan(
+    {
+      loan: {
+        id: 'ISS7-7125',
+        loanAmount: 10000,
+        annualInterestRate: 0.07125,
+        term: 12,
+        startDate: '2025-01-01',
+        payments: [{ id: 'P1', date: '2025-02-01', amount: 865.84 }],
+      },
+      reported: {
+        P1: { interest: 59.38, fees: 0, principal: 806.46, balance: 9193.54 },
+      },
+    },
+    '2025-02-01',
+  );
+  assert.equal(iss7Verify.firstDifference, undefined);
+  assert.equal(iss7Verify.endingBalanceDelta, 0);
+  expectThrows('inferRoundingPolicy extra observed values', () =>
+    core.inferRoundingPolicy(100_000, 1200, 1, [100, 99]),
+  );
 }
 
 // 4. Native release CLI boundary checks (if --cli-bin provided)
