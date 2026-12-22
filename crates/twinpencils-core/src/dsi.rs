@@ -10,14 +10,14 @@ use crate::{checked_add_i64, checked_sub_i64, i128_to_i64_checked, MAX_MONETARY_
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DsiRateSegment {
     pub effective_date: String,
     pub annual_rate_bps: i64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DsiReceipt {
     pub id: String,
     pub date: String,
@@ -25,7 +25,7 @@ pub struct DsiReceipt {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DsiInput {
     pub start_date: String,
     pub principal_cents: i64,
@@ -74,7 +74,7 @@ pub struct DsiReport {
 }
 
 /// Accrue exact interest over `[from, to)` honoring any mid-interval rate changes.
-fn accrue_across_rates(
+pub(crate) fn accrue_across_rates(
     principal_cents: i64,
     from: Ymd,
     to: Ymd,
@@ -278,7 +278,7 @@ pub fn replay_dsi_loan(input: &DsiInput) -> Result<DsiReport, String> {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DsiReamortInput {
     pub start_date: String,
     pub as_of_date: String,

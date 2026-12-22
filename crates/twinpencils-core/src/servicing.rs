@@ -12,9 +12,10 @@ use crate::calendar::{
     calculate_payoff_quote, days_between_convention, try_interest_cents_for_interval, DayCountConvention,
 };
 use crate::date::Ymd;
+use crate::dsi::accrue_across_rates;
 use crate::fixed_monthly::level_payment_cents;
 use crate::rounding::RoundingMode;
-use crate::tila::{generate_tila_disclosure_with_frequency, TilaDisclosure, TilaPaymentRow};
+use crate::tila::{generate_tila_disclosure_dated, TilaDisclosure, TilaPaymentRow};
 use crate::{checked_add_i64, checked_sub_i64, MAX_MONETARY_CENTS};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -66,7 +67,7 @@ impl PaymentFrequency {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ServicingDueDateOverride {
     pub period: u32,
     pub due_date: String,
@@ -75,7 +76,7 @@ pub struct ServicingDueDateOverride {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ServicingRateOverride {
     pub effective_date: String,
     pub annual_rate_bps: i64,
@@ -84,7 +85,7 @@ pub struct ServicingRateOverride {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ServicingPaymentOverride {
     pub period: u32,
     pub payment_cents: i64,
@@ -93,7 +94,7 @@ pub struct ServicingPaymentOverride {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ServicingBalanceMod {
     pub id: String,
     pub effective_date: String,
@@ -104,7 +105,7 @@ pub struct ServicingBalanceMod {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ServicingFeeItem {
     pub period: u32,
     pub fee_cents: i64,
@@ -113,7 +114,7 @@ pub struct ServicingFeeItem {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ServicingRefund {
     pub id: String,
     pub effective_date: String,
@@ -123,7 +124,7 @@ pub struct ServicingRefund {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ServicingDeposit {
     pub id: String,
     pub effective_date: String,
@@ -147,7 +148,7 @@ fn default_true() -> bool {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ServicingLoanInput {
     pub id: String,
     pub name: String,
@@ -422,6 +423,29 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
         return Err("balloonPaymentCents must be >= 0 and < principalCents".into());
     }
 
+    // Fail closed on typos or duplicates in customWaterfall (never silently skip unknown buckets)
+    if !input.custom_waterfall.is_empty() {
+        let mut seen = std::collections::HashSet::new();
+        for bucket in &input.custom_waterfall {
+            match bucket.as_str() {
+                "FEES" | "INTEREST" | "PRINCIPAL" => {
+                    if !seen.insert(bucket.as_str()) {
+                        return Err(format!(
+                            "Duplicate customWaterfall bucket '{}'; each of FEES, INTEREST, PRINCIPAL may appear at most once",
+                            bucket
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "Invalid customWaterfall bucket '{}'; expected one of FEES, INTEREST, PRINCIPAL",
+                        bucket
+                    ));
+                }
+            }
+        }
+    }
+
     let clamp_rate = |bps: i64| -> i64 {
         let mut out = bps;
         if let Some(floor) = input.rate_floor_bps {
@@ -517,6 +541,7 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
     // 1. Generate schedule & bills
     let mut bills: Vec<ServicingBill> = Vec::with_capacity(total_terms as usize);
     let mut bill_dates: Vec<(Ymd, Ymd)> = Vec::with_capacity(total_terms as usize);
+    let mut deferred_carried_after: Vec<i64> = Vec::with_capacity(total_terms as usize);
     let mut period_start = start;
 
     for period in 1..=total_terms {
@@ -624,6 +649,7 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
             ));
         }
         bill_dates.push((open_ymd, due));
+        deferred_carried_after.push(deferred_interest);
 
         bills.push(ServicingBill {
             bill_no: period,
@@ -671,7 +697,8 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
             balance_cents: b.closing_balance_cents,
         })
         .collect();
-    let tila = generate_tila_disclosure_with_frequency(
+    let tila = generate_tila_disclosure_dated(
+        start,
         effective_principal,
         input.origination_fee_cents,
         tila_rows,
@@ -683,6 +710,12 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
     for (idx, dep) in input.deposits.iter().enumerate() {
         let eff = Ymd::parse(&dep.effective_date)
             .ok_or_else(|| format!("Invalid deposit date for {}", dep.id))?;
+        if dep.active && !dep.is_adhoc_refund && eff < start {
+            return Err(format!(
+                "Deposit {} ({}) precedes loan startDate {}",
+                dep.id, eff, start
+            ));
+        }
         if !(1..=MAX_MONETARY_CENTS).contains(&dep.amount_cents) {
             return Err(format!(
                 "Deposit {} amount must be 1..{}",
@@ -707,35 +740,277 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
         input.custom_waterfall.clone()
     };
 
+    let base_rate = clamp_rate(input.annual_rate_bps);
     let mut deposit_traces: Vec<DepositAllocationTrace> = Vec::with_capacity(indexed_deposits.len());
     let mut total_refunded_cents = 0i64;
     let mut total_overpayment_cents = 0i64;
     let mut total_excess_principal = 0i64;
-    let mut last_applied_date = start;
-    let mut running_loan_principal =
-        checked_add_i64(input.principal_cents, total_mod_cents, "runningLoanPrincipalCents")?.max(0);
 
-    for (eff, _, dep) in indexed_deposits {
-        let active_refunds_as_of: Vec<ServicingRefund> = dep
-            .refunds
-            .iter()
-            .filter(|r| Ymd::parse(&r.effective_date).map(|d| d <= snapshot).unwrap_or(false))
-            .cloned()
-            .collect();
-        let mut refunded_as_of = 0i64;
-        for r in &active_refunds_as_of {
-            refunded_as_of = checked_add_i64(refunded_as_of, r.amount_cents.max(0), "refundedCents")?;
-        }
-        let net_cash = (dep.amount_cents - refunded_as_of).max(0);
-        let applied_now = dep.active && !dep.is_adhoc_refund && eff <= snapshot;
-        if applied_now {
-            total_refunded_cents = checked_add_i64(total_refunded_cents, refunded_as_of, "totalRefundedCents")?;
-            if eff > last_applied_date {
-                last_applied_date = eff;
+    // DSI-specific chronological ledger state (populated when billing_model == DailySimpleInterest)
+    let mut dsi_principal = input.principal_cents;
+    let mut dsi_unpaid_interest = 0i64;
+    let mut dsi_cursor = start;
+    let mut dsi_bal_mod_idx = 0usize;
+
+    if input.billing_model == BillingModel::DailySimpleInterest {
+        let advance_dsi_to = |target: Ymd,
+                              principal: &mut i64,
+                              unpaid_interest: &mut i64,
+                              cursor: &mut Ymd,
+                              mod_idx: &mut usize|
+         -> Result<(), String> {
+            while *mod_idx < bal_mods.len() && bal_mods[*mod_idx].0 <= target {
+                let (md, amt) = bal_mods[*mod_idx];
+                if md > *cursor && *principal > 0 {
+                    let (acc, _) = accrue_across_rates(
+                        *principal,
+                        *cursor,
+                        md,
+                        base_rate,
+                        &rate_overrides,
+                        input.convention,
+                        input.rounding_mode,
+                    )?;
+                    *unpaid_interest = checked_add_i64(*unpaid_interest, acc, "dsiUnpaidInterestCents")?;
+                    *cursor = md;
+                }
+                let next_p = checked_add_i64(*principal, amt, "dsiPrincipalCents")?.max(0);
+                if next_p > MAX_MONETARY_CENTS {
+                    return Err(format!("Adjusted DSI principal exceeds {}", MAX_MONETARY_CENTS));
+                }
+                *principal = next_p;
+                *mod_idx += 1;
             }
-        }
+            if target > *cursor && *principal > 0 {
+                let (acc, _) = accrue_across_rates(
+                    *principal,
+                    *cursor,
+                    target,
+                    base_rate,
+                    &rate_overrides,
+                    input.convention,
+                    input.rounding_mode,
+                )?;
+                *unpaid_interest = checked_add_i64(*unpaid_interest, acc, "dsiUnpaidInterestCents")?;
+                *cursor = target;
+            } else if target > *cursor {
+                *cursor = target;
+            }
+            Ok(())
+        };
 
-        if !applied_now || net_cash == 0 {
+        for (eff, _, dep) in indexed_deposits {
+            let active_refunds_as_of: Vec<ServicingRefund> = dep
+                .refunds
+                .iter()
+                .filter(|r| Ymd::parse(&r.effective_date).map(|d| d <= snapshot).unwrap_or(false))
+                .cloned()
+                .collect();
+            let mut refunded_as_of = 0i64;
+            for r in &active_refunds_as_of {
+                refunded_as_of = checked_add_i64(refunded_as_of, r.amount_cents.max(0), "refundedCents")?;
+            }
+            let net_cash = (dep.amount_cents - refunded_as_of).max(0);
+            let applied_now = dep.active && !dep.is_adhoc_refund && eff <= snapshot;
+            if applied_now {
+                total_refunded_cents = checked_add_i64(total_refunded_cents, refunded_as_of, "totalRefundedCents")?;
+            }
+
+            if !applied_now || net_cash == 0 {
+                deposit_traces.push(DepositAllocationTrace {
+                    deposit_id: dep.id.clone(),
+                    effective_date: eff.to_iso(),
+                    channel: dep.channel.clone(),
+                    note: dep.note.clone(),
+                    gross_amount_cents: dep.amount_cents,
+                    refunded_cents: refunded_as_of,
+                    net_applied_cents: 0,
+                    excess_to_principal_cents: 0,
+                    unallocated_excess_cents: 0,
+                    allocated_fees_cents: 0,
+                    allocated_interest_cents: 0,
+                    allocated_principal_cents: 0,
+                    loan_principal_before_cents: dsi_principal,
+                    loan_principal_after_cents: dsi_principal,
+                    bills_touched: Vec::new(),
+                    bill_allocations: Vec::new(),
+                    refunds: active_refunds_as_of,
+                    active: dep.active,
+                    applied_as_of_snapshot: applied_now,
+                });
+                continue;
+            }
+
+            advance_dsi_to(
+                eff,
+                &mut dsi_principal,
+                &mut dsi_unpaid_interest,
+                &mut dsi_cursor,
+                &mut dsi_bal_mod_idx,
+            )?;
+
+            let loan_prin_before = dsi_principal;
+            let mut remaining = net_cash;
+            let mut dep_fees = 0i64;
+            let mut dep_int = 0i64;
+            let mut dep_prin = 0i64;
+            let mut touched: Vec<u32> = Vec::new();
+            let mut bill_allocs: Vec<DepositBillAllocation> = Vec::new();
+
+            let dsi_order: Vec<&str> = if input.allocation_strategy == AllocationStrategy::CustomOrder {
+                waterfall.iter().map(|s| s.as_str()).collect()
+            } else {
+                vec!["FEES", "INTEREST", "PRINCIPAL"]
+            };
+
+            for bucket in dsi_order {
+                if remaining <= 0 {
+                    break;
+                }
+                match bucket {
+                    "FEES" => {
+                        for (bi, b) in bills.iter_mut().enumerate() {
+                            if remaining <= 0 {
+                                break;
+                            }
+                            let (open_ymd, due_ymd) = bill_dates[bi];
+                            if due_ymd > eff && open_ymd > eff {
+                                continue;
+                            }
+                            let fee_due = (b.scheduled_fees_cents - b.paid_fees_cents).max(0);
+                            if fee_due == 0 {
+                                continue;
+                            }
+                            let pf = remaining.min(fee_due);
+                            remaining -= pf;
+                            b.paid_fees_cents = checked_add_i64(b.paid_fees_cents, pf, "paidFeesCents")?;
+                            b.total_paid_cents = checked_add_i64(b.total_paid_cents, pf, "billTotalPaidCents")?;
+                            b.remaining_due_cents -= pf;
+                            b.payments.push(BillPaymentSlice {
+                                deposit_id: dep.id.clone(),
+                                effective_date: eff.to_iso(),
+                                allocated_fees_cents: pf,
+                                allocated_interest_cents: 0,
+                                allocated_principal_cents: 0,
+                                total_cents: pf,
+                            });
+                            dep_fees = checked_add_i64(dep_fees, pf, "depositFeesCents")?;
+                            if !touched.contains(&b.bill_no) {
+                                touched.push(b.bill_no);
+                            }
+                            bill_allocs.push(DepositBillAllocation {
+                                bill_no: b.bill_no,
+                                due_date: b.due_date.clone(),
+                                allocated_fees_cents: pf,
+                                allocated_interest_cents: 0,
+                                allocated_principal_cents: 0,
+                                total_cents: pf,
+                                bill_remaining_after_cents: b.remaining_due_cents,
+                            });
+                        }
+                    }
+                    "INTEREST" => {
+                        let pi = remaining.min(dsi_unpaid_interest);
+                        dsi_unpaid_interest -= pi;
+                        remaining -= pi;
+                        dep_int = checked_add_i64(dep_int, pi, "depositInterestCents")?;
+                    }
+                    "PRINCIPAL" => {
+                        let pp = remaining.min(dsi_principal);
+                        dsi_principal -= pp;
+                        remaining -= pp;
+                        dep_prin = checked_add_i64(dep_prin, pp, "depositPrincipalCents")?;
+                    }
+                    _ => unreachable!("customWaterfall validated upfront"),
+                }
+            }
+
+            // Reconcile applied interest + principal cash against scheduled bill obligations for status/delinquency tracking
+            let mut bill_budget = checked_add_i64(dep_int, dep_prin, "dsiBillBudgetCents")?;
+            let bill_order: Vec<usize> = match input.allocation_strategy {
+                AllocationStrategy::Lifo => {
+                    let mut due_now: Vec<usize> = (0..bills.len())
+                        .filter(|&i| {
+                            bills[i].remaining_due_cents > 0
+                                && bills[i].due_date.as_str() <= input.snapshot_date.as_str()
+                        })
+                        .rev()
+                        .collect();
+                    let mut future: Vec<usize> = (0..bills.len())
+                        .filter(|&i| {
+                            bills[i].remaining_due_cents > 0
+                                && bills[i].due_date.as_str() > input.snapshot_date.as_str()
+                        })
+                        .collect();
+                    due_now.append(&mut future);
+                    due_now
+                }
+                _ => (0..bills.len()).filter(|&i| bills[i].remaining_due_cents > 0).collect(),
+            };
+            for bi in bill_order {
+                if bill_budget <= 0 {
+                    break;
+                }
+                let b = &mut bills[bi];
+                let i_rem = (b.scheduled_interest_cents - b.paid_interest_cents).max(0);
+                let p_rem = (b.scheduled_principal_cents - b.paid_principal_cents).max(0);
+                let pi = bill_budget.min(i_rem);
+                bill_budget -= pi;
+                let pp = bill_budget.min(p_rem);
+                bill_budget -= pp;
+                let spent = checked_add_i64(pi, pp, "dsiBillSpentCents")?;
+                if spent > 0 {
+                    b.paid_interest_cents = checked_add_i64(b.paid_interest_cents, pi, "paidInterestCents")?;
+                    b.paid_principal_cents = checked_add_i64(b.paid_principal_cents, pp, "paidPrincipalCents")?;
+                    b.total_paid_cents = checked_add_i64(b.total_paid_cents, spent, "billTotalPaidCents")?;
+                    b.remaining_due_cents -= spent;
+                    if let Some(last_slice) = b.payments.last_mut().filter(|s| s.deposit_id == dep.id) {
+                        last_slice.allocated_interest_cents =
+                            checked_add_i64(last_slice.allocated_interest_cents, pi, "sliceIntCents")?;
+                        last_slice.allocated_principal_cents =
+                            checked_add_i64(last_slice.allocated_principal_cents, pp, "slicePrinCents")?;
+                        last_slice.total_cents = checked_add_i64(last_slice.total_cents, spent, "sliceTotalCents")?;
+                    } else {
+                        b.payments.push(BillPaymentSlice {
+                            deposit_id: dep.id.clone(),
+                            effective_date: eff.to_iso(),
+                            allocated_fees_cents: 0,
+                            allocated_interest_cents: pi,
+                            allocated_principal_cents: pp,
+                            total_cents: spent,
+                        });
+                    }
+                    if !touched.contains(&b.bill_no) {
+                        touched.push(b.bill_no);
+                    }
+                    if let Some(existing) = bill_allocs.iter_mut().find(|a| a.bill_no == b.bill_no) {
+                        existing.allocated_interest_cents =
+                            checked_add_i64(existing.allocated_interest_cents, pi, "billAllocInterestCents")?;
+                        existing.allocated_principal_cents =
+                            checked_add_i64(existing.allocated_principal_cents, pp, "billAllocPrincipalCents")?;
+                        existing.total_cents = checked_add_i64(existing.total_cents, spent, "billAllocTotalCents")?;
+                        existing.bill_remaining_after_cents = b.remaining_due_cents;
+                    } else {
+                        bill_allocs.push(DepositBillAllocation {
+                            bill_no: b.bill_no,
+                            due_date: b.due_date.clone(),
+                            allocated_fees_cents: 0,
+                            allocated_interest_cents: pi,
+                            allocated_principal_cents: pp,
+                            total_cents: spent,
+                            bill_remaining_after_cents: b.remaining_due_cents,
+                        });
+                    }
+                }
+            }
+
+            let net_applied = checked_add_i64(
+                checked_add_i64(dep_fees, dep_int, "netAppliedCents")?,
+                dep_prin,
+                "netAppliedCents",
+            )?;
+            total_overpayment_cents =
+                checked_add_i64(total_overpayment_cents, remaining, "unallocatedOverpaymentCents")?;
             deposit_traces.push(DepositAllocationTrace {
                 deposit_id: dep.id.clone(),
                 effective_date: eff.to_iso(),
@@ -743,89 +1018,241 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
                 note: dep.note.clone(),
                 gross_amount_cents: dep.amount_cents,
                 refunded_cents: refunded_as_of,
-                net_applied_cents: 0,
+                net_applied_cents: net_applied,
                 excess_to_principal_cents: 0,
-                unallocated_excess_cents: 0,
-                allocated_fees_cents: 0,
-                allocated_interest_cents: 0,
-                allocated_principal_cents: 0,
-                loan_principal_before_cents: running_loan_principal,
-                loan_principal_after_cents: running_loan_principal,
-                bills_touched: Vec::new(),
-                bill_allocations: Vec::new(),
+                unallocated_excess_cents: remaining,
+                allocated_fees_cents: dep_fees,
+                allocated_interest_cents: dep_int,
+                allocated_principal_cents: dep_prin,
+                loan_principal_before_cents: loan_prin_before,
+                loan_principal_after_cents: dsi_principal,
+                bills_touched: touched,
+                bill_allocations: bill_allocs,
                 refunds: active_refunds_as_of,
                 active: dep.active,
-                applied_as_of_snapshot: applied_now,
+                applied_as_of_snapshot: true,
             });
-            continue;
         }
 
-        let loan_prin_before = running_loan_principal;
-        let mut remaining = net_cash;
-        let mut dep_fees = 0i64;
-        let mut dep_int = 0i64;
-        let mut dep_prin = 0i64;
-        let mut touched: Vec<u32> = Vec::new();
-        let mut bill_allocs: Vec<DepositBillAllocation> = Vec::new();
+        if snapshot >= dsi_cursor {
+            advance_dsi_to(
+                snapshot,
+                &mut dsi_principal,
+                &mut dsi_unpaid_interest,
+                &mut dsi_cursor,
+                &mut dsi_bal_mod_idx,
+            )?;
+        }
+    } else {
+        let mut running_loan_principal =
+            checked_add_i64(input.principal_cents, total_mod_cents, "runningLoanPrincipalCents")?.max(0);
 
-        // Build bill traversal order based on AllocationStrategy.
-        // When convert_excess_to_principal is enabled, only satisfy bills due by max(eff, snapshot)
-        // so leftover cash curtails principal directly instead of pre-paying future interest.
-        let bill_cutoff = if eff > snapshot { eff.to_iso() } else { input.snapshot_date.clone() };
-        let open_indices: Vec<usize> = match input.allocation_strategy {
-            AllocationStrategy::Fifo | AllocationStrategy::CustomOrder => (0..bills.len())
-                .filter(|&i| {
-                    bills[i].remaining_due_cents > 0
-                        && (!input.convert_excess_to_principal || bills[i].due_date <= bill_cutoff)
-                })
-                .collect(),
-            AllocationStrategy::Lifo => {
-                // LIFO prioritizes most recent due/open bills up to snapshot first, then remaining newest-first
-                let mut due_now: Vec<usize> = (0..bills.len())
+        for (eff, _, dep) in indexed_deposits {
+            let active_refunds_as_of: Vec<ServicingRefund> = dep
+                .refunds
+                .iter()
+                .filter(|r| Ymd::parse(&r.effective_date).map(|d| d <= snapshot).unwrap_or(false))
+                .cloned()
+                .collect();
+            let mut refunded_as_of = 0i64;
+            for r in &active_refunds_as_of {
+                refunded_as_of = checked_add_i64(refunded_as_of, r.amount_cents.max(0), "refundedCents")?;
+            }
+            let net_cash = (dep.amount_cents - refunded_as_of).max(0);
+            let applied_now = dep.active && !dep.is_adhoc_refund && eff <= snapshot;
+            if applied_now {
+                total_refunded_cents = checked_add_i64(total_refunded_cents, refunded_as_of, "totalRefundedCents")?;
+            }
+
+            if !applied_now || net_cash == 0 {
+                deposit_traces.push(DepositAllocationTrace {
+                    deposit_id: dep.id.clone(),
+                    effective_date: eff.to_iso(),
+                    channel: dep.channel.clone(),
+                    note: dep.note.clone(),
+                    gross_amount_cents: dep.amount_cents,
+                    refunded_cents: refunded_as_of,
+                    net_applied_cents: 0,
+                    excess_to_principal_cents: 0,
+                    unallocated_excess_cents: 0,
+                    allocated_fees_cents: 0,
+                    allocated_interest_cents: 0,
+                    allocated_principal_cents: 0,
+                    loan_principal_before_cents: running_loan_principal,
+                    loan_principal_after_cents: running_loan_principal,
+                    bills_touched: Vec::new(),
+                    bill_allocations: Vec::new(),
+                    refunds: active_refunds_as_of,
+                    active: dep.active,
+                    applied_as_of_snapshot: applied_now,
+                });
+                continue;
+            }
+
+            let loan_prin_before = running_loan_principal;
+            let mut remaining = net_cash;
+            let mut dep_fees = 0i64;
+            let mut dep_int = 0i64;
+            let mut dep_prin = 0i64;
+            let mut touched: Vec<u32> = Vec::new();
+            let mut bill_allocs: Vec<DepositBillAllocation> = Vec::new();
+
+            // Build bill traversal order based on AllocationStrategy.
+            // When convert_excess_to_principal is enabled, only satisfy bills due by max(eff, snapshot)
+            // so leftover cash curtails principal directly instead of pre-paying future interest.
+            let bill_cutoff = if eff > snapshot { eff.to_iso() } else { input.snapshot_date.clone() };
+            let open_indices: Vec<usize> = match input.allocation_strategy {
+                AllocationStrategy::Fifo | AllocationStrategy::CustomOrder => (0..bills.len())
+                    .filter(|&i| {
+                        bills[i].remaining_due_cents > 0
+                            && (!input.convert_excess_to_principal || bills[i].due_date <= bill_cutoff)
+                    })
+                    .collect(),
+                AllocationStrategy::Lifo => {
+                    // LIFO prioritizes most recent due/open bills up to snapshot first, then remaining newest-first
+                    let mut due_now: Vec<usize> = (0..bills.len())
+                        .filter(|&i| {
+                            bills[i].remaining_due_cents > 0
+                                && bills[i].due_date.as_str() <= input.snapshot_date.as_str()
+                        })
+                        .rev()
+                        .collect();
+                    let mut future: Vec<usize> = (0..bills.len())
+                        .filter(|&i| {
+                            bills[i].remaining_due_cents > 0
+                                && bills[i].due_date.as_str() > input.snapshot_date.as_str()
+                        })
+                        .collect();
+                    due_now.append(&mut future);
+                    due_now
+                }
+                AllocationStrategy::EqualDistribution => (0..bills.len())
                     .filter(|&i| {
                         bills[i].remaining_due_cents > 0
                             && bills[i].due_date.as_str() <= input.snapshot_date.as_str()
                     })
-                    .rev()
-                    .collect();
-                let mut future: Vec<usize> = (0..bills.len())
-                    .filter(|&i| {
-                        bills[i].remaining_due_cents > 0
-                            && bills[i].due_date.as_str() > input.snapshot_date.as_str()
-                    })
-                    .collect();
-                due_now.append(&mut future);
-                due_now
-            }
-            AllocationStrategy::EqualDistribution => (0..bills.len())
-                .filter(|&i| {
-                    bills[i].remaining_due_cents > 0
-                        && bills[i].due_date.as_str() <= input.snapshot_date.as_str()
-                })
-                .collect(),
-        };
+                    .collect(),
+            };
 
-        if input.allocation_strategy == AllocationStrategy::EqualDistribution && !open_indices.is_empty() {
-            let n = open_indices.len() as i64;
-            let share = remaining / n;
-            let mut extra = remaining % n;
-            for &bi in &open_indices {
-                let mut budget = share + if extra > 0 { extra -= 1; 1 } else { 0 };
+            if input.allocation_strategy == AllocationStrategy::EqualDistribution && !open_indices.is_empty() {
+                let n = open_indices.len() as i64;
+                let share = remaining / n;
+                let mut extra = remaining % n;
+                for &bi in &open_indices {
+                    let mut budget = share + if extra > 0 { extra -= 1; 1 } else { 0 };
+                    let b = &mut bills[bi];
+                    let f_rem = b.scheduled_fees_cents - b.paid_fees_cents;
+                    let i_rem = b.scheduled_interest_cents - b.paid_interest_cents;
+                    let p_rem = b.scheduled_principal_cents - b.paid_principal_cents;
+                    let pf = budget.min(f_rem);
+                    budget -= pf;
+                    let pi = budget.min(i_rem);
+                    budget -= pi;
+                    let pp = budget.min(p_rem);
+                    let spent = pf + pi + pp;
+                    if spent > 0 {
+                        b.paid_fees_cents += pf;
+                        b.paid_interest_cents += pi;
+                        b.paid_principal_cents += pp;
+                        b.total_paid_cents += spent;
+                        b.remaining_due_cents -= spent;
+                        b.payments.push(BillPaymentSlice {
+                            deposit_id: dep.id.clone(),
+                            effective_date: eff.to_iso(),
+                            allocated_fees_cents: pf,
+                            allocated_interest_cents: pi,
+                            allocated_principal_cents: pp,
+                            total_cents: spent,
+                        });
+                        dep_fees += pf;
+                        dep_int += pi;
+                        dep_prin += pp;
+                        touched.push(b.bill_no);
+                        bill_allocs.push(DepositBillAllocation {
+                            bill_no: b.bill_no,
+                            due_date: b.due_date.clone(),
+                            allocated_fees_cents: pf,
+                            allocated_interest_cents: pi,
+                            allocated_principal_cents: pp,
+                            total_cents: spent,
+                            bill_remaining_after_cents: b.remaining_due_cents,
+                        });
+                        remaining -= spent;
+                    }
+                }
+            }
+
+            // Standard allocation (and sweep any leftover from EqualDistribution across open bills FIFO)
+            let sweep_indices: Vec<usize> = if input.allocation_strategy == AllocationStrategy::EqualDistribution {
+                (0..bills.len()).filter(|&i| bills[i].remaining_due_cents > 0).collect()
+            } else {
+                open_indices
+            };
+
+            for bi in sweep_indices {
+                if remaining <= 0 {
+                    break;
+                }
                 let b = &mut bills[bi];
-                let f_rem = b.scheduled_fees_cents - b.paid_fees_cents;
-                let i_rem = b.scheduled_interest_cents - b.paid_interest_cents;
-                let p_rem = b.scheduled_principal_cents - b.paid_principal_cents;
-                let pf = budget.min(f_rem);
-                budget -= pf;
-                let pi = budget.min(i_rem);
-                budget -= pi;
-                let pp = budget.min(p_rem);
-                let spent = pf + pi + pp;
+                if b.remaining_due_cents <= 0 {
+                    continue;
+                }
+                let mut pf = 0i64;
+                let mut pi = 0i64;
+                let mut pp = 0i64;
+                let order: &[String] = if input.allocation_strategy == AllocationStrategy::CustomOrder {
+                    &waterfall
+                } else {
+                    &[]
+                };
+                let steps_order = if order.is_empty() {
+                    ["FEES", "INTEREST", "PRINCIPAL"].as_slice()
+                } else {
+                    &[]
+                };
+
+                let mut apply_bucket = |bucket: &str, rem: &mut i64| match bucket {
+                    "FEES" => {
+                        let due = b.scheduled_fees_cents - b.paid_fees_cents - pf;
+                        let pay = (*rem).min(due.max(0));
+                        pf += pay;
+                        *rem -= pay;
+                    }
+                    "INTEREST" => {
+                        let due = b.scheduled_interest_cents - b.paid_interest_cents - pi;
+                        let pay = (*rem).min(due.max(0));
+                        pi += pay;
+                        *rem -= pay;
+                    }
+                    "PRINCIPAL" => {
+                        let due = b.scheduled_principal_cents - b.paid_principal_cents - pp;
+                        let pay = (*rem).min(due.max(0));
+                        pp += pay;
+                        *rem -= pay;
+                    }
+                    _ => unreachable!("customWaterfall validated upfront"),
+                };
+
+                if !order.is_empty() {
+                    for bucket in order {
+                        apply_bucket(bucket.as_str(), &mut remaining);
+                    }
+                } else {
+                    for &bucket in steps_order {
+                        apply_bucket(bucket, &mut remaining);
+                    }
+                }
+
+                let spent = checked_add_i64(
+                    checked_add_i64(pf, pi, "billSpentCents")?,
+                    pp,
+                    "billSpentCents",
+                )?;
                 if spent > 0 {
-                    b.paid_fees_cents += pf;
-                    b.paid_interest_cents += pi;
-                    b.paid_principal_cents += pp;
-                    b.total_paid_cents += spent;
+                    b.paid_fees_cents = checked_add_i64(b.paid_fees_cents, pf, "paidFeesCents")?;
+                    b.paid_interest_cents = checked_add_i64(b.paid_interest_cents, pi, "paidInterestCents")?;
+                    b.paid_principal_cents = checked_add_i64(b.paid_principal_cents, pp, "paidPrincipalCents")?;
+                    b.total_paid_cents = checked_add_i64(b.total_paid_cents, spent, "billTotalPaidCents")?;
                     b.remaining_due_cents -= spent;
                     b.payments.push(BillPaymentSlice {
                         deposit_id: dep.id.clone(),
@@ -835,174 +1262,77 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
                         allocated_principal_cents: pp,
                         total_cents: spent,
                     });
-                    dep_fees += pf;
-                    dep_int += pi;
-                    dep_prin += pp;
-                    touched.push(b.bill_no);
-                    bill_allocs.push(DepositBillAllocation {
-                        bill_no: b.bill_no,
-                        due_date: b.due_date.clone(),
-                        allocated_fees_cents: pf,
-                        allocated_interest_cents: pi,
-                        allocated_principal_cents: pp,
-                        total_cents: spent,
-                        bill_remaining_after_cents: b.remaining_due_cents,
-                    });
-                    remaining -= spent;
+                    dep_fees = checked_add_i64(dep_fees, pf, "depositFeesCents")?;
+                    dep_int = checked_add_i64(dep_int, pi, "depositInterestCents")?;
+                    dep_prin = checked_add_i64(dep_prin, pp, "depositPrincipalCents")?;
+                    if !touched.contains(&b.bill_no) {
+                        touched.push(b.bill_no);
+                    }
+                    if let Some(existing) = bill_allocs.iter_mut().find(|a| a.bill_no == b.bill_no) {
+                        existing.allocated_fees_cents =
+                            checked_add_i64(existing.allocated_fees_cents, pf, "billAllocFeesCents")?;
+                        existing.allocated_interest_cents =
+                            checked_add_i64(existing.allocated_interest_cents, pi, "billAllocInterestCents")?;
+                        existing.allocated_principal_cents =
+                            checked_add_i64(existing.allocated_principal_cents, pp, "billAllocPrincipalCents")?;
+                        existing.total_cents = checked_add_i64(existing.total_cents, spent, "billAllocTotalCents")?;
+                        existing.bill_remaining_after_cents = b.remaining_due_cents;
+                    } else {
+                        bill_allocs.push(DepositBillAllocation {
+                            bill_no: b.bill_no,
+                            due_date: b.due_date.clone(),
+                            allocated_fees_cents: pf,
+                            allocated_interest_cents: pi,
+                            allocated_principal_cents: pp,
+                            total_cents: spent,
+                            bill_remaining_after_cents: b.remaining_due_cents,
+                        });
+                    }
                 }
             }
+
+            // Optional excess-to-principal conversion when all open bills are paid
+            let mut dep_excess_prin = 0i64;
+            if remaining > 0 && input.convert_excess_to_principal {
+                let mut already_paid_prin = 0i64;
+                for b in &bills {
+                    already_paid_prin =
+                        checked_add_i64(already_paid_prin, b.paid_principal_cents, "alreadyPaidPrincipalCents")?;
+                }
+                let base_prin = checked_add_i64(input.principal_cents, total_mod_cents, "excessPrincipalBase")?;
+                let paid_so_far = checked_add_i64(already_paid_prin, total_excess_principal, "excessPrincipalPaid")?;
+                let rem_prin_now = checked_sub_i64(base_prin, paid_so_far, "remainingPrincipalForExcess")?.max(0);
+                dep_excess_prin = remaining.min(rem_prin_now);
+                remaining -= dep_excess_prin;
+                total_excess_principal =
+                    checked_add_i64(total_excess_principal, dep_excess_prin, "totalExcessPrincipalCents")?;
+                dep_prin = checked_add_i64(dep_prin, dep_excess_prin, "depositPrincipalCents")?;
+            }
+            running_loan_principal = (running_loan_principal - dep_prin).max(0);
+            total_overpayment_cents =
+                checked_add_i64(total_overpayment_cents, remaining, "unallocatedOverpaymentCents")?;
+            deposit_traces.push(DepositAllocationTrace {
+                deposit_id: dep.id.clone(),
+                effective_date: eff.to_iso(),
+                channel: dep.channel.clone(),
+                note: dep.note.clone(),
+                gross_amount_cents: dep.amount_cents,
+                refunded_cents: refunded_as_of,
+                net_applied_cents: net_cash - remaining,
+                excess_to_principal_cents: dep_excess_prin,
+                unallocated_excess_cents: remaining,
+                allocated_fees_cents: dep_fees,
+                allocated_interest_cents: dep_int,
+                allocated_principal_cents: dep_prin,
+                loan_principal_before_cents: loan_prin_before,
+                loan_principal_after_cents: running_loan_principal,
+                bills_touched: touched,
+                bill_allocations: bill_allocs,
+                refunds: active_refunds_as_of,
+                active: dep.active,
+                applied_as_of_snapshot: true,
+            });
         }
-
-        // Standard allocation (and sweep any leftover from EqualDistribution across open bills FIFO)
-        let sweep_indices: Vec<usize> = if input.allocation_strategy == AllocationStrategy::EqualDistribution {
-            (0..bills.len()).filter(|&i| bills[i].remaining_due_cents > 0).collect()
-        } else {
-            open_indices
-        };
-
-        for bi in sweep_indices {
-            if remaining <= 0 {
-                break;
-            }
-            let b = &mut bills[bi];
-            if b.remaining_due_cents <= 0 {
-                continue;
-            }
-            let mut pf = 0i64;
-            let mut pi = 0i64;
-            let mut pp = 0i64;
-            let order: &[String] = if input.allocation_strategy == AllocationStrategy::CustomOrder {
-                &waterfall
-            } else {
-                &[]
-            };
-            let steps_order = if order.is_empty() {
-                ["FEES", "INTEREST", "PRINCIPAL"].as_slice()
-            } else {
-                &[]
-            };
-
-            let mut apply_bucket = |bucket: &str, rem: &mut i64| match bucket {
-                "FEES" => {
-                    let due = b.scheduled_fees_cents - b.paid_fees_cents - pf;
-                    let pay = (*rem).min(due.max(0));
-                    pf += pay;
-                    *rem -= pay;
-                }
-                "INTEREST" => {
-                    let due = b.scheduled_interest_cents - b.paid_interest_cents - pi;
-                    let pay = (*rem).min(due.max(0));
-                    pi += pay;
-                    *rem -= pay;
-                }
-                "PRINCIPAL" => {
-                    let due = b.scheduled_principal_cents - b.paid_principal_cents - pp;
-                    let pay = (*rem).min(due.max(0));
-                    pp += pay;
-                    *rem -= pay;
-                }
-                _ => {}
-            };
-
-            if !order.is_empty() {
-                for bucket in order {
-                    apply_bucket(bucket.as_str(), &mut remaining);
-                }
-            } else {
-                for &bucket in steps_order {
-                    apply_bucket(bucket, &mut remaining);
-                }
-            }
-
-            let spent = checked_add_i64(
-                checked_add_i64(pf, pi, "billSpentCents")?,
-                pp,
-                "billSpentCents",
-            )?;
-            if spent > 0 {
-                b.paid_fees_cents = checked_add_i64(b.paid_fees_cents, pf, "paidFeesCents")?;
-                b.paid_interest_cents = checked_add_i64(b.paid_interest_cents, pi, "paidInterestCents")?;
-                b.paid_principal_cents = checked_add_i64(b.paid_principal_cents, pp, "paidPrincipalCents")?;
-                b.total_paid_cents = checked_add_i64(b.total_paid_cents, spent, "billTotalPaidCents")?;
-                b.remaining_due_cents -= spent;
-                b.payments.push(BillPaymentSlice {
-                    deposit_id: dep.id.clone(),
-                    effective_date: eff.to_iso(),
-                    allocated_fees_cents: pf,
-                    allocated_interest_cents: pi,
-                    allocated_principal_cents: pp,
-                    total_cents: spent,
-                });
-                dep_fees = checked_add_i64(dep_fees, pf, "depositFeesCents")?;
-                dep_int = checked_add_i64(dep_int, pi, "depositInterestCents")?;
-                dep_prin = checked_add_i64(dep_prin, pp, "depositPrincipalCents")?;
-                if !touched.contains(&b.bill_no) {
-                    touched.push(b.bill_no);
-                }
-                if let Some(existing) = bill_allocs.iter_mut().find(|a| a.bill_no == b.bill_no) {
-                    existing.allocated_fees_cents =
-                        checked_add_i64(existing.allocated_fees_cents, pf, "billAllocFeesCents")?;
-                    existing.allocated_interest_cents =
-                        checked_add_i64(existing.allocated_interest_cents, pi, "billAllocInterestCents")?;
-                    existing.allocated_principal_cents =
-                        checked_add_i64(existing.allocated_principal_cents, pp, "billAllocPrincipalCents")?;
-                    existing.total_cents = checked_add_i64(existing.total_cents, spent, "billAllocTotalCents")?;
-                    existing.bill_remaining_after_cents = b.remaining_due_cents;
-                } else {
-                    bill_allocs.push(DepositBillAllocation {
-                        bill_no: b.bill_no,
-                        due_date: b.due_date.clone(),
-                        allocated_fees_cents: pf,
-                        allocated_interest_cents: pi,
-                        allocated_principal_cents: pp,
-                        total_cents: spent,
-                        bill_remaining_after_cents: b.remaining_due_cents,
-                    });
-                }
-            }
-        }
-
-        // Optional excess-to-principal conversion when all open bills are paid
-        let mut dep_excess_prin = 0i64;
-        if remaining > 0 && input.convert_excess_to_principal {
-            let mut already_paid_prin = 0i64;
-            for b in &bills {
-                already_paid_prin =
-                    checked_add_i64(already_paid_prin, b.paid_principal_cents, "alreadyPaidPrincipalCents")?;
-            }
-            let base_prin = checked_add_i64(input.principal_cents, total_mod_cents, "excessPrincipalBase")?;
-            let paid_so_far = checked_add_i64(already_paid_prin, total_excess_principal, "excessPrincipalPaid")?;
-            let rem_prin_now = checked_sub_i64(base_prin, paid_so_far, "remainingPrincipalForExcess")?.max(0);
-            dep_excess_prin = remaining.min(rem_prin_now);
-            remaining -= dep_excess_prin;
-            total_excess_principal =
-                checked_add_i64(total_excess_principal, dep_excess_prin, "totalExcessPrincipalCents")?;
-            dep_prin = checked_add_i64(dep_prin, dep_excess_prin, "depositPrincipalCents")?;
-        }
-        running_loan_principal = (running_loan_principal - dep_prin).max(0);
-        total_overpayment_cents =
-            checked_add_i64(total_overpayment_cents, remaining, "unallocatedOverpaymentCents")?;
-        deposit_traces.push(DepositAllocationTrace {
-            deposit_id: dep.id.clone(),
-            effective_date: eff.to_iso(),
-            channel: dep.channel.clone(),
-            note: dep.note.clone(),
-            gross_amount_cents: dep.amount_cents,
-            refunded_cents: refunded_as_of,
-            net_applied_cents: net_cash - remaining,
-            excess_to_principal_cents: dep_excess_prin,
-            unallocated_excess_cents: remaining,
-            allocated_fees_cents: dep_fees,
-            allocated_interest_cents: dep_int,
-            allocated_principal_cents: dep_prin,
-            loan_principal_before_cents: loan_prin_before,
-            loan_principal_after_cents: running_loan_principal,
-            bills_touched: touched,
-            bill_allocations: bill_allocs,
-            refunds: active_refunds_as_of,
-            active: dep.active,
-            applied_as_of_snapshot: true,
-        });
     }
 
     // 3. Classify bill statuses as of snapshot_date & compute highlights/payoff
@@ -1056,18 +1386,20 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
     }
 
     let mut total_paid_principal = 0i64;
+    let mut total_paid_interest = 0i64;
+    let mut total_paid_fees = 0i64;
     for d in deposit_traces.iter().filter(|d| d.applied_as_of_snapshot) {
         total_paid_principal =
             checked_add_i64(total_paid_principal, d.allocated_principal_cents, "totalPaidPrincipalCents")?;
+        total_paid_interest =
+            checked_add_i64(total_paid_interest, d.allocated_interest_cents, "totalPaidInterestCents")?;
+        total_paid_fees =
+            checked_add_i64(total_paid_fees, d.allocated_fees_cents, "totalPaidFeesCents")?;
     }
-    let mut total_paid_interest = 0i64;
-    let mut total_paid_fees = 0i64;
     let mut total_scheduled_interest_cents = 0i64;
     let mut total_scheduled_fees_cents = 0i64;
     let mut unpaid_fees_now = 0i64;
-    for b in &bills {
-        total_paid_interest = checked_add_i64(total_paid_interest, b.paid_interest_cents, "totalPaidInterestCents")?;
-        total_paid_fees = checked_add_i64(total_paid_fees, b.paid_fees_cents, "totalPaidFeesCents")?;
+    for (b, &(_, due_ymd)) in bills.iter().zip(bill_dates.iter()) {
         total_scheduled_interest_cents = checked_add_i64(
             total_scheduled_interest_cents,
             b.scheduled_interest_cents,
@@ -1078,7 +1410,7 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
             b.scheduled_fees_cents,
             "totalScheduledFeesCents",
         )?;
-        if b.due_date.as_str() <= input.snapshot_date.as_str() {
+        if due_ymd <= snapshot {
             unpaid_fees_now = checked_add_i64(
                 unpaid_fees_now,
                 (b.scheduled_fees_cents - b.paid_fees_cents).max(0),
@@ -1086,43 +1418,120 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
             )?;
         }
     }
-    let remaining_principal = checked_sub_i64(
-        checked_add_i64(input.principal_cents, total_mod_cents, "remainingPrincipalCents")?,
-        total_paid_principal,
-        "remainingPrincipalCents",
-    )?
-    .max(0);
 
     let active_rate_at_snapshot = rate_overrides
         .iter()
         .rev()
         .find(|(d, _)| *d <= snapshot)
         .map(|(_, r)| *r)
-        .unwrap_or_else(|| clamp_rate(input.annual_rate_bps));
+        .unwrap_or(base_rate);
 
-    let payoff_from = if snapshot >= last_applied_date {
-        last_applied_date
+    let (remaining_principal, accrued_interest_to_snapshot_cents, payoff_quote_cents, per_diem_micro_cents) =
+        if input.billing_model == BillingModel::DailySimpleInterest {
+            let per_diem = calculate_payoff_quote(
+                dsi_principal,
+                active_rate_at_snapshot,
+                &snapshot.to_iso(),
+                &snapshot.to_iso(),
+                input.convention,
+                input.rounding_mode,
+                0,
+            )?
+            .per_diem_micro_cents;
+            let payoff_total = checked_add_i64(
+                checked_add_i64(dsi_principal, dsi_unpaid_interest, "payoffQuoteCents")?,
+                unpaid_fees_now,
+                "payoffQuoteCents",
+            )?;
+            (dsi_principal, dsi_unpaid_interest, payoff_total, per_diem)
+        } else {
+            let rem_prin = checked_sub_i64(
+                checked_add_i64(input.principal_cents, total_mod_cents, "remainingPrincipalCents")?,
+                total_paid_principal,
+                "remainingPrincipalCents",
+            )?
+            .max(0);
+
+            // Carry ALL unpaid billed interest on bills due <= snapshot (never drop unpaid interest on partial payments)
+            let mut unpaid_billed_interest = 0i64;
+            let mut last_billed_idx: Option<usize> = None;
+            for (idx, (b, &(_, due_ymd))) in bills.iter().zip(bill_dates.iter()).enumerate() {
+                if due_ymd <= snapshot {
+                    let rem_int = (b.scheduled_interest_cents - b.paid_interest_cents).max(0);
+                    unpaid_billed_interest =
+                        checked_add_i64(unpaid_billed_interest, rem_int, "unpaidBilledInterestCents")?;
+                    last_billed_idx = Some(idx);
+                }
+            }
+            // Include any payment-holiday deferred interest carried across the last billed period
+            let inflight_bill_idx = bill_dates.iter().position(|&(_, due_ymd)| due_ymd > snapshot);
+            let mut deferred_unpaid = if let Some(li) = last_billed_idx {
+                deferred_carried_after[li]
+            } else {
+                0
+            };
+            let mut inflight_prepaid_interest = inflight_bill_idx
+                .map(|i| bills[i].paid_interest_cents)
+                .unwrap_or(0);
+            if deferred_unpaid > 0 && inflight_prepaid_interest > 0 {
+                let offset = deferred_unpaid.min(inflight_prepaid_interest);
+                deferred_unpaid -= offset;
+                inflight_prepaid_interest -= offset;
+            }
+            unpaid_billed_interest =
+                checked_add_i64(unpaid_billed_interest, deferred_unpaid, "unpaidBilledInterestCents")?;
+
+            // Accrue stub interest from last billed due date (or start) to snapshot, net of any prepaid interest on the in-flight bill
+            let accrual_anchor = last_billed_idx.map(|i| bill_dates[i].1).unwrap_or(start);
+            let stub_unpaid = if snapshot > accrual_anchor && rem_prin > 0 {
+                let (stub_gross, _) = accrue_across_rates(
+                    rem_prin,
+                    accrual_anchor,
+                    snapshot,
+                    base_rate,
+                    &rate_overrides,
+                    input.convention,
+                    input.rounding_mode,
+                )?;
+                (stub_gross - inflight_prepaid_interest).max(0)
+            } else {
+                0
+            };
+
+            let total_accrued_unpaid =
+                checked_add_i64(unpaid_billed_interest, stub_unpaid, "accruedInterestToSnapshotCents")?;
+            let per_diem = calculate_payoff_quote(
+                rem_prin,
+                active_rate_at_snapshot,
+                &snapshot.to_iso(),
+                &snapshot.to_iso(),
+                input.convention,
+                input.rounding_mode,
+                0,
+            )?
+            .per_diem_micro_cents;
+            let payoff_total = checked_add_i64(
+                checked_add_i64(rem_prin, total_accrued_unpaid, "payoffQuoteCents")?,
+                unpaid_fees_now,
+                "payoffQuoteCents",
+            )?;
+            (rem_prin, total_accrued_unpaid, payoff_total, per_diem)
+        };
+
+    let is_paid_in_full = if input.billing_model == BillingModel::DailySimpleInterest {
+        remaining_principal == 0 && accrued_interest_to_snapshot_cents == 0 && unpaid_fees_now == 0
     } else {
-        snapshot
+        remaining_principal == 0 && open_bill_count == 0 && accrued_interest_to_snapshot_cents == 0 && unpaid_fees_now == 0
     };
-    let payoff = calculate_payoff_quote(
-        remaining_principal,
-        active_rate_at_snapshot,
-        &payoff_from.to_iso(),
-        &snapshot.to_iso(),
-        input.convention,
-        input.rounding_mode,
-        unpaid_fees_now,
-    )?;
 
     let highlights = ServicingHighlights {
         billing_model: input.billing_model,
         allocation_strategy: input.allocation_strategy,
-        is_paid_in_full: remaining_principal == 0 && open_bill_count == 0,
-        is_past_due: max_days_past_due > 0,
-        days_past_due: max_days_past_due,
-        has_open_bills: open_bill_count > 0,
-        open_bill_count,
+        is_paid_in_full,
+        is_past_due: max_days_past_due > 0 && !is_paid_in_full,
+        days_past_due: if is_paid_in_full { 0 } else { max_days_past_due },
+        has_open_bills: open_bill_count > 0 && !is_paid_in_full,
+        open_bill_count: if is_paid_in_full { 0 } else { open_bill_count },
         has_overpayment: total_overpayment_cents > 0,
         overpayment_cents: total_overpayment_cents,
         has_rate_overrides: !input.rate_overrides.is_empty(),
@@ -1154,13 +1563,13 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
         total_paid_interest_cents: total_paid_interest,
         total_paid_fees_cents: total_paid_fees,
         total_refunded_cents,
-        total_past_due_cents,
+        total_past_due_cents: if is_paid_in_full { 0 } else { total_past_due_cents },
         unallocated_overpayment_cents: total_overpayment_cents,
-        payoff_quote_cents: payoff.total_payoff_cents,
-        accrued_interest_to_snapshot_cents: payoff.accrued_interest_cents,
-        per_diem_micro_cents: payoff.per_diem_micro_cents,
+        payoff_quote_cents,
+        accrued_interest_to_snapshot_cents,
+        per_diem_micro_cents,
         last_satisfied_bill_no,
-        next_upcoming_due_date,
+        next_upcoming_due_date: if is_paid_in_full { None } else { next_upcoming_due_date },
         bills_paid,
         bills_total: bills.len(),
     };

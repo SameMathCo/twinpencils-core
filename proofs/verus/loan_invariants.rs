@@ -1,9 +1,12 @@
-//! Verus Deductive Formal Verification Specification for TwinPencils Core Math Invariants.
+//! Verus Standalone Deductive Reference Specification for TwinPencils Core Math Invariants.
 //!
-//! Tier-1 Unbounded SMT Proofs (Z3-backed) matching `crates/twinpencils-core`:
-//! Run with Verus toolchain (`verus proofs/verus/loan_invariants.rs`).
+//! IMPORTANT SCOPE DISCLOSURE:
+//! - These are standalone Z3-backed reference specifications modeling isolated waterfall and
+//!   non-negative half-even rounding formulas. They are NOT compiled directly against
+//!   `crates/twinpencils-core` and are NOT executed automatically in GitHub Actions CI.
+//! - Run manually with the Verus toolchain (`verus proofs/verus/loan_invariants.rs`).
 //!
-//! Proves unbounded mathematical laws for ALL valid integer inputs (not just finite test vectors):
+//! Proves unbounded mathematical laws on the modeled reference functions below:
 //! 1. Exact payment-allocation conservation (`fees + interest + principal + excess == cash`).
 //! 2. Zero silent negative amortization (`closing_principal <= opening_principal`).
 //! 3. Exact Banker's Half-Even rational rounding boundedness (`floor(q) <= r <= ceil(q)`).

@@ -11,7 +11,7 @@ Deterministic Rust financial calculation engine compiling from a single core cra
 - `packages/specs/` — zero-dependency npm specifications & conformance package manifest (`package.json`, `README.md`, `llms.txt`) staged from root `contracts/`, `products/`, `reference-data/`, and `conformance/` via `scripts/stage-npm-packages.mjs`
 - `scripts/ci/` & `ci/` — zero-dependency Node 20+ packaging/conformance/link/binary-path verification scripts and isolated CI-only schema/TypeScript check manifests (excluded from published `.crate` and `.tgz` archives)
 - `contracts/`, `products/fixed-installment/v1/`, `reference-data/installments/v1/`, `conformance/` — versioned JSON contracts, 51 golden vectors, and zero-dependency Node.js conformance comparator
-- `proofs/verus/` — Tier-1 Verus formal specification (`loan_invariants.rs`)
+- `proofs/verus/` — Standalone Verus Z3 reference specification (`loan_invariants.rs`, manual/offline, not compiled against `crates/twinpencils-core` and not run in CI)
 - `docs/` — AI-readable guidance (`llms.txt`, `llms-full.txt`, `LLM_INSTRUCTIONS.md`, `INTEGRATION_GUIDE.md`)
 
 ## Build & Verify

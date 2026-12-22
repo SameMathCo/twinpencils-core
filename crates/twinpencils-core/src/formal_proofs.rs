@@ -1,17 +1,24 @@
-//! Native Rust Formal Verification & Runtime Proof-Certificate Engine (`proof-certificate.v1`).
+//! Runtime Invariant Certification (`proof-certificate.v1`) and Offline Kani Harnesses.
 //!
-//! Tier 1 of TwinPencils' two-tier formal verification architecture:
-//! - Runs directly on the canonical `crates/twinpencils-core` Rust crate (zero drift across WASM & Native).
-//! - Supplies real `#[cfg(kani)]` bounded model-checking harnesses (`cargo kani`) for zero-panic,
-//!   zero-overflow, conservation, and rounding-bound proofs.
-//! - Generates structured, fail-closed `ProofCertificateV1` attestations for any evaluated loan
-//!   or schedule, ready for auditors, AI agents, and the optional Tier-2 detached Rattle sidecar.
+//! Scope & Honesty Note:
+//! - `certify_servicing_loan` executes **runtime invariant checks** directly on the evaluated
+//!   `crates/twinpencils-core` output (including independent payoff/accrual reconciliation and
+//!   cross-verification against `replay_dsi_loan`). It does NOT run Kani or Verus SMT solvers at runtime.
+//! - `#[cfg(kani)]` harnesses below are bounded model-checking proofs intended for manual offline
+//!   execution via `cargo kani -p twinpencils-core` (not run in GitHub Actions CI).
+//! - `proofs/verus/loan_invariants.rs` contains standalone Z3-backed reference specifications
+//!   modeling isolated waterfall and rounding formulas (not compiled against this crate and not run in CI).
 
-use crate::calendar::{days_between_convention, year_fraction};
+use crate::calendar::{days_between_convention, year_fraction, DayCountConvention};
 use crate::date::Ymd;
+use crate::dsi::{accrue_across_rates, replay_dsi_loan, DsiInput, DsiRateSegment, DsiReceipt};
 use crate::fixed_monthly::try_build_fixed_monthly_schedule;
 use crate::rounding::{round_rational, RoundingMode};
-use crate::servicing::{evaluate_servicing_loan, ServicingLoanInput};
+use crate::servicing::{
+    evaluate_servicing_loan, AllocationStrategy, BillingModel, ServicingEvaluationReport,
+    ServicingLoanInput,
+};
+use crate::{checked_add_i64, MAX_MONETARY_CENTS};
 use serde::{Deserialize, Serialize};
 
 pub const PROOF_CERTIFICATE_VERSION: &str = "proof-certificate.v1";
@@ -43,23 +50,33 @@ pub struct ProofCertificateV1 {
     pub loan_id: String,
     pub snapshot_date: String,
     pub status: String,
+    /// True iff all runtime invariant checks in `invariants` passed for this evaluation.
+    /// Note: reflects runtime invariant verification on this loan, not an automated CI-run Kani/Verus proof.
     pub all_invariants_proved: bool,
     pub core_version: String,
     pub invariants: Vec<FormalInvariantCheck>,
     pub engines: Vec<ProofEngineCapability>,
 }
 
-/// Certify all mathematical invariants on a `ServicingLoanInput` directly via the canonical Rust core.
+/// Certify all runtime mathematical invariants on a `ServicingLoanInput` directly via the canonical Rust core.
 pub fn certify_servicing_loan(input: &ServicingLoanInput) -> Result<ProofCertificateV1, String> {
     let report = evaluate_servicing_loan(input)?;
+    verify_servicing_report_invariants(input, &report)
+}
+
+/// Independently verify all runtime mathematical invariants against a `ServicingLoanInput` and
+/// `ServicingEvaluationReport`. Fails closed (`INVARIANT_FAILED`) if any accounting, payoff,
+/// accrual, schedule, rounding, or calendar invariant is violated.
+pub fn verify_servicing_report_invariants(
+    input: &ServicingLoanInput,
+    report: &ServicingEvaluationReport,
+) -> Result<ProofCertificateV1, String> {
     let mut invariants = Vec::new();
+    let s = &report.summary;
 
     // 1. Bill-level conservation & non-negative / non-wrapped monetary invariant:
-    //    paid_fees + paid_interest + paid_principal == total_paid,
-    //    total_paid + remaining_due == total_due, and all monetary outputs are non-negative.
     let mut bill_conservation_ok = true;
     let mut bill_fail_detail = String::new();
-    let s = &report.summary;
     if s.regular_payment_cents < 0
         || s.remaining_principal_cents < 0
         || s.total_scheduled_interest_cents < 0
@@ -116,7 +133,7 @@ pub fn certify_servicing_loan(input: &ServicingLoanInput) -> Result<ProofCertifi
         id: "INV_BILL_CONSERVATION".into(),
         law: "paid_fees + paid_interest + paid_principal == total_paid && total_paid + remaining == total_due".into(),
         passed: bill_conservation_ok,
-        verifier: "rust-core-i128".into(),
+        verifier: "rust-core-runtime".into(),
         detail: if bill_conservation_ok {
             format!("Verified across all {} scheduled bills with 0¢ drift.", report.bills.len())
         } else {
@@ -124,41 +141,91 @@ pub fn certify_servicing_loan(input: &ServicingLoanInput) -> Result<ProofCertifi
         },
     });
 
-    // 2. Deposit-level cash conservation & zero negative amortization
+    // 2. Deposit-level cash conservation, summary paid totals, & zero negative amortization
     let mut cash_ok = true;
     let mut non_neg_amort_ok = true;
     let mut cash_detail = String::new();
+    let mut sum_trace_fees = 0i64;
+    let mut sum_trace_int = 0i64;
+    let mut sum_trace_prin = 0i64;
     for t in &report.deposit_traces {
         if !t.active || !t.applied_as_of_snapshot {
             continue;
         }
-        let allocated_to_bills = t
+        let allocated_to_buckets = t
             .allocated_fees_cents
             .checked_add(t.allocated_interest_cents)
             .and_then(|v| v.checked_add(t.allocated_principal_cents));
-        let total_accounted = allocated_to_bills
+        let total_accounted = allocated_to_buckets
             .and_then(|v| v.checked_add(t.unallocated_excess_cents));
         let net_cash = t.gross_amount_cents.checked_sub(t.refunded_cents);
-        if allocated_to_bills != Some(t.net_applied_cents) || total_accounted != net_cash {
+        if allocated_to_buckets != Some(t.net_applied_cents) || total_accounted != net_cash {
             cash_ok = false;
             cash_detail = format!(
-                "Deposit {} bill-allocated {:?}¢ (expected netApplied {}¢) or total {:?}¢ != netCash {:?}¢",
-                t.deposit_id, allocated_to_bills, t.net_applied_cents, total_accounted, net_cash
+                "Deposit {} allocated {:?}¢ (expected netApplied {}¢) or total {:?}¢ != netCash {:?}¢",
+                t.deposit_id, allocated_to_buckets, t.net_applied_cents, total_accounted, net_cash
             );
             break;
         }
+        sum_trace_fees = match sum_trace_fees.checked_add(t.allocated_fees_cents) {
+            Some(v) => v,
+            None => {
+                cash_ok = false;
+                cash_detail = "Overflow summing deposit trace fees.".into();
+                break;
+            }
+        };
+        sum_trace_int = match sum_trace_int.checked_add(t.allocated_interest_cents) {
+            Some(v) => v,
+            None => {
+                cash_ok = false;
+                cash_detail = "Overflow summing deposit trace interest.".into();
+                break;
+            }
+        };
+        sum_trace_prin = match sum_trace_prin.checked_add(t.allocated_principal_cents) {
+            Some(v) => v,
+            None => {
+                cash_ok = false;
+                cash_detail = "Overflow summing deposit trace principal.".into();
+                break;
+            }
+        };
         if t.loan_principal_after_cents > t.loan_principal_before_cents {
             non_neg_amort_ok = false;
+        }
+    }
+    if cash_ok {
+        let sum_total_paid = sum_trace_fees
+            .checked_add(sum_trace_int)
+            .and_then(|v| v.checked_add(sum_trace_prin));
+        if sum_trace_fees != s.total_paid_fees_cents
+            || sum_trace_int != s.total_paid_interest_cents
+            || sum_trace_prin != s.total_paid_principal_cents
+            || sum_total_paid != Some(s.total_paid_cents)
+        {
+            cash_ok = false;
+            cash_detail = format!(
+                "Summary paid totals ({}/{}/{}/total={}) diverge from deposit traces ({}/{}/{}/total={:?}).",
+                s.total_paid_fees_cents,
+                s.total_paid_interest_cents,
+                s.total_paid_principal_cents,
+                s.total_paid_cents,
+                sum_trace_fees,
+                sum_trace_int,
+                sum_trace_prin,
+                sum_total_paid
+            );
         }
     }
     invariants.push(FormalInvariantCheck {
         id: "INV_CASH_CONSERVATION".into(),
         law: "allocated_fees + allocated_interest + allocated_principal + unallocated_excess == net_cash".into(),
         passed: cash_ok,
-        verifier: "rust-core-i128".into(),
+        verifier: "rust-core-runtime".into(),
         detail: if cash_ok {
             format!(
-                "Verified exact penny conservation across {} deposit trace(s).",
+                "Verified exact penny conservation across {} deposit trace(s) and summary totals.",
                 report.deposit_traces.len()
             )
         } else {
@@ -170,7 +237,7 @@ pub fn certify_servicing_loan(input: &ServicingLoanInput) -> Result<ProofCertifi
         id: "INV_NO_SILENT_NEG_AMORT".into(),
         law: "loan_principal_after <= loan_principal_before for every applied cash deposit".into(),
         passed: non_neg_amort_ok,
-        verifier: "rust-core-i128".into(),
+        verifier: "rust-core-runtime".into(),
         detail: if non_neg_amort_ok {
             "No applied payment increased borrower principal balance.".into()
         } else {
@@ -178,7 +245,80 @@ pub fn certify_servicing_loan(input: &ServicingLoanInput) -> Result<ProofCertifi
         },
     });
 
-    // 3. Rational rounding bound invariant across all 12 modes at current loan rate
+    // 3. Independent Payoff & Accrued-Interest Reconciliation Invariant (`INV_PAYOFF_CONSERVATION`)
+    //    Recomputes unpaid accrued interest, remaining principal, unpaid fees, and total payoff
+    //    independently from `input` (and cross-checks directly against `replay_dsi_loan` for eligible DSI loans).
+    let (payoff_ok, payoff_detail) = verify_payoff_invariant(input, report);
+    invariants.push(FormalInvariantCheck {
+        id: "INV_PAYOFF_CONSERVATION".into(),
+        law: "payoff_quote == remaining_principal + unpaid_accrued_interest + unpaid_fees (independently reconciled)".into(),
+        passed: payoff_ok,
+        verifier: "rust-core-runtime".into(),
+        detail: payoff_detail,
+    });
+
+    // 4. Schedule Principal & TILA Disclosure Conservation
+    let mut sched_prin_sum = 0i64;
+    let mut mod_sum = 0i64;
+    let mut sched_ok = !report.bills.is_empty();
+    let mut sched_detail = String::new();
+    for b in &report.bills {
+        match sched_prin_sum.checked_add(b.scheduled_principal_cents) {
+            Some(v) => sched_prin_sum = v,
+            None => {
+                sched_ok = false;
+                sched_detail = "Overflow summing scheduled principal.".into();
+                break;
+            }
+        }
+        match mod_sum.checked_add(b.balance_mod_cents) {
+            Some(v) => mod_sum = v,
+            None => {
+                sched_ok = false;
+                sched_detail = "Overflow summing balance modifications.".into();
+                break;
+            }
+        }
+    }
+    if sched_ok {
+        let expected_prin = input
+            .principal_cents
+            .checked_add(mod_sum)
+            .map(|v| v.max(0));
+        let final_closing = report.bills.last().map(|b| b.closing_balance_cents);
+        let tila_ok = report.tila.annual_percentage_rate_pct.is_finite()
+            && report.tila.annual_percentage_rate_pct >= 0.0
+            && (report.tila.total_of_payments_cents < report.tila.amount_financed_cents
+                || report
+                    .tila
+                    .amount_financed_cents
+                    .checked_add(report.tila.finance_charge_cents)
+                    == Some(report.tila.total_of_payments_cents));
+        if expected_prin != Some(sched_prin_sum) || final_closing != Some(0) || !tila_ok {
+            sched_ok = false;
+            sched_detail = format!(
+                "Schedule/TILA mismatch: sum(scheduledPrincipal)={} vs expected {:?}, finalClosing={:?}, tilaOk={}.",
+                sched_prin_sum, expected_prin, final_closing, tila_ok
+            );
+        } else {
+            sched_detail = format!(
+                "Scheduled principal ({}¢) amortizes cleanly to 0¢ across {} bills; TILA disclosure balanced.",
+                sched_prin_sum,
+                report.bills.len()
+            );
+        }
+    } else if sched_detail.is_empty() {
+        sched_detail = "Loan report contains zero scheduled bills.".into();
+    }
+    invariants.push(FormalInvariantCheck {
+        id: "INV_SCHEDULE_CONSERVATION".into(),
+        law: "sum(scheduled_principal) == effective_principal && final_closing_balance == 0 && TILA balanced".into(),
+        passed: sched_ok,
+        verifier: "rust-core-runtime".into(),
+        detail: sched_detail,
+    });
+
+    // 5. Rational rounding bound invariant across all 12 modes at current loan rate
     let probe_num = (input.principal_cents as i128) * (input.annual_rate_bps as i128);
     let probe_den = 120_000i128;
     let floor_v = round_rational(probe_num, probe_den, RoundingMode::RoundFloor);
@@ -192,114 +332,571 @@ pub fn certify_servicing_loan(input: &ServicingLoanInput) -> Result<ProofCertifi
         id: "INV_ROUNDING_12_MODE_BOUND".into(),
         law: "forall mode in RoundingMode::ALL: floor(q) <= round(q, mode) <= ceil(q) && ceil(q) - floor(q) <= 1".into(),
         passed: rounding_ok,
-        verifier: "rust-core-i128 + kani/verus-spec".into(),
+        verifier: "rust-core-runtime".into(),
         detail: format!(
             "All 12 rounding modes bounded within [{}, {}]¢ for rate {} bps on principal {}¢.",
             floor_v, ceil_v, input.annual_rate_bps, input.principal_cents
         ),
     });
 
-    // 4. Calendar additivity check: test canonical day-count boundary witnesses (independent of startDate
-    //    so non-additive conventions like THIRTY_360_US can never falsely certify), local startDate probes,
-    //    and every scheduled bill span across the loan horizon.
-    let mut add_detail = String::new();
-    let add_ok = if let Some(d0) = Ymd::parse(&input.start_date) {
-        let mut probes: Vec<(Ymd, Ymd, Ymd)> = vec![
-            // Canonical boundary witnesses: common Feb EOM, leap Feb EOM, 30/31 month-end, leap->common rollover
-            (Ymd::new(2025, 2, 27).unwrap(), Ymd::new(2025, 2, 28).unwrap(), Ymd::new(2025, 3, 1).unwrap()),
-            (Ymd::new(2024, 2, 28).unwrap(), Ymd::new(2024, 2, 29).unwrap(), Ymd::new(2024, 3, 1).unwrap()),
-            (Ymd::new(2025, 1, 29).unwrap(), Ymd::new(2025, 1, 30).unwrap(), Ymd::new(2025, 1, 31).unwrap()),
-            (Ymd::new(2024, 12, 30).unwrap(), Ymd::new(2024, 12, 31).unwrap(), Ymd::new(2025, 1, 1).unwrap()),
-        ];
-        // Local probes anchored at loan startDate (only when shifted dates stay within 0000..=9999)
-        for &(o1, o2) in &[(1i64, 2i64), (15i64, 31i64)] {
-            if let (Some(b), Some(c)) = (
-                d0.to_epoch_days().checked_add(o1).and_then(Ymd::try_from_epoch_days),
-                d0.to_epoch_days().checked_add(o2).and_then(Ymd::try_from_epoch_days),
-            ) {
-                if (0..=9999).contains(&b.year) && (0..=9999).contains(&c.year) {
-                    probes.push((d0, b, c));
-                }
+    // 6. Calendar day-count law check:
+    //    - For the 5 additive conventions, verify strict interval & year-fraction additivity across
+    //      canonical boundary witnesses, local startDate probes, and every scheduled bill span.
+    //    - For THIRTY_360_US (ISDA 30U/360), strict additivity is mathematically false at Feb EOM by
+    //      standard definition; never falsely claim INV_CALENDAR_ADDITIVITY passed — instead verify
+    //      ISDA 30U/360 monotonicity, non-EOM additivity, and the documented Feb-EOM rule under
+    //      INV_CALENDAR_ISDA_30U360.
+    if input.convention == DayCountConvention::Thirty360Us {
+        let mut us_ok = true;
+        let d_feb27 = Ymd::new(2025, 2, 27).unwrap();
+        let d_feb28 = Ymd::new(2025, 2, 28).unwrap();
+        let d_mar01 = Ymd::new(2025, 3, 1).unwrap();
+        let d_jan01 = Ymd::new(2025, 1, 1).unwrap();
+        let d_jan15 = Ymd::new(2025, 1, 15).unwrap();
+        let d_jan25 = Ymd::new(2025, 1, 25).unwrap();
+
+        let eom_spec_ok = days_between_convention(d_feb27, d_feb28, DayCountConvention::Thirty360Us) == 1
+            && days_between_convention(d_feb28, d_mar01, DayCountConvention::Thirty360Us) == 1
+            && days_between_convention(d_feb27, d_mar01, DayCountConvention::Thirty360Us) == 4;
+        let non_eom_ok = days_between_convention(d_jan01, d_jan15, DayCountConvention::Thirty360Us)
+            + days_between_convention(d_jan15, d_jan25, DayCountConvention::Thirty360Us)
+            == days_between_convention(d_jan01, d_jan25, DayCountConvention::Thirty360Us);
+        let spans_nonneg = report.bills.iter().all(|b| {
+            if let (Some(ps), Some(due)) = (Ymd::parse(&b.period_start), Ymd::parse(&b.due_date)) {
+                days_between_convention(ps, due, DayCountConvention::Thirty360Us) >= 0
+            } else {
+                false
             }
-        }
-        // Actual scheduled bill spans across the loan horizon (split at midpoint)
-        for bill in &report.bills {
-            if let (Some(ps), Some(due)) = (Ymd::parse(&bill.period_start), Ymd::parse(&bill.due_date)) {
-                let span = ps.days_between(due);
-                if span >= 2 {
-                    if let Some(mid) = ps
-                        .to_epoch_days()
-                        .checked_add(span / 2)
-                        .and_then(Ymd::try_from_epoch_days)
-                    {
-                        probes.push((ps, mid, due));
+        });
+        let us_detail = if !eom_spec_ok || !non_eom_ok || !spans_nonneg {
+            us_ok = false;
+            format!(
+                "ISDA 30U/360 check failed: eom_spec_ok={}, non_eom_ok={}, spans_nonneg={}.",
+                eom_spec_ok, non_eom_ok, spans_nonneg
+            )
+        } else {
+            format!(
+                "Verified ISDA 30U/360 non-negativity across {} bill spans, non-EOM additivity, and Feb-EOM rule (note: THIRTY_360_US is intentionally non-additive at Feb EOM per ISDA spec).",
+                report.bills.len()
+            )
+        };
+        invariants.push(FormalInvariantCheck {
+            id: "INV_CALENDAR_ISDA_30U360".into(),
+            law: "ISDA 30U/360 non-negativity, non-EOM additivity, and Feb-EOM rule (strict additivity N/A)".into(),
+            passed: us_ok,
+            verifier: "rust-core-runtime".into(),
+            detail: us_detail,
+        });
+    } else {
+        let mut add_detail = String::new();
+        let add_ok = if let Some(d0) = Ymd::parse(&input.start_date) {
+            let mut probes: Vec<(Ymd, Ymd, Ymd)> = vec![
+                // Canonical boundary witnesses: common Feb EOM, leap Feb EOM, 30/31 month-end, leap->common rollover
+                (Ymd::new(2025, 2, 27).unwrap(), Ymd::new(2025, 2, 28).unwrap(), Ymd::new(2025, 3, 1).unwrap()),
+                (Ymd::new(2024, 2, 28).unwrap(), Ymd::new(2024, 2, 29).unwrap(), Ymd::new(2024, 3, 1).unwrap()),
+                (Ymd::new(2025, 1, 29).unwrap(), Ymd::new(2025, 1, 30).unwrap(), Ymd::new(2025, 1, 31).unwrap()),
+                (Ymd::new(2024, 12, 30).unwrap(), Ymd::new(2024, 12, 31).unwrap(), Ymd::new(2025, 1, 1).unwrap()),
+            ];
+            for &(o1, o2) in &[(1i64, 2i64), (15i64, 31i64)] {
+                if let (Some(b), Some(c)) = (
+                    d0.to_epoch_days().checked_add(o1).and_then(Ymd::try_from_epoch_days),
+                    d0.to_epoch_days().checked_add(o2).and_then(Ymd::try_from_epoch_days),
+                ) {
+                    if (0..=9999).contains(&b.year) && (0..=9999).contains(&c.year) {
+                        probes.push((d0, b, c));
                     }
                 }
             }
-        }
-        let mut ok = true;
-        for &(a, b, c) in &probes {
-            let d_ab = days_between_convention(a, b, input.convention);
-            let d_bc = days_between_convention(b, c, input.convention);
-            let d_ac = days_between_convention(a, c, input.convention);
-            let (n1, den1) = year_fraction(a, b, input.convention);
-            let (n2, den2) = year_fraction(b, c, input.convention);
-            let (n3, den3) = year_fraction(a, c, input.convention);
-            let frac_ok = n1
-                .checked_mul(den2)
-                .and_then(|x| n2.checked_mul(den1).and_then(|y| x.checked_add(y)))
-                .and_then(|s| s.checked_mul(den3))
-                .zip(n3.checked_mul(den1).and_then(|v| v.checked_mul(den2)))
-                .is_some_and(|(lhs, rhs)| lhs == rhs);
-            if d_ab.checked_add(d_bc) != Some(d_ac) || !frac_ok {
-                ok = false;
-                add_detail = format!(
-                    "Non-additive {:?} interval {} -> {} -> {}: days {} + {} != {} or year fractions diverge.",
-                    input.convention, a, b, c, d_ab, d_bc, d_ac
-                );
-                break;
+            for bill in &report.bills {
+                if let (Some(ps), Some(due)) = (Ymd::parse(&bill.period_start), Ymd::parse(&bill.due_date)) {
+                    let span = ps.days_between(due);
+                    if span >= 2 {
+                        if let Some(mid) = ps
+                            .to_epoch_days()
+                            .checked_add(span / 2)
+                            .and_then(Ymd::try_from_epoch_days)
+                        {
+                            probes.push((ps, mid, due));
+                        }
+                    }
+                }
             }
-        }
-        if ok {
-            add_detail = format!(
-                "Day-count and year-fraction additivity verified across {} boundary and horizon probes for {:?} starting {}.",
-                probes.len(),
-                input.convention,
-                input.start_date
-            );
-        }
-        ok
-    } else {
-        add_detail = format!("Invalid startDate: {}", input.start_date);
-        false
-    };
-    invariants.push(FormalInvariantCheck {
-        id: "INV_CALENDAR_ADDITIVITY".into(),
-        law: "days(a, b) + days(b, c) == days(a, c) && yf(a, b) + yf(b, c) == yf(a, c)".into(),
-        passed: add_ok,
-        verifier: "rust-core-i128".into(),
-        detail: add_detail,
-    });
+            let mut ok = true;
+            for &(a, b, c) in &probes {
+                let d_ab = days_between_convention(a, b, input.convention);
+                let d_bc = days_between_convention(b, c, input.convention);
+                let d_ac = days_between_convention(a, c, input.convention);
+                let (n1, den1) = year_fraction(a, b, input.convention);
+                let (n2, den2) = year_fraction(b, c, input.convention);
+                let (n3, den3) = year_fraction(a, c, input.convention);
+                let frac_ok = n1
+                    .checked_mul(den2)
+                    .and_then(|x| n2.checked_mul(den1).and_then(|y| x.checked_add(y)))
+                    .and_then(|sum| sum.checked_mul(den3))
+                    .zip(n3.checked_mul(den1).and_then(|v| v.checked_mul(den2)))
+                    .is_some_and(|(lhs, rhs)| lhs == rhs);
+                if d_ab.checked_add(d_bc) != Some(d_ac) || !frac_ok {
+                    ok = false;
+                    add_detail = format!(
+                        "Non-additive {:?} interval {} -> {} -> {}: days {} + {} != {} or year fractions diverge.",
+                        input.convention, a, b, c, d_ab, d_bc, d_ac
+                    );
+                    break;
+                }
+            }
+            if ok {
+                add_detail = format!(
+                    "Day-count and year-fraction additivity verified across {} boundary and horizon probes for {:?} starting {}.",
+                    probes.len(),
+                    input.convention,
+                    input.start_date
+                );
+            }
+            ok
+        } else {
+            add_detail = format!("Invalid startDate: {}", input.start_date);
+            false
+        };
+        invariants.push(FormalInvariantCheck {
+            id: "INV_CALENDAR_ADDITIVITY".into(),
+            law: "days(a, b) + days(b, c) == days(a, c) && yf(a, b) + yf(b, c) == yf(a, c)".into(),
+            passed: add_ok,
+            verifier: "rust-core-runtime".into(),
+            detail: add_detail,
+        });
+    }
 
     let all_ok = invariants.iter().all(|c| c.passed);
     Ok(ProofCertificateV1 {
         version: PROOF_CERTIFICATE_VERSION.into(),
-        loan_id: report.loan_id,
-        snapshot_date: report.snapshot_date,
+        loan_id: report.loan_id.clone(),
+        snapshot_date: report.snapshot_date.clone(),
         status: if all_ok { "CERTIFIED".into() } else { "INVARIANT_FAILED".into() },
         all_invariants_proved: all_ok,
         core_version: format!("twinpencils-core {}", env!("CARGO_PKG_VERSION")),
         invariants,
         engines: vec![
             ProofEngineCapability {
-                engine: "Rust Core Invariant Verifier + Kani/Verus Specs".into(),
-                tier: "TIER_1_PRODUCTION_RUST".into(),
+                engine: "Rust Core Runtime Invariant Verifier".into(),
+                tier: "TIER_1_RUNTIME_CHECKS".into(),
                 status: "ACTIVE".into(),
                 target: "WASM + Native ARM64/x86_64".into(),
-                notes: "Runs directly on crates/twinpencils-core; Kani harnesses compiled via `cargo kani -p twinpencils-core`, Verus specs in proofs/verus/.".into(),
+                notes: "Executes 7 runtime accounting, payoff, independent accrual reconciliation, schedule, rounding, and calendar checks directly on crates/twinpencils-core outputs. Does not run Kani or Verus SMT solvers at runtime.".into(),
+            },
+            ProofEngineCapability {
+                engine: "Kani Bounded Model-Checking Harnesses".into(),
+                tier: "OFFLINE_FORMAL_HARNESS".into(),
+                status: "OFFLINE_MANUAL_NOT_IN_CI".into(),
+                target: "crates/twinpencils-core (#[cfg(kani)])".into(),
+                notes: "Bounded harnesses for rounding bounds, 30E/360 additivity, and fixed-monthly conservation; run manually via `cargo kani -p twinpencils-core` (not run in GitHub Actions CI).".into(),
+            },
+            ProofEngineCapability {
+                engine: "Verus Deductive Reference Specs".into(),
+                tier: "STANDALONE_REFERENCE_SPEC".into(),
+                status: "STANDALONE_REFERENCE_NOT_IN_CI".into(),
+                target: "proofs/verus/loan_invariants.rs".into(),
+                notes: "Standalone Z3-backed reference specs modeling isolated waterfall and rounding formulas (not compiled against crates/twinpencils-core and not run in CI).".into(),
             },
         ],
     })
+}
+
+fn verify_payoff_invariant(
+    input: &ServicingLoanInput,
+    report: &ServicingEvaluationReport,
+) -> (bool, String) {
+    let (Some(start), Some(snapshot)) = (Ymd::parse(&input.start_date), Ymd::parse(&input.snapshot_date)) else {
+        return (false, "Invalid startDate or snapshotDate during payoff verification.".into());
+    };
+    let s = &report.summary;
+
+    // 1. Independently sum unpaid fees due as of snapshot
+    let mut unpaid_fees_now = 0i64;
+    for b in &report.bills {
+        if let Some(due) = Ymd::parse(&b.due_date) {
+            if due <= snapshot {
+                let rem_fee = (b.scheduled_fees_cents - b.paid_fees_cents).max(0);
+                match unpaid_fees_now.checked_add(rem_fee) {
+                    Some(v) => unpaid_fees_now = v,
+                    None => return (false, "Overflow summing unpaid fees during payoff verification.".into()),
+                }
+            }
+        } else {
+            return (false, format!("Invalid bill dueDate {} during payoff verification.", b.due_date));
+        }
+    }
+
+    // 2. Payoff identity: payoff_quote == remaining_principal + accrued_interest_to_snapshot + unpaid_fees
+    let expected_sum = s
+        .remaining_principal_cents
+        .checked_add(s.accrued_interest_to_snapshot_cents)
+        .and_then(|v| v.checked_add(unpaid_fees_now));
+    if expected_sum != Some(s.payoff_quote_cents) {
+        return (
+            false,
+            format!(
+                "Payoff identity violated: remainingPrincipal ({}) + unpaidAccruedInterest ({}) + unpaidFees ({}) = {:?} != payoffQuoteCents ({}).",
+                s.remaining_principal_cents,
+                s.accrued_interest_to_snapshot_cents,
+                unpaid_fees_now,
+                expected_sum,
+                s.payoff_quote_cents
+            ),
+        );
+    }
+
+    let clamp_rate = |bps: i64| -> i64 {
+        let mut out = bps;
+        if let Some(floor) = input.rate_floor_bps {
+            out = out.max(floor);
+        }
+        if let Some(cap) = input.rate_cap_bps {
+            out = out.min(cap);
+        }
+        out.clamp(0, 100_000)
+    };
+    let base_rate = clamp_rate(input.annual_rate_bps);
+    let mut rate_overrides: Vec<(Ymd, i64)> = Vec::new();
+    for r in &input.rate_overrides {
+        let Some(d) = Ymd::parse(&r.effective_date) else {
+            return (false, format!("Invalid rate override date: {}", r.effective_date));
+        };
+        rate_overrides.push((d, clamp_rate(r.annual_rate_bps)));
+    }
+    rate_overrides.sort_by_key(|(d, _)| *d);
+
+    match input.billing_model {
+        BillingModel::DailySimpleInterest => {
+            // Check if eligible for direct cross-verification against `replay_dsi_loan` oracle
+            let has_non_standard_waterfall = input.allocation_strategy == AllocationStrategy::CustomOrder
+                && !input.custom_waterfall.is_empty()
+                && input.custom_waterfall != ["FEES", "INTEREST", "PRINCIPAL"];
+            let has_refunds_or_inactive = input
+                .deposits
+                .iter()
+                .any(|d| !d.active || d.is_adhoc_refund || !d.refunds.is_empty());
+            let pure_dsi_oracle = input.per_term_fees.is_empty()
+                && input.balance_modifications.is_empty()
+                && !has_refunds_or_inactive
+                && !has_non_standard_waterfall
+                && snapshot >= start;
+
+            if pure_dsi_oracle {
+                let dsi_payments: Vec<DsiReceipt> = input
+                    .deposits
+                    .iter()
+                    .filter(|d| Ymd::parse(&d.effective_date).map(|dt| dt <= snapshot).unwrap_or(false))
+                    .map(|d| DsiReceipt {
+                        id: d.id.clone(),
+                        date: d.effective_date.clone(),
+                        amount_cents: d.amount_cents,
+                    })
+                    .collect();
+                let dsi_rates: Vec<DsiRateSegment> = rate_overrides
+                    .iter()
+                    .map(|&(d, r)| DsiRateSegment {
+                        effective_date: d.to_iso(),
+                        annual_rate_bps: r,
+                    })
+                    .collect();
+                let dsi_in = DsiInput {
+                    start_date: input.start_date.clone(),
+                    principal_cents: input.principal_cents,
+                    annual_rate_bps: base_rate,
+                    convention: input.convention,
+                    rounding_mode: input.rounding_mode,
+                    rate_changes: dsi_rates,
+                    payments: dsi_payments,
+                    as_of: Some(input.snapshot_date.clone()),
+                };
+                match replay_dsi_loan(&dsi_in) {
+                    Ok(dsi) => {
+                        if s.remaining_principal_cents != dsi.ending_principal_cents
+                            || s.accrued_interest_to_snapshot_cents != dsi.ending_unpaid_interest_cents
+                            || s.total_paid_interest_cents != dsi.total_paid_interest_cents
+                            || s.total_paid_principal_cents != dsi.total_paid_principal_cents
+                            || s.payoff_quote_cents != dsi.payoff_as_of_cents
+                        {
+                            return (
+                                false,
+                                format!(
+                                    "DSI oracle mismatch vs replay_dsi_loan: servicing(prin={}, unpaidInt={}, paidInt={}, paidPrin={}, payoff={}) != dsi(prin={}, unpaidInt={}, paidInt={}, paidPrin={}, payoff={}).",
+                                    s.remaining_principal_cents,
+                                    s.accrued_interest_to_snapshot_cents,
+                                    s.total_paid_interest_cents,
+                                    s.total_paid_principal_cents,
+                                    s.payoff_quote_cents,
+                                    dsi.ending_principal_cents,
+                                    dsi.ending_unpaid_interest_cents,
+                                    dsi.total_paid_interest_cents,
+                                    dsi.total_paid_principal_cents,
+                                    dsi.payoff_as_of_cents,
+                                ),
+                            );
+                        }
+                        return (
+                            true,
+                            format!(
+                                "DSI payoff ({}¢ = {}¢ principal + {}¢ unpaid interest) matched independent replay_dsi_loan oracle with 0¢ drift.",
+                                s.payoff_quote_cents,
+                                s.remaining_principal_cents,
+                                s.accrued_interest_to_snapshot_cents
+                            ),
+                        );
+                    }
+                    Err(e) => {
+                        return (false, format!("Independent replay_dsi_loan oracle failed: {}", e));
+                    }
+                }
+            }
+
+            // General DSI reconciliation (with fees, refunds, balance modifications, or custom waterfall):
+            let mut bal_mods: Vec<(Ymd, i64)> = Vec::new();
+            for bm in &input.balance_modifications {
+                let Some(d) = Ymd::parse(&bm.effective_date) else {
+                    return (false, format!("Invalid balance mod date: {}", bm.effective_date));
+                };
+                bal_mods.push((d, bm.amount_cents));
+            }
+            bal_mods.sort_by_key(|(d, _)| *d);
+
+            let mut prin = input.principal_cents;
+            let mut unpaid_int = 0i64;
+            let mut cursor = start;
+            let mut mod_idx = 0usize;
+
+            let advance = |target: Ymd,
+                           p: &mut i64,
+                           ui: &mut i64,
+                           c: &mut Ymd,
+                           mi: &mut usize|
+             -> Result<(), String> {
+                while *mi < bal_mods.len() && bal_mods[*mi].0 <= target {
+                    let (md, amt) = bal_mods[*mi];
+                    if md > *c && *p > 0 {
+                        let (acc, _) = accrue_across_rates(
+                            *p,
+                            *c,
+                            md,
+                            base_rate,
+                            &rate_overrides,
+                            input.convention,
+                            input.rounding_mode,
+                        )?;
+                        *ui = checked_add_i64(*ui, acc, "verifyDsiUnpaidInt")?;
+                        *c = md;
+                    }
+                    let next_p = checked_add_i64(*p, amt, "verifyDsiPrin")?.max(0);
+                    if next_p > MAX_MONETARY_CENTS {
+                        return Err("DSI balance mod exceeded MAX_MONETARY_CENTS".into());
+                    }
+                    *p = next_p;
+                    *mi += 1;
+                }
+                if target > *c && *p > 0 {
+                    let (acc, _) = accrue_across_rates(
+                        *p,
+                        *c,
+                        target,
+                        base_rate,
+                        &rate_overrides,
+                        input.convention,
+                        input.rounding_mode,
+                    )?;
+                    *ui = checked_add_i64(*ui, acc, "verifyDsiUnpaidInt")?;
+                    *c = target;
+                } else if target > *c {
+                    *c = target;
+                }
+                Ok(())
+            };
+
+            for t in report.deposit_traces.iter().filter(|t| t.active && t.applied_as_of_snapshot) {
+                let net_cash = (t.gross_amount_cents - t.refunded_cents).max(0);
+                if net_cash == 0 {
+                    continue;
+                }
+                let Some(eff) = Ymd::parse(&t.effective_date) else {
+                    return (false, format!("Invalid trace effectiveDate: {}", t.effective_date));
+                };
+                if let Err(e) = advance(eff, &mut prin, &mut unpaid_int, &mut cursor, &mut mod_idx) {
+                    return (false, format!("DSI independent replay error: {}", e));
+                }
+                if t.allocated_interest_cents > unpaid_int || t.allocated_principal_cents > prin {
+                    return (
+                        false,
+                        format!(
+                            "DSI deposit {} over-allocated interest ({} > {}) or principal ({} > {}).",
+                            t.deposit_id, t.allocated_interest_cents, unpaid_int, t.allocated_principal_cents, prin
+                        ),
+                    );
+                }
+                unpaid_int -= t.allocated_interest_cents;
+                prin -= t.allocated_principal_cents;
+            }
+            if snapshot >= cursor {
+                if let Err(e) = advance(snapshot, &mut prin, &mut unpaid_int, &mut cursor, &mut mod_idx) {
+                    return (false, format!("DSI trailing accrual replay error: {}", e));
+                }
+            }
+            let expected_payoff = prin
+                .checked_add(unpaid_int)
+                .and_then(|v| v.checked_add(unpaid_fees_now));
+            if prin != s.remaining_principal_cents
+                || unpaid_int != s.accrued_interest_to_snapshot_cents
+                || expected_payoff != Some(s.payoff_quote_cents)
+            {
+                return (
+                    false,
+                    format!(
+                        "DSI ledger mismatch: expected(prin={}, unpaidInt={}, payoff={:?}) != summary(prin={}, unpaidInt={}, payoff={}).",
+                        prin,
+                        unpaid_int,
+                        expected_payoff,
+                        s.remaining_principal_cents,
+                        s.accrued_interest_to_snapshot_cents,
+                        s.payoff_quote_cents
+                    ),
+                );
+            }
+            (
+                true,
+                format!(
+                    "Independently reconciled DSI payoff ({}¢ = {}¢ principal + {}¢ unpaid interest + {}¢ unpaid fees) with 0¢ drift.",
+                    s.payoff_quote_cents, prin, unpaid_int, unpaid_fees_now
+                ),
+            )
+        }
+        BillingModel::Amortized => {
+            let mut total_mod = 0i64;
+            for b in &report.bills {
+                match total_mod.checked_add(b.balance_mod_cents) {
+                    Some(v) => total_mod = v,
+                    None => return (false, "Overflow summing amortized balance mods.".into()),
+                }
+            }
+            let expected_prin = input
+                .principal_cents
+                .checked_add(total_mod)
+                .and_then(|v| v.checked_sub(s.total_paid_principal_cents))
+                .map(|v| v.max(0));
+            if expected_prin != Some(s.remaining_principal_cents) {
+                return (
+                    false,
+                    format!(
+                        "Amortized remainingPrincipal mismatch: expected {:?} != summary {}.",
+                        expected_prin, s.remaining_principal_cents
+                    ),
+                );
+            }
+
+            let skipped_set: std::collections::HashSet<u32> = input.skipped_periods.iter().copied().collect();
+            let total_terms = report.bills.len() as u32;
+            let mut unpaid_billed_interest = 0i64;
+            let mut last_billed_due: Option<Ymd> = None;
+            let mut deferred_at_last_billed = 0i64;
+            let mut running_deferred = 0i64;
+            let mut inflight_prepaid_int = 0i64;
+            let mut found_inflight = false;
+
+            for b in &report.bills {
+                let (Some(ps), Some(due)) = (Ymd::parse(&b.period_start), Ymd::parse(&b.due_date)) else {
+                    return (false, format!("Invalid dates on bill #{}", b.bill_no));
+                };
+                let is_skipped = skipped_set.contains(&b.bill_no) && b.bill_no < total_terms;
+                if is_skipped {
+                    let adj_bal = (b.opening_balance_cents + b.balance_mod_cents).max(0);
+                    let Ok(acc) = crate::calendar::try_interest_cents_for_interval(
+                        adj_bal,
+                        b.annual_rate_bps,
+                        ps,
+                        due,
+                        input.convention,
+                        input.rounding_mode,
+                    ) else {
+                        return (false, "Overflow recomputing skipped-period deferred interest.".into());
+                    };
+                    running_deferred = match running_deferred.checked_add(acc) {
+                        Some(v) => v,
+                        None => return (false, "Overflow accumulating deferred interest.".into()),
+                    };
+                } else {
+                    running_deferred = 0;
+                }
+
+                if due <= snapshot {
+                    let rem_int = (b.scheduled_interest_cents - b.paid_interest_cents).max(0);
+                    unpaid_billed_interest = match unpaid_billed_interest.checked_add(rem_int) {
+                        Some(v) => v,
+                        None => return (false, "Overflow summing unpaid billed interest.".into()),
+                    };
+                    last_billed_due = Some(due);
+                    deferred_at_last_billed = running_deferred;
+                } else if !found_inflight {
+                    found_inflight = true;
+                    inflight_prepaid_int = b.paid_interest_cents;
+                }
+            }
+
+            let mut deferred_unpaid = deferred_at_last_billed;
+            if deferred_unpaid > 0 && inflight_prepaid_int > 0 {
+                let offset = deferred_unpaid.min(inflight_prepaid_int);
+                deferred_unpaid -= offset;
+                inflight_prepaid_int -= offset;
+            }
+            unpaid_billed_interest = match unpaid_billed_interest.checked_add(deferred_unpaid) {
+                Some(v) => v,
+                None => return (false, "Overflow adding deferred interest.".into()),
+            };
+
+            let accrual_anchor = last_billed_due.unwrap_or(start);
+            let stub_unpaid = if snapshot > accrual_anchor && s.remaining_principal_cents > 0 {
+                match accrue_across_rates(
+                    s.remaining_principal_cents,
+                    accrual_anchor,
+                    snapshot,
+                    base_rate,
+                    &rate_overrides,
+                    input.convention,
+                    input.rounding_mode,
+                ) {
+                    Ok((stub_gross, _)) => (stub_gross - inflight_prepaid_int).max(0),
+                    Err(e) => return (false, format!("Amortized stub accrual verification failed: {}", e)),
+                }
+            } else {
+                0
+            };
+
+            let expected_accrued = unpaid_billed_interest.checked_add(stub_unpaid);
+            let expected_payoff = expected_accrued
+                .and_then(|ai| s.remaining_principal_cents.checked_add(ai))
+                .and_then(|v| v.checked_add(unpaid_fees_now));
+            if expected_accrued != Some(s.accrued_interest_to_snapshot_cents)
+                || expected_payoff != Some(s.payoff_quote_cents)
+            {
+                return (
+                    false,
+                    format!(
+                        "Amortized payoff mismatch: expected(unpaidInt={:?}, payoff={:?}) != summary(unpaidInt={}, payoff={}).",
+                        expected_accrued,
+                        expected_payoff,
+                        s.accrued_interest_to_snapshot_cents,
+                        s.payoff_quote_cents
+                    ),
+                );
+            }
+            (
+                true,
+                format!(
+                    "Independently reconciled Amortized payoff ({}¢ = {}¢ principal + {}¢ unpaid/stub interest + {}¢ unpaid fees) with 0¢ drift.",
+                    s.payoff_quote_cents,
+                    s.remaining_principal_cents,
+                    s.accrued_interest_to_snapshot_cents,
+                    unpaid_fees_now
+                ),
+            )
+        }
+    }
 }
 
 /// Pure schedule-level conservation certification (used by tests and Kani harnesses).

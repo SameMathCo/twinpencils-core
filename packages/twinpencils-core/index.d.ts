@@ -818,7 +818,8 @@ export interface ServicingLoanInput {
   allocationStrategy: AllocationStrategy;
   convention: DayCountConvention;
   roundingMode: RoundingMode;
-  customWaterfall?: string[];
+  /** Priority order for `CUSTOM_ORDER`; each entry must be `'FEES' | 'INTEREST' | 'PRINCIPAL'` (unknown or duplicate buckets fail closed). */
+  customWaterfall?: Array<'FEES' | 'INTEREST' | 'PRINCIPAL'>;
   rateOverrides?: ServicingRateOverride[];
   paymentOverrides?: ServicingPaymentOverride[];
   balanceModifications?: ServicingBalanceMod[];
@@ -1000,6 +1001,7 @@ export interface ProofCertificateV1 {
   loanId: string;
   snapshotDate: string;
   status: 'CERTIFIED' | 'INVARIANT_FAILED';
+  /** True iff all runtime invariant checks in `invariants` passed for this evaluation (does not run Kani/Verus SMT solvers at runtime). */
   allInvariantsProved: boolean;
   coreVersion: string;
   invariants: FormalInvariantCheck[];

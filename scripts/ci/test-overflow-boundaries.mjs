@@ -714,7 +714,8 @@ for (const [label, amt, rate, term] of [
   assert.equal(col.summary.accruedInterestToSnapshotCents, 8333);
   passed += 1;
 
-  // C10a (D-08): THIRTY_360_US across Feb 27/28/Mar 1 fails INV_CALENDAR_ADDITIVITY (not false CERTIFIED)
+  // C10a (D-08 + Issue #1): THIRTY_360_US NEVER falsely reports INV_CALENDAR_ADDITIVITY passed;
+  // valid THIRTY_360_US loans verify ISDA 30U/360 semantics under INV_CALENDAR_ISDA_30U360 and certify cleanly.
   const us30Cert = core.certifyServicingLoan({
     id: 'US30-WASM',
     name: 'US30',
@@ -731,8 +732,10 @@ for (const [label, amt, rate, term] of [
     convention: 'THIRTY_360_US',
     roundingMode: 'ROUND_HALF_EVEN',
   });
-  assert.equal(us30Cert.status, 'INVARIANT_FAILED');
-  assert.equal(us30Cert.invariants.find((i) => i.id === 'INV_CALENDAR_ADDITIVITY').passed, false);
+  assert.equal(us30Cert.status, 'CERTIFIED');
+  assert.equal(us30Cert.allInvariantsProved, true);
+  assert.equal(us30Cert.invariants.find((i) => i.id === 'INV_CALENDAR_ADDITIVITY'), undefined);
+  assert.equal(us30Cert.invariants.find((i) => i.id === 'INV_CALENDAR_ISDA_30U360').passed, true);
   passed += 1;
 
   // C10b (D-09): valid overpayment ($1,500 on $1,000 loan) passes INV_CASH_CONSERVATION & certifies
@@ -815,12 +818,13 @@ for (const [label, amt, rate, term] of [
 
 // 3f. v6 audit regressions (V6-R2, V6-R8) & D-17b true micro-cent vectors
 {
-  // V6-R2: THIRTY_360_US must NEVER falsely certify regardless of startDate
+  // V6-R2 + Issue #1: THIRTY_360_US must NEVER falsely claim INV_CALENDAR_ADDITIVITY passed;
+  // valid THIRTY_360_US loans verify under INV_CALENDAR_ISDA_30U360 and certify cleanly.
   for (const startDate of ['2025-01-01', '2025-01-30', '2025-02-27']) {
     const cert = core.certifyServicingLoan({
       id: `US30-${startDate}`,
       name: 'US30',
-      description: 'Must fail INV_CALENDAR_ADDITIVITY',
+      description: 'Verifies under ISDA 30U/360 without claiming additivity',
       startDate,
       snapshotDate: startDate,
       principalCents: 100000,
@@ -833,9 +837,103 @@ for (const [label, amt, rate, term] of [
       convention: 'THIRTY_360_US',
       roundingMode: 'ROUND_HALF_EVEN',
     });
-    assert.equal(cert.status, 'INVARIANT_FAILED');
-    assert.equal(cert.allInvariantsProved, false);
-    assert.equal(cert.invariants.find((i) => i.id === 'INV_CALENDAR_ADDITIVITY').passed, false);
+    assert.equal(cert.status, 'CERTIFIED');
+    assert.equal(cert.allInvariantsProved, true);
+    assert.equal(cert.invariants.find((i) => i.id === 'INV_CALENDAR_ADDITIVITY'), undefined);
+    assert.equal(cert.invariants.find((i) => i.id === 'INV_CALENDAR_ISDA_30U360').passed, true);
+    passed += 1;
+  }
+
+  // Issue #1 WASM regressions: DSI payoff parity, Amortized unpaid interest retention,
+  // Proof Certificate INV_PAYOFF_CONSERVATION, silent typo rejection, and Reg Z Appendix J dated APR.
+  {
+    const baseLoan = {
+      id: 'ISS1-WASM',
+      name: 'Issue 1 WASM Repro',
+      startDate: '2025-01-01',
+      snapshotDate: '2025-07-01',
+      principalCents: 1000000,
+      annualRateBps: 1200,
+      termMonths: 36,
+      billingModel: 'DAILY_SIMPLE_INTEREST',
+      allocationStrategy: 'FIFO',
+      convention: 'ACTUAL_365',
+      roundingMode: 'ROUND_HALF_EVEN',
+    };
+    const dsi0 = core.evaluateServicingLoan({ ...baseLoan, deposits: [] });
+    const dsi1 = core.evaluateServicingLoan({
+      ...baseLoan,
+      deposits: [{ id: 'D1', effectiveDate: '2025-06-30', amountCents: 100 }],
+    });
+    const dsiOracle = core.replayDsiLoan({
+      startDate: '2025-01-01',
+      asOf: '2025-07-01',
+      principalCents: 1000000,
+      annualRateBps: 1200,
+      convention: 'ACTUAL_365',
+      roundingMode: 'ROUND_HALF_EVEN',
+      payments: [{ id: 'D1', date: '2025-06-30', amountCents: 100 }],
+    });
+    assert.equal(dsi0.summary.payoffQuoteCents, 1059507);
+    assert.equal(dsi1.summary.payoffQuoteCents, 1059407);
+    assert.equal(dsi1.summary.payoffQuoteCents, dsiOracle.payoffAsOfCents);
+    const certDsi1 = core.certifyServicingLoan({
+      ...baseLoan,
+      deposits: [{ id: 'D1', effectiveDate: '2025-06-30', amountCents: 100 }],
+    });
+    assert.equal(certDsi1.status, 'CERTIFIED');
+    assert.equal(certDsi1.invariants.find((i) => i.id === 'INV_PAYOFF_CONSERVATION').passed, true);
+    passed += 1;
+
+    // Early payment $332.14 on 2025-01-10 -> 2025-01-11 payoff $9,700.64 (NOT $9,772.99)
+    const dsiEarly = core.evaluateServicingLoan({
+      ...baseLoan,
+      snapshotDate: '2025-01-11',
+      deposits: [{ id: 'D1', effectiveDate: '2025-01-10', amountCents: 33214 }],
+    });
+    assert.equal(dsiEarly.summary.payoffQuoteCents, 970064);
+    passed += 1;
+
+    // Amortized $1 deposit drops payoff by exactly $1 (100 cents), never drops unpaid billed interest
+    const am0 = core.evaluateServicingLoan({ ...baseLoan, billingModel: 'AMORTIZED', deposits: [] });
+    const am1 = core.evaluateServicingLoan({
+      ...baseLoan,
+      billingModel: 'AMORTIZED',
+      deposits: [{ id: 'D1', effectiveDate: '2025-06-30', amountCents: 100 }],
+    });
+    assert.equal(am0.summary.payoffQuoteCents - am1.summary.payoffQuoteCents, 100);
+    passed += 1;
+
+    // Silent typo rejection: unknown field `rateOverides` & typo `INTERST` in customWaterfall
+    expectThrows('evaluateServicingLoan rejects unknown field rateOverides', () =>
+      core.evaluateServicingLoan({ ...baseLoan, rateOverides: [{ effectiveDate: '2025-02-01', annualRateBps: 600 }] }),
+    );
+    expectThrows('evaluateServicingLoan rejects unknown customWaterfall bucket INTERST', () =>
+      core.evaluateServicingLoan({
+        ...baseLoan,
+        allocationStrategy: 'CUSTOM_ORDER',
+        customWaterfall: ['INTERST', 'PRINCIPAL', 'FEES'],
+      }),
+    );
+
+    // Reg Z Appendix J dated APR: $10k @ 12%, 36m, $500 fee, THIRTY_360, +15d odd first period -> 15.5986%
+    const aprReg = core.evaluateServicingLoan({
+      ...baseLoan,
+      snapshotDate: '2025-01-01',
+      billingModel: 'AMORTIZED',
+      convention: 'THIRTY_360',
+      originationFeeCents: 50000,
+    });
+    const aprLong = core.evaluateServicingLoan({
+      ...baseLoan,
+      snapshotDate: '2025-01-01',
+      billingModel: 'AMORTIZED',
+      convention: 'THIRTY_360',
+      originationFeeCents: 50000,
+      dueDateOverrides: [{ period: 1, dueDate: '2025-02-16', reason: 'Odd first period' }],
+    });
+    assert.equal(aprReg.tila.annualPercentageRatePct, 15.6052);
+    assert.equal(aprLong.tila.annualPercentageRatePct, 15.5986);
     passed += 1;
   }
 
