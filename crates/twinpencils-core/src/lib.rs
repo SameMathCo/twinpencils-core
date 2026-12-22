@@ -2709,7 +2709,7 @@ mod tests {
         let long_rows: Vec<TilaPaymentRow> = (0..24)
             .map(|k| TilaPaymentRow {
                 payment_number: (k + 1) as u32,
-                payment_date: Ymd::new(1978, 3, 1).unwrap().add_months(k as i32, Some(1)).to_iso(),
+                payment_date: Ymd::new(1978, 3, 1).unwrap().add_months(k, Some(1)).to_iso(),
                 payment_amount_cents: 29_000,
                 principal_cents: 0,
                 interest_cents: 0,

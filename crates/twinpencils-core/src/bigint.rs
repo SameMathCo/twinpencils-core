@@ -84,8 +84,8 @@ impl BigUint {
         assert!(self >= rhs, "BigUint::sub underflow: self < rhs");
         let mut out = Vec::with_capacity(self.limbs.len());
         let mut borrow = 0i64;
-        for i in 0..self.limbs.len() {
-            let a = self.limbs[i] as i64;
+        for (i, &limb) in self.limbs.iter().enumerate() {
+            let a = limb as i64;
             let b = *rhs.limbs.get(i).unwrap_or(&0) as i64;
             let mut diff = a - b - borrow;
             if diff < 0 {

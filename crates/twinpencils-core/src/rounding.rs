@@ -111,9 +111,7 @@ pub fn round_rational(numerator: i128, denominator: i128, mode: RoundingMode) ->
         RoundingMode::RoundHalfCeil => {
             if twice_rem > den {
                 away
-            } else if twice_rem < den {
-                signed_whole
-            } else if neg {
+            } else if twice_rem < den || neg {
                 signed_whole
             } else {
                 whole + 1

@@ -441,8 +441,8 @@ pub fn evaluate_dsi_three_view(input: &DsiReamortInput) -> Result<DsiReamortRepo
 
     // View 2: Actual DSI history mapped onto the periods in which receipts landed
     // Tuple: (opening_bal, paid_int, paid_prin, end_bal, days, last_pay_date, eff_rate, total_paid, end_unpaid_int)
-    let mut actual_per_term: Vec<Option<(i64, i64, i64, i64, i64, Ymd, i64, i64, i64)>> =
-        vec![None; periods.len()];
+    type ActualTermRow = (i64, i64, i64, i64, i64, Ymd, i64, i64, i64);
+    let mut actual_per_term: Vec<Option<ActualTermRow>> = vec![None; periods.len()];
     let mut act_bal = input.principal_cents;
     let mut act_unpaid_int = 0i64;
     let mut prev_pay_date = start;

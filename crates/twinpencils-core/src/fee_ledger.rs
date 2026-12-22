@@ -359,7 +359,7 @@ pub fn validate_fee_rule(rule: &FeeRuleDefinition) -> Option<String> {
                     ));
                 }
                 if let Some(bound) = t.up_to_balance_cents {
-                    if bound < 0 || bound > crate::MAX_MONETARY_CENTS || bound <= prev {
+                    if !(0..=crate::MAX_MONETARY_CENTS).contains(&bound) || bound <= prev {
                         return Some(format!(
                             "Fee rule {} tier bounds must strictly increase within 0..={}.",
                             rule.code,
@@ -467,6 +467,7 @@ pub fn calculate_expected_fee_cents(
     raw
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fail_value(
     status: &str,
     code: &str,
