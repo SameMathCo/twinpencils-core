@@ -1307,33 +1307,44 @@ for (const [label, amt, rate, term] of [
       events: [],
     }),
   );
-  const iss14Audit = core.replayFeeLedger({
+  const iss14Base = {
     version: 'fee-ledger.v1',
-    loanId: 'ISS14-RETRO',
-    asOf: '2025-05-01',
+    loanId: 'R13B',
+    asOf: '2025-06-20',
     contract: {
       startDate: '2025-01-01',
       principalCents: 1_000_000,
-      annualRateBps: 2400,
-      termMonths: 12,
-      waterfall: 'FEES_INTEREST_PRINCIPAL',
+      annualRateBps: 1200,
+      termMonths: 36,
+      waterfall: 'INTEREST_FEES_PRINCIPAL',
       feeRules: [
         {
-          code: 'LATE_FEE',
-          label: 'Late',
-          category: 'DELINQUENCY',
+          code: 'MODIFICATION_FEE',
+          label: 'Loan Modification Fee',
+          category: 'MODIFICATION',
           policy: 'PERMIT',
-          calculation: { mode: 'FLAT_CENTS', flatCents: 5000 },
+          calculation: { mode: 'FLAT_CENTS', flatCents: 10000, maxCents: 10000 },
           capitalizesToPrincipal: false,
           accruesInterest: false,
         },
       ],
     },
     events: [
-      { id: 'F1', sequence: 1, effectiveDate: '2025-02-01', period: 1, type: 'fee_assess', feeCode: 'LATE_FEE', amountCents: 5000 },
-      { id: 'P1', sequence: 2, effectiveDate: '2025-02-01', period: 1, type: 'payment', amountCents: 95000 },
-      { id: 'R1', sequence: 3, effectiveDate: '2025-04-01', period: 3, type: 'fee_refund', feeId: 'F1', amountCents: 5000, mode: 'BACKDATED_REVERSAL' },
-      { id: 'I1', sequence: 4, effectiveDate: '2025-04-01', period: 3, type: 'interest_adjust', amountCents: -207, referenceFeeId: 'F1', reason: 'FEE_REVERSAL_RETRO_INTEREST' },
+      { id: 'E1', sequence: 1, effectiveDate: '2025-01-15', period: 1, type: 'fee_assess', feeCode: 'MODIFICATION_FEE', amountCents: 10000 },
+      { id: 'E2', sequence: 2, effectiveDate: '2025-02-01', period: 1, type: 'payment', amountCents: 33214 },
+      { id: 'E3', sequence: 3, effectiveDate: '2025-03-01', period: 2, type: 'payment', amountCents: 33214 },
+      { id: 'E4', sequence: 4, effectiveDate: '2025-03-02', period: 3, type: 'fee_refund', feeId: 'E1', amountCents: 10000, mode: 'CREDIT_TO_PRINCIPAL' },
+    ],
+  };
+  const iss14Pre = core.replayFeeLedger(iss14Base);
+  assert.equal(iss14Pre.status, 'CALCULATED');
+  const iss14Req = iss14Pre.retroactiveAudit.requiredInterestAdjustmentCents;
+  assert.equal(iss14Req, -207);
+  const iss14Audit = core.replayFeeLedger({
+    ...iss14Base,
+    events: [
+      ...iss14Base.events,
+      { id: 'E5', sequence: 5, effectiveDate: '2025-06-15', period: 6, type: 'interest_adjust', amountCents: iss14Req, referenceFeeId: 'E1', reason: 'FEE_REVERSAL_RETRO_INTEREST' },
     ],
   });
   assert.equal(iss14Audit.status, 'CALCULATED');
