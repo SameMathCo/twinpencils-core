@@ -6,13 +6,13 @@ Deterministic financial calculation kernel compiled from `twinpencils-core` (Rus
 
 - **Exact integer/rational schedules (`fixed-monthly.v1`)**: `calculateFixedMonthly`, `calculateLoanSchedule`
 - **Fail-closed transaction-log validation (`transaction-log.v1` -> `validation-result.v1`)**: `validateTransactionLog`
-- **Portfolio & receipt variance verification**: `verifyLoan`, `verifyPortfolio`
-- **6 day-count conventions & payoff quotes**: `compareCalendars`, `checkCalendarAdditivity`, `calculatePayoffQuote`
+- **Portfolio & receipt variance verification + forensic root-cause explanation**: `verifyLoan`, `verifyPortfolio`, `explainLoanDifferences`, `explainPortfolioDifferences`
+- **7 day-count conventions (including `ACTUAL_ACTUAL_ICMA`) & payoff quotes**: `compareCalendars`, `checkCalendarAdditivity`, `calculatePayoffQuote`
 - **12 rounding modes, residue policies & rounding forensics**: `compareRoundingModes`, `simulateRoundingLifecycle`, `inferRoundingPolicy`
 - **Payment timing, cutoffs, US federal holidays & timing forensics**: `evaluatePaymentTiming`, `inferPaymentTiming`
 - **Daily Simple Interest (DSI) replay & 3-view re-amortization**: `replayDsiLoan`, `evaluateDsiThreeView`
 - **Fee ledger replay, anti-pyramiding & retroactive phantom-interest audit (`fee-ledger.v1`)**: `replayFeeLedger`, `compareFeeLedger`, `BUILT_IN_FEE_CATALOG`, `mergeFeeRules`
-- **Full loan servicing + TILA/Reg Z APR disclosure + runtime invariant checks (`proof-certificate.v1`)**: `evaluateServicingLoan`, `certifyServicingLoan`
+- **Full loan servicing, daily payoff letters, batch portfolios + TILA/Reg Z APR + runtime self-consistency checks (`proof-certificate.v1`)**: `evaluateServicingLoan`, `evaluateServicingPortfolio`, `generatePayoffSchedule`, `certifyServicingLoan`
 
 ## Quick Start (ESM)
 

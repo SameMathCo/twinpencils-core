@@ -10,6 +10,8 @@ import wasmInit, {
   validate_transaction_log_json,
   verify_loan_json,
   verify_portfolio_json,
+  explain_loan_differences_json,
+  explain_portfolio_differences_json,
   replay_fee_ledger_json,
   compare_fee_ledger_json,
   compare_calendars_json,
@@ -23,6 +25,8 @@ import wasmInit, {
   replay_dsi_loan_json,
   evaluate_dsi_three_view_json,
   evaluate_servicing_loan_json,
+  evaluate_servicing_portfolio_json,
+  generate_payoff_schedule_json,
   certify_servicing_loan_json,
 } from './wasm/twinpencils_wasm.js';
 
@@ -132,6 +136,16 @@ export function verifyPortfolio(cases, asOf) {
   return JSON.parse(verify_portfolio_json(JSON.stringify(cases), asOf));
 }
 
+export function explainLoanDifferences(loanCase, asOf) {
+  assertReady();
+  return JSON.parse(explain_loan_differences_json(JSON.stringify(loanCase), asOf));
+}
+
+export function explainPortfolioDifferences(cases, asOf) {
+  assertReady();
+  return JSON.parse(explain_portfolio_differences_json(JSON.stringify(cases), asOf));
+}
+
 export function replayFeeLedger(input) {
   assertReady();
   return JSON.parse(replay_fee_ledger_json(JSON.stringify(input)));
@@ -225,6 +239,16 @@ export function evaluateDsiThreeView(input) {
 export function evaluateServicingLoan(input) {
   assertReady();
   return JSON.parse(evaluate_servicing_loan_json(JSON.stringify(input)));
+}
+
+export function evaluateServicingPortfolio(inputs) {
+  assertReady();
+  return JSON.parse(evaluate_servicing_portfolio_json(JSON.stringify(inputs)));
+}
+
+export function generatePayoffSchedule(input, fromDate, throughDate) {
+  assertReady();
+  return JSON.parse(generate_payoff_schedule_json(JSON.stringify(input), fromDate, throughDate));
 }
 
 export function certifyServicingLoan(input) {

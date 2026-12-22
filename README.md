@@ -4,15 +4,15 @@ Deterministic Rust financial calculation engine compiling from a single core cra
 
 ## Repository Contents (Public Core Only)
 
-- `crates/twinpencils-core/` — 14-module Rust math engine (`serde` + `serde_json` only; exact `i128` + `BigUint` arithmetic for schedules/accruals/roundings, 6 day-count conventions, 12 rounding modes, payment timing, DSI 3-view re-amortization, fee ledger + phantom-interest audit, servicing, Regulation Z Appendix J dated TILA APR, verification, runtime 7-invariant checks, offline `#[cfg(kani)]` harnesses)
-- `crates/twinpencils-wasm/` — `wasm-bindgen` bindings exporting 20 deterministic JSON-boundary functions
+- `crates/twinpencils-core/` — 14-module Rust math engine (`serde` + `serde_json` only; exact `i128` + `BigUint` arithmetic for schedules/accruals/roundings, 7 day-count conventions including period-anchored `ACTUAL_ACTUAL_ICMA`, 12 rounding modes, payment timing, DSI with billing-period rounding & 3-view re-amortization, fee ledger + phantom-interest audit, full loan servicing with dated fees/changes/onboarding/payoff letters/batch, Regulation Z Appendix J dated TILA APR, daily-interest verification & root-cause forensics, runtime 7-invariant self-consistency checks, offline `#[cfg(kani)]` harnesses)
+- `crates/twinpencils-wasm/` — `wasm-bindgen` bindings exporting 24 deterministic JSON-boundary functions
 - `crates/twinpencils-cli/` — native CLI (`conformance`, `eval-log`, `calculate`, `benchmark`)
 - `packages/twinpencils-core/` — zero-dependency ESM + TypeScript npm package wrapper (`index.mjs`, `index.d.ts`, `package.json`) around compiled `twinpencils-wasm` artifacts
 - `packages/specs/` — zero-dependency npm specifications & conformance package manifest (`package.json`, `README.md`, `llms.txt`) staged from root `contracts/`, `products/`, `reference-data/`, and `conformance/` via `scripts/stage-npm-packages.mjs`
 - `scripts/ci/` & `ci/` — zero-dependency Node 20+ packaging/conformance/link/binary-path verification scripts and isolated CI-only schema/TypeScript check manifests (excluded from published `.crate` and `.tgz` archives)
 - `contracts/`, `products/fixed-installment/v1/`, `reference-data/installments/v1/`, `conformance/` — versioned JSON contracts, 51 golden vectors, and zero-dependency Node.js conformance comparator
 - `proofs/verus/` — Standalone Verus Z3 reference specification (`loan_invariants.rs`, manual/offline, not compiled against `crates/twinpencils-core` and not run in CI)
-- `docs/` — AI-readable guidance (`llms.txt`, `llms-full.txt`, `LLM_INSTRUCTIONS.md`, `INTEGRATION_GUIDE.md`)
+- `docs/` — Plain-text mathematical specification (`CALCULATION_SPEC.md`) and AI-readable guidance (`llms.txt`, `llms-full.txt`, `LLM_INSTRUCTIONS.md`, `INTEGRATION_GUIDE.md`)
 
 ## Build & Verify
 

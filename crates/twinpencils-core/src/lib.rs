@@ -319,6 +319,7 @@ mod tests {
                     LoanPayment { id: "P04".into(), date: "2025-04-01".into(), amount: 437.26 },
                     LoanPayment { id: "P05".into(), date: "2025-05-01".into(), amount: 437.26 },
                 ],
+                ..Default::default()
             },
             reported,
             seed: None,
@@ -478,15 +479,17 @@ mod tests {
             rounding_mode: RoundingMode::RoundHalfEven,
             rate_changes: vec![DsiRateSegment {
                 effective_date: "2024-02-15".into(),
-                annual_rate_bps: 500, // drops to 5% mid-interval
+                annual_rate_bps: 500, // drops to 5% mid-interval,
+                ..Default::default()
             }],
             payments: vec![
                 // P1: 31 days @ 10% = $310.00 accrued, borrower pays only $200.00 -> $110.00 unpaid interest carried, principal UNCHANGED!
-                DsiReceipt { id: "P1".into(), date: "2024-02-01".into(), amount_cents: 20_000 },
+                DsiReceipt { id: "P1".into(), date: "2024-02-01".into(), amount_cents: 20_000, ..Default::default() },
                 // P2: Feb 1 -> Feb 15 (14d @ 10% = $140) + Feb 15 -> Mar 1 (15d @ 5% = $75) = $215 accrued + $110 prior = $325 due
-                DsiReceipt { id: "P2".into(), date: "2024-03-01".into(), amount_cents: 100_000 },
+                DsiReceipt { id: "P2".into(), date: "2024-03-01".into(), amount_cents: 100_000, ..Default::default() },
             ],
             as_of: Some("2024-03-01".into()),
+            ..Default::default()
         })
         .unwrap();
 
@@ -568,7 +571,7 @@ mod tests {
             for i in 1..=6 {
                 cur = cur.add_days(((next_u64() % 40) + 5) as i64);
                 let amt = ((next_u64() % 200_000) + 5_000) as i64;
-                payments.push(DsiReceipt { id: format!("P{}", i), date: cur.to_iso(), amount_cents: amt });
+                payments.push(DsiReceipt { id: format!("P{}", i), date: cur.to_iso(), amount_cents: amt, ..Default::default() });
             }
             let rep = replay_dsi_loan(&DsiInput {
                 start_date: start.to_iso(),
@@ -579,6 +582,7 @@ mod tests {
                 rate_changes: vec![],
                 payments,
                 as_of: None,
+                ..Default::default()
             })
             .unwrap();
             for s in &rep.steps {
@@ -617,6 +621,7 @@ mod tests {
                 effective_date: "2025-03-01".into(),
                 annual_rate_bps: 600,
                 label: "Hardship 6% step".into(),
+                ..Default::default()
             }],
             payment_overrides: vec![],
             balance_modifications: vec![ServicingBalanceMod {
@@ -624,6 +629,7 @@ mod tests {
                 effective_date: "2025-02-15".into(),
                 amount_cents: -50_000, // $500 principal curtailment
                 reason: "Curtailment".into(),
+                ..Default::default()
             }],
             per_term_fees: vec![ServicingFeeItem {
                 period: 2,
@@ -650,6 +656,7 @@ mod tests {
                     is_adhoc_refund: false,
                     refunds: vec![],
                     note: "On-time M1".into(),
+                    ..Default::default()
                 },
                 ServicingDeposit {
                     id: "D02".into(),
@@ -664,10 +671,13 @@ mod tests {
                         effective_date: "2025-03-10".into(),
                         amount_cents: 10_000,
                         reason: "Partial reversal".into(),
+                        ..Default::default()
                     }],
                     note: "Partial M2".into(),
+                    ..Default::default()
                 },
             ],
+            ..Default::default()
         };
 
         let rep = evaluate_servicing_loan(&base).unwrap();
@@ -736,6 +746,7 @@ mod tests {
                 id: "P1".into(),
                 date: "2025-01-27".into(),
                 amount_cents: 88_849,
+                ..Default::default()
             }],
         })
         .unwrap();
@@ -774,6 +785,7 @@ mod tests {
                 effective_date: "2025-05-01".into(),
                 annual_rate_bps: 2000, // Would be 20%, clamped to rate_cap_bps = 1500 (15%)!
                 label: "Rate reset capped".into(),
+                ..Default::default()
             }],
             payment_overrides: vec![],
             balance_modifications: vec![],
@@ -801,7 +813,9 @@ mod tests {
                 is_adhoc_refund: false,
                 refunds: vec![],
                 note: "IO + curtailment".into(),
+                ..Default::default()
             }],
+            ..Default::default()
         };
         let rep = evaluate_servicing_loan(&hybrid).unwrap();
         assert!(rep.highlights.has_interest_only);
@@ -888,6 +902,7 @@ mod tests {
                 is_adhoc_refund: false,
                 refunds: vec![],
                 note: "On-time payment".into(),
+                ..Default::default()
             }],
             payment_frequency: PaymentFrequency::Monthly,
             interest_only_periods: 0,
@@ -898,6 +913,7 @@ mod tests {
             due_date_overrides: vec![],
             convert_excess_to_principal: false,
             pre_bill_days: 0,
+            ..Default::default()
         };
 
         let cert = certify_servicing_loan(&loan).expect("certify loan");
@@ -998,6 +1014,7 @@ mod tests {
                     rate_changes: vec![],
                     payments: vec![],
                     as_of: Some("2025-02-01".into()),
+                    ..Default::default()
                 })
                 .is_err(),
                 "replay_dsi_loan must reject {}",
@@ -1068,6 +1085,7 @@ mod tests {
                     due_date_overrides: vec![],
                     convert_excess_to_principal: false,
                     pre_bill_days: 0,
+                    ..Default::default()
                 })
                 .is_err(),
                 "evaluate_servicing_loan must reject {}",
@@ -1157,8 +1175,10 @@ mod tests {
                 id: "P1".into(),
                 date: "2025-01-15".into(),
                 amount_cents: MAX_MONETARY_CENTS + 1,
+                ..Default::default()
             }],
             as_of: Some("2025-02-01".into()),
+            ..Default::default()
         })
         .is_err());
 
@@ -1238,6 +1258,7 @@ mod tests {
             rate_changes: vec![],
             payments: vec![],
             as_of: Some("2129-01-01".into()),
+            ..Default::default()
         })
         .is_err());
 
@@ -1273,6 +1294,7 @@ mod tests {
                 due_date_overrides: vec![],
                 convert_excess_to_principal: false,
                 pre_bill_days: 0,
+                ..Default::default()
             };
             assert!(
                 crate::formal_proofs::certify_servicing_loan(&bad_loan).is_err(),
@@ -1312,6 +1334,7 @@ mod tests {
             due_date_overrides: vec![],
             convert_excess_to_principal: false,
             pre_bill_days: 0,
+            ..Default::default()
         };
         let cert_1t = crate::formal_proofs::certify_servicing_loan(&max_valid_loan)
             .expect("$1T loan should certify cleanly");
@@ -1336,7 +1359,7 @@ mod tests {
         // Extreme 10,000-year calendar additivity span must succeed without i128 overflow
         let add_10ky = crate::calendar::check_calendar_additivity("0001-01-01", "5000-01-01", "9999-12-31")
             .expect("10,000-year additivity check must not overflow i128");
-        assert_eq!(add_10ky.rows.len(), 6);
+        assert_eq!(add_10ky.rows.len(), 7);
 
         // Direct legacy non-Result functions must panic loudly instead of silently wrapping in debug & release
         assert!(std::panic::catch_unwind(|| {
@@ -1436,6 +1459,7 @@ mod tests {
                 is_adhoc_refund: false,
                 refunds: vec![],
                 note: String::new(),
+                ..Default::default()
             })
             .collect();
         let ovp_loan = ServicingLoanInput {
@@ -1468,6 +1492,7 @@ mod tests {
             due_date_overrides: vec![],
             convert_excess_to_principal: false,
             pre_bill_days: 0,
+            ..Default::default()
         };
         assert!(evaluate_servicing_loan(&ovp_loan).is_err());
         assert!(crate::formal_proofs::certify_servicing_loan(&ovp_loan).is_err());
@@ -1542,6 +1567,7 @@ mod tests {
                     date: "2025-02-01".into(),
                     amount: 53_309_273_171.73,
                 }],
+                ..Default::default()
             },
             reported,
             seed: None,
@@ -1591,8 +1617,10 @@ mod tests {
                 effective_date: "2025-02-02".into(),
                 amount_cents: -5_000,
                 reason: "Negative refund".into(),
+                ..Default::default()
             }],
             note: String::new(),
+            ..Default::default()
         }];
         assert!(evaluate_servicing_loan(&neg_ref_loan).is_err());
     }
@@ -1774,6 +1802,7 @@ mod tests {
             due_date_overrides: vec![],
             convert_excess_to_principal: false,
             pre_bill_days: 0,
+            ..Default::default()
         };
 
         // C7 (D-06): year 9999 -> 10000 boundary fails closed cleanly across servicing, fixed_monthly, and dsi
@@ -1836,6 +1865,7 @@ mod tests {
             is_adhoc_refund: false,
             refunds: vec![],
             note: "Valid overpayment".into(),
+            ..Default::default()
         }];
         let ovp_cert = certify_servicing_loan(&ovp_valid).expect("valid overpayment certifies");
         assert_eq!(ovp_cert.status, "CERTIFIED");
@@ -1895,6 +1925,7 @@ mod tests {
         // C13b (D-13b): try_dashboard_totals rejects short or non-ASCII dates without panicking
         for bad_date in ["2025", "2025-€€"] {
             let vl = VerifiedLoan {
+                core_version: "twinpencils-core 0.2.0".into(),
                 loan: Loan {
                     id: "BAD-DATE".into(),
                     loan_amount: 100.0,
@@ -1902,6 +1933,7 @@ mod tests {
                     term: 12,
                     start_date: "2025-01-01".into(),
                     payments: vec![],
+                    ..Default::default()
                 },
                 rows: vec![VerifiedRow {
                     id: "R1".into(),
@@ -1981,6 +2013,7 @@ mod tests {
             due_date_overrides: vec![],
             convert_excess_to_principal: false,
             pre_bill_days: 0,
+            ..Default::default()
         };
 
         // V6-R2 + Issue #1: THIRTY_360_US must NEVER falsely report INV_CALENDAR_ADDITIVITY passed;
@@ -2056,6 +2089,7 @@ mod tests {
             rate_changes: vec![DsiRateSegment {
                 effective_date: "2024-01-15".into(),
                 annual_rate_bps: 2400,
+                ..Default::default()
             }],
             payments: vec![],
         })
@@ -2086,11 +2120,13 @@ mod tests {
             rate_changes: vec![DsiRateSegment {
                 effective_date: "2024-01-15".into(),
                 annual_rate_bps: 2400,
+                ..Default::default()
             }],
             payments: vec![DsiReceipt {
                 id: "P1".into(),
                 date: "2024-01-10".into(),
                 amount_cents: 900_000,
+                ..Default::default()
             }],
         })
         .expect("DSI paid-before-rate-change vector succeeds");
@@ -2267,6 +2303,7 @@ mod tests {
             due_date_overrides: vec![],
             convert_excess_to_principal: false,
             pre_bill_days: 0,
+            ..Default::default()
         };
 
         let mk_dep = |id: &str, date: &str, amount_cents: i64| ServicingDeposit {
@@ -2279,6 +2316,7 @@ mod tests {
             is_adhoc_refund: false,
             refunds: vec![],
             note: String::new(),
+            ..Default::default()
         };
 
         // 1a. DSI repro #1: No deposits -> $10,595.07; $1.00 on 2025-06-30 -> $10,594.07 (exact match with replay_dsi_loan)
@@ -2304,8 +2342,10 @@ mod tests {
                 id: "D1".into(),
                 date: "2025-06-30".into(),
                 amount_cents: 100,
+                ..Default::default()
             }],
             as_of: Some("2025-07-01".into()),
+            ..Default::default()
         })
         .unwrap();
         assert_eq!(r_dollar.summary.payoff_quote_cents, 1_059_407);
@@ -2400,6 +2440,7 @@ mod tests {
                     id: format!("D{}", di + 1),
                     date: d_date.to_iso(),
                     amount_cents: amt,
+                    ..Default::default()
                 });
             }
             let snap_offset = offset + ((next_u64() % 60) as i64);
@@ -2414,10 +2455,12 @@ mod tests {
                     effective_date: rc_date.to_iso(),
                     annual_rate_bps: rc_bps,
                     label: "Step".into(),
+                    ..Default::default()
                 });
                 dsi_rates.push(DsiRateSegment {
                     effective_date: rc_date.to_iso(),
                     annual_rate_bps: rc_bps,
+                    ..Default::default()
                 });
             }
 
@@ -2451,6 +2494,7 @@ mod tests {
                 due_date_overrides: vec![],
                 convert_excess_to_principal: false,
                 pre_bill_days: 0,
+                ..Default::default()
             };
 
             let rep = evaluate_servicing_loan(&loan).expect("random DSI loan evaluates");
@@ -2463,6 +2507,7 @@ mod tests {
                 rate_changes: dsi_rates,
                 payments: dsi_payments,
                 as_of: Some(snapshot.to_iso()),
+                ..Default::default()
             })
             .expect("oracle replay_dsi_loan evaluates");
 
@@ -2574,6 +2619,7 @@ mod tests {
             due_date_overrides: vec![],
             convert_excess_to_principal: false,
             pre_bill_days: 0,
+            ..Default::default()
         };
         let mk_dep = |id: &str, date: &str, amt: i64| ServicingDeposit {
             id: id.into(),
@@ -2585,6 +2631,7 @@ mod tests {
             is_adhoc_refund: false,
             refunds: vec![],
             note: String::new(),
+            ..Default::default()
         };
 
         // --- Issue #1 returned payment ---
@@ -2596,6 +2643,7 @@ mod tests {
             effective_date: "2025-02-06".into(),
             amount_cents: 33_214,
             reason: "NSF return".into(),
+            ..Default::default()
         });
         ret_loan.deposits.push(dep_ret);
         let ret_after = evaluate_servicing_loan(&ret_loan).unwrap().summary.payoff_quote_cents;
@@ -2608,6 +2656,7 @@ mod tests {
             effective_date: "2025-01-15".into(),
             annual_rate_bps: 600,
             label: "Mid-month drop".into(),
+            ..Default::default()
         });
         let mid_rep = evaluate_servicing_loan(&mid_rate).unwrap();
         assert_eq!(mid_rep.bills[0].scheduled_interest_cents, 7_398);
@@ -2617,6 +2666,7 @@ mod tests {
             effective_date: "2025-06-30".into(),
             annual_rate_bps: 0,
             label: "0% step".into(),
+            ..Default::default()
         });
         assert_eq!(evaluate_servicing_loan(&rate_zero).unwrap().summary.payoff_quote_cents, 1_059_178);
 
@@ -2626,6 +2676,7 @@ mod tests {
             effective_date: "2025-06-30".into(),
             amount_cents: -500_000,
             reason: "Cut".into(),
+            ..Default::default()
         });
         assert_eq!(evaluate_servicing_loan(&prin_cut).unwrap().summary.payoff_quote_cents, 559_342);
 
@@ -2643,6 +2694,7 @@ mod tests {
                 effective_date: "2025-09-10".into(),
                 amount_cents: -500_000,
                 reason: "Future cut".into(),
+                ..Default::default()
             });
             let r_base = evaluate_servicing_loan(&base_snap).unwrap();
             let r_fut = evaluate_servicing_loan(&with_future).unwrap();
@@ -2667,7 +2719,7 @@ mod tests {
         assert_eq!(rep3_late.tila.finance_charge_cents, rep3_base.tila.finance_charge_cents);
 
         let mut r3_cut = r3_base.clone();
-        r3_cut.rate_overrides.push(ServicingRateOverride { effective_date: "2026-01-01".into(), annual_rate_bps: 0, label: "Relief".into() });
+        r3_cut.rate_overrides.push(ServicingRateOverride { effective_date: "2026-01-01".into(), annual_rate_bps: 0, label: "Relief".into(), ..Default::default() });
         let rep3_cut = evaluate_servicing_loan(&r3_cut).unwrap();
         assert_eq!(rep3_cut.tila.annual_percentage_rate_pct, rep3_base.tila.annual_percentage_rate_pct);
 
@@ -2897,7 +2949,7 @@ mod tests {
 
         // --- Issue #5: evaluate_dsi_three_view $1 payment never marks PAID & due date not DELINQUENT ---
         let one_dollar_payments: Vec<DsiReceipt> = (1..=5)
-            .map(|m| DsiReceipt { id: format!("P{}", m), date: format!("2025-0{}-20", m), amount_cents: 100 })
+            .map(|m| DsiReceipt { id: format!("P{}", m), date: format!("2025-0{}-20", m), amount_cents: 100, ..Default::default() })
             .collect();
         let d3_none = evaluate_dsi_three_view(&DsiReamortInput {
             start_date: "2025-01-01".into(),
@@ -2950,8 +3002,9 @@ mod tests {
             convention: DayCountConvention::ActualActual,
             rounding_mode: RoundingMode::RoundHalfEven,
             rate_changes: vec![],
-            payments: vec![DsiReceipt { id: "P1".into(), date: "2025-01-05".into(), amount_cents: 33_214 }],
+            payments: vec![DsiReceipt { id: "P1".into(), date: "2025-01-05".into(), amount_cents: 33_214, ..Default::default() }],
             as_of: Some("2025-02-01".into()),
+            ..Default::default()
         })
         .unwrap()
         .total_accrued_interest_cents;
@@ -3003,6 +3056,7 @@ mod tests {
                     term: 12,
                     start_date: "2025-01-01".into(),
                     payments: vec![LoanPayment { id: "P1".into(), date: "2025-02-01".into(), amount: 500.0 }],
+                    ..Default::default()
                 },
                 reported: rep7,
                 seed: None,
@@ -3025,6 +3079,7 @@ mod tests {
                     term: 12,
                     start_date: "2025-01-01".into(),
                     payments: vec![LoanPayment { id: "P1".into(), date: "2025-02-01".into(), amount: 500.0 }],
+                    ..Default::default()
                 },
                 reported: rep7_bad,
                 seed: None,
@@ -3167,6 +3222,7 @@ mod tests {
                 due_date_overrides: vec![],
                 convert_excess_to_principal: false,
                 pre_bill_days: 0,
+                ..Default::default()
             };
 
             let r_base = evaluate_servicing_loan(&base_loan).unwrap();
@@ -3181,6 +3237,7 @@ mod tests {
                 rate_changes: vec![],
                 payments: vec![],
                 as_of: Some(snapshot.clone()),
+                ..Default::default()
             })
             .unwrap();
             let quote = calculate_payoff_quote(
@@ -3208,6 +3265,7 @@ mod tests {
                 is_adhoc_refund: false,
                 refunds: vec![],
                 note: String::new(),
+                ..Default::default()
             });
             let r_dep = evaluate_servicing_loan(&with_dep).unwrap();
             let dsi_dep = replay_dsi_loan(&DsiInput {
@@ -3221,8 +3279,10 @@ mod tests {
                     id: "D1".into(),
                     date: dep_date.clone(),
                     amount_cents: dep_amount,
+                    ..Default::default()
                 }],
                 as_of: Some(snapshot.clone()),
+                ..Default::default()
             })
             .unwrap();
             assert_eq!(r_dep.summary.payoff_quote_cents, dsi_dep.payoff_as_of_cents);
@@ -3252,17 +3312,20 @@ mod tests {
                     is_adhoc_refund: false,
                     refunds: vec![],
                     note: String::new(),
+                    ..Default::default()
                 });
                 m_future.rate_overrides.push(ServicingRateOverride {
                     effective_date: "2025-09-15".into(),
                     annual_rate_bps: 0,
                     label: "Future rate".into(),
+                    ..Default::default()
                 });
                 m_future.balance_modifications.push(ServicingBalanceMod {
                     id: "FUT_BM".into(),
                     effective_date: "2025-09-15".into(),
                     amount_cents: -(principal / 4),
                     reason: "Future write-down".into(),
+                    ..Default::default()
                 });
                 let rc = evaluate_servicing_loan(&m_clean).unwrap();
                 let rf = evaluate_servicing_loan(&m_future).unwrap();
@@ -3442,6 +3505,7 @@ mod tests {
             due_date_overrides: vec![],
             convert_excess_to_principal: false,
             pre_bill_days: 0,
+            ..Default::default()
         };
         let plan = try_build_fixed_monthly_schedule(Ymd::new(2025, 1, 1).unwrap(), 1_000_000, 1200, 12).unwrap();
 
@@ -3461,6 +3525,7 @@ mod tests {
                 is_adhoc_refund: false,
                 refunds: vec![],
                 note: String::new(),
+                ..Default::default()
             })
             .collect();
         let r1 = evaluate_servicing_loan(&c1).unwrap();
@@ -3483,12 +3548,14 @@ mod tests {
             is_adhoc_refund: false,
             refunds: vec![],
             note: String::new(),
+            ..Default::default()
         });
         c2.balance_modifications.push(ServicingBalanceMod {
             id: "M1".into(),
             effective_date: "2025-06-01".into(),
             amount_cents: 50_000,
             reason: "Returned final pmt".into(),
+            ..Default::default()
         });
         let r2 = evaluate_servicing_loan(&c2).unwrap();
         assert_eq!(r2.summary.payoff_quote_cents, 50_493);
@@ -3507,6 +3574,7 @@ mod tests {
             is_adhoc_refund: false,
             refunds: vec![],
             note: String::new(),
+            ..Default::default()
         });
         let r3 = evaluate_servicing_loan(&c3).unwrap();
         assert!(
@@ -3528,6 +3596,7 @@ mod tests {
             is_adhoc_refund: false,
             refunds: vec![],
             note: String::new(),
+            ..Default::default()
         });
         let r4 = evaluate_servicing_loan(&c4).unwrap();
         assert!(r4.highlights.is_paid_in_full);
@@ -3552,7 +3621,7 @@ mod tests {
             payments: ["2025-02-04", "2025-03-04", "2025-04-04", "2025-05-04"]
                 .iter()
                 .enumerate()
-                .map(|(idx, d)| DsiReceipt { id: format!("P{}", idx + 1), date: (*d).into(), amount_cents: 88_849 })
+                .map(|(idx, d)| DsiReceipt { id: format!("P{}", idx + 1), date: (*d).into(), amount_cents: 88_849, ..Default::default() })
                 .collect(),
         })
         .unwrap();
@@ -3567,14 +3636,14 @@ mod tests {
             convention: DayCountConvention::Actual365,
             rounding_mode: RoundingMode::RoundHalfEven,
             rate_changes: vec![],
-            payments: vec![DsiReceipt { id: "P1".into(), date: "2025-03-10".into(), amount_cents: 177_698 }],
+            payments: vec![DsiReceipt { id: "P1".into(), date: "2025-03-10".into(), amount_cents: 177_698, ..Default::default() }],
         })
         .unwrap();
         assert_eq!(tv_catchup.delinquent_term_count, 0);
 
         let two_parts = vec![
-            DsiReceipt { id: "P1".into(), date: "2025-01-05".into(), amount_cents: 70_000 },
-            DsiReceipt { id: "P2".into(), date: "2025-01-28".into(), amount_cents: 100 },
+            DsiReceipt { id: "P1".into(), date: "2025-01-05".into(), amount_cents: 70_000, ..Default::default() },
+            DsiReceipt { id: "P2".into(), date: "2025-01-28".into(), amount_cents: 100, ..Default::default() },
         ];
         let tv_parts = evaluate_dsi_three_view(&DsiReamortInput {
             start_date: "2025-01-01".into(),
@@ -3597,6 +3666,7 @@ mod tests {
             rate_changes: vec![],
             payments: two_parts,
             as_of: Some("2025-02-01".into()),
+            ..Default::default()
         })
         .unwrap();
         assert_eq!(tv_parts.rows[0].re_amortized_interest_cents, 9_582);
@@ -3606,7 +3676,7 @@ mod tests {
         // 1. DSI LIFO pays newest due bill first
         let mut dsi_lifo = mk_base(BillingModel::DailySimpleInterest, "2025-04-15");
         dsi_lifo.allocation_strategy = AllocationStrategy::Lifo;
-        dsi_lifo.deposits.push(ServicingDeposit { id: "D1".into(), effective_date: "2025-04-05".into(), clearing_date: None, amount_cents: 88_849, channel: "ACH".into(), active: true, is_adhoc_refund: false, refunds: vec![], note: String::new() });
+        dsi_lifo.deposits.push(ServicingDeposit { id: "D1".into(), effective_date: "2025-04-05".into(), clearing_date: None, amount_cents: 88_849, channel: "ACH".into(), active: true, is_adhoc_refund: false, refunds: vec![], note: String::new(), ..Default::default() });
         let r_dsi_lifo = evaluate_servicing_loan(&dsi_lifo).unwrap();
         assert_eq!(r_dsi_lifo.deposit_traces[0].bills_touched[0], 3);
 
@@ -3627,8 +3697,9 @@ mod tests {
             channel: "ACH".into(),
             active: true,
             is_adhoc_refund: false,
-            refunds: vec![ServicingRefund { id: "R1".into(), effective_date: "2025-04-01".into(), amount_cents: 50_000, reason: "Future".into() }],
+            refunds: vec![ServicingRefund { id: "R1".into(), effective_date: "2025-04-01".into(), amount_cents: 50_000, reason: "Future".into(), ..Default::default() }],
             note: String::new(),
+            ..Default::default()
         });
         let r_dsi_fut_ref = evaluate_servicing_loan(&dsi_fut_ref).unwrap();
         assert_eq!(r_dsi_fut_ref.summary.total_refunded_cents, 0);
@@ -3638,7 +3709,7 @@ mod tests {
         let mut dsi_cust = mk_base(BillingModel::DailySimpleInterest, "2025-02-05");
         dsi_cust.allocation_strategy = AllocationStrategy::CustomOrder;
         dsi_cust.custom_waterfall = vec!["PRINCIPAL".into(), "INTEREST".into(), "FEES".into()];
-        dsi_cust.deposits.push(ServicingDeposit { id: "D1".into(), effective_date: "2025-02-01".into(), clearing_date: None, amount_cents: 10_000, channel: "ACH".into(), active: true, is_adhoc_refund: false, refunds: vec![], note: String::new() });
+        dsi_cust.deposits.push(ServicingDeposit { id: "D1".into(), effective_date: "2025-02-01".into(), clearing_date: None, amount_cents: 10_000, channel: "ACH".into(), active: true, is_adhoc_refund: false, refunds: vec![], note: String::new(), ..Default::default() });
         let r_dsi_cust = evaluate_servicing_loan(&dsi_cust).unwrap();
         assert_eq!(r_dsi_cust.deposit_traces[0].allocated_principal_cents, 10_000);
         assert_eq!(r_dsi_cust.deposit_traces[0].allocated_interest_cents, 0);
@@ -3817,8 +3888,8 @@ mod tests {
         assert_apr("(c)(5)(i)", Ymd::new(1978, 1, 10).unwrap(), 100_000, vec![TilaPaymentRow { payment_number: 1, payment_date: "1978-07-10".into(), payment_amount_cents: 105_000, principal_cents: 0, interest_cents: 0, fees_cents: 0, balance_cents: 0 }], 2.0, 10.00, 0.02);
         // (c)(5)(ii) Single payment 1 yr: $1,000, 1978-01-10, 1x $1,100 on 1979-01-10 -> 10.00%
         assert_apr("(c)(5)(ii)", Ymd::new(1978, 1, 10).unwrap(), 100_000, vec![TilaPaymentRow { payment_number: 1, payment_date: "1979-01-10".into(), payment_amount_cents: 110_000, principal_cents: 0, interest_cents: 0, fees_cents: 0, balance_cents: 0 }], 1.0, 10.00, 0.02);
-        // (c)(5)(iii) Single payment > 1 yr (18 months): $1,000, 1978-01-10, 1x $1,134 on 1979-07-10 -> ~8.71-8.76% (well inside 0.125% Reg Z tolerance)
-        assert_apr("(c)(5)(iii)", Ymd::new(1978, 1, 10).unwrap(), 100_000, vec![TilaPaymentRow { payment_number: 1, payment_date: "1979-07-10".into(), payment_amount_cents: 113_400, principal_cents: 0, interest_cents: 0, fees_cents: 0, balance_cents: 0 }], 1.0, 8.76, 0.06);
+        // (c)(5)(iii) Single payment > 1 yr (18 months): $1,000, 1978-01-10, 1x $1,134 on 1979-07-10 -> 8.68% exact Appendix J (1 + i)(1 + 0.5i) = 1.134
+        assert_apr("(c)(5)(iii)", Ymd::new(1978, 1, 10).unwrap(), 100_000, vec![TilaPaymentRow { payment_number: 1, payment_date: "1979-07-10".into(), payment_amount_cents: 113_400, principal_cents: 0, interest_cents: 0, fees_cents: 0, balance_cents: 0 }], 1.0, 8.68, 0.01);
         // (c)(6)(i) Weekly: $1,000, 1978-01-10, 52x $21 from 1978-01-17 -> 17.55% exact actuarial
         assert_apr("(c)(6)(i)", Ymd::new(1978, 1, 10).unwrap(), 100_000, reg_days(Ymd::new(1978, 1, 17).unwrap(), 7, 52, 2_100), 52.0, 17.55, 0.02);
     }
@@ -3867,6 +3938,7 @@ mod tests {
                 is_adhoc_refund: false,
                 refunds: vec![],
                 note: String::new(),
+                ..Default::default()
             }],
             payment_frequency: PaymentFrequency::Monthly,
             interest_only_periods: 0,
@@ -3877,12 +3949,17 @@ mod tests {
             due_date_overrides: vec![],
             convert_excess_to_principal: false,
             pre_bill_days: 0,
+            ..Default::default()
         };
+        // 1. Issue #20 + #30: AMORTIZED early payoff settles ON payment date (2026-02-01):
+        //    payoff on 2026-02-01 = $10,000 principal + $100 M1 interest = $10,100 -> exact $300.00 overpayment
+        //    (does NOT re-accrue interest between 2026-02-01 and snapshot 2026-03-15!), and ProofCertificate catches tampering.
         let early_rep = evaluate_servicing_loan(&base_loan).unwrap();
         assert_eq!(early_rep.summary.payoff_quote_cents, 0);
         assert!(early_rep.highlights.is_paid_in_full);
-        assert_eq!(early_rep.summary.unallocated_overpayment_cents, 20_666);
-        assert_eq!(early_rep.highlights.overpayment_cents, 20_666);
+        assert_eq!(early_rep.highlights.paid_off_date.as_deref(), Some("2026-02-01"));
+        assert_eq!(early_rep.summary.unallocated_overpayment_cents, 30_000);
+        assert_eq!(early_rep.highlights.overpayment_cents, 30_000);
         assert!(early_rep.highlights.has_overpayment);
         assert_eq!(certify_servicing_loan(&base_loan).unwrap().status, "CERTIFIED");
 
@@ -3911,6 +3988,7 @@ mod tests {
                     id: r.due_date.clone(),
                     date: r.due_date.clone(),
                     amount_cents: sched.regular_payment_cents,
+                    ..Default::default()
                 })
                 .collect();
             let tv = evaluate_dsi_three_view(&DsiReamortInput {
@@ -3944,6 +4022,7 @@ mod tests {
                     is_adhoc_refund: false,
                     refunds: vec![],
                     note: String::new(),
+                    ..Default::default()
                 })
                 .collect();
             let srv = evaluate_servicing_loan(&srv_in).unwrap();
@@ -4066,12 +4145,14 @@ mod tests {
                 effective_date: "2025-01-01".into(),
                 amount_cents: -100_000,
                 reason: "Zero out".into(),
+                ..Default::default()
             },
             ServicingBalanceMod {
                 id: "M1".into(),
                 effective_date: "2025-01-20".into(),
                 amount_cents: 50_000,
                 reason: "Re-advance".into(),
+                ..Default::default()
             },
         ];
         let zb_rep = evaluate_servicing_loan(&zero_bal_bill_loan).unwrap();

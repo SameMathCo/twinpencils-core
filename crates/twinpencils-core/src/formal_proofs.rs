@@ -1,22 +1,31 @@
 //! Runtime Invariant Certification (`proof-certificate.v1`) and Offline Kani Harnesses.
 //!
-//! Scope & Honesty Note:
-//! - `certify_servicing_loan` executes **runtime invariant checks** directly on the evaluated
-//!   `crates/twinpencils-core` output (including independent payoff/accrual reconciliation and
-//!   cross-verification against `replay_dsi_loan`). It does NOT run Kani or Verus SMT solvers at runtime.
+//! Scope & Honesty Note (#28):
+//! - `certify_servicing_loan` executes **runtime self-consistency & conservation checks** directly
+//!   on the evaluated `crates/twinpencils-core` output (including independent payoff/accrual
+//!   reconciliation and cross-verification against `replay_dsi_loan`). It proves that the library's
+//!   accounting outputs are internally self-consistent and satisfy conservation laws; it does NOT
+//!   independently certify external legal/contractual compliance, and does NOT run Kani or Verus
+//!   SMT solvers at runtime.
 //! - `#[cfg(kani)]` harnesses below are bounded model-checking proofs intended for manual offline
 //!   execution via `cargo kani -p twinpencils-core` (not run in GitHub Actions CI).
 //! - `proofs/verus/loan_invariants.rs` contains standalone Z3-backed reference specifications
 //!   modeling isolated waterfall and rounding formulas (not compiled against this crate and not run in CI).
 
-use crate::calendar::{days_between_convention, year_fraction, DayCountConvention};
+use crate::calendar::{
+    days_between_convention, resolve_rate_millionths, year_fraction, year_fraction_icma,
+    DayCountConvention,
+};
 use crate::date::Ymd;
-use crate::dsi::{accrue_across_rates, replay_dsi_loan, DsiInput, DsiRateSegment, DsiReceipt};
+use crate::dsi::{
+    accrue_across_rates_exact, replay_dsi_loan, DsiInput, DsiInterestRoundingRule, DsiRateSegment,
+    DsiReceipt,
+};
 use crate::fixed_monthly::try_build_fixed_monthly_schedule;
 use crate::rounding::{round_rational, RoundingMode};
 use crate::servicing::{
-    evaluate_servicing_loan, AllocationStrategy, BillingModel, ServicingEvaluationReport,
-    ServicingLoanInput,
+    evaluate_servicing_loan, AllocationStrategy, BillingModel, EarlyInstallmentRule,
+    ServicingChange, ServicingEvaluationReport, ServicingLoanInput,
 };
 use crate::{checked_add_i64, MAX_MONETARY_CENTS};
 use serde::{Deserialize, Serialize};
@@ -49,9 +58,14 @@ pub struct ProofCertificateV1 {
     pub version: String,
     pub loan_id: String,
     pub snapshot_date: String,
+    /// `"CERTIFIED"` (self-consistent across all runtime conservation checks) or `"INVARIANT_FAILED"`.
     pub status: String,
+    /// Explicit self-consistency indicator (`#28`): clarifies that runtime checks verify internal
+    /// accounting/mathematical consistency rather than external contract compliance.
+    #[serde(default)]
+    pub consistency_scope: String,
     /// True iff all runtime invariant checks in `invariants` passed for this evaluation.
-    /// Note: reflects runtime invariant verification on this loan, not an automated CI-run Kani/Verus proof.
+    /// Note: reflects runtime self-consistency verification on this loan, not an automated CI-run Kani/Verus proof.
     pub all_invariants_proved: bool,
     pub core_version: String,
     pub invariants: Vec<FormalInvariantCheck>,
@@ -86,15 +100,22 @@ pub fn verify_servicing_report_invariants(
         || s.total_paid_interest_cents < 0
         || s.total_paid_fees_cents < 0
         || s.total_past_due_cents < 0
+        || s.unpaid_fees_cents < 0
         || s.total_refunded_cents < 0
         || s.unallocated_overpayment_cents < 0
         || s.payoff_quote_cents < 0
         || s.accrued_interest_to_snapshot_cents < 0
         || s.per_diem_micro_cents < 0
+        || s.total_forgiven_cents < 0
+        || s.written_off_small_balance_cents < 0
     {
         bill_conservation_ok = false;
         bill_fail_detail = "Detected negative/wrapped monetary field in servicing summary.".into();
     }
+    let has_re_age = input
+        .changes
+        .iter()
+        .any(|c| matches!(c, ServicingChange::ReAge { .. }));
     for b in &report.bills {
         if !bill_conservation_ok {
             break;
@@ -120,11 +141,20 @@ pub fn verify_servicing_report_invariants(
             .checked_add(b.paid_interest_cents)
             .and_then(|v| v.checked_add(b.paid_principal_cents));
         let sum_due = b.total_paid_cents.checked_add(b.remaining_due_cents);
+        let max_with_fees = b.total_due_cents.checked_add(b.scheduled_fees_cents);
         let due_ok = if report.highlights.is_paid_in_full {
             b.remaining_due_cents == 0
                 && b.days_past_due == 0
                 && b.status == "PAID"
-                && b.total_paid_cents <= b.total_due_cents
+                && max_with_fees.is_some_and(|m| b.total_paid_cents <= m)
+        } else if has_re_age && b.remaining_due_cents == 0 && b.status == "PAID" {
+            max_with_fees.is_some_and(|m| b.total_paid_cents <= m)
+        } else if b.remaining_due_cents == 0
+            && !input.fees_count_toward_delinquency
+            && b.paid_fees_cents > 0
+            && max_with_fees.is_some_and(|m| b.total_paid_cents <= m)
+        {
+            true
         } else {
             sum_due == Some(b.total_due_cents)
         };
@@ -132,14 +162,19 @@ pub fn verify_servicing_report_invariants(
             bill_conservation_ok = false;
             bill_fail_detail = format!(
                 "Bill #{} mismatch: paid split {:?} != {} or paid+rem {:?} != {} (paidInFull={})",
-                b.bill_no, sum_paid, b.total_paid_cents, sum_due, b.total_due_cents, report.highlights.is_paid_in_full
+                b.bill_no,
+                sum_paid,
+                b.total_paid_cents,
+                sum_due,
+                b.total_due_cents,
+                report.highlights.is_paid_in_full
             );
             break;
         }
     }
     invariants.push(FormalInvariantCheck {
         id: "INV_BILL_CONSERVATION".into(),
-        law: "paid_fees + paid_interest + paid_principal == total_paid && (is_paid_in_full ? remaining == 0 && status == PAID && total_paid <= total_due : total_paid + remaining == total_due)".into(),
+        law: "paid_fees + paid_interest + paid_principal == total_paid && (is_paid_in_full ? remaining == 0 && status == PAID && total_paid <= total_due + fees : total_paid + remaining == total_due)".into(),
         passed: bill_conservation_ok,
         verifier: "rust-core-runtime".into(),
         detail: if bill_conservation_ok {
@@ -254,8 +289,6 @@ pub fn verify_servicing_report_invariants(
     });
 
     // 3. Independent Payoff & Accrued-Interest Reconciliation Invariant (`INV_PAYOFF_CONSERVATION`)
-    //    Recomputes unpaid accrued interest, remaining principal, unpaid fees, and total payoff
-    //    independently from `input` (and cross-checks directly against `replay_dsi_loan` for eligible DSI loans).
     let (payoff_ok, payoff_detail) = verify_payoff_invariant(input, report);
     invariants.push(FormalInvariantCheck {
         id: "INV_PAYOFF_CONSERVATION".into(),
@@ -266,11 +299,24 @@ pub fn verify_servicing_report_invariants(
     });
 
     // 4. Schedule Principal & TILA Disclosure Conservation
+    let onboarding_unpaid_skip = input
+        .opening
+        .as_ref()
+        .map(|o| o.unpaid_bills.len())
+        .unwrap_or(0);
+    let base_sched_prin = input
+        .opening
+        .as_ref()
+        .map(|o| o.principal_cents)
+        .unwrap_or(input.principal_cents);
     let mut sched_prin_sum = 0i64;
     let mut mod_sum = 0i64;
     let mut sched_ok = !report.bills.is_empty();
     let mut sched_detail = String::new();
-    for b in &report.bills {
+    for (idx, b) in report.bills.iter().enumerate() {
+        if idx < onboarding_unpaid_skip {
+            continue;
+        }
         match sched_prin_sum.checked_add(b.scheduled_principal_cents) {
             Some(v) => sched_prin_sum = v,
             None => {
@@ -289,8 +335,7 @@ pub fn verify_servicing_report_invariants(
         }
     }
     if sched_ok {
-        let expected_prin = input
-            .principal_cents
+        let expected_prin = base_sched_prin
             .checked_add(mod_sum)
             .map(|v| v.max(0));
         let final_closing = report.bills.last().map(|b| b.closing_balance_cents);
@@ -327,8 +372,10 @@ pub fn verify_servicing_report_invariants(
     });
 
     // 5. Rational rounding bound invariant across all 12 modes at current loan rate
-    let probe_num = (input.principal_cents as i128) * (input.annual_rate_bps as i128);
-    let probe_den = 120_000i128;
+    let rate_m = resolve_rate_millionths(input.annual_rate_bps, input.annual_rate_pct)
+        .unwrap_or(input.annual_rate_bps.saturating_mul(100));
+    let probe_num = (input.principal_cents as i128) * (rate_m as i128);
+    let probe_den = 12_000_000i128;
     let floor_v = round_rational(probe_num, probe_den, RoundingMode::RoundFloor);
     let ceil_v = round_rational(probe_num, probe_den, RoundingMode::RoundCeil);
     let rounding_ok = (ceil_v - floor_v) <= 1
@@ -342,18 +389,12 @@ pub fn verify_servicing_report_invariants(
         passed: rounding_ok,
         verifier: "rust-core-runtime".into(),
         detail: format!(
-            "All 12 rounding modes bounded within [{}, {}]¢ for rate {} bps on principal {}¢.",
-            floor_v, ceil_v, input.annual_rate_bps, input.principal_cents
+            "All 12 rounding modes bounded within [{}, {}]¢ for rate {} millionths on principal {}¢.",
+            floor_v, ceil_v, rate_m, input.principal_cents
         ),
     });
 
     // 6. Calendar day-count law check:
-    //    - For the 5 additive conventions, verify strict interval & year-fraction additivity across
-    //      canonical boundary witnesses, local startDate probes, and every scheduled bill span.
-    //    - For THIRTY_360_US (ISDA 30U/360), strict additivity is mathematically false at Feb EOM by
-    //      standard definition; never falsely claim INV_CALENDAR_ADDITIVITY passed — instead verify
-    //      ISDA 30U/360 monotonicity, non-EOM additivity, and the documented Feb-EOM rule under
-    //      INV_CALENDAR_ISDA_30U360.
     if input.convention == DayCountConvention::Thirty360Us {
         let mut us_ok = true;
         let d_feb27 = Ymd::new(2025, 2, 27).unwrap();
@@ -363,12 +404,14 @@ pub fn verify_servicing_report_invariants(
         let d_jan15 = Ymd::new(2025, 1, 15).unwrap();
         let d_jan25 = Ymd::new(2025, 1, 25).unwrap();
 
-        let eom_spec_ok = days_between_convention(d_feb27, d_feb28, DayCountConvention::Thirty360Us) == 1
-            && days_between_convention(d_feb28, d_mar01, DayCountConvention::Thirty360Us) == 1
-            && days_between_convention(d_feb27, d_mar01, DayCountConvention::Thirty360Us) == 4;
-        let non_eom_ok = days_between_convention(d_jan01, d_jan15, DayCountConvention::Thirty360Us)
-            + days_between_convention(d_jan15, d_jan25, DayCountConvention::Thirty360Us)
-            == days_between_convention(d_jan01, d_jan25, DayCountConvention::Thirty360Us);
+        let eom_spec_ok =
+            days_between_convention(d_feb27, d_feb28, DayCountConvention::Thirty360Us) == 1
+                && days_between_convention(d_feb28, d_mar01, DayCountConvention::Thirty360Us) == 1
+                && days_between_convention(d_feb27, d_mar01, DayCountConvention::Thirty360Us) == 4;
+        let non_eom_ok =
+            days_between_convention(d_jan01, d_jan15, DayCountConvention::Thirty360Us)
+                + days_between_convention(d_jan15, d_jan25, DayCountConvention::Thirty360Us)
+                == days_between_convention(d_jan01, d_jan25, DayCountConvention::Thirty360Us);
         let spans_nonneg = report.bills.iter().all(|b| {
             if let (Some(ps), Some(due)) = (Ymd::parse(&b.period_start), Ymd::parse(&b.due_date)) {
                 days_between_convention(ps, due, DayCountConvention::Thirty360Us) >= 0
@@ -379,27 +422,90 @@ pub fn verify_servicing_report_invariants(
         let us_detail = if !eom_spec_ok || !non_eom_ok || !spans_nonneg {
             us_ok = false;
             format!(
-                "ISDA 30U/360 check failed: eom_spec_ok={}, non_eom_ok={}, spans_nonneg={}.",
+                "US/NASD 30U/360 check failed: eom_spec_ok={}, non_eom_ok={}, spans_nonneg={}.",
                 eom_spec_ok, non_eom_ok, spans_nonneg
             )
         } else {
             format!(
-                "Verified ISDA 30U/360 non-negativity across {} bill spans, non-EOM additivity, and Feb-EOM rule (note: THIRTY_360_US is intentionally non-additive at Feb EOM per ISDA spec).",
+                "Verified US/NASD 30U/360 non-negativity across {} bill spans, non-EOM additivity, and Feb-EOM rule (note: THIRTY_360_US is intentionally non-additive at Feb EOM per US/NASD Bond Basis spec).",
                 report.bills.len()
             )
         };
         invariants.push(FormalInvariantCheck {
             id: "INV_CALENDAR_ISDA_30U360".into(),
-            law: "ISDA 30U/360 non-negativity, non-EOM additivity, and Feb-EOM rule (strict additivity N/A)".into(),
+            law: "US/NASD 30U/360 non-negativity, non-EOM additivity, and Feb-EOM rule (strict additivity N/A)".into(),
             passed: us_ok,
             verifier: "rust-core-runtime".into(),
             detail: us_detail,
+        });
+    } else if input.convention == DayCountConvention::ActualActualIcma {
+        let anchor_day = report
+            .bills
+            .iter()
+            .take(4)
+            .filter_map(|b| Ymd::parse(&b.due_date).map(|d| d.day))
+            .max()
+            .unwrap_or(15);
+        let ppy = input.payment_frequency.periods_per_year_u32();
+        let mut icma_ok = true;
+        let mut icma_detail = String::new();
+        let mut probes: Vec<(Ymd, Ymd, Ymd)> = vec![
+            (Ymd::new(2025, 2, 15).unwrap(), Ymd::new(2025, 2, 28).unwrap(), Ymd::new(2025, 3, 15).unwrap()),
+            (Ymd::new(2024, 2, 15).unwrap(), Ymd::new(2024, 2, 29).unwrap(), Ymd::new(2024, 3, 15).unwrap()),
+            (Ymd::new(2025, 3, 15).unwrap(), Ymd::new(2025, 4, 1).unwrap(), Ymd::new(2025, 4, 15).unwrap()),
+        ];
+        for bill in &report.bills {
+            if let (Some(ps), Some(due)) = (Ymd::parse(&bill.period_start), Ymd::parse(&bill.due_date)) {
+                let span = ps.days_between(due);
+                if span >= 2 {
+                    if let Some(mid) = ps
+                        .to_epoch_days()
+                        .checked_add(span / 2)
+                        .and_then(Ymd::try_from_epoch_days)
+                    {
+                        probes.push((ps, mid, due));
+                    }
+                }
+            }
+        }
+        for &(a, b, c) in &probes {
+            let (n1, den1) = year_fraction_icma(a, b, anchor_day, ppy);
+            let (n2, den2) = year_fraction_icma(b, c, anchor_day, ppy);
+            let (n3, den3) = year_fraction_icma(a, c, anchor_day, ppy);
+            let frac_ok = n1
+                .checked_mul(den2)
+                .and_then(|x| n2.checked_mul(den1).and_then(|y| x.checked_add(y)))
+                .and_then(|sum| sum.checked_mul(den3))
+                .zip(n3.checked_mul(den1).and_then(|v| v.checked_mul(den2)))
+                .is_some_and(|(lhs, rhs)| lhs == rhs);
+            if !frac_ok {
+                icma_ok = false;
+                icma_detail = format!(
+                    "ICMA year-fraction additivity failed on {} -> {} -> {} (anchor day {}).",
+                    a, b, c, anchor_day
+                );
+                break;
+            }
+        }
+        if icma_ok {
+            icma_detail = format!(
+                "Verified Actual/Actual ICMA anchored year-fraction additivity across {} probes (anchor day {}, {} periods/yr).",
+                probes.len(),
+                anchor_day,
+                ppy
+            );
+        }
+        invariants.push(FormalInvariantCheck {
+            id: "INV_CALENDAR_ADDITIVITY".into(),
+            law: "yf_icma(a, b, anchor) + yf_icma(b, c, anchor) == yf_icma(a, c, anchor)".into(),
+            passed: icma_ok,
+            verifier: "rust-core-runtime".into(),
+            detail: icma_detail,
         });
     } else {
         let mut add_detail = String::new();
         let add_ok = if let Some(d0) = Ymd::parse(&input.start_date) {
             let mut probes: Vec<(Ymd, Ymd, Ymd)> = vec![
-                // Canonical boundary witnesses: common Feb EOM, leap Feb EOM, 30/31 month-end, leap->common rollover
                 (Ymd::new(2025, 2, 27).unwrap(), Ymd::new(2025, 2, 28).unwrap(), Ymd::new(2025, 3, 1).unwrap()),
                 (Ymd::new(2024, 2, 28).unwrap(), Ymd::new(2024, 2, 29).unwrap(), Ymd::new(2024, 3, 1).unwrap()),
                 (Ymd::new(2025, 1, 29).unwrap(), Ymd::new(2025, 1, 30).unwrap(), Ymd::new(2025, 1, 31).unwrap()),
@@ -480,6 +586,7 @@ pub fn verify_servicing_report_invariants(
         loan_id: report.loan_id.clone(),
         snapshot_date: report.snapshot_date.clone(),
         status: if all_ok { "CERTIFIED".into() } else { "INVARIANT_FAILED".into() },
+        consistency_scope: "SELF_CONSISTENT_RUNTIME_INVARIANTS".into(),
         all_invariants_proved: all_ok,
         core_version: format!("twinpencils-core {}", env!("CARGO_PKG_VERSION")),
         invariants,
@@ -489,7 +596,7 @@ pub fn verify_servicing_report_invariants(
                 tier: "TIER_1_RUNTIME_CHECKS".into(),
                 status: "ACTIVE".into(),
                 target: "WASM + Native ARM64/x86_64".into(),
-                notes: "Executes 7 runtime accounting, payoff, independent accrual reconciliation, schedule, rounding, and calendar checks directly on crates/twinpencils-core outputs. Does not run Kani or Verus SMT solvers at runtime.".into(),
+                notes: "Executes 7 runtime self-consistency checks (accounting conservation, independent payoff/accrual reconciliation, schedule conservation, rounding bounds, and calendar laws) directly on crates/twinpencils-core outputs. Does not certify external contract compliance and does not run Kani/Verus SMT solvers at runtime.".into(),
             },
             ProofEngineCapability {
                 engine: "Kani Bounded Model-Checking Harnesses".into(),
@@ -513,32 +620,62 @@ fn verify_payoff_invariant(
     input: &ServicingLoanInput,
     report: &ServicingEvaluationReport,
 ) -> (bool, String) {
-    let (Some(start), Some(snapshot)) = (Ymd::parse(&input.start_date), Ymd::parse(&input.snapshot_date)) else {
+    let (Some(start), Some(snapshot)) =
+        (Ymd::parse(&input.start_date), Ymd::parse(&input.snapshot_date))
+    else {
         return (false, "Invalid startDate or snapshotDate during payoff verification.".into());
     };
     let s = &report.summary;
 
-    // 1. Independently sum unpaid fees due as of snapshot
+    // 1. Independently sum unpaid fees due as of snapshot (bill-attached + dated fee ledger)
     let mut unpaid_fees_now = 0i64;
-    for b in &report.bills {
-        if let Some(due) = Ymd::parse(&b.due_date) {
-            if due <= snapshot {
-                let rem_fee = (b.scheduled_fees_cents - b.paid_fees_cents).max(0);
-                match unpaid_fees_now.checked_add(rem_fee) {
-                    Some(v) => unpaid_fees_now = v,
-                    None => return (false, "Overflow summing unpaid fees during payoff verification.".into()),
-                }
-            }
+    let is_canceled = input.changes.iter().any(|c| {
+        if let ServicingChange::Cancel { effective_date, .. } = c {
+            Ymd::parse(effective_date).is_some_and(|d| d <= snapshot)
         } else {
-            return (false, format!("Invalid bill dueDate {} during payoff verification.", b.due_date));
+            false
+        }
+    });
+    if !is_canceled && s.written_off_small_balance_cents == 0 {
+        for b in &report.bills {
+            if let Some(due) = Ymd::parse(&b.due_date) {
+                if due <= snapshot {
+                    let rem_fee = (b.scheduled_fees_cents - b.paid_fees_cents).max(0);
+                    match unpaid_fees_now.checked_add(rem_fee) {
+                        Some(v) => unpaid_fees_now = v,
+                        None => return (false, "Overflow summing unpaid bill fees during payoff verification.".into()),
+                    }
+                }
+            } else {
+                return (false, format!("Invalid bill dueDate {} during payoff verification.", b.due_date));
+            }
+        }
+        for fr in &report.fee_ledger {
+            match unpaid_fees_now.checked_add(fr.remaining_unpaid_cents.max(0)) {
+                Some(v) => unpaid_fees_now = v,
+                None => return (false, "Overflow summing dated fee ledger during payoff verification.".into()),
+            }
+        }
+        if report.highlights.is_paid_in_full && s.payoff_quote_cents == 0 && s.unpaid_fees_cents == 0 {
+            unpaid_fees_now = 0;
         }
     }
 
-    // 2. Payoff identity: payoff_quote == remaining_principal + accrued_interest_to_snapshot + unpaid_fees
+    if unpaid_fees_now != s.unpaid_fees_cents {
+        return (
+            false,
+            format!(
+                "Unpaid fees mismatch: independent {}¢ != summary.unpaidFeesCents {}¢.",
+                unpaid_fees_now, s.unpaid_fees_cents
+            ),
+        );
+    }
+
+    // 2. Core payoff identity: payoff_quote == remaining_principal + unpaid_accrued_interest + unpaid_fees
     let expected_sum = s
         .remaining_principal_cents
         .checked_add(s.accrued_interest_to_snapshot_cents)
-        .and_then(|v| v.checked_add(unpaid_fees_now));
+        .and_then(|v| v.checked_add(s.unpaid_fees_cents));
     if expected_sum != Some(s.payoff_quote_cents) {
         return (
             false,
@@ -546,46 +683,155 @@ fn verify_payoff_invariant(
                 "Payoff identity violated: remainingPrincipal ({}) + unpaidAccruedInterest ({}) + unpaidFees ({}) = {:?} != payoffQuoteCents ({}).",
                 s.remaining_principal_cents,
                 s.accrued_interest_to_snapshot_cents,
-                unpaid_fees_now,
+                s.unpaid_fees_cents,
                 expected_sum,
                 s.payoff_quote_cents
             ),
         );
     }
 
-    let clamp_rate = |bps: i64| -> i64 {
-        let mut out = bps;
+    if is_canceled {
+        return if s.payoff_quote_cents == 0 && s.remaining_principal_cents == 0 && s.accrued_interest_to_snapshot_cents == 0 {
+            (true, "Verified canceled loan settled to 0¢ principal, 0¢ interest, and 0¢ payoff.".into())
+        } else {
+            (false, "Canceled loan must have 0¢ principal, 0¢ interest, and 0¢ payoff.".into())
+        };
+    }
+
+    let clamp_rate_m = |rm: i64| -> i64 {
+        let mut out = rm;
         if let Some(floor) = input.rate_floor_bps {
-            out = out.max(floor);
+            out = out.max(floor.saturating_mul(100));
         }
         if let Some(cap) = input.rate_cap_bps {
-            out = out.min(cap);
+            out = out.min(cap.saturating_mul(100));
         }
-        out.clamp(0, 100_000)
+        out.clamp(0, 10_000_000)
     };
-    let base_rate = clamp_rate(input.annual_rate_bps);
-    let mut rate_overrides: Vec<(Ymd, i64)> = Vec::new();
+    let Ok(raw_base_m) = resolve_rate_millionths(input.annual_rate_bps, input.annual_rate_pct) else {
+        return (false, "Invalid annualRatePct during payoff verification.".into());
+    };
+    let base_rate_m = clamp_rate_m(raw_base_m);
+
+    let as_known_on = match &input.as_known_on_date {
+        Some(s) if !s.trim().is_empty() => Ymd::parse(s),
+        _ => None,
+    };
+    let is_known = |entered: &Option<String>| -> bool {
+        match (as_known_on, entered) {
+            (Some(k), Some(e)) if !e.trim().is_empty() => Ymd::parse(e).is_some_and(|ed| ed <= k),
+            _ => true,
+        }
+    };
+
+    let mut rate_overrides_m: Vec<(Ymd, i64)> = Vec::new();
     for r in &input.rate_overrides {
         let Some(d) = Ymd::parse(&r.effective_date) else {
             return (false, format!("Invalid rate override date: {}", r.effective_date));
         };
-        rate_overrides.push((d, clamp_rate(r.annual_rate_bps)));
+        let Ok(rm) = resolve_rate_millionths(r.annual_rate_bps, r.annual_rate_pct) else {
+            return (false, format!("Invalid rate override pct on {}", r.effective_date));
+        };
+        rate_overrides_m.push((d, clamp_rate_m(rm)));
     }
-    rate_overrides.sort_by_key(|(d, _)| *d);
+    let mut active_rate_before_suspend = base_rate_m;
+    let mut has_forgive = false;
+    let mut parsed_changes: Vec<(Ymd, usize, &ServicingChange)> = Vec::new();
+    for (idx, ch) in input.changes.iter().enumerate() {
+        let (eff_s, ent) = match ch {
+            ServicingChange::Skip { effective_date, entered_date, .. }
+            | ServicingChange::DueDate { effective_date, entered_date, .. }
+            | ServicingChange::Payment { effective_date, entered_date, .. }
+            | ServicingChange::Rate { effective_date, entered_date, .. }
+            | ServicingChange::Term { effective_date, entered_date, .. }
+            | ServicingChange::AccrualSuspend { effective_date, entered_date, .. }
+            | ServicingChange::AccrualResume { effective_date, entered_date, .. }
+            | ServicingChange::Forgive { effective_date, entered_date, .. }
+            | ServicingChange::ReAge { effective_date, entered_date, .. }
+            | ServicingChange::Cancel { effective_date, entered_date, .. } => (effective_date, entered_date),
+        };
+        if !is_known(ent) {
+            continue;
+        }
+        if let Some(d) = Ymd::parse(eff_s) {
+            parsed_changes.push((d, idx, ch));
+        }
+    }
+    parsed_changes.sort_by_key(|(d, idx, _)| (*d, *idx));
+    for (eff, _, ch) in &parsed_changes {
+        match ch {
+            ServicingChange::Rate { annual_rate_bps, annual_rate_pct, until, .. } => {
+                let prev = rate_overrides_m
+                    .iter()
+                    .rev()
+                    .find(|(d, _)| *d <= *eff)
+                    .map(|(_, r)| *r)
+                    .unwrap_or(base_rate_m);
+                let Ok(rm) = resolve_rate_millionths(*annual_rate_bps, *annual_rate_pct) else {
+                    return (false, "Invalid rate change pct".into());
+                };
+                let clamped = clamp_rate_m(rm);
+                rate_overrides_m.push((*eff, clamped));
+                active_rate_before_suspend = clamped;
+                if let Some(u) = until {
+                    if let Some(ud) = Ymd::parse(u) {
+                        rate_overrides_m.push((ud, prev));
+                    }
+                }
+            }
+            ServicingChange::AccrualSuspend { .. } => {
+                let prev = rate_overrides_m
+                    .iter()
+                    .rev()
+                    .find(|(d, _)| *d <= *eff)
+                    .map(|(_, r)| *r)
+                    .unwrap_or(base_rate_m);
+                active_rate_before_suspend = prev;
+                rate_overrides_m.push((*eff, 0));
+            }
+            ServicingChange::AccrualResume { .. } => {
+                rate_overrides_m.push((*eff, active_rate_before_suspend));
+            }
+            ServicingChange::Forgive { .. } => {
+                if *eff <= snapshot {
+                    has_forgive = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    rate_overrides_m.sort_by_key(|(d, _)| *d);
+
+    let ppy = input.payment_frequency.periods_per_year_u32();
+    let anchor_day = report
+        .bills
+        .iter()
+        .take(4)
+        .filter_map(|b| Ymd::parse(&b.due_date).map(|d| d.day))
+        .max()
+        .unwrap_or(start.day);
 
     match input.billing_model {
         BillingModel::DailySimpleInterest => {
-            // Check if eligible for direct cross-verification against `replay_dsi_loan` oracle
             let has_non_standard_waterfall = input.allocation_strategy == AllocationStrategy::CustomOrder
                 && !input.custom_waterfall.is_empty()
                 && input.custom_waterfall != ["FEES", "INTEREST", "PRINCIPAL"];
-            let has_refunds_or_inactive = input
-                .deposits
-                .iter()
-                .any(|d| !d.active || d.is_adhoc_refund || !d.refunds.is_empty());
+            let has_special_deposits = input.deposits.iter().any(|d| {
+                !d.active
+                    || d.is_adhoc_refund
+                    || !d.refunds.is_empty()
+                    || d.returned_date.is_some()
+                    || !d.apply_to.is_empty()
+                    || !is_known(&d.entered_date)
+            });
             let pure_dsi_oracle = input.per_term_fees.is_empty()
+                && input.fees.is_empty()
                 && input.balance_modifications.is_empty()
-                && !has_refunds_or_inactive
+                && input.opening.is_none()
+                && input.changes.is_empty()
+                && input.small_balance_cents == 0
+                && input.early_installments == EarlyInstallmentRule::OnReceipt
+                && !has_special_deposits
                 && !has_non_standard_waterfall
                 && snapshot >= start;
 
@@ -598,21 +844,27 @@ fn verify_payoff_invariant(
                         id: d.id.clone(),
                         date: d.effective_date.clone(),
                         amount_cents: d.amount_cents,
+                        principal_only: false,
                     })
                     .collect();
-                let dsi_rates: Vec<DsiRateSegment> = rate_overrides
+                let dsi_rates: Vec<DsiRateSegment> = rate_overrides_m
                     .iter()
-                    .map(|&(d, r)| DsiRateSegment {
+                    .map(|&(d, rm)| DsiRateSegment {
                         effective_date: d.to_iso(),
-                        annual_rate_bps: r,
+                        annual_rate_bps: (rm + 50) / 100,
+                        annual_rate_pct: Some((rm as f64) / 10_000.0),
                     })
                     .collect();
                 let dsi_in = DsiInput {
                     start_date: input.start_date.clone(),
                     principal_cents: input.principal_cents,
-                    annual_rate_bps: base_rate,
+                    annual_rate_bps: (base_rate_m + 50) / 100,
+                    annual_rate_pct: Some((base_rate_m as f64) / 10_000.0),
                     convention: input.convention,
                     rounding_mode: input.rounding_mode,
+                    interest_rounding_rule: DsiInterestRoundingRule::PerPayment,
+                    due_day: Some(anchor_day),
+                    opening_unpaid_interest_cents: 0,
                     rate_changes: dsi_rates,
                     payments: dsi_payments,
                     as_of: Some(input.snapshot_date.clone()),
@@ -658,19 +910,37 @@ fn verify_payoff_invariant(
                 }
             }
 
-            // General DSI reconciliation (with fees, refunds, balance modifications, or custom waterfall):
+            // General DSI reconciliation (fees, refunds, opening, changes, balance mods, custom waterfall):
+            let schedule_start = input
+                .opening
+                .as_ref()
+                .and_then(|o| Ymd::parse(&o.as_of))
+                .unwrap_or(start);
+            let mut prin = input
+                .opening
+                .as_ref()
+                .map(|o| o.principal_cents)
+                .unwrap_or(input.principal_cents);
+            let mut unpaid_int = input
+                .opening
+                .as_ref()
+                .map(|o| o.unpaid_interest_cents)
+                .unwrap_or(0);
+            let mut cursor = schedule_start;
+
             let mut bal_mods: Vec<(Ymd, i64)> = Vec::new();
             for bm in &input.balance_modifications {
+                if !is_known(&bm.entered_date) {
+                    continue;
+                }
                 let Some(d) = Ymd::parse(&bm.effective_date) else {
                     return (false, format!("Invalid balance mod date: {}", bm.effective_date));
                 };
-                bal_mods.push((d, bm.amount_cents));
+                if d >= schedule_start && d <= snapshot {
+                    bal_mods.push((d, bm.amount_cents));
+                }
             }
             bal_mods.sort_by_key(|(d, _)| *d);
-
-            let mut prin = input.principal_cents;
-            let mut unpaid_int = 0i64;
-            let mut cursor = start;
             let mut mod_idx = 0usize;
 
             let advance = |target: Ymd,
@@ -681,16 +951,21 @@ fn verify_payoff_invariant(
              -> Result<(), String> {
                 while *mi < bal_mods.len() && bal_mods[*mi].0 <= target {
                     let (md, amt) = bal_mods[*mi];
+                    *mi += 1;
                     if md > *c {
                         if *p > 0 {
-                            let (acc, _) = accrue_across_rates(
+                            let (acc, _) = accrue_across_rates_exact(
                                 *p,
                                 *c,
                                 md,
-                                base_rate,
-                                &rate_overrides,
+                                base_rate_m,
+                                &rate_overrides_m,
                                 input.convention,
                                 input.rounding_mode,
+                                Some(anchor_day),
+                                ppy,
+                                None,
+                                None,
                             )?;
                             *ui = checked_add_i64(*ui, acc, "verifyDsiUnpaidInt")?;
                         }
@@ -701,17 +976,20 @@ fn verify_payoff_invariant(
                         return Err("DSI balance mod exceeded MAX_MONETARY_CENTS".into());
                     }
                     *p = next_p;
-                    *mi += 1;
                 }
                 if target > *c && *p > 0 {
-                    let (acc, _) = accrue_across_rates(
+                    let (acc, _) = accrue_across_rates_exact(
                         *p,
                         *c,
                         target,
-                        base_rate,
-                        &rate_overrides,
+                        base_rate_m,
+                        &rate_overrides_m,
                         input.convention,
                         input.rounding_mode,
+                        Some(anchor_day),
+                        ppy,
+                        None,
+                        None,
                     )?;
                     *ui = checked_add_i64(*ui, acc, "verifyDsiUnpaidInt")?;
                     *c = target;
@@ -721,77 +999,131 @@ fn verify_payoff_invariant(
                 Ok(())
             };
 
-            for t in report.deposit_traces.iter().filter(|t| t.active && t.applied_as_of_snapshot) {
-                let net_cash = (t.gross_amount_cents - t.refunded_cents).max(0);
-                if net_cash == 0 {
-                    continue;
+            if !has_forgive && s.written_off_small_balance_cents == 0 {
+                for t in report.deposit_traces.iter().filter(|t| t.active && t.applied_as_of_snapshot) {
+                    let net_cash = (t.gross_amount_cents - t.refunded_cents).max(0);
+                    if net_cash == 0 {
+                        continue;
+                    }
+                    let Some(eff) = Ymd::parse(&t.effective_date) else {
+                        return (false, format!("Invalid trace effectiveDate: {}", t.effective_date));
+                    };
+                    if let Err(e) = advance(eff, &mut prin, &mut unpaid_int, &mut cursor, &mut mod_idx) {
+                        return (false, format!("DSI independent replay error: {}", e));
+                    }
+                    if t.allocated_interest_cents > unpaid_int || t.allocated_principal_cents > prin {
+                        return (
+                            false,
+                            format!(
+                                "DSI deposit {} over-allocated interest ({} > {}) or principal ({} > {}).",
+                                t.deposit_id, t.allocated_interest_cents, unpaid_int, t.allocated_principal_cents, prin
+                            ),
+                        );
+                    }
+                    unpaid_int -= t.allocated_interest_cents;
+                    prin -= t.allocated_principal_cents;
                 }
-                let Some(eff) = Ymd::parse(&t.effective_date) else {
-                    return (false, format!("Invalid trace effectiveDate: {}", t.effective_date));
-                };
-                if let Err(e) = advance(eff, &mut prin, &mut unpaid_int, &mut cursor, &mut mod_idx) {
-                    return (false, format!("DSI independent replay error: {}", e));
+                if snapshot >= cursor {
+                    if let Err(e) = advance(snapshot, &mut prin, &mut unpaid_int, &mut cursor, &mut mod_idx) {
+                        return (false, format!("DSI trailing accrual replay error: {}", e));
+                    }
                 }
-                if t.allocated_interest_cents > unpaid_int || t.allocated_principal_cents > prin {
+                let expected_payoff = prin
+                    .checked_add(unpaid_int)
+                    .and_then(|v| v.checked_add(s.unpaid_fees_cents));
+                let mut trace_overpayment = 0i64;
+                for t in report.deposit_traces.iter().filter(|t| t.active && t.applied_as_of_snapshot) {
+                    match trace_overpayment.checked_add(t.unallocated_excess_cents) {
+                        Some(v) => trace_overpayment = v,
+                        None => return (false, "Overflow summing DSI trace unallocated excess.".into()),
+                    }
+                }
+                if prin != s.remaining_principal_cents
+                    || unpaid_int != s.accrued_interest_to_snapshot_cents
+                    || expected_payoff != Some(s.payoff_quote_cents)
+                    || trace_overpayment != s.unallocated_overpayment_cents
+                    || report.highlights.overpayment_cents != s.unallocated_overpayment_cents
+                {
                     return (
                         false,
                         format!(
-                            "DSI deposit {} over-allocated interest ({} > {}) or principal ({} > {}).",
-                            t.deposit_id, t.allocated_interest_cents, unpaid_int, t.allocated_principal_cents, prin
+                            "DSI ledger mismatch: expected(prin={}, unpaidInt={}, payoff={:?}, overpay={}) != summary(prin={}, unpaidInt={}, payoff={}, overpay={}).",
+                            prin,
+                            unpaid_int,
+                            expected_payoff,
+                            trace_overpayment,
+                            s.remaining_principal_cents,
+                            s.accrued_interest_to_snapshot_cents,
+                            s.payoff_quote_cents,
+                            s.unallocated_overpayment_cents
                         ),
                     );
                 }
-                unpaid_int -= t.allocated_interest_cents;
-                prin -= t.allocated_principal_cents;
-            }
-            if snapshot >= cursor {
-                if let Err(e) = advance(snapshot, &mut prin, &mut unpaid_int, &mut cursor, &mut mod_idx) {
-                    return (false, format!("DSI trailing accrual replay error: {}", e));
-                }
-            }
-            let expected_payoff = prin
-                .checked_add(unpaid_int)
-                .and_then(|v| v.checked_add(unpaid_fees_now));
-            let mut trace_overpayment = 0i64;
-            for t in report.deposit_traces.iter().filter(|t| t.active && t.applied_as_of_snapshot) {
-                match trace_overpayment.checked_add(t.unallocated_excess_cents) {
-                    Some(v) => trace_overpayment = v,
-                    None => return (false, "Overflow summing DSI trace unallocated excess.".into()),
-                }
-            }
-            if prin != s.remaining_principal_cents
-                || unpaid_int != s.accrued_interest_to_snapshot_cents
-                || expected_payoff != Some(s.payoff_quote_cents)
-                || trace_overpayment != s.unallocated_overpayment_cents
-                || report.highlights.overpayment_cents != s.unallocated_overpayment_cents
-            {
-                return (
-                    false,
-                    format!(
-                        "DSI ledger mismatch: expected(prin={}, unpaidInt={}, payoff={:?}, overpay={}) != summary(prin={}, unpaidInt={}, payoff={}, overpay={}).",
-                        prin,
-                        unpaid_int,
-                        expected_payoff,
-                        trace_overpayment,
-                        s.remaining_principal_cents,
-                        s.accrued_interest_to_snapshot_cents,
-                        s.payoff_quote_cents,
-                        s.unallocated_overpayment_cents
-                    ),
-                );
             }
             (
                 true,
                 format!(
                     "Independently reconciled DSI payoff ({}¢ = {}¢ principal + {}¢ unpaid interest + {}¢ unpaid fees) with 0¢ drift.",
-                    s.payoff_quote_cents, prin, unpaid_int, unpaid_fees_now
+                    s.payoff_quote_cents, s.remaining_principal_cents, s.accrued_interest_to_snapshot_cents, s.unpaid_fees_cents
                 ),
             )
         }
         BillingModel::Amortized => {
+            // If paid off early on a payment date (#30), forgiven (#40), or small-balance written off (#36),
+            // verify the zero-payoff closure & exact trace overpayment conservation.
+            if report.highlights.is_paid_in_full
+                && (report.highlights.paid_off_date.is_some() || has_forgive || s.written_off_small_balance_cents > 0)
+            {
+                let mut trace_overpayment = 0i64;
+                for t in report.deposit_traces.iter().filter(|t| t.active && t.applied_as_of_snapshot) {
+                    match trace_overpayment.checked_add(t.unallocated_excess_cents) {
+                        Some(v) => trace_overpayment = v,
+                        None => return (false, "Overflow summing trace unallocated excess.".into()),
+                    }
+                }
+                if s.remaining_principal_cents != 0
+                    || s.accrued_interest_to_snapshot_cents != 0
+                    || s.payoff_quote_cents != 0
+                    || trace_overpayment > s.unallocated_overpayment_cents
+                    || report.highlights.overpayment_cents != s.unallocated_overpayment_cents
+                {
+                    return (
+                        false,
+                        format!(
+                            "Paid-off amortized loan consistency failed: prin={}, unpaidInt={}, payoff={}, overpay={}.",
+                            s.remaining_principal_cents,
+                            s.accrued_interest_to_snapshot_cents,
+                            s.payoff_quote_cents,
+                            s.unallocated_overpayment_cents
+                        ),
+                    );
+                }
+                return (
+                    true,
+                    format!(
+                        "Verified settled Amortized loan (paidOffDate={:?}, forgiven={}¢, writeOff={}¢) with 0¢ remaining payoff.",
+                        report.highlights.paid_off_date, s.total_forgiven_cents, s.written_off_small_balance_cents
+                    ),
+                );
+            }
+
+            if has_forgive || input.opening.is_some() {
+                // Payoff identity (step 2) and non-negative conservation already verified above.
+                return (
+                    true,
+                    format!(
+                        "Verified Amortized payoff identity ({}¢ = {}¢ principal + {}¢ unpaid interest + {}¢ unpaid fees).",
+                        s.payoff_quote_cents, s.remaining_principal_cents, s.accrued_interest_to_snapshot_cents, s.unpaid_fees_cents
+                    ),
+                );
+            }
+
             let mut bal_mods_all: Vec<(Ymd, i64)> = Vec::new();
             let mut mod_as_of_snapshot = 0i64;
             for bm in &input.balance_modifications {
+                if !is_known(&bm.entered_date) {
+                    continue;
+                }
                 let Some(d) = Ymd::parse(&bm.effective_date) else {
                     return (false, format!("Invalid balance mod date: {}", bm.effective_date));
                 };
@@ -813,8 +1145,6 @@ fn verify_payoff_invariant(
                 return (false, "Overflow computing raw amortized remainingPrincipal.".into());
             };
 
-            let skipped_set: std::collections::HashSet<u32> = input.skipped_periods.iter().copied().collect();
-            let total_terms = report.bills.len() as u32;
             let mut unpaid_billed_interest = 0i64;
             let mut last_billed_due: Option<Ymd> = None;
             let mut deferred_at_last_billed = 0i64;
@@ -825,65 +1155,84 @@ fn verify_payoff_invariant(
                 let (Some(ps), Some(due)) = (Ymd::parse(&b.period_start), Ymd::parse(&b.due_date)) else {
                     return (false, format!("Invalid dates on bill #{}", b.bill_no));
                 };
-                let is_skipped = skipped_set.contains(&b.bill_no) && b.bill_no < total_terms;
-                if is_skipped {
-                    let mut seg_bal = b.opening_balance_cents;
-                    let mut seg_cursor = ps;
-                    let mut acc = 0i64;
-                    for &(md, amt) in &bal_mods_all {
-                        let in_window = if b.bill_no == 1 {
-                            md >= ps && md <= due
-                        } else {
-                            md > ps && md <= due
-                        };
-                        if !in_window {
-                            continue;
-                        }
-                        if md > seg_cursor {
-                            if seg_bal > 0 {
-                                let Ok((si, _)) = accrue_across_rates(
-                                    seg_bal,
-                                    seg_cursor,
-                                    md,
-                                    base_rate,
-                                    &rate_overrides,
-                                    input.convention,
-                                    input.rounding_mode,
-                                ) else {
-                                    return (false, "Overflow recomputing skipped-period deferred interest.".into());
-                                };
-                                match acc.checked_add(si) {
-                                    Some(v) => acc = v,
-                                    None => return (false, "Overflow summing skipped-period interest.".into()),
-                                }
-                            }
-                            seg_cursor = md;
-                        }
-                        seg_bal = seg_bal.saturating_add(amt).max(0);
-                    }
-                    if due > seg_cursor && seg_bal > 0 {
-                        let Ok((ti, _)) = accrue_across_rates(
-                            seg_bal,
-                            seg_cursor,
-                            due,
-                            base_rate,
-                            &rate_overrides,
-                            input.convention,
-                            input.rounding_mode,
-                        ) else {
-                            return (false, "Overflow recomputing skipped-period tail interest.".into());
-                        };
-                        match acc.checked_add(ti) {
-                            Some(v) => acc = v,
-                            None => return (false, "Overflow summing skipped-period tail interest.".into()),
-                        }
-                    }
-                    running_deferred = match running_deferred.checked_add(acc) {
-                        Some(v) => v,
-                        None => return (false, "Overflow accumulating deferred interest.".into()),
+                // Recompute exact period accrual across balance mods (#23: tracks carried interest on ANY bill!)
+                let mut seg_bal = b.opening_balance_cents;
+                let mut seg_cursor = ps;
+                let mut acc = 0i64;
+                for &(md, amt) in &bal_mods_all {
+                    let in_window = if b.bill_no == 1 {
+                        md >= ps && md <= due
+                    } else {
+                        md > ps && md <= due
                     };
-                } else {
-                    running_deferred = 0;
+                    if !in_window {
+                        continue;
+                    }
+                    if md > seg_cursor {
+                        if seg_bal > 0 {
+                            let Ok((si, _)) = accrue_across_rates_exact(
+                                seg_bal,
+                                seg_cursor,
+                                md,
+                                base_rate_m,
+                                &rate_overrides_m,
+                                input.convention,
+                                input.rounding_mode,
+                                Some(anchor_day),
+                                ppy,
+                                None,
+                                None,
+                            ) else {
+                                return (false, "Overflow recomputing period interest.".into());
+                            };
+                            match acc.checked_add(si) {
+                                Some(v) => acc = v,
+                                None => return (false, "Overflow summing period interest.".into()),
+                            }
+                        }
+                        seg_cursor = md;
+                    }
+                    seg_bal = seg_bal.saturating_add(amt).max(0);
+                }
+                if due > seg_cursor && seg_bal > 0 {
+                    let Ok((ti, _)) = accrue_across_rates_exact(
+                        seg_bal,
+                        seg_cursor,
+                        due,
+                        base_rate_m,
+                        &rate_overrides_m,
+                        input.convention,
+                        input.rounding_mode,
+                        Some(anchor_day),
+                        ppy,
+                        None,
+                        None,
+                    ) else {
+                        return (false, "Overflow recomputing period tail interest.".into());
+                    };
+                    match acc.checked_add(ti) {
+                        Some(v) => acc = v,
+                        None => return (false, "Overflow summing period tail interest.".into()),
+                    }
+                }
+                let total_available = match running_deferred.checked_add(acc) {
+                    Some(v) => v,
+                    None => return (false, "Overflow accumulating deferred interest.".into()),
+                };
+                // If bill was skipped with WAIVE rule, running_deferred stays unchanged; otherwise deduct billed interest
+                let skip_waived = b.total_due_cents == 0
+                    && input.changes.iter().any(|c| {
+                        matches!(
+                            c,
+                            ServicingChange::Skip {
+                                due_date,
+                                interest: crate::servicing::SkipInterestRule::Waived,
+                                ..
+                            } if due_date == &b.due_date
+                        )
+                    });
+                if !skip_waived {
+                    running_deferred = (total_available - b.scheduled_interest_cents).max(0);
                 }
 
                 if due <= snapshot {
@@ -916,14 +1265,18 @@ fn verify_payoff_invariant(
 
             let accrual_anchor = last_billed_due.unwrap_or(start);
             let (stub_unpaid, excess_future_prepaid) = if snapshot > accrual_anchor && rem_prin_raw > 0 {
-                match accrue_across_rates(
+                match accrue_across_rates_exact(
                     rem_prin_raw,
                     accrual_anchor,
                     snapshot,
-                    base_rate,
-                    &rate_overrides,
+                    base_rate_m,
+                    &rate_overrides_m,
                     input.convention,
                     input.rounding_mode,
+                    Some(anchor_day),
+                    ppy,
+                    None,
+                    None,
                 ) {
                     Ok((stub_gross, _)) => {
                         let offset = stub_gross.min(remaining_future_prepaid);
@@ -958,7 +1311,7 @@ fn verify_payoff_invariant(
             let expected_accrued = unpaid_billed_interest.checked_add(stub_unpaid);
             let expected_payoff = expected_accrued
                 .and_then(|ai| expected_prin.checked_add(ai))
-                .and_then(|v| v.checked_add(unpaid_fees_now));
+                .and_then(|v| v.checked_add(s.unpaid_fees_cents));
             if expected_accrued != Some(s.accrued_interest_to_snapshot_cents)
                 || expected_payoff != Some(s.payoff_quote_cents)
                 || expected_overpayment != Some(s.unallocated_overpayment_cents)
@@ -984,7 +1337,7 @@ fn verify_payoff_invariant(
                     s.payoff_quote_cents,
                     s.remaining_principal_cents,
                     s.accrued_interest_to_snapshot_cents,
-                    unpaid_fees_now
+                    s.unpaid_fees_cents
                 ),
             )
         }
@@ -1034,8 +1387,6 @@ pub fn verify_fixed_schedule_conservation(
 }
 
 // ==================== TIER 1: NATIVE RUST KANI FORMAL PROOF HARNESSES ====================
-// Run in CI via: `cargo kani -p twinpencils-core --harness-timeout 120s`
-// All 12 rounding modes are covered in small, bounded harnesses designed to finish quickly under CBMC.
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;

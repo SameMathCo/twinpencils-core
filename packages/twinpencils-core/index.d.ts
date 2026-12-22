@@ -41,6 +41,7 @@ export type ResiduePolicy =
 
 export type DayCountConvention =
   | 'ACTUAL_ACTUAL'
+  | 'ACTUAL_ACTUAL_ICMA'
   | 'ACTUAL_360'
   | 'ACTUAL_365'
   | 'THIRTY_360'
@@ -64,6 +65,14 @@ export type AccrualStartConvention =
 export type BillingModel = 'AMORTIZED' | 'DAILY_SIMPLE_INTEREST';
 export type AllocationStrategy = 'FIFO' | 'LIFO' | 'CUSTOM_ORDER' | 'EQUAL_DISTRIBUTION';
 export type PaymentFrequency = 'MONTHLY' | 'SEMI_MONTHLY' | 'BI_WEEKLY' | 'WEEKLY';
+export type DsiInterestRoundingRule = 'PER_PAYMENT' | 'WITHIN_BILLING_PERIOD';
+export type WaterfallScope = 'PER_BILL' | 'ALL_DUE_BILLS';
+export type EarlyInstallmentRule = 'ON_RECEIPT' | 'ON_DUE_DATE';
+export type DepositExcessPolicy = 'NEXT_BILLS' | 'PRINCIPAL';
+export type DatedFeeKind = 'LATE' | 'NSF' | 'ORIGINATION' | 'SERVICING' | 'OTHER';
+export type SkipInterestRule = 'NEXT_PAYMENTS' | 'NEXT_BILL' | 'AT_END' | 'WAIVED';
+export type RateChangePaymentRule = 'KEEP' | 'RECALCULATE' | 'REDUCE_BY_INTEREST_SAVED';
+export type TermChangePaymentRule = 'KEEP' | 'RECALCULATE';
 
 // --- fixed-monthly.v1 ---
 
@@ -176,6 +185,15 @@ export interface Loan {
   term: number;
   startDate: string;
   payments: LoanPayment[];
+  billingModel?: BillingModel;
+  convention?: DayCountConvention;
+  roundingMode?: RoundingMode;
+  contractPaymentCents?: number;
+  toleranceCents?: number;
+  dueDay?: number;
+  interestRoundingRule?: DsiInterestRoundingRule;
+  rateChanges?: DsiRateSegment[];
+  fees?: ServicingDatedFee[];
 }
 
 export type PostingField = 'interest' | 'fees' | 'principal' | 'balance';
@@ -210,12 +228,18 @@ export interface VerifiedPaymentRow {
 }
 
 export interface VerifiedLoan {
+  coreVersion: string;
   loan: Loan;
   rows: VerifiedPaymentRow[];
   firstDifference?: VerifiedPaymentRow;
   seed?: SeedEvidence;
   endingBalance: FieldComparison;
   endingBalanceDelta: number;
+}
+
+export interface PortfolioLoanError {
+  loanId: string;
+  error: string;
 }
 
 export interface DashboardTotals {
@@ -230,11 +254,60 @@ export interface DashboardTotals {
 }
 
 export interface PortfolioReport {
+  coreVersion: string;
   asOf: string;
+  checked: number;
+  matched: number;
+  largestDifference: number;
   results: VerifiedLoan[];
+  errors: PortfolioLoanError[];
   flagged: number;
   affected: number;
   totals: DashboardTotals;
+}
+
+export interface DifferenceCause {
+  code: string;
+  detail: string;
+  laterPaymentsExplained: number;
+  laterPayments: number;
+}
+
+export interface ExplainedDifference {
+  paymentId: string;
+  date: string;
+  field: PostingField;
+  expectedCents: number;
+  reportedCents: number;
+  deltaCents: number;
+  supportedSide: 'EXPECTED_CONTRACT' | 'INPUT_INCOMPLETE';
+  causes: DifferenceCause[];
+}
+
+export interface LoanDifferenceExplanation {
+  coreVersion: string;
+  loanId: string;
+  asOf: string;
+  differences: ExplainedDifference[];
+  endingBalanceDeltaCents: number;
+  primaryCause?: string;
+}
+
+export interface PortfolioCauseGroup {
+  code: string;
+  loanCount: number;
+  loanIds: string[];
+  totalImpactCents: number;
+}
+
+export interface PortfolioExplanationReport {
+  coreVersion: string;
+  asOf: string;
+  checked: number;
+  loansWithDifferences: number;
+  loans: LoanDifferenceExplanation[];
+  causeGroups: PortfolioCauseGroup[];
+  errors: PortfolioLoanError[];
 }
 
 // --- Fee Ledger (fee-ledger.v1) ---
@@ -645,26 +718,44 @@ export interface TimingForensicsReport {
   diagnosis: string;
 }
 
+export interface AccrualStretchLine {
+  fromDate: string;
+  toDate: string;
+  days: number;
+  principalCents: number;
+  annualRateBps: number;
+  annualRatePct?: number;
+  convention: DayCountConvention;
+  interestCents: number;
+  note?: string;
+}
+
 export interface DsiRateSegment {
   effectiveDate: string;
-  annualRateBps: number;
+  annualRateBps?: number;
+  annualRatePct?: number;
 }
 
 export interface DsiReceipt {
   id: string;
   date: string;
   amountCents: number;
+  principalOnly?: boolean;
 }
 
 export interface DsiInput {
   startDate: string;
   principalCents: number;
-  annualRateBps: number;
+  annualRateBps?: number;
+  annualRatePct?: number;
   convention: DayCountConvention;
   roundingMode: RoundingMode;
   rateChanges?: DsiRateSegment[];
   payments: DsiReceipt[];
   asOf?: string;
+  interestRoundingRule?: DsiInterestRoundingRule;
+  dueDay?: number;
+  openingUnpaidInterestCents?: number;
 }
 
 export interface DsiStep {
@@ -765,8 +856,10 @@ export interface ServicingDueDateOverride {
 
 export interface ServicingRateOverride {
   effectiveDate: string;
-  annualRateBps: number;
+  annualRateBps?: number;
+  annualRatePct?: number;
   label?: string;
+  enteredDate?: string;
 }
 
 export interface ServicingPaymentOverride {
@@ -780,6 +873,7 @@ export interface ServicingBalanceMod {
   effectiveDate: string;
   amountCents: number;
   reason?: string;
+  enteredDate?: string;
 }
 
 export interface ServicingFeeItem {
@@ -788,11 +882,123 @@ export interface ServicingFeeItem {
   label?: string;
 }
 
+export interface ServicingDatedFee {
+  id: string;
+  effectiveDate: string;
+  amountCents: number;
+  kind?: DatedFeeKind;
+  label?: string;
+  waivedDate?: string;
+  enteredDate?: string;
+}
+
+export interface ServicingOpeningUnpaidBill {
+  dueDate: string;
+  remainingCents: number;
+}
+
+export interface ServicingOpeningState {
+  asOf: string;
+  principalCents: number;
+  unpaidInterestCents?: number;
+  unpaidFeesCents?: number;
+  unpaidBills?: ServicingOpeningUnpaidBill[];
+  nextDueDate: string;
+  paymentsLeft: number;
+}
+
+export type ServicingChange =
+  | {
+      type: 'SKIP';
+      id: string;
+      effectiveDate: string;
+      dueDate: string;
+      interest?: SkipInterestRule;
+      extendTerm?: boolean;
+      enteredDate?: string;
+    }
+  | {
+      type: 'DUE_DATE';
+      id: string;
+      effectiveDate: string;
+      dueDate: string;
+      newDueDate: string;
+      enteredDate?: string;
+    }
+  | {
+      type: 'PAYMENT';
+      id: string;
+      effectiveDate: string;
+      paymentCents: number;
+      firstDueDate: string;
+      lastDueDate?: string;
+      enteredDate?: string;
+    }
+  | {
+      type: 'RATE';
+      id: string;
+      effectiveDate: string;
+      annualRateBps?: number;
+      annualRatePct?: number;
+      until?: string;
+      payment?: RateChangePaymentRule;
+      enteredDate?: string;
+    }
+  | {
+      type: 'TERM';
+      id: string;
+      effectiveDate: string;
+      addPayments: number;
+      payment?: TermChangePaymentRule;
+      enteredDate?: string;
+    }
+  | {
+      type: 'ACCRUAL_SUSPEND';
+      id: string;
+      effectiveDate: string;
+      reason?: string;
+      enteredDate?: string;
+    }
+  | {
+      type: 'ACCRUAL_RESUME';
+      id: string;
+      effectiveDate: string;
+      reason?: string;
+      enteredDate?: string;
+    }
+  | {
+      type: 'FORGIVE';
+      id: string;
+      effectiveDate: string;
+      principalCents?: number;
+      interestCents?: number;
+      feesCents?: number;
+      forgiveRemaining?: boolean;
+      reason?: string;
+      enteredDate?: string;
+    }
+  | {
+      type: 'RE_AGE';
+      id: string;
+      effectiveDate: string;
+      moveMissedToEnd?: boolean;
+      reason?: string;
+      enteredDate?: string;
+    }
+  | {
+      type: 'CANCEL';
+      id: string;
+      effectiveDate: string;
+      reason?: string;
+      enteredDate?: string;
+    };
+
 export interface ServicingRefund {
   id: string;
   effectiveDate: string;
   amountCents: number;
   reason?: string;
+  enteredDate?: string;
 }
 
 export interface ServicingDeposit {
@@ -805,6 +1011,10 @@ export interface ServicingDeposit {
   isAdhocRefund?: boolean;
   refunds?: ServicingRefund[];
   note?: string;
+  returnedDate?: string;
+  enteredDate?: string;
+  applyTo?: Array<'FEES' | 'INTEREST' | 'PRINCIPAL'>;
+  excessTo?: DepositExcessPolicy;
 }
 
 export interface ServicingLoanInput {
@@ -813,22 +1023,32 @@ export interface ServicingLoanInput {
   description?: string;
   startDate: string;
   snapshotDate: string;
+  asKnownOnDate?: string;
   principalCents: number;
-  annualRateBps: number;
+  annualRateBps?: number;
+  annualRatePct?: number;
   /** Number of scheduled payment periods (months for MONTHLY; payment count for SEMI_MONTHLY, BI_WEEKLY, and WEEKLY). */
   termMonths: number;
   termExtensionMonths?: number;
   originationFeeCents?: number;
+  contractPaymentCents?: number | null;
   billingModel: BillingModel;
   allocationStrategy: AllocationStrategy;
   convention: DayCountConvention;
   roundingMode: RoundingMode;
   /** Priority order for `CUSTOM_ORDER`; each entry must be `'FEES' | 'INTEREST' | 'PRINCIPAL'` (unknown or duplicate buckets fail closed). */
   customWaterfall?: Array<'FEES' | 'INTEREST' | 'PRINCIPAL'>;
+  waterfallScope?: WaterfallScope;
+  earlyInstallments?: EarlyInstallmentRule;
+  feesCountTowardDelinquency?: boolean;
+  smallBalanceCents?: number;
   rateOverrides?: ServicingRateOverride[];
   paymentOverrides?: ServicingPaymentOverride[];
   balanceModifications?: ServicingBalanceMod[];
   perTermFees?: ServicingFeeItem[];
+  fees?: ServicingDatedFee[];
+  changes?: ServicingChange[];
+  opening?: ServicingOpeningState;
   deposits?: ServicingDeposit[];
   paymentFrequency?: PaymentFrequency;
   interestOnlyPeriods?: number;
@@ -894,6 +1114,18 @@ export interface ServicingBill {
   daysPastDue: number;
   splitPayment: boolean;
   payments: BillPaymentSlice[];
+  changeIds: string[];
+}
+
+export interface ServicingFeeRecord {
+  id: string;
+  effectiveDate: string;
+  amountCents: number;
+  kind: DatedFeeKind;
+  waivedDate?: string;
+  paidCents: number;
+  remainingUnpaidCents: number;
+  paidByDepositIds: string[];
 }
 
 export interface DepositBillAllocation {
@@ -932,6 +1164,7 @@ export interface ServicingHighlights {
   billingModel: BillingModel;
   allocationStrategy: AllocationStrategy;
   isPaidInFull: boolean;
+  paidOffDate?: string;
   isPastDue: boolean;
   daysPastDue: number;
   hasOpenBills: boolean;
@@ -950,6 +1183,8 @@ export interface ServicingHighlights {
   hasSkippedPeriods: boolean;
   hasDueDateOverrides: boolean;
   hasPreBillDays: boolean;
+  accrualSuspended: boolean;
+  isCanceled: boolean;
 }
 
 export interface ServicingSummary {
@@ -961,7 +1196,10 @@ export interface ServicingSummary {
   totalPaidPrincipalCents: number;
   totalPaidInterestCents: number;
   totalPaidFeesCents: number;
+  unpaidFeesCents: number;
   totalRefundedCents: number;
+  totalForgivenCents: number;
+  writtenOffSmallBalanceCents: number;
   totalPastDueCents: number;
   unallocatedOverpaymentCents: number;
   payoffQuoteCents: number;
@@ -974,6 +1212,7 @@ export interface ServicingSummary {
 }
 
 export interface ServicingEvaluationReport {
+  coreVersion: string;
   loanId: string;
   loanName: string;
   snapshotDate: string;
@@ -982,7 +1221,46 @@ export interface ServicingEvaluationReport {
   tila: TilaDisclosure;
   bills: ServicingBill[];
   depositTraces: DepositAllocationTrace[];
+  feeLedger: ServicingFeeRecord[];
+  accrualLines: AccrualStretchLine[];
+  closingSnapshot: ServicingOpeningState;
   markdownExplanation: string;
+}
+
+export interface PayoffScheduleDay {
+  date: string;
+  remainingPrincipalCents: number;
+  accruedInterestCents: number;
+  unpaidFeesCents: number;
+  payoffQuoteCents: number;
+}
+
+export interface PayoffScheduleReport {
+  coreVersion: string;
+  loanId: string;
+  fromDate: string;
+  throughDate: string;
+  days: PayoffScheduleDay[];
+}
+
+export type ServicingPortfolioItem =
+  | {
+      status: 'OK';
+      loanId: string;
+      report: ServicingEvaluationReport;
+    }
+  | {
+      status: 'ERROR';
+      loanId: string;
+      error: string;
+    };
+
+export interface ServicingPortfolioReport {
+  coreVersion: string;
+  totalLoans: number;
+  succeeded: number;
+  failed: number;
+  items: ServicingPortfolioItem[];
 }
 
 export interface FormalInvariantCheck {
@@ -1005,8 +1283,11 @@ export interface ProofCertificateV1 {
   version: 'proof-certificate.v1';
   loanId: string;
   snapshotDate: string;
+  /** `'CERTIFIED'` means internal runtime self-consistency & conservation invariants passed (not an external compliance audit). */
   status: 'CERTIFIED' | 'INVARIANT_FAILED';
-  /** True iff all runtime invariant checks in `invariants` passed for this evaluation (does not run Kani/Verus SMT solvers at runtime). */
+  /** Clarifies scope (`'SELF_CONSISTENT_RUNTIME_INVARIANTS'`). */
+  consistencyScope: string;
+  /** True iff all runtime self-consistency invariant checks in `invariants` passed (does not run Kani/Verus SMT solvers at runtime). */
   allInvariantsProved: boolean;
   coreVersion: string;
   invariants: FormalInvariantCheck[];
@@ -1025,6 +1306,8 @@ export declare function calculateLoanSchedule(startDate: string, principalCents:
 export declare function validateTransactionLog(log: unknown, catalog: unknown): TransactionLogResult;
 export declare function verifyLoan(loanCase: LoanCase, asOf: string): VerifiedLoan;
 export declare function verifyPortfolio(cases: LoanCase[], asOf: string): PortfolioReport;
+export declare function explainLoanDifferences(loanCase: LoanCase, asOf: string): LoanDifferenceExplanation;
+export declare function explainPortfolioDifferences(cases: LoanCase[], asOf: string): PortfolioExplanationReport;
 export declare function replayFeeLedger(input: FeeLedgerInput): FeeLedgerResult;
 export declare function compareFeeLedger(result: FeeLedgerResult, statement?: ServicerFeeStatement): FeeComparisonVerdict;
 export declare function compareCalendars(startDate: string, endDate: string, principalCents: number, annualRateBps: number, roundingMode?: RoundingMode): CalendarComparisonReport;
@@ -1038,6 +1321,8 @@ export declare function calculatePayoffQuote(principalCents: number, annualRateB
 export declare function replayDsiLoan(input: DsiInput): DsiReport;
 export declare function evaluateDsiThreeView(input: DsiReamortInput): DsiReamortReport;
 export declare function evaluateServicingLoan(input: ServicingLoanInput): ServicingEvaluationReport;
+export declare function evaluateServicingPortfolio(inputs: ServicingLoanInput[]): ServicingPortfolioReport;
+export declare function generatePayoffSchedule(input: ServicingLoanInput, fromDate: string, throughDate: string): PayoffScheduleReport;
 export declare function certifyServicingLoan(input: ServicingLoanInput): ProofCertificateV1;
 
 export declare const BUILT_IN_FEE_CATALOG: readonly FeeRuleDefinition[];

@@ -33,6 +33,7 @@ fn sample_templates() -> (Vec<LoanCase>, Vec<LoanCase>) {
                     LoanPayment { id: "P03".into(), date: "2025-04-01".into(), amount: 1066.19 },
                     LoanPayment { id: "P04".into(), date: "2025-05-01".into(), amount: 1066.19 },
                 ],
+                ..Default::default()
             },
             reported: HashMap::from([
                 ("P01".into(), Posting { interest: 120.0, fees: 0.0, principal: 946.19, balance: 11053.81 }),
@@ -60,6 +61,7 @@ fn sample_templates() -> (Vec<LoanCase>, Vec<LoanCase>) {
                     LoanPayment { id: "P03".into(), date: "2025-04-01".into(), amount: 516.4 },
                     LoanPayment { id: "P04".into(), date: "2025-05-01".into(), amount: 516.4 },
                 ],
+                ..Default::default()
             },
             reported: HashMap::from([
                 ("P01".into(), Posting { interest: 30.0, fees: 0.0, principal: 486.4, balance: 5513.6 }),
@@ -88,6 +90,7 @@ fn sample_templates() -> (Vec<LoanCase>, Vec<LoanCase>) {
                     LoanPayment { id: "P04".into(), date: "2025-04-01".into(), amount: 437.26 },
                     LoanPayment { id: "P05".into(), date: "2025-05-01".into(), amount: 437.26 },
                 ],
+                ..Default::default()
             },
             reported: HashMap::from([
                 ("P01".into(), Posting { interest: 37.5, fees: 0.0, principal: 62.5, balance: 4937.5 }),

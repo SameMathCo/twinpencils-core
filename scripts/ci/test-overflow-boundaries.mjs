@@ -160,7 +160,7 @@ expectThrows('calculatePayoffQuote(SAFE_MAX, 4000bps, 1m)', () =>
 );
 {
   const add10k = core.checkCalendarAdditivity('0001-01-01', '5000-01-01', '9999-12-31');
-  assert.equal(add10k.rows.length, 6);
+  assert.equal(add10k.rows.length, 7);
   passed += 1;
 }
 
@@ -1483,8 +1483,9 @@ for (const [label, amt, rate, term] of [
   };
   const iss20Early = core.evaluateServicingLoan(iss20EarlyInput);
   assert.equal(iss20Early.summary.payoffQuoteCents, 0);
-  assert.equal(iss20Early.summary.unallocatedOverpaymentCents, 20_666);
-  assert.equal(iss20Early.highlights.overpaymentCents, 20_666);
+  assert.equal(iss20Early.highlights.paidOffDate, '2026-02-01');
+  assert.equal(iss20Early.summary.unallocatedOverpaymentCents, 30_000);
+  assert.equal(iss20Early.highlights.overpaymentCents, 30_000);
   assert.equal(iss20Early.highlights.hasOverpayment, true);
   assert.equal(core.certifyServicingLoan(iss20EarlyInput).status, 'CERTIFIED');
 
@@ -1526,6 +1527,75 @@ for (const [label, amt, rate, term] of [
     iss20Semi.bills.slice(0, 8).map((b) => b.dueDate),
     ['2026-02-16', '2026-02-28', '2026-03-16', '2026-03-31', '2026-04-16', '2026-04-30', '2026-05-16', '2026-05-31'],
   );
+  passed += 1;
+
+  // Issues #23-#40 (v0.2.0) WASM smoke regressions: ICMA, daily-interest verify, forensics, payoff schedule, batch servicing
+  const icmaLoan = {
+    ...iss15Base,
+    id: 'ISS37-ICMA',
+    startDate: '2026-02-01',
+    snapshotDate: '2026-03-15',
+    billingModel: 'DAILY_SIMPLE_INTEREST',
+    convention: 'ACTUAL_ACTUAL_ICMA',
+    roundingMode: 'ROUND_HALF_UP',
+    deposits: [],
+  };
+  const icmaRep = core.evaluateServicingLoan(icmaLoan);
+  assert.equal(icmaRep.summary.accruedInterestToSnapshotCents, 14_516);
+  assert.equal(core.certifyServicingLoan(icmaLoan).status, 'CERTIFIED');
+  assert.equal(core.certifyServicingLoan(icmaLoan).consistencyScope, 'SELF_CONSISTENT_RUNTIME_INVARIANTS');
+
+  const dsiVerify = core.verifyPortfolio(
+    [
+      {
+        loan: {
+          id: 'V-DSI',
+          loanAmount: 20000,
+          annualInterestRate: 0.24,
+          term: 60,
+          startDate: '2026-01-10',
+          billingModel: 'DAILY_SIMPLE_INTEREST',
+          convention: 'ACTUAL_365',
+          payments: [{ id: 'P1', date: '2026-02-10', amount: 575.36 }],
+        },
+        reported: { P1: { interest: 407.67, fees: 0, principal: 167.69, balance: 19832.31 } },
+      },
+      {
+        loan: { id: 'V-EMPTY', loanAmount: 20000, annualInterestRate: 0.24, term: 60, startDate: '2026-06-10', payments: [] },
+        reported: {},
+      },
+    ],
+    '2026-06-20',
+  );
+  assert.equal(dsiVerify.checked, 2);
+  assert.equal(dsiVerify.matched, 2);
+  assert.equal(dsiVerify.flagged, 0);
+  assert.equal(dsiVerify.errors.length, 0);
+
+  const foren = core.explainLoanDifferences(
+    {
+      loan: {
+        id: 'EX-1',
+        loanAmount: 9265.71,
+        annualInterestRate: 0.12,
+        term: 24,
+        startDate: '2026-03-15',
+        billingModel: 'DAILY_SIMPLE_INTEREST',
+        convention: 'ACTUAL_365',
+        roundingMode: 'ROUND_HALF_UP',
+        payments: [{ id: 'P1', date: '2026-04-15', amount: 470.73 }],
+      },
+      reported: { P1: { fees: 0, interest: 100.53, principal: 370.2, balance: 8895.51 } },
+    },
+    '2026-04-20',
+  );
+  assert.equal(foren.primaryCause, 'PAYMENT_DATE');
+
+  const pSched = core.generatePayoffSchedule(icmaLoan, '2026-03-14', '2026-03-16');
+  assert.equal(pSched.days.length, 3);
+  const sPort = core.evaluateServicingPortfolio([icmaLoan, { ...icmaLoan, id: 'BAD', principalCents: -1 }]);
+  assert.equal(sPort.succeeded, 1);
+  assert.equal(sPort.failed, 1);
   passed += 1;
 }
 

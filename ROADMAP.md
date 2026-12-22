@@ -11,11 +11,17 @@ This document tracks post-`v0.1.x` features (including items raised in [Issue #1
 - **Frozen `v1` versioned contracts (`fixed-monthly.v1`, `transaction-log.v1`, `fee-ledger.v1`):** Term caps (`12` / `60` months) and 1st-of-month start-date rules are frozen by the published `@samemathco/specs@0.1.0` JSON Schemas and conformance suite. Broadening them requires `v2` contract versions rather than mutating `v1`. Use the general calculators (`calculateLoanSchedule`, `evaluateServicingLoan`, `replayDsiLoan`) for up to 360 periods and arbitrary civil dates.
 - **No bundled IANA `tzdata` inside the zero-dependency WASM kernel:** Shipping a multi-hundred-KB timezone database conflicts with keeping `@samemathco/twinpencils-core` compact and zero-dependency. Callers should resolve local civil offsets via standard host APIs (`Intl.DateTimeFormat` / `Temporal` / OS tzdb) and pass `ledgerTzOffsetMinutes`.
 
-## Planned for `v0.2.0`+
+## Shipped in `v0.2.0`
+- **Real-Date Level-Payment Solver & `contractPaymentCents`** (#24): Exact level-payment solver over real civil due dates (including odd first periods) plus explicit `contractPaymentCents`.
+- **Sub-Basis-Point Rates Across Calculators** (#40): Optional `annualRatePct` (exact `10^-6` rate millionths, e.g., `11.375%`) across `servicing`, `dsi`, and `verify`.
+- **Period-Anchored `ACTUAL_ACTUAL_ICMA` Day Count** (#37): 7th day-count convention with exact `k/12` whole months and period-length partial months.
+- **DSI Billing-Period Rounding & Principal-Only Payments** (#26): `interestRoundingRule: 'PER_PAYMENT' | 'WITHIN_BILLING_PERIOD'` and `DsiReceipt.principalOnly`.
+- **Dated Fees, Dated Changes, Mid-Life Onboarding & Payment Rules** (#32–#36, #40): `fees` with `effectiveDate`/`waivedDate`, `changes` (`SKIP`, `DUE_DATE`, `PAYMENT`, `RATE` incl. SCRA, `TERM`, `ACCRUAL_SUSPEND`/`ACCRUAL_RESUME`, `FORGIVE`, `RE_AGE`, `CANCEL`), `opening` + `closingSnapshot`, `waterfallScope: ALL_DUE_BILLS`, `earlyInstallments: ON_DUE_DATE`, `returnedDate`, `applyTo`, `smallBalanceCents`, two-date `enteredDate`/`asKnownOnDate`, and `accrualLines`.
+- **Daily-Interest Verification, Forensic Cause Explanation, Payoff Letters & Batch Servicing** (#25, #38, #40): `verifyLoan`/`verifyPortfolio` daily-interest & 0-payment support, `explainLoanDifferences`/`explainPortfolioDifferences`, `generatePayoffSchedule`, and `evaluateServicingPortfolio`.
+- **Plain-Text Spec & Golden Test Packs** (#27, #28, #39): `docs/CALCULATION_SPEC.md`, `contracts/golden-servicing-17/v1/loans.json` (17/17 exact-cent match), and all 18 published Reg Z Appendix J examples.
+
+## Planned for `v0.3.0`+
 1. **Standalone Dated APR API:** Expose `calculateDatedApr(advances, payments, frequency)` directly in Rust, WASM, and C ABI.
-2. **DSI Level-Payment Solver:** Exact integer-cent payment solver over real civil due dates (including odd first periods).
-3. **Sub-Basis-Point Rates Across Calculators:** Optional fractional-bps (`10^-6` / micro-bps) rate field in `v2` contracts without breaking `v1` `annualRateBps`.
-4. **Versioned `v2` Schemas for Servicing & DSI:** Formal JSON Schemas (`servicing.v2`, `dsi.v2`) and external golden vector packs.
-5. **Lifecycle Events:** Dedicated `charge_off`, `non_accrual`, and `returned_payment` (NSF/ACH return) event variants separate from refunds.
-6. **Per-Day Rounding Mode & Accrual Segment Trail:** Optional daily-rounded DSI mode and structured accrual-segment breakdown (`[start, end, days, balance, rate, interest]`) for hand auditability.
-7. **Batch Portfolio Endpoints & Cross-Language C ABI (Wave 2):** Native C ABI (`twinpencils-ffi`) unlocking Python, .NET, Java, and Go bindings, plus batch schedule/payoff calls.
+2. **Versioned `v2` JSON Schemas:** Formal JSON Schemas (`servicing.v2`, `dsi.v2`) published in `@samemathco/specs`.
+3. **Cross-Language C ABI (Wave 2):** Native C ABI (`twinpencils-ffi`) unlocking Python, .NET, Java, Go, PHP, Perl, and Ruby bindings.
+4. **OIDC Trusted Publishing & External Reference CI:** Automated npm provenance via GitHub Actions OIDC release workflow plus optional external QuantLib/ACTUS cross-checks.

@@ -8,7 +8,7 @@
 
 - **What it is:** A single deterministic Rust library (`crates/twinpencils-core`, 14 modules, ~7,700 LOC) with only two direct dependencies (`serde`, `serde_json`), compiling to:
   1. Native Rust crate (`twinpencils-core`)
-  2. WebAssembly (`crates/twinpencils-wasm`, 20 `wasm-bindgen` exports, ~550 KiB raw / ~206 KiB gzipped `.wasm`)
+  2. WebAssembly (`crates/twinpencils-wasm`, 24 `wasm-bindgen` exports)
   3. Native CLI (`crates/twinpencils-cli`, commands: `conformance`, `eval-log`, `calculate`, `benchmark`)
 - **Arithmetic guarantees:**
   - Exact integer (`i128` + custom `BigUint`) rational arithmetic across all schedule, calendar, rounding, timing, DSI, fee-ledger, servicing, and transaction-log calculations.
@@ -41,7 +41,7 @@
 All Rust enums serialize as `SCREAMING_SNAKE_CASE` JSON strings:
 
 - **`DayCountConvention`** (`calendar.rs`):
-  `ACTUAL_ACTUAL`, `ACTUAL_360`, `ACTUAL_365`, `THIRTY_360` (30E/360), `THIRTY_360_US` (ISDA 30U/360 with Feb EOM rule), `THIRTY_ACTUAL`
+  `ACTUAL_ACTUAL`, `ACTUAL_ACTUAL_ICMA` (period-anchored ICMA), `ACTUAL_360`, `ACTUAL_365`, `THIRTY_360` (30E/360), `THIRTY_360_US` (US / NASD 30U/360 Bond Basis with Feb EOM rule), `THIRTY_ACTUAL`
 - **`RoundingMode`** (`rounding.rs`):
   `ROUND_UP`, `ROUND_DOWN`, `ROUND_CEIL`, `ROUND_FLOOR`, `ROUND_HALF_UP`, `ROUND_HALF_DOWN`, `ROUND_HALF_EVEN`, `ROUND_HALF_ODD`, `ROUND_HALF_CEIL`, `ROUND_HALF_FLOOR`, `ROUND_TO_EVEN`, `ROUND_TO_ODD`
 - **`ResiduePolicy`** (`rounding.rs`):
@@ -76,6 +76,8 @@ All Rust enums serialize as `SCREAMING_SNAKE_CASE` JSON strings:
 | Transaction Log | `transaction_log::validate_transaction_log(&log, &catalog)` | `validate_transaction_log_json(log, catalog)` | `validateTransactionLog(log, catalog)` |
 | Single Loan Audit | `verify::verify_loan(&case, as_of)` | `verify_loan_json(case, as_of)` | `verifyLoan(case, asOf)` |
 | Portfolio Tape Audit | `verify::verify_portfolio(&cases, as_of)` | `verify_portfolio_json(cases, as_of)` | `verifyPortfolio(cases, asOf)` |
+| Difference Forensics | `verify::explain_loan_differences(&case, as_of)` | `explain_loan_differences_json(case, as_of)` | `explainLoanDifferences(case, asOf)` |
+| Portfolio Forensics | `verify::explain_portfolio_differences(&cases, as_of)` | `explain_portfolio_differences_json(cases, as_of)` | `explainPortfolioDifferences(cases, asOf)` |
 | Fee Ledger Replay | `fee_ledger::replay_fee_ledger(&input)` | `replay_fee_ledger_json(input)` | `replayFeeLedger(input)` |
 | Fee Statement Audit | `fee_ledger::compare_fee_ledger(&res, stmt.as_ref())` | `compare_fee_ledger_json(res, stmt?)` | `compareFeeLedger(res, stmt?)` |
 | Calendar Comparison | `calendar::compare_calendars(start, end, p, bps, mode)` | `compare_calendars_json(start, end, p, bps, modeJson)` | `compareCalendars(start, end, p, bps, mode?)` |
@@ -89,6 +91,8 @@ All Rust enums serialize as `SCREAMING_SNAKE_CASE` JSON strings:
 | DSI Replay | `dsi::replay_dsi_loan(&input)` | `replay_dsi_loan_json(input)` | `replayDsiLoan(input)` |
 | DSI 3-View Re-Amort | `dsi::evaluate_dsi_three_view(&input)` | `evaluate_dsi_three_view_json(input)` | `evaluateDsiThreeView(input)` |
 | Full Loan Servicing | `servicing::evaluate_servicing_loan(&input)` | `evaluate_servicing_loan_json(input)` | `evaluateServicingLoan(input)` |
+| Batch Servicing | `servicing::evaluate_servicing_portfolio(&inputs)` | `evaluate_servicing_portfolio_json(inputs)` | `evaluateServicingPortfolio(inputs)` |
+| Payoff Letter Schedule | `servicing::generate_payoff_schedule(&input, from, through)` | `generate_payoff_schedule_json(input, from, through)` | `generatePayoffSchedule(input, from, through)` |
 | Runtime Invariants | `formal_proofs::certify_servicing_loan(&input)` | `certify_servicing_loan_json(input)` | `certifyServicingLoan(input)` |
 
 Additional Rust-only primitives in `twinpencils-core` (not separately exposed in WASM):
@@ -146,7 +150,7 @@ Takes `(log, catalog)` where `catalog` is a `fixed-installment-rules.v1` object 
 Replays ordered `payment`, `fee_assess`, `fee_waive`, `fee_refund`, and `interest_adjust` events against explicit `FeeRuleDefinition` policies (caps, grace days, per-period/lifetime limits, anti-pyramiding, exempt channels, capitalization). Computes `retroactiveAudit` by running a counterfactual replay when a capitalized/interest-bearing fee is refunded, quantifying exact `phantomInterestCents` and `endingBalanceDriftCents`.
 
 ### 5.4 `proof-certificate.v1`
-`certifyServicingLoan(input)` runs 7 live runtime mathematical invariant checks (`INV_BILL_CONSERVATION`, `INV_CASH_CONSERVATION`, `INV_NO_SILENT_NEG_AMORT`, `INV_PAYOFF_CONSERVATION`, `INV_SCHEDULE_CONSERVATION`, `INV_ROUNDING_12_MODE_BOUND`, and `INV_CALENDAR_ADDITIVITY` — or `INV_CALENDAR_ISDA_30U360` for `THIRTY_360_US`) and returns `status: "CERTIFIED"` or `"INVARIANT_FAILED"`. Note: `allInvariantsProved` reflects these **unsigned runtime invariant checks** (including independent payoff/accrual reconciliation against `replayDsiLoan` for eligible DSI loans), not a cryptographic signature or CI-run SMT proof; offline Kani harnesses live in `crates/twinpencils-core/src/formal_proofs.rs` (`#[cfg(kani)]`) and standalone Verus reference specs live in `proofs/verus/loan_invariants.rs` (neither runs in GitHub Actions CI).
+`certifyServicingLoan(input)` runs 7 live runtime mathematical **self-consistency** checks (`consistencyScope: "SELF_CONSISTENT_RUNTIME_INVARIANTS"`: `INV_BILL_CONSERVATION`, `INV_CASH_CONSERVATION`, `INV_NO_SILENT_NEG_AMORT`, `INV_PAYOFF_CONSERVATION`, `INV_SCHEDULE_CONSERVATION`, `INV_ROUNDING_12_MODE_BOUND`, and `INV_CALENDAR_ADDITIVITY` — or `INV_CALENDAR_ISDA_30U360` for `THIRTY_360_US`) and returns `status: "CERTIFIED"` or `"INVARIANT_FAILED"`. Note: `status: "CERTIFIED"` and `allInvariantsProved` certify that the library's outputs are internally self-consistent and satisfy conservation laws (including independent payoff/accrual reconciliation), NOT an external legal/regulatory audit or CI-run SMT proof; offline Kani harnesses live in `crates/twinpencils-core/src/formal_proofs.rs` (`#[cfg(kani)]`) and standalone Verus reference specs live in `proofs/verus/loan_invariants.rs` (neither runs in GitHub Actions CI).
 
 ---
 
@@ -239,9 +243,10 @@ assert_eq!(quote.total_payoff_cents, 3_693_500);
    - `calculateFixedMonthly` enforces the strict `fixed-monthly.v1` profile (`termMonths` 1..=12, `annualRateBps` 0..=3000, `startDate` `YYYY-MM-01` in 2000..=2099, `30E/360`, `HALF_EVEN`).
    - `calculateLoanSchedule` supports broader schedules (`termMonths` 1..=360, `annualRateBps` 0..=10000, any valid `YYYY-MM-DD`).
    - For multi-frequency, interest-only, balloon, rate collars, skipped periods, due-date overrides, or TILA APR, use `evaluateServicingLoan`.
-2. **Do not mix up `THIRTY_360` vs `THIRTY_360_US`:**
+2. **Do not mix up `THIRTY_360` vs `THIRTY_360_US` vs `ACTUAL_ACTUAL_ICMA`:**
    - `THIRTY_360` is European 30E/360 (both 31sts -> 30).
-   - `THIRTY_360_US` is ISDA 30U/360 (Feb EOM rule: Feb 28 in non-leap year or Feb 29 in leap year maps to 30, while Feb 28 in leap year 2024 stays 28).
+   - `THIRTY_360_US` is US / NASD 30U/360 Bond Basis (Feb EOM rule: Feb 28 in non-leap year or Feb 29 in leap year maps to 30, while Feb 28 in leap year 2024 stays 28).
+   - `ACTUAL_ACTUAL_ICMA` counts whole payment months as exact `k/12` and partial months by actual days divided by days in that payment period.
 3. **WASM init in browsers vs Node.js:**
    - In Node.js 20.16+ / 22+ reading from disk, `@samemathco/twinpencils-core` auto-initializes synchronously via `process.getBuiltinModule`, while calling `await init()` at startup works across Node.js (verified on Node 24; Node 20/22 targeted) and browsers/Web Workers (verified in Chrome); Deno, Bun, and Cloudflare Workers are currently unverified.
 4. **Schema `$id` preservation in `v1`:**

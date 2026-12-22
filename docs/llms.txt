@@ -7,12 +7,13 @@
 ## Core Packages (Working Today in Source)
 
 - [Rust Crate `twinpencils-core`](./INTEGRATION_GUIDE.md#rust-twinpencils-core): Canonical 14-module Rust calculation library (`serde` + `serde_json` only; exact `i128` + custom `BigUint` arithmetic).
-- [JS/TS + WebAssembly `@samemathco/twinpencils-core`](./INTEGRATION_GUIDE.md#javascript--typescript--wasm-samemathcotwinpencils-core): Zero-dependency universal ESM + TypeScript bindings wrapping all 20 `wasm-bindgen` exports (~206 KiB gzipped `.wasm`).
+- [JS/TS + WebAssembly `@samemathco/twinpencils-core`](./INTEGRATION_GUIDE.md#javascript--typescript--wasm-samemathcotwinpencils-core): Zero-dependency universal ESM + TypeScript bindings wrapping all 24 `wasm-bindgen` exports.
 - [Specs & Conformance `@samemathco/specs`](./INTEGRATION_GUIDE.md#specifications--conformance-samemathcospecs): Versioned JSON Schemas (`fixed-monthly.v1`, `transaction-log.v1`, `validation-result.v1`), synthetic product catalogs, 30 golden installment fixtures, 21 fixed-monthly vectors, and zero-dependency Node.js comparator.
 - [Native CLI `twinpencils-cli`](./INTEGRATION_GUIDE.md#native-cli-twinpencils-cli): High-throughput native binary for `conformance`, `eval-log`, `calculate`, and `benchmark`.
 
 ## AI, Contribution & Integration Docs
 
+- [Plain-Text Calculation Specification](./CALCULATION_SPEC.md): Exact plain-text mathematical rules behind every function (day counts including `ACTUAL_ACTUAL_ICMA`, rounding, DSI billing-period rounding, servicing, Reg Z Appendix J, verification, and forensics).
 - [Full Single-File LLM Reference](./llms-full.txt): Complete API signatures, JSON wire contracts, enum literals, error codes, unit rules, and runnable examples in one file.
 - [LLM & Coding-Agent Instructions](./LLM_INSTRUCTIONS.md): Drop-in rules (`AGENTS.md` / system prompt) for safely calling TwinPencils Core from AI agents and coding assistants.
 - [Cross-Language Integration Guide](./INTEGRATION_GUIDE.md): Setup and integration examples for Rust, JS/TS (Node, Browser, Web Workers), CLI, and planned future bindings (Python/PyO3, WASI Component, Go, Java, .NET, MCP).

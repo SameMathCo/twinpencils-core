@@ -10,20 +10,20 @@
 - Check `.ok` (for `calculateFixedMonthly`) or `.status === 'CALCULATED'` (for `validateTransactionLog` and `replayFeeLedger`) — contracts fail closed without throwing on domain/policy errors.
 - Dates are `YYYY-MM-DD` strings; `paymentCapturedAt` is RFC 3339 with offset (e.g. `2025-07-03T18:30:00-05:00`).
 
-## Exported Functions (20 WASM-backed + 2 Catalog Helpers)
+## Exported Functions (24 WASM-backed + 2 Catalog Helpers)
 - Initialization: `init(moduleOrPath?)`, `initSync(module)`, `isCoreReady()`, `coreVersion()`
 - Fixed Monthly: `calculateFixedMonthly(req)`, `calculateLoanSchedule(startDate, principalCents, annualRateBps, termMonths)`
 - Transaction Log Conformance: `validateTransactionLog(log, catalog)`
-- Portfolio Verification: `verifyLoan(loanCase, asOf)`, `verifyPortfolio(cases, asOf)`
+- Portfolio Verification & Forensics: `verifyLoan(loanCase, asOf)`, `verifyPortfolio(cases, asOf)`, `explainLoanDifferences(loanCase, asOf)`, `explainPortfolioDifferences(cases, asOf)`
 - Fee Ledger & Audit: `replayFeeLedger(input)`, `compareFeeLedger(result, statement?)`, `BUILT_IN_FEE_CATALOG`, `mergeFeeRules(overrides?)`
 - Calendars & Payoff: `compareCalendars(startDate, endDate, principalCents, annualRateBps, roundingMode?)`, `checkCalendarAdditivity(startDate, midDate, endDate)`, `calculatePayoffQuote(principalCents, annualRateBps, lastPaymentDate, payoffDate, convention, roundingMode, unpaidFeesCents?)`
 - Rounding & Forensics: `compareRoundingModes(inputDecimal, decimals)`, `simulateRoundingLifecycle(input)`, `inferRoundingPolicy(principalCents, annualRateBps, termMonths, observedInterestCents)`
 - Payment Timing & Forensics: `evaluatePaymentTiming(input)`, `inferPaymentTiming(input, observedInterestCents)`
 - Daily Simple Interest (DSI): `replayDsiLoan(input)`, `evaluateDsiThreeView(input)`
-- Servicing & Runtime Invariants: `evaluateServicingLoan(input)`, `certifyServicingLoan(input)`
+- Servicing, Payoff Letters, Batch & Runtime Invariants: `evaluateServicingLoan(input)`, `evaluateServicingPortfolio(inputs)`, `generatePayoffSchedule(input, fromDate, throughDate)`, `certifyServicingLoan(input)`
 
 ## Enum Literals (Exact SCREAMING_SNAKE_CASE)
-- `DayCountConvention`: `ACTUAL_ACTUAL`, `ACTUAL_360`, `ACTUAL_365`, `THIRTY_360`, `THIRTY_360_US`, `THIRTY_ACTUAL`
+- `DayCountConvention`: `ACTUAL_ACTUAL`, `ACTUAL_ACTUAL_ICMA`, `ACTUAL_360`, `ACTUAL_365`, `THIRTY_360`, `THIRTY_360_US`, `THIRTY_ACTUAL`
 - `RoundingMode`: `ROUND_UP`, `ROUND_DOWN`, `ROUND_CEIL`, `ROUND_FLOOR`, `ROUND_HALF_UP`, `ROUND_HALF_DOWN`, `ROUND_HALF_EVEN`, `ROUND_HALF_ODD`, `ROUND_HALF_CEIL`, `ROUND_HALF_FLOOR`, `ROUND_TO_EVEN`, `ROUND_TO_ODD`
 - `ResiduePolicy`: `SWALLOWED`, `FLUSH_AT_THRESHOLD`, `FLUSH_AT_MATURITY`, `COMPOUND_IN_BALANCE`
 - `BillingModel`: `AMORTIZED`, `DAILY_SIMPLE_INTEREST`

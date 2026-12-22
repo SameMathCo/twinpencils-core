@@ -229,6 +229,7 @@ fn confirms_receipts(
         term: term_months,
         start_date: start_date.into(),
         payments: payments.clone(),
+        ..Default::default()
     };
     let Ok(replay) = reconstruct_loan(&loan, as_of) else {
         return false;
