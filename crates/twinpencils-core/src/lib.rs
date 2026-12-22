@@ -3795,21 +3795,21 @@ mod tests {
         // (c)(4)(i) Quarterly: $10,000, 1978-01-10, 12x $1,000 from 1978-04-10 -> 11.70%
         {
             let rows: Vec<TilaPaymentRow> = (0..12)
-                .map(|k| TilaPaymentRow { payment_number: (k + 1) as u32, payment_date: Ymd::new(1978, 4, 10).unwrap().add_months((k * 3) as i32, Some(10)).to_iso(), payment_amount_cents: 100_000, principal_cents: 0, interest_cents: 0, fees_cents: 0, balance_cents: 0 })
+                .map(|k| TilaPaymentRow { payment_number: (k + 1) as u32, payment_date: Ymd::new(1978, 4, 10).unwrap().add_months(k * 3, Some(10)).to_iso(), payment_amount_cents: 100_000, principal_cents: 0, interest_cents: 0, fees_cents: 0, balance_cents: 0 })
                 .collect();
             assert_apr("(c)(4)(i)", Ymd::new(1978, 1, 10).unwrap(), 1_000_000, rows, 4.0, 11.70, 0.02);
         }
         // (c)(4)(ii) Every 2 months (6/yr): $10,000, 1978-01-10, 18x $600 from 1978-03-10 -> 4.94% exact actuarial
         {
             let rows: Vec<TilaPaymentRow> = (0..18)
-                .map(|k| TilaPaymentRow { payment_number: (k + 1) as u32, payment_date: Ymd::new(1978, 3, 10).unwrap().add_months((k * 2) as i32, Some(10)).to_iso(), payment_amount_cents: 60_000, principal_cents: 0, interest_cents: 0, fees_cents: 0, balance_cents: 0 })
+                .map(|k| TilaPaymentRow { payment_number: (k + 1) as u32, payment_date: Ymd::new(1978, 3, 10).unwrap().add_months(k * 2, Some(10)).to_iso(), payment_amount_cents: 60_000, principal_cents: 0, interest_cents: 0, fees_cents: 0, balance_cents: 0 })
                 .collect();
             assert_apr("(c)(4)(ii)", Ymd::new(1978, 1, 10).unwrap(), 1_000_000, rows, 6.0, 4.94, 0.02);
         }
         // (c)(4)(iii) Semi-annual: $10,000, 1978-01-10, 6x $2,000 from 1978-07-10 -> 10.94%
         {
             let rows: Vec<TilaPaymentRow> = (0..6)
-                .map(|k| TilaPaymentRow { payment_number: (k + 1) as u32, payment_date: Ymd::new(1978, 7, 10).unwrap().add_months((k * 6) as i32, Some(10)).to_iso(), payment_amount_cents: 200_000, principal_cents: 0, interest_cents: 0, fees_cents: 0, balance_cents: 0 })
+                .map(|k| TilaPaymentRow { payment_number: (k + 1) as u32, payment_date: Ymd::new(1978, 7, 10).unwrap().add_months(k * 6, Some(10)).to_iso(), payment_amount_cents: 200_000, principal_cents: 0, interest_cents: 0, fees_cents: 0, balance_cents: 0 })
                 .collect();
             assert_apr("(c)(4)(iii)", Ymd::new(1978, 1, 10).unwrap(), 1_000_000, rows, 2.0, 10.94, 0.02);
         }

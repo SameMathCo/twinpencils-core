@@ -854,8 +854,8 @@ fn prop_family_6_dsi_three_view_partial_payment_and_boundary_oracle() {
             ],
         })
         .unwrap();
-        for m in 0..3 {
-            assert_eq!(partial_rep.rows[m].term_status, "DELINQUENT");
+        for row in partial_rep.rows.iter().take(3) {
+            assert_eq!(row.term_status, "DELINQUENT");
         }
         assert!(partial_rep.ending_unpaid_interest_cents > 0);
 
