@@ -16,7 +16,7 @@
 - [Plain-Text Calculation Specification](./CALCULATION_SPEC.md): Exact plain-text mathematical rules behind every function (7 day counts including `ACTUAL_ACTUAL_ICMA`, due-day-aware 30/360 Feb-EOM, rounding, split-period rounding, same-day event ordering, DSI billing-period rounding, all 3 servicing billing models including `MONTHLY_ON_BALANCE`, `compareInterestMethods`, dated fees/interest adjustments/changes, Reg Z Appendix J, verification, and forensics).
 - [Full Single-File LLM Reference](./llms-full.txt): Complete API signatures, JSON wire contracts, all enum literals, error codes, unit rules, and verified runnable examples in one file.
 - [LLM & Coding-Agent Instructions](./LLM_INSTRUCTIONS.md): Drop-in rules (`AGENTS.md` / system prompt) for safely calling TwinPencils Core from AI agents and coding assistants.
-- [Cross-Language Integration Guide](./INTEGRATION_GUIDE.md): Setup and integration examples for Rust, JS/TS (Node, Browser, Web Workers), CLI, all `v0.7.0` features, and planned future bindings (Python/PyO3, WASI Component, Go, Java, .NET, C ABI, MCP).
+- [Cross-Language Integration Guide](./INTEGRATION_GUIDE.md): Setup and integration examples for Rust, JS/TS (Node, Browser, Web Workers), CLI, all `v0.8.0` features, and planned future bindings (Python/PyO3, WASI Component, Go, Java, .NET, C ABI, MCP).
 - [Contributing (`CONTRIBUTING.md`)](../CONTRIBUTING.md): Apache-2.0 Inbound = Outbound contribution guide (no separate CLA).
 
 ## Mandatory Agent Guardrails
