@@ -157,7 +157,8 @@ fn issue_65_two_list_rate_and_suspension_exact_and_order_independent() {
             );
         }
 
-        // Case 6: 6% from 02-01 until 07-01, 9% permanent from 05-01 -> July + August at 9% (NOT reverting to 12%)
+        // Case 6: 6% from 02-01 until 07-01, 9% permanent from 05-01 -> temporary 6% holds until 07-01,
+        // then permanent 9% takes over on 07-01 (#106)
         let mut l6 = base_10k_loan(model);
         l6.changes = vec![
             rate("2026-02-01", 6.0, Some("2026-07-01")),
@@ -170,11 +171,11 @@ fn issue_65_two_list_rate_and_suspension_exact_and_order_independent() {
         if model != BillingModel::Amortized {
             assert_eq!(int_sep - int_jul, 15_000, "Case 6 Jul+Aug at 9% ({:?})", model);
         } else {
-            // Compare against permanent 9% without temporary rate overlap for Jul+Aug
+            // Compare against explicit non-overlapping 6% until 07-01 then permanent 9% from 07-01
             let mut ref9 = base_10k_loan(model);
             ref9.changes = vec![
-                rate("2026-02-01", 6.0, Some("2026-05-01")),
-                rate("2026-05-01", 9.0, None),
+                rate("2026-02-01", 6.0, Some("2026-07-01")),
+                rate("2026-07-01", 9.0, None),
             ];
             ref9.snapshot_date = "2026-09-01".into();
             assert_eq!(

@@ -5,12 +5,12 @@ Deterministic Rust financial calculation engine compiling from a single core cra
 ## Quick Documentation Map
 
 - **[Plain-Text Calculation Specification](./docs/CALCULATION_SPEC.md)** — Exact mathematical rules behind every formula (7 day-count conventions, level-payment solvers, split-period rounding, same-day event ordering, DSI rounding, all 3 servicing billing models, `compareInterestMethods`, Reg Z Appendix J APR, verification, and forensics).
-- **[Cross-Language Integration Guide](./docs/INTEGRATION_GUIDE.md)** — Copy-pasteable recipes for Rust, JS/TS (Node 20/22/24, Browser, Web Workers), `@samemathco/specs`, and `twinpencils-cli` covering all `v0.3.0` features.
+- **[Cross-Language Integration Guide](./docs/INTEGRATION_GUIDE.md)** — Copy-pasteable recipes for Rust, JS/TS (Node 20/22/24, Browser, Web Workers), `@samemathco/specs`, and `twinpencils-cli` covering all `v0.4.0` features.
 - **[AI / LLM Index (`docs/llms.txt`)](./docs/llms.txt)** & **[Full Single-File LLM Reference (`docs/llms-full.txt`)](./docs/llms-full.txt)** — Complete API map, wire contracts, exact enum literals, verified runnable examples, and agent guardrails.
 - **[Drop-In Agent Instructions (`docs/LLM_INSTRUCTIONS.md`)](./docs/LLM_INSTRUCTIONS.md)** — Ready for `AGENTS.md`, `CLAUDE.md`, or `.cursor/rules/`.
 - **[Changelog](./CHANGELOG.md)** & **[Roadmap](./ROADMAP.md)** — Release history with before/after numeric tables and scope boundaries.
 
-## Key Capabilities (`v0.3.0`)
+## Key Capabilities (`v0.4.0`)
 
 - **3 Servicing Billing Models (`evaluateServicingLoan`) + Side-by-Side Comparison (`compareInterestMethods`):**
   - `AMORTIZED` (scheduled-interest with payment-date early payoff & near-payoff settlement, real `remainingPrincipalCents` + separate `summary.unearnedInterestPaidCents` on early prepayments, and non-compounding excess-interest carry)
@@ -29,7 +29,7 @@ Deterministic Rust financial calculation engine compiling from a single core cra
 - **Regulation Z Appendix J APR (`tila`):** Exact series-aware dated Appendix J unit-period APR passing all 18 published 12 CFR Part 1026 Appendix J `(c)` single-advance examples (matching `MONTHLY_ON_BALANCE` bills to the cent).
 - **Verification & Root-Cause Forensics (`verify`):** `verifyLoan` / `verifyPortfolio` accepting either simplified `Loan` or full `ServicingLoanInput` (`{ servicingLoan, posted }`) across `AMORTIZED`, `DAILY_SIMPLE_INTEREST`, and `MONTHLY_ON_BALANCE` (with `toleranceCents`, optional `annualRatePct`, 0-payment loans, per-loan JSON error isolation with field paths in `errors[]`), plus `explainLoanDifferences` / `explainPortfolioDifferences` diagnosing all exact-to-the-cent causes (`DAY_COUNT`, `ROUNDING_MODE`, `PAYMENT_DATE` `±31d`, `RATE_CHANGE_DATE`, `WRONG_RATE`, `RATE_CHANGE_MISSED`, `BOTH_ENDPOINTS_INCLUSIVE`, `DUPLICATE_PAYMENT`, `INTEREST_CAPITALIZED`, `SPLIT_REVERSED`, `FEE_SKIPPED`, `INPUT_LIMITATION`).
 - **Fee Ledger & Payment Timing (`fee_ledger`, `timing`):** Policy-gated fee caps, anti-pyramiding, counterfactual phantom-interest audits (`fee-ledger.v1`), all 7 day-count conventions + `holidayCalendar: 'FEDERAL_RESERVE' | 'FEDERAL_OFFICE_OPM'` + custom holidays + `annualRatePct` in `evaluatePaymentTiming` / `inferPaymentTiming`.
-- **Runtime 7-Invariant Self-Consistency (`formal_proofs`):** `certifyServicingLoan` (`proof-certificate.v1`, `consistencyScope: 'SELF_CONSISTENT_RUNTIME_INVARIANTS'`, `warningCount`) independently reconciling bills, cash conservation, non-negative amortization, payoff/accrual, schedule/TILA conservation, rounding bounds, and calendar laws — backed by 43 golden servicing loans (`18` in `#39` + `25` in `#100`) and an 8-universal-rule × 3-billing-model property suite (300/300 per cell, 7,200 checks in CI).
+- **Runtime 7-Invariant Self-Consistency (`formal_proofs`):** `certifyServicingLoan` (`proof-certificate.v1`, `consistencyScope: 'SELF_CONSISTENT_RUNTIME_INVARIANTS'`, `warningCount`) independently reconciles bills, single-deposit MOB bill-vs-trace parity (`#107`), cash conservation, non-negative amortization, payoff/accrual, unconditional open-bills-to-exact-payoff replay (`#108`), rounding bounds, and calendar laws — backed by 43 golden servicing loans (`18` in `#39` + `25` in `#100`) and an 8-universal-rule × 3-billing-model property suite (300/300 per cell, 7,200 checks in CI).
 
 ## Portfolio Batching & Memory Guidance (`evaluateServicingPortfolio`)
 
