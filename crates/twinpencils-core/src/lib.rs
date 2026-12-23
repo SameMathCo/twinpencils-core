@@ -152,6 +152,7 @@ mod tests {
                 term_months: 6,
                 waterfall: "INTEREST_FEES_PRINCIPAL".into(),
                 fee_rules: vec![mod_rule.clone()],
+                annual_rate_pct: None,
             },
             events: events.clone(),
         };
@@ -233,6 +234,7 @@ mod tests {
             term_months: 6,
             mode: RoundingMode::RoundDown,
             residue_policy: ResiduePolicy::FlushAtThreshold,
+            annual_rate_pct: None,
         })
         .unwrap();
         let obs: Vec<i64> = sim.periods.iter().map(|p| p.billed_interest_cents).collect();
@@ -289,6 +291,9 @@ mod tests {
             accrual_start: AccrualStartConvention::Day0InclusiveHalfOpen,
             ledger_tz_offset_minutes: None,
             custom_holidays: vec![],
+            annual_rate_pct: None,
+            convention: None,
+            holiday_calendar: crate::timing::HolidayCalendar::default(),
         })
         .unwrap();
         let cutoff = report.outcomes.iter().find(|o| format!("{:?}", o.rule) == "CutoffTimeRollover").unwrap();
@@ -361,6 +366,7 @@ mod tests {
                 term_months: 6,
                 waterfall: "BOGUS_WATERFALL".into(),
                 fee_rules: vec![],
+                annual_rate_pct: None,
             },
             events: vec![],
         });
@@ -377,6 +383,7 @@ mod tests {
                 term_months: 6,
                 waterfall: "INTEREST_FEES_PRINCIPAL".into(),
                 fee_rules: vec![],
+                annual_rate_pct: None,
             },
             events: vec![FeeLedgerEvent::FeeRefund {
                 id: "R1".into(),
@@ -411,6 +418,9 @@ mod tests {
             accrual_start: AccrualStartConvention::Day0InclusiveHalfOpen,
             ledger_tz_offset_minutes: Some(-300), // EST (-05:00)
             custom_holidays: vec![],
+            annual_rate_pct: None,
+            convention: None,
+            holiday_calendar: crate::timing::HolidayCalendar::default(),
         };
         let tz_rep = evaluate_payment_timing(&tz_input).unwrap();
         assert!(tz_rep.timezone_shifted_date);
@@ -738,6 +748,7 @@ mod tests {
             as_of_date: "2025-03-15".into(),
             principal_cents: 1_000_000,
             annual_rate_bps: 1200,
+            annual_rate_pct: None,
             term_months: 12,
             convention: DayCountConvention::Actual365,
             rounding_mode: RoundingMode::RoundHalfEven,
@@ -975,6 +986,7 @@ mod tests {
             term_months: 360,
             mode: RoundingMode::RoundHalfEven,
             residue_policy: crate::rounding::ResiduePolicy::FlushAtThreshold,
+            annual_rate_pct: None,
         })
         .expect("MAX_MONETARY_CENTS rounding lifecycle must succeed");
         assert!(max_round.total_interest_cents > 0);
@@ -994,6 +1006,7 @@ mod tests {
                     term_months: 360,
                     mode: RoundingMode::RoundHalfEven,
                     residue_policy: crate::rounding::ResiduePolicy::Swallowed,
+                    annual_rate_pct: None,
                 })
                 .is_err(),
                 "simulate_rounding_lifecycle must reject {}",
@@ -1031,6 +1044,7 @@ mod tests {
                     rounding_mode: RoundingMode::RoundHalfEven,
                     rate_changes: vec![],
                     payments: vec![],
+                    annual_rate_pct: None,
                 })
                 .is_err(),
                 "evaluate_dsi_three_view must reject {}",
@@ -1049,6 +1063,9 @@ mod tests {
                     cutoff_minute: 0,
                     accrual_start: AccrualStartConvention::Day0InclusiveHalfOpen,
                     custom_holidays: vec![],
+                    annual_rate_pct: None,
+                    convention: None,
+                    holiday_calendar: crate::timing::HolidayCalendar::default(),
                 })
                 .is_err(),
                 "evaluate_payment_timing must reject {}",
@@ -1160,6 +1177,9 @@ mod tests {
             cutoff_minute: 0,
             accrual_start: AccrualStartConvention::Day0InclusiveHalfOpen,
             custom_holidays: vec![],
+            annual_rate_pct: None,
+            convention: None,
+            holiday_calendar: crate::timing::HolidayCalendar::default(),
         };
         assert!(infer_payment_timing_rule(&valid_timing, i64::MIN).is_err());
 
@@ -1194,6 +1214,7 @@ mod tests {
                 term_months: 12,
                 waterfall: "INTEREST_FEES_PRINCIPAL".into(),
                 fee_rules: vec![],
+                annual_rate_pct: None,
             },
             events: vec![FeeLedgerEvent::InterestAdjust {
                 id: "ADJ-1".into(),
@@ -1429,6 +1450,7 @@ mod tests {
                 term_months: 12,
                 waterfall: "INTEREST_FEES_PRINCIPAL".into(),
                 fee_rules: vec![],
+                annual_rate_pct: None,
             },
             events: vec![],
         });
@@ -1530,6 +1552,7 @@ mod tests {
                     accrues_interest: false,
                     description: None,
                 }],
+                annual_rate_pct: None,
             },
             events: vec![FeeLedgerEvent::FeeAssess {
                 id: "F1".into(),
@@ -1662,6 +1685,7 @@ mod tests {
                     term_months: 12,
                     waterfall: "INTEREST_FEES_PRINCIPAL".into(),
                     fee_rules: vec![],
+                    annual_rate_pct: None,
                 },
                 events: vec![FeeLedgerEvent::Payment {
                     id: "P1".into(),
@@ -1711,6 +1735,7 @@ mod tests {
                     accrues_interest: false,
                     description: None,
                 }],
+                annual_rate_pct: None,
             },
             events: vec![
                 FeeLedgerEvent::FeeAssess {
@@ -1768,6 +1793,9 @@ mod tests {
                 cutoff_minute: 0,
                 accrual_start: AccrualStartConvention::Day0InclusiveHalfOpen,
                 custom_holidays: vec![],
+                annual_rate_pct: None,
+                convention: None,
+                holiday_calendar: crate::timing::HolidayCalendar::default(),
             });
             assert!(timing_res.is_err(), "timestamp {} must return Err", bad_ts);
         }
@@ -1820,6 +1848,7 @@ mod tests {
             rounding_mode: RoundingMode::RoundHalfEven,
             rate_changes: vec![],
             payments: vec![],
+            annual_rate_pct: None,
         })
         .is_err());
 
@@ -2058,6 +2087,7 @@ mod tests {
             rounding_mode: RoundingMode::RoundHalfEven,
             rate_changes: vec![],
             payments: vec![],
+            annual_rate_pct: None,
         })
         .expect("DSI leap vector succeeds");
         let payoff_leap = calculate_payoff_quote(
@@ -2084,6 +2114,7 @@ mod tests {
             as_of_date: "2024-01-10".into(),
             principal_cents: 10_000_000,
             annual_rate_bps: 1200,
+            annual_rate_pct: None,
             term_months: 12,
             convention: DayCountConvention::ActualActual,
             rounding_mode: RoundingMode::RoundHalfEven,
@@ -2115,6 +2146,7 @@ mod tests {
             as_of_date: "2024-02-05".into(),
             principal_cents: 10_000_000,
             annual_rate_bps: 1200,
+            annual_rate_pct: None,
             term_months: 12,
             convention: DayCountConvention::ActualActual,
             rounding_mode: RoundingMode::RoundHalfEven,
@@ -2157,6 +2189,7 @@ mod tests {
             rounding_mode: RoundingMode::RoundHalfEven,
             rate_changes: vec![],
             payments: vec![],
+            annual_rate_pct: None,
         })
         .unwrap();
         assert_eq!(tie_down.rows[0].re_amortized_per_diem_micro_cents, 2);
@@ -2171,6 +2204,7 @@ mod tests {
             rounding_mode: RoundingMode::RoundHalfEven,
             rate_changes: vec![],
             payments: vec![],
+            annual_rate_pct: None,
         })
         .unwrap();
         assert_eq!(tie_up.rows[0].re_amortized_per_diem_micro_cents, 8);
@@ -2186,6 +2220,7 @@ mod tests {
             rounding_mode: RoundingMode::RoundHalfEven,
             rate_changes: vec![],
             payments: vec![],
+            annual_rate_pct: None,
         })
         .unwrap();
         // Row 0 due 2024-12-01 uses 366-day leap basis; Row 1 due 2025-01-01 uses 365-day common basis
@@ -2213,6 +2248,7 @@ mod tests {
             rounding_mode: RoundingMode::RoundHalfEven,
             rate_changes: vec![],
             payments: vec![],
+            annual_rate_pct: None,
         })
         .unwrap();
         assert_eq!(max_dsi.rows[0].re_amortized_per_diem_micro_cents, 2_777_777_777_777_777_778);
@@ -2258,6 +2294,7 @@ mod tests {
                 term_months: 12,
                 waterfall: "INTEREST_FEES_PRINCIPAL".into(),
                 fee_rules: vec![],
+                annual_rate_pct: None,
             },
             events: vec![],
         });
@@ -2555,7 +2592,8 @@ mod tests {
             reason: "Odd +15 day first period".into(),
         }];
         let rep_apr_long1 = evaluate_servicing_loan(&apr_long1).unwrap();
-        assert_eq!(rep_apr_long1.tila.annual_percentage_rate_pct, 15.5986);
+        // #82: Real-date level-payment solver also runs for THIRTY_360 odd first periods (15.5994% vs 15.6052% regular)
+        assert_eq!(rep_apr_long1.tila.annual_percentage_rate_pct, 15.5994);
         assert!(rep_apr_long1.tila.annual_percentage_rate_pct < rep_apr_reg.tila.annual_percentage_rate_pct);
 
         // Feb-EOM anchor edge case: 2025-01-01 -> 2025-02-28 (1m + 27d = 1.9m, NOT 2.0m!) vs 2025-01-31 -> 2025-02-28 (exact 1.0m)
@@ -2788,6 +2826,7 @@ mod tests {
             term_months: 36,
             waterfall: "INTEREST_FEES_PRINCIPAL".into(),
             fee_rules: rules,
+            annual_rate_pct: None,
         };
         let fl_no_pay = replay_fee_ledger(&FeeLedgerInput {
             version: "fee-ledger.v1".into(),
@@ -2962,6 +3001,7 @@ mod tests {
             rounding_mode: RoundingMode::RoundHalfEven,
             rate_changes: vec![],
             payments: vec![],
+            annual_rate_pct: None,
         })
         .unwrap();
         let d3_one = evaluate_dsi_three_view(&DsiReamortInput {
@@ -2974,6 +3014,7 @@ mod tests {
             rounding_mode: RoundingMode::RoundHalfEven,
             rate_changes: vec![],
             payments: one_dollar_payments,
+            annual_rate_pct: None,
         })
         .unwrap();
         assert_eq!(d3_one.paid_term_count, 0);
@@ -2990,6 +3031,7 @@ mod tests {
             rounding_mode: RoundingMode::RoundHalfEven,
             rate_changes: vec![],
             payments: vec![],
+            annual_rate_pct: None,
         })
         .unwrap();
         assert_eq!(d3_due.rows[0].term_status, "CURRENT");
@@ -3021,6 +3063,9 @@ mod tests {
             accrual_start: AccrualStartConvention::Day0InclusiveHalfOpen,
             ledger_tz_offset_minutes: None,
             custom_holidays: vec![],
+            annual_rate_pct: None,
+            convention: None,
+            holiday_calendar: crate::timing::HolidayCalendar::default(),
         };
         let t_inf = infer_payment_timing_rule(&t_in, dsi_int).unwrap();
         assert!(t_inf.exact_matches.iter().any(|m| m.rule == EffectiveDateRule::SameDayZerothHour));
@@ -3353,6 +3398,7 @@ mod tests {
                     term_months: 12,
                     waterfall: "INTEREST_FEES_PRINCIPAL".into(),
                     fee_rules: vec![],
+                    annual_rate_pct: None,
                 },
                 events: vec![FeeLedgerEvent::Payment {
                     id: "P1".into(),
@@ -3465,6 +3511,7 @@ mod tests {
                         accrues_interest: true,
                         description: None,
                     }],
+                    annual_rate_pct: None,
                 },
                 events,
             })
@@ -3615,6 +3662,7 @@ mod tests {
             as_of_date: "2025-05-10".into(),
             principal_cents: 1_000_000,
             annual_rate_bps: 1200,
+            annual_rate_pct: None,
             term_months: 12,
             convention: DayCountConvention::Actual365,
             rounding_mode: RoundingMode::RoundHalfEven,
@@ -3633,6 +3681,7 @@ mod tests {
             as_of_date: "2025-03-15".into(),
             principal_cents: 1_000_000,
             annual_rate_bps: 1200,
+            annual_rate_pct: None,
             term_months: 12,
             convention: DayCountConvention::Actual365,
             rounding_mode: RoundingMode::RoundHalfEven,
@@ -3656,6 +3705,7 @@ mod tests {
             rounding_mode: RoundingMode::RoundHalfEven,
             rate_changes: vec![],
             payments: two_parts.clone(),
+            annual_rate_pct: None,
         })
         .unwrap();
         let dsi_parts = replay_dsi_loan(&DsiInput {
@@ -3758,6 +3808,7 @@ mod tests {
             rounding_mode: RoundingMode::RoundHalfEven,
             rate_changes: vec![],
             payments: vec![],
+            annual_rate_pct: None,
         })
         .unwrap();
         // After 3 missed terms, re-amortizing $10,000 over remaining 9 terms MUST exceed original 12-term $888.49 payment!
@@ -3776,6 +3827,9 @@ mod tests {
             accrual_start: conv,
             ledger_tz_offset_minutes: Some(0),
             custom_holidays: vec![],
+            annual_rate_pct: None,
+            convention: None,
+            holiday_calendar: crate::timing::HolidayCalendar::default(),
         };
         let t_early = evaluate_payment_timing(&mk_t("2025-01-15T02:00:00Z", AccrualStartConvention::Day0InclusiveHalfOpen)).unwrap();
         let t_late = evaluate_payment_timing(&mk_t("2025-01-15T22:00:00Z", AccrualStartConvention::Day0InclusiveHalfOpen)).unwrap();
@@ -4002,6 +4056,7 @@ mod tests {
                 rounding_mode: RoundingMode::RoundHalfEven,
                 rate_changes: vec![],
                 payments: paid.clone(),
+                annual_rate_pct: None,
             })
             .unwrap();
             let mut srv_in = base_loan.clone();

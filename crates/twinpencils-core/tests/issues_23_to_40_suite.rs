@@ -370,6 +370,7 @@ fn issue_29_30_31_32_33_servicing_bugs_all_resolved() {
             label: "Dated late fee".into(),
             waived_date: Some("2026-02-20".into()),
             entered_date: None,
+            waive_entered_date: None,
         }],
         deposits: vec![ServicingDeposit {
             id: "D1".into(),
@@ -415,6 +416,7 @@ fn issue_34_35_36_changes_onboarding_handoff_early_installments_and_small_balanc
                 until: Some("2026-06-01".into()),
                 payment: RateChangePaymentRule::ReduceByInterestSaved,
                 entered_date: None,
+                first_due_date: None,
             },
             ServicingChange::Term {
                 id: "EXT-1".into(),
@@ -422,6 +424,7 @@ fn issue_34_35_36_changes_onboarding_handoff_early_installments_and_small_balanc
                 add_payments: 3,
                 payment: TermChangePaymentRule::Recalculate,
                 entered_date: None,
+                first_due_date: None,
             },
         ],
         ..Default::default()
@@ -632,6 +635,7 @@ fn issue_38_explain_loan_and_portfolio_differences_all_six_causes() {
         label: "Late".into(),
         waived_date: None,
         entered_date: None,
+        waive_entered_date: None,
     }];
     let c6 = mk_case("C6", fee_loan, 0.0, 94.43, 376.30, 8889.41);
     let e6 = explain_loan_differences(&c6, "2026-04-20").unwrap();

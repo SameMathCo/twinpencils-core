@@ -4,7 +4,44 @@ All notable changes to `twinpencils-core`, `twinpencils-wasm`, `twinpencils-cli`
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.2.3] - 2026-12-23
+## [0.3.0] - 2026-12-23
+
+### Behavioral & Numeric Changes (Before vs. After per #95)
+
+| Area | Example Input | v0.2.3 Behavior | v0.3.0 Behavior | Issue |
+| --- | --- | --- | --- | --- |
+| `MONTHLY_ON_BALANCE` TILA disclosure | `$10,000 @ 12%`, 24m, `ACTUAL_365`, `MONTHLY_ON_BALANCE` | TILA used daily-interest bills (`$1,296.59` finance charge, `11.9912%` APR) | TILA uses exact monthly-on-balance bills matching `bills[]` to the cent (`$1,297.52` finance charge, `12.0000%` APR) | #79 |
+| `AMORTIZED` early prepayment principal | `$10,000 @ 12%`, 12m, `AMORTIZED`, 2× regular payment on Bill 1 | `remainingPrincipalCents` subtracted unearned future interest (`$8,325.13`) | `remainingPrincipalCents` reflects actual principal (`$8,415.79`); unearned future interest reported separately in `summary.unearnedInterestPaidCents` (`$90.66`) | #80 |
+| Real-date level-payment solver | `$10k @ 12%`, 36m, `$500` fee, `THIRTY_360` +15d odd first period; IO + actual-day; weekly/biweekly `THIRTY_360`; `RECALCULATE` | Fell back to equal-period formula (`15.5986%` APR; last bill jumped on IO / biweekly / `RECALCULATE`) | Solves exact level payment over real due dates (`15.5994%` APR; equal bills through final bill) | #82 |
+| Projected payoff & final payment | Biweekly paid 9d early (`D4`), MOB moved due date `BY_DAYS` (`M5`), DSI mid-period snapshot (`D2`/`D3`) | Projection double-paid already-paid future bill (`D4`: `2027-12-24, $77.69`), ignored MOB `BY_DAYS` (`M5`: `$470.86`), lost DSI mid-period carry (`±1¢`) | Skips paid future bills (`D4`: `2028-01-07, $138.49`), honors MOB `BY_DAYS` (`M5`: `$531.68`), carries exact DSI fraction + includes `setAsideCents` & exposes `summary.currentPaymentCents` | #83, #96 |
+| Frequency-aware early window & 30/360 Feb-EOM | Weekly `THIRTY_360` over Feb 28 (`$10k @ 18%`, 52w); biweekly/weekly extra payment 1 day after due date | Default 15-day early window treated next-day extra payment as upcoming bill interest; Feb 28 charged 3 days (`$15.00`) on weekly `THIRTY_360` | Default `earlyPaymentWindowDays` is frequency-aware (`15` monthly, `7` semi-monthly/biweekly, `3` weekly); Feb-EOM rule scoped to `MONTHLY`/`SEMI_MONTHLY` (weekly Feb 28 = 1 day, `$5.00`) | #87 |
+| Dynamic interest-only bills | `$20k @ 12%`, 48m, 12 IO months + `$10k` extra principal in month 2 | IO bills stayed at `$200.00` on original principal; borrower paying `$100.00` showed `$100`–`$900` past due | IO bills reflect actual remaining principal (`$100.00`, `$0.00` past due); optional `recalculateAfterInterestOnly: true` recalculates post-IO payment | #97 |
+| Same-day combined changes | `$10k @ 24%`, 12m, 6 paid, `RATE` (`12%`, `RECALCULATE`) + `TERM` (`+6`, `RECALCULATE`) on `2026-07-17`; `RE_AGE` + `RATE`/`TERM`/`PAYMENT`/bal-mod | Produced two different payments (`$500.85` then `$468.03`) or left remainder on old final bill before moved bills | Same-day changes combine order-independently into one plan (`12 × $470.91`); remainder lands only on the new final bill; optional `firstDueDate` on `RATE`/`TERM` | #98 |
+| Strict input validation | Duplicate `id` in any input list; `snapshotDate < startDate`; `SKIP`/`DUE_DATE` targeting non-existent `dueDate` | Silently double-counted, ignored, or returned partial state | Fails closed with explicit errors; benign unused options emit structured `warnings[]` (counted in `ProofCertificateV1.warningCount`) | #102 |
+
+### Added
+- **Four new WASM & Rust APIs (29 WASM exports total):**
+  - **`monthEndTotals` / `monthEndPortfolioTotals` (#89):** Monthly balance rollforwards (`openingCents`, `corrections`, `activity`, `closingCents` for principal, interest, and fees) with exact telescoping (`opening + corrections + activity == closing`) and `asKnownOnDate` / `enteredThrough` separation.
+  - **`splitBetweenOwners` (#94):** Multi-investor / participation cash-flow splitter (`shareBps` totaling `10_000`, date-ranged ownership transfers `from`/`until`, optional pro-rata servicing-fee strip `servicingFeeAnnualBps`/`servicingFeeAnnualPct`, largest-remainder + running-total cent distribution, exact reversal symmetry).
+  - **`findModificationTerms` (#99):** Hardship term solver finding the minimal combination of rate reduction (`minAnnualRatePct`), term extension (`maxAddedPayments`/`maxTotalPayments`), and non-interest-bearing set-aside (`maxSetAsideCents`) to reach `targetPaymentCents`, emitting a ready-to-apply `MODIFY` change.
+- **Hardship `ADD_TO_PRINCIPAL`, `SET_ASIDE` & unified `MODIFY` changes (#96, #99):**
+  - `ADD_TO_PRINCIPAL` (`interestCents: 'ALL' | number`, `feesCents?: 'ALL' | number`) capitalizes unpaid interest/fees atomically on `effectiveDate` without changing payoff on that date.
+  - `SET_ASIDE` (`principalCents`, `interestCents?`, `dueOn: 'LAST_BILL'`) moves part of the balance to non-interest-bearing `summary.setAsideCents` / `closingSnapshot.setAsideCents` due on the last bill or payoff.
+  - `MODIFY` (`firstDueDate`, `annualRatePct?`, `payments?`, `paymentCents?`, `unpaidInterest?: 'KEEP' | 'ADD_TO_PRINCIPAL' | 'FORGIVE'`, `pastDueBills?: 'KEEP' | 'CLEAR'`, `setAsideCents?`) applies a complete loan modification atomically and records agreed terms in `report.modifications[]`.
+- **Automatic late-fee rules (`lateFeeRule` & `report.lateFees`, #92):** Evaluates grace periods (`graceDays`, `extendGraceToBusinessDay`), flat/percent/min/max calculations, per-period caps, anti-pyramiding (`16 CFR § 444.4`), returned-payment re-assessment, and optional auto-charging (`applyToLoan: true`), auditing charged fees (`MATCHES` / `MISSING` / `TOO_HIGH` / `NOT_DUE`).
+- **Flexible scheduling (`firstDueDate`, `dueDay`, `dueDays`, #91) & 40-year payment limits (#86):** Raised servicing payment caps to 40 years (`480` monthly, `960` semi-monthly, `1,040` biweekly, `2,080` weekly) and added direct `firstDueDate`, `dueDay`, and semi-monthly `dueDays: [day1, day2]` (e.g. `[15, 31]`).
+- **Mid-life handoff parity for interest-only & semi-monthly loans (#81, #85):** Added `opening.interestOnlyPeriodsLeft` and `opening.dueDays` (populated automatically in `closingSnapshot`).
+- **Late-entered returns & fee waivers (`returnEnteredDate`, `waiveEnteredDate`, #84):** Separates when a return or fee waiver became known from its effective date under `asKnownOnDate`.
+- **Portfolio section projection & aggregate totals (`include`, `ServicingPortfolioReport.totals`, #90):** Pass `include?: ServicingReportSection[]` on `ServicingLoanInput` or `evaluateServicingPortfolio(inputs, { include })` to strip heavy arrays (`bills`, `accrualLines`, `markdownExplanation`, etc.) and read pre-aggregated `totals` across all succeeded loans.
+- **Full `ServicingLoanInput` support in `verifyLoan` / `verifyPortfolio` / `explainLoanDifferences` / `explainPortfolioDifferences` (#93) & expanded forensic causes (#88):**
+  - Verify & explain any complex servicing loan directly via `{ servicingLoan, posted, toleranceCents? }`.
+  - `explainLoanDifferences` now collects **all** matching `DAY_COUNT` and `ROUNDING_MODE` causes, widens `PAYMENT_DATE` to `±31` days and `RATE_CHANGE_DATE` across the full timeline, and adds `WRONG_RATE`, `RATE_CHANGE_MISSED`, `BOTH_ENDPOINTS_INCLUSIVE`, `DUPLICATE_PAYMENT`, and `INTEREST_CAPITALIZED`.
+- **Per-loan JSON error isolation with field paths (#103):** Single-loan and batch JSON entrypoints (`evaluateServicingPortfolio`, `verifyPortfolio`, `explainPortfolioDifferences`, `monthEndPortfolioTotals`) parse each loan individually so one malformed loan reports its `loanId`, exact JSON path, and field error in `items[]`/`errors[]` without failing the rest of the batch.
+- **Sub-basis-point `annualRatePct` everywhere + 7-convention `timing` + OPM holiday calendar (#104):** Added optional `annualRatePct` to `calculateLoanSchedule`, `compareCalendars`, `calculatePayoffQuote`, `simulateRoundingLifecycle`, `inferRoundingPolicy`, `evaluatePaymentTiming`, `inferPaymentTiming`, `evaluateDsiThreeView`, and `replayFeeLedger`; added `convention` (all 7 day-count conventions) and `holidayCalendar: 'FEDERAL_RESERVE' | 'FEDERAL_OFFICE_OPM'` to `TimingEvaluationInput`; exposed `bill.annualRatePct`.
+- **25-loan second golden servicing corpus (`#100`):** Added `contracts/golden-servicing-25/v1/loans.json` (`D1`–`D4`, `E1`–`E2`, `F1`–`F3`, `G1`–`G2`, `H1`–`H8`, `K1`, `M1`–`M5`) and `crates/twinpencils-core/tests/golden_25_servicing_loans.rs` (25/25 exact-cent match and `CERTIFIED`; 43 golden servicing loans total alongside the 18 in `#39`).
+- **Behavioral snapshot regression guard (#95):** Added explicit before/after numeric tables for both `0.2.2` and `0.3.0` plus an automated regression guard in `tests/issues_79_to_104_suite.rs`.
+
+## [0.2.3] - 2026-12-23 *(Superseded by 0.3.0)*
 
 ### Fixed
 - **Order-independent overlapping rate changes & accrual suspensions (#65):** Replaced flat `0%` rate-override injection with a two-list `EffectiveRateTimeline` separating contract rates (permanent changes + bounded temporary `until` overrides) from accrual suspension intervals (`ACCRUAL_SUSPEND` / `ACCRUAL_RESUME`). Reversing or permuting `changes[]` now produces identical interest across all 3 billing models, a temporary rate overlapping a suspension resumes at the temporary rate (or permanent rate if it expired during suspension), permanent rate changes during a temporary override take effect once the temporary rate expires, and suspensions never trigger payment recalculation. Independently cross-checked in `certifyServicingLoan`.
@@ -32,6 +69,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Explicit `dueDay` on `DUE_DATE` change (#78):** `ServicingChange` (`type: 'DUE_DATE'`) now accepts optional `dueDay?: number` (`1..=31`, validated against `newDueDate` clamped to month end) so moving a due date to e.g. `2026-02-28` with `dueDay: 31` schedules subsequent bills on `Mar 31`, `Apr 30`, `May 31`, etc.
 
 ## [0.2.2] - 2026-12-22 *(Superseded by 0.2.3)*
+
+### Behavioral & Numeric Changes (Before vs. After per #95)
+
+| Area | Example Input | v0.2.1 Behavior | v0.2.2 Behavior | Issue |
+| --- | --- | --- | --- | --- |
+| Unchanged baseline control | `$12,000 @ 18%`, 36m, `MONTHLY_ON_BALANCE`, 6 on-time payments, payoff `2026-07-20` | `$10,444.80` | `$10,444.80` (unchanged across 3,000/3,000 controls) | #95 |
+| `MONTHLY_ON_BALANCE` rate change | Same loan + rate cut to `14%` on `2026-05-01` (`payment: 'KEEP'`) | `$10,327.88` (reached back over prior month) | `$10,366.28` (uses rate active at period start; up to `$128.48` delta) | #56 |
+| Forgiven interest | Same loan + `$20.00` interest forgiven on `2026-05-01` | `$10,444.80` (unused credit dropped) | `$10,424.15` (carries full unused credit forward; up to `$21.68` delta) | #50 |
+| Paid late fee in `AMORTIZED` | `AMORTIZED` loan with paid dated late fee (`feesCountTowardDelinquency: false`) | Carried fee credit onto later bill (up to `$15.00` delta) | Fills only the fee gap on due/next bill | #48 |
+| Moved due date (`MOB` / `AMORTIZED`) | Loan with `DUE_DATE` change or `dueDateOverrides` | Did not track per-period anchor / `partialMonths` consistently (up to `$24.19` delta) | Tracks per-period anchor & consistent `partialMonths` rule | #53, #56 |
 
 ### Fixed
 - **`perTermFees` early collection guard & certificate enforcement (#47):** Restored `bill.openDate <= effectiveDate` check in `DAILY_SIMPLE_INTEREST` and `MONTHLY_ON_BALANCE` fee loops so future bill fees are never collected from earlier payments, and enforced this invariant in `certifyServicingLoan`.

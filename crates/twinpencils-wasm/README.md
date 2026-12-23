@@ -1,6 +1,6 @@
 # twinpencils-wasm
 
-Thin `wasm-bindgen` WebAssembly boundary over `twinpencils-core` exporting 25 deterministic JSON-boundary functions (`core_version` + 24 calculation, verification, discrepancy-forensics, interest-method-comparison, servicing, daily payoff-schedule, batch portfolio, and 7-invariant runtime-verification entry points).
+Thin `wasm-bindgen` WebAssembly boundary over `twinpencils-core` exporting 29 deterministic JSON-boundary functions (`core_version` + 28 calculation, verification, discrepancy-forensics, interest-method-comparison, servicing, monthly rollforward, multi-owner split, hardship modification solver, daily payoff-schedule, batch portfolio, and 7-invariant runtime-verification entry points).
 
 For JavaScript and TypeScript consumers, prefer the wrapped ESM/CJS package (`@samemathco/twinpencils-core`, located at `packages/twinpencils-core` in the repository) which bundles the compiled `.wasm` binary, TypeScript declarations, and Node.js/Browser/Worker initialization.
 

@@ -2,30 +2,36 @@
 //! All entrypoints take coarse-grained JSON strings and return deterministic JSON strings.
 
 use twinpencils_core::calendar::{
-    calculate_payoff_quote, check_calendar_additivity, compare_calendars, DayCountConvention,
+    calculate_payoff_quote_with_rate_pct, check_calendar_additivity,
+    compare_calendars_with_rate_pct, DayCountConvention,
 };
 use twinpencils_core::date::Ymd;
 use twinpencils_core::dsi::{evaluate_dsi_three_view, replay_dsi_loan, DsiInput, DsiReamortInput};
 use twinpencils_core::fee_ledger::{
     compare_fee_ledger, replay_fee_ledger, FeeLedgerInput, ServicerFeeStatement,
 };
-use twinpencils_core::fixed_monthly::{calculate_fixed_monthly_value, try_build_fixed_monthly_schedule};
+use twinpencils_core::fixed_monthly::{
+    calculate_fixed_monthly_value, try_build_fixed_monthly_schedule_with_rate_pct,
+};
 use twinpencils_core::formal_proofs::certify_servicing_loan;
 use twinpencils_core::rounding::{
-    compare_all_rounding_modes, infer_rounding_policy, simulate_rounding_lifecycle, RoundingMode,
-    RoundingSimulationInput,
+    compare_all_rounding_modes, infer_rounding_policy_with_rate_pct, simulate_rounding_lifecycle,
+    RoundingMode, RoundingSimulationInput,
 };
 use twinpencils_core::servicing::{
-    compare_interest_methods_from_json, evaluate_servicing_loan, evaluate_servicing_portfolio,
-    generate_payoff_schedule, ServicingLoanInput,
+    compare_interest_methods_from_json, diagnose_json_value_error, evaluate_servicing_loan,
+    evaluate_servicing_portfolio_values, find_modification_terms, generate_payoff_schedule,
+    month_end_portfolio_totals, month_end_totals, split_between_owners,
+    FindModificationTermsInput, MonthEndPortfolioTotalsInput, MonthEndTotalsInput,
+    ServicingLoanInput, ServicingPortfolioOptions, SplitBetweenOwnersInput,
 };
 use twinpencils_core::timing::{
     evaluate_payment_timing, infer_payment_timing_rule, TimingEvaluationInput,
 };
 use twinpencils_core::transaction_log::validate_transaction_log;
 use twinpencils_core::verify::{
-    explain_loan_differences, explain_portfolio_differences, verify_loan, verify_portfolio,
-    LoanCase,
+    explain_loan_differences_value, explain_portfolio_differences_values, verify_loan_value,
+    verify_portfolio_values,
 };
 use serde_json::Value;
 use wasm_bindgen::prelude::*;
@@ -73,12 +79,14 @@ pub fn calculate_loan_schedule_json(
     principal_cents: f64,
     annual_rate_bps: f64,
     term_months: f64,
+    annual_rate_pct: Option<f64>,
 ) -> Result<String, JsValue> {
     let start = Ymd::parse(start_date).ok_or_else(|| to_js_err("Invalid startDate"))?;
     let p = f64_to_safe_i64(principal_cents, "principalCents")?;
     let bps = f64_to_safe_i64(annual_rate_bps, "annualRateBps")?;
     let term = f64_to_safe_u32(term_months, "termMonths")?;
-    let sched = try_build_fixed_monthly_schedule(start, p, bps, term).map_err(to_js_err)?;
+    let sched = try_build_fixed_monthly_schedule_with_rate_pct(start, p, bps, annual_rate_pct, term)
+        .map_err(to_js_err)?;
     serde_json::to_string(&sched).map_err(to_js_err)
 }
 
@@ -92,15 +100,15 @@ pub fn validate_transaction_log_json(log_json: &str, catalog_json: &str) -> Resu
 
 #[wasm_bindgen]
 pub fn verify_loan_json(case_json: &str, as_of: &str) -> Result<String, JsValue> {
-    let case: LoanCase = serde_json::from_str(case_json).map_err(to_js_err)?;
-    let out = verify_loan(&case, as_of).map_err(to_js_err)?;
+    let val: Value = serde_json::from_str(case_json).map_err(to_js_err)?;
+    let out = verify_loan_value(&val, as_of).map_err(to_js_err)?;
     serde_json::to_string(&out).map_err(to_js_err)
 }
 
 #[wasm_bindgen]
 pub fn verify_portfolio_json(cases_json: &str, as_of: &str) -> Result<String, JsValue> {
-    let cases: Vec<LoanCase> = serde_json::from_str(cases_json).map_err(to_js_err)?;
-    let out = verify_portfolio(&cases, as_of).map_err(to_js_err)?;
+    let vals: Vec<Value> = serde_json::from_str(cases_json).map_err(to_js_err)?;
+    let out = verify_portfolio_values(&vals, as_of).map_err(to_js_err)?;
     serde_json::to_string(&out).map_err(to_js_err)
 }
 
@@ -134,11 +142,13 @@ pub fn compare_calendars_json(
     principal_cents: f64,
     annual_rate_bps: f64,
     rounding_mode_json: &str,
+    annual_rate_pct: Option<f64>,
 ) -> Result<String, JsValue> {
     let mode: RoundingMode = serde_json::from_str(rounding_mode_json).map_err(to_js_err)?;
     let p = f64_to_safe_i64(principal_cents, "principalCents")?;
     let bps = f64_to_safe_i64(annual_rate_bps, "annualRateBps")?;
-    let out = compare_calendars(start_date, end_date, p, bps, mode).map_err(to_js_err)?;
+    let out = compare_calendars_with_rate_pct(start_date, end_date, p, bps, annual_rate_pct, mode)
+        .map_err(to_js_err)?;
     serde_json::to_string(&out).map_err(to_js_err)
 }
 
@@ -162,12 +172,14 @@ pub fn infer_rounding_policy_json(
     annual_rate_bps: f64,
     term_months: f64,
     observed_interest_cents_json: &str,
+    annual_rate_pct: Option<f64>,
 ) -> Result<String, JsValue> {
     let obs: Vec<i64> = serde_json::from_str(observed_interest_cents_json).map_err(to_js_err)?;
     let p = f64_to_safe_i64(principal_cents, "principalCents")?;
     let bps = f64_to_safe_i64(annual_rate_bps, "annualRateBps")?;
     let term = f64_to_safe_u32(term_months, "termMonths")?;
-    let out = infer_rounding_policy(p, bps, term, &obs).map_err(to_js_err)?;
+    let out = infer_rounding_policy_with_rate_pct(p, bps, annual_rate_pct, term, &obs)
+        .map_err(to_js_err)?;
     serde_json::to_string(&out).map_err(to_js_err)
 }
 
@@ -215,14 +227,26 @@ pub fn evaluate_dsi_three_view_json(input_json: &str) -> Result<String, JsValue>
 
 #[wasm_bindgen]
 pub fn evaluate_servicing_loan_json(input_json: &str) -> Result<String, JsValue> {
-    let input: ServicingLoanInput = serde_json::from_str(input_json).map_err(to_js_err)?;
+    let val: Value = serde_json::from_str(input_json).map_err(to_js_err)?;
+    let lid = val
+        .get("id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("loan");
+    let input: ServicingLoanInput = diagnose_json_value_error(&val, lid).map_err(to_js_err)?;
     let out = evaluate_servicing_loan(&input).map_err(to_js_err)?;
     serde_json::to_string(&out).map_err(to_js_err)
 }
 
 #[wasm_bindgen]
 pub fn certify_servicing_loan_json(input_json: &str) -> Result<String, JsValue> {
-    let input: ServicingLoanInput = serde_json::from_str(input_json).map_err(to_js_err)?;
+    let val: Value = serde_json::from_str(input_json).map_err(to_js_err)?;
+    let lid = val
+        .get("id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("loan");
+    let input: ServicingLoanInput = diagnose_json_value_error(&val, lid).map_err(to_js_err)?;
     let out = certify_servicing_loan(&input).map_err(to_js_err)?;
     serde_json::to_string(&out).map_err(to_js_err)
 }
@@ -233,22 +257,37 @@ pub fn generate_payoff_schedule_json(
     from_date: &str,
     through_date: &str,
 ) -> Result<String, JsValue> {
-    let input: ServicingLoanInput = serde_json::from_str(input_json).map_err(to_js_err)?;
+    let val: Value = serde_json::from_str(input_json).map_err(to_js_err)?;
+    let lid = val
+        .get("id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("loan");
+    let input: ServicingLoanInput = diagnose_json_value_error(&val, lid).map_err(to_js_err)?;
     let out = generate_payoff_schedule(&input, from_date, through_date).map_err(to_js_err)?;
     serde_json::to_string(&out).map_err(to_js_err)
 }
 
 #[wasm_bindgen]
-pub fn evaluate_servicing_portfolio_json(inputs_json: &str) -> Result<String, JsValue> {
-    let inputs: Vec<ServicingLoanInput> = serde_json::from_str(inputs_json).map_err(to_js_err)?;
-    let out = evaluate_servicing_portfolio(&inputs);
+pub fn evaluate_servicing_portfolio_json(
+    inputs_json: &str,
+    options_json: Option<String>,
+) -> Result<String, JsValue> {
+    let vals: Vec<Value> = serde_json::from_str(inputs_json).map_err(to_js_err)?;
+    let opts: Option<ServicingPortfolioOptions> = match options_json {
+        Some(s) if !s.trim().is_empty() && s.trim() != "null" => {
+            Some(serde_json::from_str(&s).map_err(to_js_err)?)
+        }
+        _ => None,
+    };
+    let out = evaluate_servicing_portfolio_values(&vals, opts.as_ref());
     serde_json::to_string(&out).map_err(to_js_err)
 }
 
 #[wasm_bindgen]
 pub fn explain_loan_differences_json(case_json: &str, as_of: &str) -> Result<String, JsValue> {
-    let case: LoanCase = serde_json::from_str(case_json).map_err(to_js_err)?;
-    let out = explain_loan_differences(&case, as_of).map_err(to_js_err)?;
+    let val: Value = serde_json::from_str(case_json).map_err(to_js_err)?;
+    let out = explain_loan_differences_value(&val, as_of).map_err(to_js_err)?;
     serde_json::to_string(&out).map_err(to_js_err)
 }
 
@@ -257,8 +296,8 @@ pub fn explain_portfolio_differences_json(
     cases_json: &str,
     as_of: &str,
 ) -> Result<String, JsValue> {
-    let cases: Vec<LoanCase> = serde_json::from_str(cases_json).map_err(to_js_err)?;
-    let out = explain_portfolio_differences(&cases, as_of).map_err(to_js_err)?;
+    let vals: Vec<Value> = serde_json::from_str(cases_json).map_err(to_js_err)?;
+    let out = explain_portfolio_differences_values(&vals, as_of).map_err(to_js_err)?;
     serde_json::to_string(&out).map_err(to_js_err)
 }
 
@@ -271,20 +310,62 @@ pub fn calculate_payoff_quote_json(
     convention_json: &str,
     rounding_mode_json: &str,
     unpaid_fees_cents: f64,
+    annual_rate_pct: Option<f64>,
 ) -> Result<String, JsValue> {
     let conv: DayCountConvention = serde_json::from_str(convention_json).map_err(to_js_err)?;
     let mode: RoundingMode = serde_json::from_str(rounding_mode_json).map_err(to_js_err)?;
     let p = f64_to_safe_i64(principal_cents, "principalCents")?;
     let bps = f64_to_safe_i64(annual_rate_bps, "annualRateBps")?;
     let fees = f64_to_safe_i64(unpaid_fees_cents, "unpaidFeesCents")?;
-    let out = calculate_payoff_quote(p, bps, last_payment_date, payoff_date, conv, mode, fees)
-        .map_err(to_js_err)?;
+    let out = calculate_payoff_quote_with_rate_pct(
+        p,
+        bps,
+        annual_rate_pct,
+        last_payment_date,
+        payoff_date,
+        conv,
+        mode,
+        fees,
+    )
+    .map_err(to_js_err)?;
     serde_json::to_string(&out).map_err(to_js_err)
 }
 
 #[wasm_bindgen]
 pub fn compare_interest_methods_json(input_json: &str) -> Result<String, JsValue> {
     let out = compare_interest_methods_from_json(input_json).map_err(to_js_err)?;
+    serde_json::to_string(&out).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn month_end_totals_json(input_json: &str) -> Result<String, JsValue> {
+    let val: Value = serde_json::from_str(input_json).map_err(to_js_err)?;
+    let input: MonthEndTotalsInput =
+        diagnose_json_value_error(&val, "monthEndTotals").map_err(to_js_err)?;
+    let out = month_end_totals(&input).map_err(to_js_err)?;
+    serde_json::to_string(&out).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn month_end_portfolio_totals_json(input_json: &str) -> Result<String, JsValue> {
+    let input: MonthEndPortfolioTotalsInput = serde_json::from_str(input_json).map_err(to_js_err)?;
+    let out = month_end_portfolio_totals(&input).map_err(to_js_err)?;
+    serde_json::to_string(&out).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn split_between_owners_json(input_json: &str) -> Result<String, JsValue> {
+    let input: SplitBetweenOwnersInput = serde_json::from_str(input_json).map_err(to_js_err)?;
+    let out = split_between_owners(&input).map_err(to_js_err)?;
+    serde_json::to_string(&out).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn find_modification_terms_json(input_json: &str) -> Result<String, JsValue> {
+    let val: Value = serde_json::from_str(input_json).map_err(to_js_err)?;
+    let input: FindModificationTermsInput =
+        diagnose_json_value_error(&val, "findModificationTerms").map_err(to_js_err)?;
+    let out = find_modification_terms(&input).map_err(to_js_err)?;
     serde_json::to_string(&out).map_err(to_js_err)
 }
 
@@ -303,7 +384,7 @@ mod tests {
         assert_eq!(f64_to_safe_i64(1_200_000.0, "p").unwrap(), 1_200_000);
         assert_eq!(f64_to_safe_u32(360.0, "t").unwrap(), 360);
 
-        let sched_json = calculate_loan_schedule_json("2025-01-01", 1_200_000.0, 1200.0, 12.0).unwrap();
+        let sched_json = calculate_loan_schedule_json("2025-01-01", 1_200_000.0, 1200.0, 12.0, None).unwrap();
         let sched: Value = serde_json::from_str(&sched_json).unwrap();
         assert_eq!(sched["regularPaymentCents"], 106_619);
 
@@ -315,6 +396,7 @@ mod tests {
             "\"ACTUAL_ACTUAL\"",
             "\"ROUND_HALF_EVEN\"",
             2500.0,
+            None,
         )
         .unwrap();
         let payoff: Value = serde_json::from_str(&payoff_json).unwrap();

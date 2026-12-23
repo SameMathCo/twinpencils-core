@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum RoundingMode {
     RoundUp,        // Away from zero
@@ -12,6 +12,7 @@ pub enum RoundingMode {
     RoundFloor,     // Toward -infinity
     RoundHalfUp,    // Ties away from zero
     RoundHalfDown,  // Ties toward zero
+    #[default]
     RoundHalfEven,  // Banker's rounding (ties to even)
     RoundHalfOdd,   // Ties to odd
     RoundHalfCeil,  // Ties toward +infinity
@@ -263,20 +264,24 @@ pub fn compare_all_rounding_modes(input: &str, decimals: u32) -> Result<Rounding
 }
 
 /// Residue lifecycle policy for multi-period interest accrual.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ResiduePolicy {
+    #[default]
     Swallowed,
     FlushAtThreshold,
     FlushAtMaturity,
     CompoundInBalance,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RoundingSimulationInput {
     pub principal_cents: i64,
+    #[serde(default)]
     pub annual_rate_bps: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annual_rate_pct: Option<f64>,
     pub term_months: u32,
     pub mode: RoundingMode,
     pub residue_policy: ResiduePolicy,
@@ -320,15 +325,16 @@ pub fn simulate_rounding_lifecycle(input: &RoundingSimulationInput) -> Result<Ro
             crate::MAX_MONETARY_CENTS
         ));
     }
-    if input.annual_rate_bps < 0 || input.annual_rate_bps > 10_000 {
-        return Err("Annual rate bps must be 0..10000".into());
+    let rate_m = crate::calendar::resolve_rate_millionths(input.annual_rate_bps, input.annual_rate_pct)?;
+    if !(0..=1_000_000).contains(&rate_m) {
+        return Err("Annual rate must be 0..=100% (10000 bps)".into());
     }
 
-    let pmt = crate::fixed_monthly::level_payment_cents(
+    let pmt = crate::fixed_monthly::try_level_payment_cents_millionths(
         input.principal_cents,
-        input.annual_rate_bps,
+        rate_m,
         input.term_months,
-    );
+    )?;
 
     const MICRO: i128 = 1_000_000;
     let mut balance_micro: i128 = (input.principal_cents as i128) * MICRO;
@@ -347,8 +353,8 @@ pub fn simulate_rounding_lifecycle(input: &RoundingSimulationInput) -> Result<Ro
             _ => (opening_cents as i128) * MICRO,
         };
         let exact_interest_micro = round_rational(
-            base_micro * (input.annual_rate_bps as i128),
-            120_000,
+            base_micro * (rate_m as i128),
+            12_000_000,
             RoundingMode::RoundHalfEven,
         );
 
@@ -465,6 +471,23 @@ pub fn infer_rounding_policy(
     term_months: u32,
     observed_interest_cents: &[i64],
 ) -> Result<RoundingForensicsReport, String> {
+    infer_rounding_policy_with_rate_pct(
+        principal_cents,
+        annual_rate_bps,
+        None,
+        term_months,
+        observed_interest_cents,
+    )
+}
+
+/// Forensics with optional exact sub-basis-point `annual_rate_pct` (#104).
+pub fn infer_rounding_policy_with_rate_pct(
+    principal_cents: i64,
+    annual_rate_bps: i64,
+    annual_rate_pct: Option<f64>,
+    term_months: u32,
+    observed_interest_cents: &[i64],
+) -> Result<RoundingForensicsReport, String> {
     if observed_interest_cents.is_empty() {
         return Err("Provide at least one observed interest period in cents".into());
     }
@@ -487,6 +510,7 @@ pub fn infer_rounding_policy(
             let sim = simulate_rounding_lifecycle(&RoundingSimulationInput {
                 principal_cents,
                 annual_rate_bps,
+                annual_rate_pct,
                 term_months,
                 mode,
                 residue_policy,

@@ -39,9 +39,10 @@ fn gcd_i128(mut a: i128, mut b: i128) -> i128 {
     a.max(1)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum DayCountConvention {
+    #[default]
     ActualActual,
     #[serde(rename = "ACTUAL_ACTUAL_ICMA")]
     ActualActualIcma,
@@ -641,10 +642,101 @@ pub struct PayoffQuoteReport {
     pub total_payoff_cents: i64,
 }
 
-/// Exact day-level payoff quote with per-diem accrual in micro-cents (1 cent = 1,000,000 µ¢).
-pub fn calculate_payoff_quote(
+/// Compare all 7 day-count conventions across `[start_iso, end_iso)` with optional sub-bp `annual_rate_pct` (#104).
+pub fn compare_calendars_with_rate_pct(
+    start_iso: &str,
+    end_iso: &str,
     principal_cents: i64,
     annual_rate_bps: i64,
+    annual_rate_pct: Option<f64>,
+    rounding_mode: RoundingMode,
+) -> Result<CalendarComparisonReport, String> {
+    let start = Ymd::parse(start_iso).ok_or_else(|| format!("Invalid startDate: {}", start_iso))?;
+    let end = Ymd::parse(end_iso).ok_or_else(|| format!("Invalid endDate: {}", end_iso))?;
+    if end < start {
+        return Err("endDate must be on or after startDate".into());
+    }
+    if !(0..=MAX_MONETARY_CENTS).contains(&principal_cents) {
+        return Err(format!("principalCents must be 0..{}", MAX_MONETARY_CENTS));
+    }
+    let rate_m = resolve_rate_millionths(annual_rate_bps, annual_rate_pct)?;
+    let display_bps = (rate_m + 50) / 100;
+
+    let mut crosses_leap_year = false;
+    for y in start.year..=end.year {
+        if is_leap_year(y) {
+            let feb29 = Ymd::new(y, 2, 29).unwrap();
+            if feb29 >= start && feb29 < end {
+                crosses_leap_year = true;
+                break;
+            }
+        }
+    }
+
+    let rows = DayCountConvention::ALL
+        .iter()
+        .map(|&conv| {
+            let days = days_between_convention(start, end, conv);
+            let (num, den) = year_fraction(start, end, conv);
+            let basis_days = match conv {
+                DayCountConvention::ActualActual | DayCountConvention::ThirtyActual => {
+                    if start.year == end.year {
+                        format!("{}", days_in_year(start.year))
+                    } else {
+                        "365/366 (ISDA split)".into()
+                    }
+                }
+                DayCountConvention::ActualActualIcma => "ICMA (period length)".into(),
+                DayCountConvention::Actual365 => "365".into(),
+                _ => "360".into(),
+            };
+            let year_fraction_decimal = format!("{:.8}", (num as f64) / (den as f64));
+            let interest_cents = try_interest_cents_exact(
+                principal_cents,
+                rate_m,
+                start,
+                end,
+                conv,
+                rounding_mode,
+                None,
+                12,
+            )?;
+            Ok(CalendarComparisonRow {
+                convention: conv,
+                label: conv.label().into(),
+                days,
+                basis_days,
+                year_fraction_decimal,
+                interest_cents,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+
+    let anchor_schedule_preview = (0..=5)
+        .map(|m| start.add_months(m, Some(start.day)).to_iso())
+        .collect();
+
+    Ok(CalendarComparisonReport {
+        start_date: start.to_iso(),
+        end_date: end.to_iso(),
+        actual_days: start.days_between(end),
+        months_between: start.months_between(end),
+        crosses_leap_year,
+        principal_cents,
+        annual_rate_bps: display_bps,
+        rounding_mode,
+        rows,
+        anchor_schedule_preview,
+    })
+}
+
+/// Exact day-level payoff quote with per-diem accrual in micro-cents (1 cent = 1,000,000 µ¢),
+/// supporting optional sub-bp `annual_rate_pct` (#104).
+#[allow(clippy::too_many_arguments)]
+pub fn calculate_payoff_quote_with_rate_pct(
+    principal_cents: i64,
+    annual_rate_bps: i64,
+    annual_rate_pct: Option<f64>,
     last_payment_iso: &str,
     payoff_iso: &str,
     conv: DayCountConvention,
@@ -659,16 +751,21 @@ pub fn calculate_payoff_quote(
     }
     if !(0..=MAX_MONETARY_CENTS).contains(&principal_cents)
         || !(0..=MAX_MONETARY_CENTS).contains(&unpaid_fees_cents)
-        || !(0..=100_000).contains(&annual_rate_bps)
     {
-        return Err(format!(
-            "Amounts must be 0..{} and annualRateBps 0..100000",
-            MAX_MONETARY_CENTS
-        ));
+        return Err(format!("Amounts must be 0..{}", MAX_MONETARY_CENTS));
     }
+    let rate_m = resolve_rate_millionths(annual_rate_bps, annual_rate_pct)?;
     let accrual_days = days_between_convention(start, end, conv);
-    let accrued_interest_cents =
-        try_interest_cents_for_interval(principal_cents, annual_rate_bps, start, end, conv, mode)?;
+    let accrued_interest_cents = try_interest_cents_exact(
+        principal_cents,
+        rate_m,
+        start,
+        end,
+        conv,
+        mode,
+        None,
+        12,
+    )?;
     let basis = match conv {
         DayCountConvention::ActualActual | DayCountConvention::ThirtyActual => days_in_year(end.year) as i128,
         DayCountConvention::ActualActualIcma => 12 * (days_in_month(end.year, end.month) as i128),
@@ -676,11 +773,10 @@ pub fn calculate_payoff_quote(
         _ => 360,
     };
     let per_diem_num = (principal_cents as i128)
-        .checked_mul(annual_rate_bps as i128)
-        .and_then(|v| v.checked_mul(1_000_000))
+        .checked_mul(rate_m as i128)
         .ok_or_else(|| "perDiemMicroCents numerator overflowed i128".to_string())?;
     let per_diem_micro_cents = i128_to_i64_checked(
-        round_rational(per_diem_num, 10_000 * basis, RoundingMode::RoundHalfEven),
+        round_rational(per_diem_num, basis, RoundingMode::RoundHalfEven),
         "perDiemMicroCents",
     )?;
     let total_payoff_cents = checked_add_i64(
@@ -700,4 +796,26 @@ pub fn calculate_payoff_quote(
         per_diem_micro_cents,
         total_payoff_cents,
     })
+}
+
+/// Exact day-level payoff quote with per-diem accrual in micro-cents (1 cent = 1,000,000 µ¢).
+pub fn calculate_payoff_quote(
+    principal_cents: i64,
+    annual_rate_bps: i64,
+    last_payment_iso: &str,
+    payoff_iso: &str,
+    conv: DayCountConvention,
+    mode: RoundingMode,
+    unpaid_fees_cents: i64,
+) -> Result<PayoffQuoteReport, String> {
+    calculate_payoff_quote_with_rate_pct(
+        principal_cents,
+        annual_rate_bps,
+        None,
+        last_payment_iso,
+        payoff_iso,
+        conv,
+        mode,
+        unpaid_fees_cents,
+    )
 }

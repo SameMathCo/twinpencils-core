@@ -1,8 +1,9 @@
 //! Deterministic fee, adjustment, waiver, refund, and counterfactual phantom-interest engine.
 //! Evaluates ordered fee-ledger.v1 events and audits retroactive interest remediation.
 
+use crate::calendar::resolve_rate_millionths;
 use crate::date::Ymd;
-use crate::fixed_monthly::{level_payment_cents, monthly_interest_cents};
+use crate::fixed_monthly::{try_level_payment_cents_millionths, try_monthly_interest_cents_millionths};
 use crate::rounding::{round_rational, RoundingMode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -57,12 +58,16 @@ pub struct FeeRuleDefinition {
     pub description: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FeeLedgerContract {
     pub start_date: String,
     pub principal_cents: i64,
+    #[serde(default)]
     pub annual_rate_bps: i64,
+    /// Optional exact annual interest rate as a percentage (e.g. `11.987`, overrides `annualRateBps`, #104).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annual_rate_pct: Option<f64>,
     pub term_months: u32,
     pub waterfall: String,
     pub fee_rules: Vec<FeeRuleDefinition>,
@@ -513,8 +518,9 @@ fn run_single_pass(
 ) -> Result<SinglePassOutcome, Value> {
     let contract = &input.contract;
     let start_ymd = Ymd::parse(&contract.start_date).unwrap();
+    let rate_m = resolve_rate_millionths(contract.annual_rate_bps, contract.annual_rate_pct).unwrap_or(0);
     let regular_payment_cents =
-        level_payment_cents(contract.principal_cents, contract.annual_rate_bps, contract.term_months);
+        try_level_payment_cents_millionths(contract.principal_cents, rate_m, contract.term_months).unwrap_or(0);
 
     let mut principal_cents = contract.principal_cents;
     let mut accrued_interest_total = 0i64;
@@ -602,7 +608,9 @@ fn run_single_pass(
                     None,
                 ));
             }
-            let int_c = monthly_interest_cents(base, contract.annual_rate_bps);
+            let int_c = try_monthly_interest_cents_millionths(base, rate_m).map_err(|msg| {
+                fail_value("INVALID_INPUT", "CONTRACT", at, msg, eid, None, None, None)
+            })?;
             *accrued_tot = checked_add_ev(*accrued_tot, int_c, at, eid, "accruedInterestCents")?;
             *unpaid_int = checked_add_ev(*unpaid_int, int_c, at, eid, "unpaidInterestCents")?;
             newly_accrued = checked_add_ev(newly_accrued, int_c, at, eid, "newlyAccruedInterestCents")?;
@@ -1391,9 +1399,10 @@ pub fn replay_fee_ledger(input: &FeeLedgerInput) -> Value {
             None,
         );
     };
+    let rate_m_res = resolve_rate_millionths(c.annual_rate_bps, c.annual_rate_pct);
     if !c.start_date.ends_with("-01")
         || !(10_000..=100_000_000).contains(&c.principal_cents)
-        || !(0..=3_600).contains(&c.annual_rate_bps)
+        || rate_m_res.map(|rm| !(0..=360_000).contains(&rm)).unwrap_or(true)
         || !(1..=60).contains(&c.term_months)
     {
         return fail_value(

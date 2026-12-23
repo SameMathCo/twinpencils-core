@@ -11,8 +11,8 @@ All TwinPencils Core distributions compile from a single deterministic Rust crat
 ```
 crates/twinpencils-core (Rust, exact i128 + BigUint, deps: serde + serde_json)
   ├── crates.io:   twinpencils-core (native Rust library)
-  ├── npm:         @samemathco/twinpencils-core (via crates/twinpencils-wasm, ~1.9 MiB raw / ~480 kB gzipped tarball)
-  ├── npm:         @samemathco/specs (draft-07 JSON Schemas, 51 conformance vectors, 18 golden servicing loans, comparator)
+  ├── npm:         @samemathco/twinpencils-core (via crates/twinpencils-wasm, ~2.5 MiB raw / ~640 kB gzipped tarball)
+  ├── npm:         @samemathco/specs (draft-07 JSON Schemas, 51 conformance vectors, 43 golden servicing loans, comparator)
   ├── crates.io:   twinpencils-cli (native binary for conformance, eval-log, calculate, benchmark)
   └── Planned:     C ABI (twinpencils-ffi), PyPI (Python), WASI Component (WIT), Go, Java, .NET, PHP, Perl, Ruby, MCP
 ```
@@ -25,7 +25,7 @@ Add `twinpencils-core` as a Cargo dependency:
 
 ```toml
 [dependencies]
-twinpencils-core = "0.2"
+twinpencils-core = "0.3"
 ```
 
 ```rust
@@ -142,7 +142,7 @@ const schedule = calculateLoanSchedule('2025-01-01', 1_200_000, 1200, 12);
 
 ---
 
-## Feature Recipes (`v0.2.2`)
+## Feature Recipes (`v0.3.0`)
 
 ### 1. Flexible Amortization (`MONTHLY_ON_BALANCE`), Early-Payment Windows & Partial-Month Payoffs
 Charge exact `1/12` of the annual rate on the real unpaid balance on each due date (day-of-payment invariant between due dates), with loan-wide or per-deposit `earlyPaymentWindowDays` (default `15`; set `0` to disable early billing), `partialMonths: 'WHOLE' | 'BY_DAYS'` (default `'WHOLE'`; set `'BY_DAYS'` to prorate uneven first/last periods and mid-month rate/principal changes using the contract `convention`), and optional `creditUnusedDaysOnPayoff`:
@@ -257,9 +257,63 @@ await init();
 // Exact daily payoff quotes from 2026-04-01 through 2026-04-10 (no rounded per-diem drift)
 const letter = generatePayoffSchedule(loanInput, '2026-04-01', '2026-04-10');
 
-// Batch evaluation with per-loan error isolation (one bad loan never aborts the batch)
-const batch = evaluateServicingPortfolio([loanInputA, loanInputB]);
-console.log(batch.succeeded, batch.failed, batch.errors);
+// Batch evaluation with per-loan JSON error isolation, section projection (`include`), and aggregate `totals` (#90, #103)
+const batch = evaluateServicingPortfolio([loanInputA, loanInputB], { include: ['SUMMARY', 'HIGHLIGHTS', 'WARNINGS'] });
+console.log(batch.succeeded, batch.failed, batch.totals, batch.items);
+```
+
+### 3b. Hardship Modifications (`ADD_TO_PRINCIPAL`, `SET_ASIDE`, `MODIFY`, `findModificationTerms`), Late-Fee Rules (`lateFeeRule`), Monthly Rollforwards (`monthEndTotals`), and Multi-Owner Splits (`splitBetweenOwners`)
+```ts
+import {
+  init,
+  evaluateServicingLoan,
+  findModificationTerms,
+  monthEndTotals,
+  splitBetweenOwners,
+} from '@samemathco/twinpencils-core';
+await init();
+
+// 1. Solve hardship terms to hit a $300/month target payment (#99)
+const terms = findModificationTerms({
+  loan: baseLoan,
+  effectiveDate: '2026-07-20',
+  firstDueDate: '2026-09-15',
+  targetPaymentCents: 30_000,
+  minAnnualRatePct: 6,
+  maxAddedPayments: 24,
+  maxSetAsideCents: 400_000,
+  unpaidInterest: 'ADD_TO_PRINCIPAL',
+  pastDueBills: 'CLEAR',
+});
+// Apply terms.proposedChange directly inside loan.changes[]!
+const modified = evaluateServicingLoan({
+  ...baseLoan,
+  snapshotDate: '2026-09-20',
+  lateFeeRule: {
+    graceDays: 10,
+    extendGraceToBusinessDay: true,
+    calculation: { mode: 'PERCENT_OF_INSTALLMENT', ratePct: 5, minCents: 1500, maxCents: 5000 },
+    antiPyramiding: true,
+    applyToLoan: true,
+  },
+  changes: [terms.proposedChange],
+});
+console.log(modified.modifications, modified.lateFees, modified.summary.setAsideCents);
+
+// 2. Telescoping monthly accounting rollforward (#89)
+const roll = monthEndTotals({ loan: baseLoan, from: '2026-01-31', through: '2026-07-31' });
+// roll.principal.openingCents + roll.principal.corrections.netChangeCents + roll.principal.activity.netChangeCents === roll.principal.closingCents
+
+// 3. Multi-owner / investor participation split with servicing-fee strip (#94)
+const split = splitBetweenOwners({
+  report: modified,
+  owners: [
+    { id: 'INVESTOR_A', shareBps: 7000 },
+    { id: 'INVESTOR_B', shareBps: 3000 },
+  ],
+  servicingFeeAnnualBps: 25,
+});
+console.log(split.totalServicingFeeCents, split.ownerTotals);
 ```
 
 ### 4. Daily Simple Interest (`replayDsiLoan`) with Billing-Period Rounding & Principal-Only Receipts
@@ -326,7 +380,7 @@ const portfolioCauses = explainPortfolioDifferences([loanCase], '2026-04-20');
 
 ## Specifications & Conformance (`@samemathco/specs`)
 
-Verify any external lending engine (or your own wrapper) against all 30 golden `transaction-log.v1` fixtures, 21 `fixed-monthly.v1` vectors, and 18 golden servicing loans (`contracts/golden-servicing-17/v1/loans.json`):
+Verify any external lending engine (or your own wrapper) against all 30 golden `transaction-log.v1` fixtures, 21 `fixed-monthly.v1` vectors, and 43 golden servicing loans (`contracts/golden-servicing-17/v1/loans.json` + `contracts/golden-servicing-25/v1/loans.json`):
 
 ```js
 import { compare } from '@samemathco/specs/comparator';
@@ -368,4 +422,4 @@ The following bindings are not yet released on public package registries and wil
 1. **C ABI (`crates/twinpencils-ffi` + `twinpencils.h`):** Shared native library (`libtwinpencils.{so,dylib,dll}`) with JSON-in/JSON-out + `twinpencils_free_string`, powering Python, C#/.NET (P/Invoke), Java (JNI/FFM), Go (CGo), PHP (FFI), Perl (FFI::Platypus), and Ruby (FFI).
 2. **Python (`PyPI` — e.g. `samemath-twinpencils`):** Prebuilt `abi3` wheels (`manylinux`, macOS arm64/universal2, Windows x64) + typed `.pyi` stubs.
 3. **WebAssembly Component Model (`WASI` / WIT):** Zero-CGo / zero-JNI consumption across Go (`wazero`), Java (`Chicory`), .NET (`Wasmtime`), and Python (`wasmtime-py`).
-4. **Model Context Protocol (`@samemathco/twinpencils-mcp`):** Thin stdio MCP server exposing all 25 core functions as strict JSON-Schema tools for AI assistants.
+4. **Model Context Protocol (`@samemathco/twinpencils-mcp`):** Thin stdio MCP server exposing all 29 core functions as strict JSON-Schema tools for AI assistants.

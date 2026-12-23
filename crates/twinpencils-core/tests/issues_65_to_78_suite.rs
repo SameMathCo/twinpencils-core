@@ -95,6 +95,7 @@ fn issue_65_two_list_rate_and_suspension_exact_and_order_independent() {
         annual_rate_pct: Some(pct),
         until: until.map(|s| s.into()),
         payment: RateChangePaymentRule::Keep,
+        first_due_date: None,
     };
 
     // Exact 6 cases from Issue #65 across ALL THREE billing models
@@ -199,12 +200,20 @@ fn issue_65_two_list_rate_and_suspension_exact_and_order_independent() {
         let d_perm = Ymd::new(2026, 2, 1).unwrap().add_days((next_u64() % 120) as i64);
         let temp_r = 4.0 + ((next_u64() % 6) as f64);
         let perm_r = 7.0 + ((next_u64() % 6) as f64);
+        let mut r_temp = rate(&d_temp_s.to_iso(), temp_r, Some(&d_temp_e.to_iso()));
+        if let ServicingChange::Rate { ref mut id, .. } = r_temp {
+            *id = "R_TEMP".into();
+        }
+        let mut r_perm = rate(&d_perm.to_iso(), perm_r, None);
+        if let ServicingChange::Rate { ref mut id, .. } = r_perm {
+            *id = "R_PERM".into();
+        }
         let ch = vec![
             stop(&d_stop1.to_iso(), "S1"),
             stop(&d_stop2.to_iso(), "S2"),
             resume(&d_resume.to_iso()),
-            rate(&d_temp_s.to_iso(), temp_r, Some(&d_temp_e.to_iso())),
-            rate(&d_perm.to_iso(), perm_r, None),
+            r_temp,
+            r_perm,
         ];
         let mut l1 = base_10k_loan(BillingModel::DailySimpleInterest);
         l1.convention = DayCountConvention::Actual365;
@@ -241,6 +250,7 @@ fn issue_66_early_paid_late_fee_never_carried_to_later_bill() {
                 kind: DatedFeeKind::Late,
                 label: "Late fee".into(),
                 waived_date: None,
+                waive_entered_date: None,
             }];
             l.deposits = vec![
                 pay("2026-02-12", 88_849),
@@ -355,6 +365,7 @@ fn issue_68_live_recalculate_and_reduce_by_interest_saved_with_opening_parity() 
         entered_date: None,
         add_payments: 12,
         payment: TermChangePaymentRule::Recalculate,
+        first_due_date: None,
     }];
 
     for model in [
@@ -411,6 +422,7 @@ fn issue_68_live_recalculate_and_reduce_by_interest_saved_with_opening_parity() 
         annual_rate_pct: Some(6.0),
         until: None,
         payment: RateChangePaymentRule::ReduceByInterestSaved,
+        first_due_date: None,
     }];
     let r_scra = evaluate_servicing_loan(&scra).unwrap();
     let jul_due = r_scra.bills.iter().find(|b| b.due_date == "2026-07-01").unwrap().total_due_cents;
@@ -437,6 +449,7 @@ fn issue_68_live_recalculate_and_reduce_by_interest_saved_with_opening_parity() 
         annual_rate_pct: Some(6.0),
         until: None,
         payment: RateChangePaymentRule::Recalculate,
+        first_due_date: None,
     }];
     let mut full24 = l24.clone();
     full24.snapshot_date = "2026-05-05".into();
@@ -490,7 +503,10 @@ fn issue_69_all_seven_closing_snapshot_to_opening_handoff_cases_and_exact_carry(
                 | ServicingChange::AccrualResume { effective_date, .. }
                 | ServicingChange::Forgive { effective_date, .. }
                 | ServicingChange::ReAge { effective_date, .. }
-                | ServicingChange::Cancel { effective_date, .. } => effective_date.as_str(),
+                | ServicingChange::Cancel { effective_date, .. }
+                | ServicingChange::AddToPrincipal { effective_date, .. }
+                | ServicingChange::SetAside { effective_date, .. }
+                | ServicingChange::Modify { effective_date, .. } => effective_date.as_str(),
             }
         }
         let up_to_ch: Vec<_> = changes.iter().filter(|c| ch_eff(c) <= stop).cloned().collect();
@@ -582,6 +598,7 @@ fn issue_69_all_seven_closing_snapshot_to_opening_handoff_cases_and_exact_carry(
         annual_rate_pct: Some(6.0),
         until: None,
         payment: RateChangePaymentRule::Keep,
+        first_due_date: None,
     }];
     let stopped = vec![ServicingChange::AccrualSuspend {
         id: "S".into(),

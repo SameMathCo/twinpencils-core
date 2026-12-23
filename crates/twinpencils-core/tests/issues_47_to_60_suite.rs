@@ -96,6 +96,7 @@ fn issue_48_dated_fee_never_double_counted_toward_next_bill() {
         kind: DatedFeeKind::Late,
         waived_date: None,
         label: String::new(),
+        waive_entered_date: None,
     }];
     for model in [
         BillingModel::DailySimpleInterest,
@@ -385,6 +386,7 @@ fn issue_51_skip_rules_rate_recalculate_and_chronological_re_age() {
             annual_rate_pct: Some(6.0),
             until: None,
             payment: RateChangePaymentRule::Recalculate,
+            first_due_date: None,
         }];
         let r = evaluate_servicing_loan(&l).unwrap();
         assert_eq!(r.bills[3].total_due_cents, 86_693, "cp={:?}", cp);
@@ -434,11 +436,17 @@ fn issue_52_closing_snapshot_mid_month_early_pay_credit_and_opening_overrides() 
         BillingModel::DailySimpleInterest,
     ] {
         // Case 1: on time, stopped 2026-03-16
-        let before1 = deps_from(&[("2026-02-01", 88_849), ("2026-03-01", 88_849)]);
-        let after1 = deps_from(&[("2026-04-01", 88_849), ("2026-05-01", 88_849)]);
+        let all1 = deps_from(&[
+            ("2026-02-01", 88_849),
+            ("2026-03-01", 88_849),
+            ("2026-04-01", 88_849),
+            ("2026-05-01", 88_849),
+        ]);
+        let before1 = all1[..2].to_vec();
+        let after1 = all1[2..].to_vec();
         let mut whole1 = base_10k_loan(model);
         whole1.snapshot_date = "2026-05-02".into();
-        whole1.deposits = [before1.clone(), after1.clone()].concat();
+        whole1.deposits = all1;
         let rw1 = evaluate_servicing_loan(&whole1).unwrap();
 
         let mut stop1 = base_10k_loan(model);
@@ -455,15 +463,17 @@ fn issue_52_closing_snapshot_mid_month_early_pay_credit_and_opening_overrides() 
         assert_eq!(certify_servicing_loan(&hand1).unwrap().status, "CERTIFIED");
 
         // Case 2: April paid early on 03-27, stopped 03-28
-        let before2 = deps_from(&[
+        let all2 = deps_from(&[
             ("2026-02-01", 88_849),
             ("2026-03-01", 88_849),
             ("2026-03-27", 88_849),
+            ("2026-05-01", 88_849),
         ]);
-        let after2 = deps_from(&[("2026-05-01", 88_849)]);
+        let before2 = all2[..3].to_vec();
+        let after2 = all2[3..].to_vec();
         let mut whole2 = base_10k_loan(model);
         whole2.snapshot_date = "2026-05-02".into();
-        whole2.deposits = [before2.clone(), after2.clone()].concat();
+        whole2.deposits = all2;
         let rw2 = evaluate_servicing_loan(&whole2).unwrap();
 
         let mut stop2 = base_10k_loan(model);
@@ -489,12 +499,18 @@ fn issue_52_closing_snapshot_mid_month_early_pay_credit_and_opening_overrides() 
         amount_cents: -15_000,
         reason: String::new(),
     }];
-    let before3 = deps_from(&[("2026-02-01", 88_849), ("2026-03-01", 88_849)]);
-    let after3 = deps_from(&[("2026-04-01", 88_849), ("2026-05-01", 88_849)]);
+    let all3 = deps_from(&[
+        ("2026-02-01", 88_849),
+        ("2026-03-01", 88_849),
+        ("2026-04-01", 88_849),
+        ("2026-05-01", 88_849),
+    ]);
+    let before3 = all3[..2].to_vec();
+    let after3 = all3[2..].to_vec();
     let mut w3 = base_10k_loan(BillingModel::DailySimpleInterest);
     w3.snapshot_date = "2026-05-02".into();
     w3.interest_adjustments = credit.clone();
-    w3.deposits = [before3.clone(), after3.clone()].concat();
+    w3.deposits = all3;
     let rw3 = evaluate_servicing_loan(&w3).unwrap();
 
     let mut s3 = base_10k_loan(BillingModel::DailySimpleInterest);
@@ -734,6 +750,7 @@ fn issue_56_mob_rate_change_partial_months_per_deposit_window_and_unused_days() 
             annual_rate_pct: Some(6.0),
             until: None,
             payment: RateChangePaymentRule::Keep,
+            first_due_date: None,
         }];
         let r = evaluate_servicing_loan(&l).unwrap();
         assert_eq!(r.deposit_traces[2].allocated_interest_cents, 8415, "pm={:?}", pm);
@@ -753,6 +770,7 @@ fn issue_56_mob_rate_change_partial_months_per_deposit_window_and_unused_days() 
         annual_rate_pct: Some(6.0),
         until: None,
         payment: RateChangePaymentRule::Keep,
+        first_due_date: None,
     }];
     let rm = evaluate_servicing_loan(&mid_rate).unwrap();
     assert_eq!(rm.deposit_traces[2].allocated_interest_cents, 6312);
@@ -897,10 +915,20 @@ fn issue_60_held_early_payment_and_projected_payoff_date() {
     assert_eq!(rp.deposit_traces[1].allocated_interest_cents, 9212);
     assert_eq!(certify_servicing_loan(&held).unwrap().status, "CERTIFIED");
 
-    // 2. Projected payoff date & final payment shortens after $1,000 extra principal
+    // 2. Projected payoff date & final payment shortens after $1,000 extra principal curtailment
     let mut proj = base_10k_loan(BillingModel::DailySimpleInterest);
     proj.snapshot_date = "2026-03-01".into();
-    proj.deposits = deps_from(&[("2026-02-01", 88_849), ("2026-03-01", 188_849)]);
+    let mut extra_prin = ServicingDeposit {
+        id: "P3_EXTRA".into(),
+        effective_date: "2026-03-01".into(),
+        amount_cents: 100_000,
+        apply_to: vec!["PRINCIPAL".into()],
+        ..Default::default()
+    };
+    extra_prin.active = true;
+    let mut deps_proj = deps_from(&[("2026-02-01", 88_849), ("2026-03-01", 88_849)]);
+    deps_proj.push(extra_prin);
+    proj.deposits = deps_proj;
     let rproj = evaluate_servicing_loan(&proj).unwrap();
     assert_eq!(rproj.summary.projected_payoff_date.as_deref(), Some("2026-12-01"));
     assert_eq!(rproj.summary.projected_remaining_payments, 9);

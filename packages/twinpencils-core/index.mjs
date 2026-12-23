@@ -29,6 +29,10 @@ import wasmInit, {
   generate_payoff_schedule_json,
   certify_servicing_loan_json,
   compare_interest_methods_json,
+  month_end_totals_json,
+  month_end_portfolio_totals_json,
+  split_between_owners_json,
+  find_modification_terms_json,
 } from './wasm/twinpencils_wasm.js';
 
 export const FEE_LEDGER_VERSION = 'fee-ledger.v1';
@@ -129,14 +133,15 @@ export function calculateFixedMonthly(request) {
   return JSON.parse(calculate_fixed_monthly_json(JSON.stringify(request)));
 }
 
-export function calculateLoanSchedule(startDate, principalCents, annualRateBps, termMonths) {
+export function calculateLoanSchedule(startDate, principalCents, annualRateBps, termMonths, annualRatePct) {
   assertReady();
-  const sig = 'calculateLoanSchedule(startDate, principalCents, annualRateBps, termMonths)';
+  const sig = 'calculateLoanSchedule(startDate, principalCents, annualRateBps, termMonths, annualRatePct?)';
   assertPositionalString(startDate, 'startDate', sig);
   assertPositionalNumber(principalCents, 'principalCents', sig);
   assertPositionalNumber(annualRateBps, 'annualRateBps', sig);
   assertPositionalNumber(termMonths, 'termMonths', sig);
-  return JSON.parse(calculate_loan_schedule_json(startDate, principalCents, annualRateBps, termMonths));
+  if (annualRatePct !== undefined) assertPositionalNumber(annualRatePct, 'annualRatePct', sig);
+  return JSON.parse(calculate_loan_schedule_json(startDate, principalCents, annualRateBps, termMonths, annualRatePct));
 }
 
 export function validateTransactionLog(log, catalog) {
@@ -186,16 +191,18 @@ export function compareCalendars(
   principalCents,
   annualRateBps,
   roundingMode = 'ROUND_HALF_EVEN',
+  annualRatePct,
 ) {
   assertReady();
-  const sig = 'compareCalendars(startDate, endDate, principalCents, annualRateBps, roundingMode?)';
+  const sig = 'compareCalendars(startDate, endDate, principalCents, annualRateBps, roundingMode?, annualRatePct?)';
   assertPositionalString(startDate, 'startDate', sig);
   assertPositionalString(endDate, 'endDate', sig);
   assertPositionalNumber(principalCents, 'principalCents', sig);
   assertPositionalNumber(annualRateBps, 'annualRateBps', sig);
   assertPositionalString(roundingMode, 'roundingMode', sig);
+  if (annualRatePct !== undefined) assertPositionalNumber(annualRatePct, 'annualRatePct', sig);
   return JSON.parse(
-    compare_calendars_json(startDate, endDate, principalCents, annualRateBps, JSON.stringify(roundingMode)),
+    compare_calendars_json(startDate, endDate, principalCents, annualRateBps, JSON.stringify(roundingMode), annualRatePct),
   );
 }
 
@@ -212,17 +219,18 @@ export function simulateRoundingLifecycle(input) {
   return JSON.parse(simulate_rounding_lifecycle_json(JSON.stringify(input)));
 }
 
-export function inferRoundingPolicy(principalCents, annualRateBps, termMonths, observedInterestCents) {
+export function inferRoundingPolicy(principalCents, annualRateBps, termMonths, observedInterestCents, annualRatePct) {
   assertReady();
-  const sig = 'inferRoundingPolicy(principalCents, annualRateBps, termMonths, observedInterestCents)';
+  const sig = 'inferRoundingPolicy(principalCents, annualRateBps, termMonths, observedInterestCents, annualRatePct?)';
   assertPositionalNumber(principalCents, 'principalCents', sig);
   assertPositionalNumber(annualRateBps, 'annualRateBps', sig);
   assertPositionalNumber(termMonths, 'termMonths', sig);
   if (!Array.isArray(observedInterestCents)) {
     throw new TypeError(`${sig}: expected number[] for \`observedInterestCents\``);
   }
+  if (annualRatePct !== undefined) assertPositionalNumber(annualRatePct, 'annualRatePct', sig);
   return JSON.parse(
-    infer_rounding_policy_json(principalCents, annualRateBps, termMonths, JSON.stringify(observedInterestCents)),
+    infer_rounding_policy_json(principalCents, annualRateBps, termMonths, JSON.stringify(observedInterestCents), annualRatePct),
   );
 }
 
@@ -254,9 +262,10 @@ export function calculatePayoffQuote(
   convention,
   roundingMode,
   unpaidFeesCents = 0,
+  annualRatePct,
 ) {
   assertReady();
-  const sig = 'calculatePayoffQuote(principalCents, annualRateBps, lastPaymentDate, payoffDate, convention, roundingMode, unpaidFeesCents?)';
+  const sig = 'calculatePayoffQuote(principalCents, annualRateBps, lastPaymentDate, payoffDate, convention, roundingMode, unpaidFeesCents?, annualRatePct?)';
   assertPositionalNumber(principalCents, 'principalCents', sig);
   assertPositionalNumber(annualRateBps, 'annualRateBps', sig);
   assertPositionalString(lastPaymentDate, 'lastPaymentDate', sig);
@@ -264,6 +273,7 @@ export function calculatePayoffQuote(
   assertPositionalString(convention, 'convention', sig);
   assertPositionalString(roundingMode, 'roundingMode', sig);
   assertPositionalNumber(unpaidFeesCents, 'unpaidFeesCents', sig);
+  if (annualRatePct !== undefined) assertPositionalNumber(annualRatePct, 'annualRatePct', sig);
   return JSON.parse(
     calculate_payoff_quote_json(
       principalCents,
@@ -273,6 +283,7 @@ export function calculatePayoffQuote(
       JSON.stringify(convention),
       JSON.stringify(roundingMode),
       unpaidFeesCents,
+      annualRatePct,
     ),
   );
 }
@@ -292,9 +303,14 @@ export function evaluateServicingLoan(input) {
   return JSON.parse(evaluate_servicing_loan_json(JSON.stringify(input)));
 }
 
-export function evaluateServicingPortfolio(inputs) {
+export function evaluateServicingPortfolio(inputs, options) {
   assertReady();
-  return JSON.parse(evaluate_servicing_portfolio_json(JSON.stringify(inputs)));
+  return JSON.parse(
+    evaluate_servicing_portfolio_json(
+      JSON.stringify(inputs),
+      options !== undefined ? JSON.stringify(options) : undefined,
+    ),
+  );
 }
 
 export function generatePayoffSchedule(input, fromDate, throughDate) {
@@ -313,6 +329,26 @@ export function certifyServicingLoan(input) {
 export function compareInterestMethods(input) {
   assertReady();
   return JSON.parse(compare_interest_methods_json(JSON.stringify(input)));
+}
+
+export function monthEndTotals(input) {
+  assertReady();
+  return JSON.parse(month_end_totals_json(JSON.stringify(input)));
+}
+
+export function monthEndPortfolioTotals(input) {
+  assertReady();
+  return JSON.parse(month_end_portfolio_totals_json(JSON.stringify(input)));
+}
+
+export function splitBetweenOwners(input) {
+  assertReady();
+  return JSON.parse(split_between_owners_json(JSON.stringify(input)));
+}
+
+export function findModificationTerms(input) {
+  assertReady();
+  return JSON.parse(find_modification_terms_json(JSON.stringify(input)));
 }
 
 export const BUILT_IN_FEE_CATALOG = Object.freeze([

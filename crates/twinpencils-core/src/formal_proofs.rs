@@ -69,6 +69,9 @@ pub struct ProofCertificateV1 {
     /// True iff all runtime invariant checks in `invariants` passed for this evaluation.
     /// Note: reflects runtime self-consistency verification on this loan, not an automated CI-run Kani/Verus proof.
     pub all_invariants_proved: bool,
+    /// Number of non-fatal input warnings emitted by `evaluateServicingLoan` (#102).
+    #[serde(default)]
+    pub warning_count: usize,
     pub core_version: String,
     pub invariants: Vec<FormalInvariantCheck>,
     pub engines: Vec<ProofEngineCapability>,
@@ -112,6 +115,9 @@ pub fn verify_servicing_report_invariants(
         || s.written_off_small_balance_cents < 0
         || s.unused_interest_credit_cents < 0
         || s.held_early_payments_cents < 0
+        || s.current_payment_cents < 0
+        || s.unearned_interest_paid_cents < 0
+        || s.set_aside_cents < 0
     {
         bill_conservation_ok = false;
         bill_fail_detail = "Detected negative/wrapped monetary field in servicing summary.".into();
@@ -405,9 +411,14 @@ pub fn verify_servicing_report_invariants(
                         payment: crate::servicing::RateChangePaymentRule::Recalculate
                             | crate::servicing::RateChangePaymentRule::ReduceByInterestSaved,
                         ..
-                    }
+                    } | ServicingChange::Modify { .. }
+                        | ServicingChange::SetAside { .. }
+                        | ServicingChange::AddToPrincipal { .. }
+                        | ServicingChange::ReAge { .. }
                 )
-            });
+            })
+            || input.recalculate_after_interest_only
+            || input.opening.as_ref().is_some_and(|o| o.set_aside_cents > 0);
         let has_extra_or_forgive = input.deposits.iter().any(|d| {
             d.apply_to.iter().any(|b| b == "PRINCIPAL")
                 || d.excess_to.is_some()
@@ -666,6 +677,7 @@ pub fn verify_servicing_report_invariants(
         status: if all_ok { "CERTIFIED".into() } else { "INVARIANT_FAILED".into() },
         consistency_scope: "SELF_CONSISTENT_RUNTIME_INVARIANTS".into(),
         all_invariants_proved: all_ok,
+        warning_count: report.warnings.len(),
         core_version: format!("twinpencils-core {}", env!("CARGO_PKG_VERSION")),
         invariants,
         engines: vec![
@@ -749,11 +761,14 @@ fn verify_payoff_invariant(
         );
     }
 
-    // 2. Core payoff identity: payoff_quote == remaining_principal + unpaid_accrued_interest + unpaid_fees (- unused_interest_credit when open in MOB, #74)
-    let raw_sum = s
+    // 2. Core payoff identity: payoff_quote == (remaining_principal + set_aside + unpaid_accrued_interest - unearned_interest_paid).max(0) + unpaid_fees (- unused_interest_credit when open in MOB, #74, #80, #96)
+    let raw_p_and_i = s
         .remaining_principal_cents
-        .checked_add(s.accrued_interest_to_snapshot_cents)
-        .and_then(|v| v.checked_add(s.unpaid_fees_cents));
+        .checked_add(s.set_aside_cents)
+        .and_then(|v| v.checked_add(s.accrued_interest_to_snapshot_cents))
+        .and_then(|v| v.checked_sub(s.unearned_interest_paid_cents))
+        .map(|v| v.max(0));
+    let raw_sum = raw_p_and_i.and_then(|v| v.checked_add(s.unpaid_fees_cents));
     let expected_sum = if input.billing_model == BillingModel::MonthlyOnBalance
         && !report.highlights.is_paid_in_full
         && s.remaining_principal_cents > 0
@@ -767,9 +782,11 @@ fn verify_payoff_invariant(
         return (
             false,
             format!(
-                "Payoff identity violated: remainingPrincipal ({}) + unpaidAccruedInterest ({}) + unpaidFees ({}) - unusedCredit ({}) = {:?} != payoffQuoteCents ({}).",
+                "Payoff identity violated: remainingPrincipal ({}) + setAside ({}) + unpaidAccruedInterest ({}) - unearnedInterest ({}) + unpaidFees ({}) - unusedCredit ({}) = {:?} != payoffQuoteCents ({}).",
                 s.remaining_principal_cents,
+                s.set_aside_cents,
                 s.accrued_interest_to_snapshot_cents,
+                s.unearned_interest_paid_cents,
                 s.unpaid_fees_cents,
                 s.unused_interest_credit_cents,
                 expected_sum,
@@ -828,6 +845,8 @@ fn verify_payoff_invariant(
         .map(|d| (d, true));
     let mut indep_susp_explicit = false;
     let mut has_forgive = false;
+    let mut has_cap_sa_or_mod = input.opening.as_ref().is_some_and(|o| o.set_aside_cents > 0)
+        || input.late_fee_rule.as_ref().is_some_and(|r| r.apply_to_loan);
     let mut parsed_changes: Vec<(Ymd, usize, &ServicingChange)> = Vec::new();
     for (idx, ch) in input.changes.iter().enumerate() {
         let (eff_s, ent) = match ch {
@@ -840,7 +859,10 @@ fn verify_payoff_invariant(
             | ServicingChange::AccrualResume { effective_date, entered_date, .. }
             | ServicingChange::Forgive { effective_date, entered_date, .. }
             | ServicingChange::ReAge { effective_date, entered_date, .. }
-            | ServicingChange::Cancel { effective_date, entered_date, .. } => (effective_date, entered_date),
+            | ServicingChange::Cancel { effective_date, entered_date, .. }
+            | ServicingChange::AddToPrincipal { effective_date, entered_date, .. }
+            | ServicingChange::SetAside { effective_date, entered_date, .. }
+            | ServicingChange::Modify { effective_date, entered_date, .. } => (effective_date, entered_date),
         };
         if !is_known(ent) {
             continue;
@@ -880,6 +902,13 @@ fn verify_payoff_invariant(
             }
             ServicingChange::Forgive { .. } if *eff <= snapshot => {
                 has_forgive = true;
+            }
+            ServicingChange::AddToPrincipal { .. }
+            | ServicingChange::SetAside { .. }
+            | ServicingChange::Modify { .. }
+                if *eff <= snapshot =>
+            {
+                has_cap_sa_or_mod = true;
             }
             _ => {}
         }
@@ -926,6 +955,10 @@ fn verify_payoff_invariant(
             .unwrap_or(start.day);
         let first_a = op.current_period_anchor_day.unwrap_or(sub_dd);
         (first_a, sub_dd)
+    } else if let Some(dd) = input.due_day {
+        (dd, dd)
+    } else if let Some(fd) = input.first_due_date.as_deref().and_then(Ymd::parse) {
+        (fd.day, fd.day)
     } else {
         (start.day, start.day)
     };
@@ -1006,6 +1039,20 @@ fn verify_payoff_invariant(
         }
     }
 
+    let effective_anchor_opt = if matches!(
+        input.payment_frequency,
+        crate::servicing::PaymentFrequency::Monthly | crate::servicing::PaymentFrequency::SemiMonthly
+    ) {
+        Some(anchor_day)
+    } else {
+        None
+    };
+    let anchor_schedule: Vec<(Ymd, u8)> = if effective_anchor_opt.is_some() {
+        anchor_schedule
+    } else {
+        Vec::new()
+    };
+
     // Collect skipped periods and waived/at-end intervals (#51)
     let mut skipped_set: std::collections::HashSet<u32> = input.skipped_periods.iter().copied().collect();
     let mut skip_rules: std::collections::HashMap<u32, SkipInterestRule> = std::collections::HashMap::new();
@@ -1076,6 +1123,11 @@ fn verify_payoff_invariant(
                 && input.early_installments == EarlyInstallmentRule::OnReceipt
                 && !has_special_deposits
                 && !has_non_standard_waterfall
+                && !has_cap_sa_or_mod
+                && input.first_due_date.is_none()
+                && input.due_day.is_none()
+                && input.due_days.is_none()
+                && input.payment_frequency == crate::servicing::PaymentFrequency::Monthly
                 && snapshot >= start;
 
             if pure_dsi_oracle {
@@ -1268,7 +1320,7 @@ fn verify_payoff_invariant(
                             &rate_overrides_m,
                             input.convention,
                             input.rounding_mode,
-                            Some(anchor_day),
+                            effective_anchor_opt,
                             &anchor_schedule,
                             ppy,
                             sc.take(),
@@ -1332,7 +1384,7 @@ fn verify_payoff_invariant(
                             &rate_overrides_m,
                             input.convention,
                             input.rounding_mode,
-                            Some(anchor_day),
+                            effective_anchor_opt,
                             &anchor_schedule,
                             ppy,
                             if in_at_end { None } else { sc.take() },
@@ -1408,7 +1460,7 @@ fn verify_payoff_invariant(
             int_adjs.sort_by_key(|(d, _)| *d);
             let mut adj_idx = 0usize;
 
-            if !has_forgive && s.written_off_small_balance_cents == 0 {
+            if !has_forgive && !has_cap_sa_or_mod && s.written_off_small_balance_cents == 0 {
                 for t in report.deposit_traces.iter().filter(|t| t.active && t.applied_as_of_snapshot) {
                     if t.held_until_due_date.is_some() {
                         continue;
@@ -1504,7 +1556,7 @@ fn verify_payoff_invariant(
             )
         }
         BillingModel::MonthlyOnBalance => {
-            if !has_forgive && s.written_off_small_balance_cents == 0 {
+            if !has_forgive && !has_cap_sa_or_mod && s.written_off_small_balance_cents == 0 {
                 let schedule_start = input
                     .opening
                     .as_ref()
@@ -1515,7 +1567,9 @@ fn verify_payoff_invariant(
                     .as_ref()
                     .map(|o| o.unpaid_bills.len())
                     .unwrap_or(0);
-                let early_window_days = input.early_payment_window_days.unwrap_or(15);
+                let early_window_days = input
+                    .early_payment_window_days
+                    .unwrap_or_else(|| input.payment_frequency.default_early_payment_window_days());
                 let mut prin = input
                     .opening
                     .as_ref()
@@ -1614,7 +1668,7 @@ fn verify_payoff_invariant(
                             eff_rates_s,
                             input.convention,
                             input.rounding_mode,
-                            Some(anchor_day),
+                            effective_anchor_opt,
                             &anchor_schedule,
                             ppy,
                             None,
@@ -1639,7 +1693,7 @@ fn verify_payoff_invariant(
                                 eff_rates_s,
                                 input.convention,
                                 input.rounding_mode,
-                                Some(anchor_day),
+                                effective_anchor_opt,
                                 &anchor_schedule,
                                 ppy,
                                 None,
@@ -1659,7 +1713,7 @@ fn verify_payoff_invariant(
                             eff_rates_s,
                             input.convention,
                             input.rounding_mode,
-                            Some(anchor_day),
+                            effective_anchor_opt,
                             &anchor_schedule,
                             ppy,
                             None,
@@ -2091,6 +2145,7 @@ fn verify_payoff_invariant(
             }
 
             let amort_special_settlement = has_forgive
+                || has_cap_sa_or_mod
                 || input.opening.is_some()
                 || !input.interest_adjustments.is_empty()
                 || !at_end_skip_intervals.is_empty()
@@ -2174,7 +2229,7 @@ fn verify_payoff_invariant(
                                 &rate_overrides_m,
                                 input.convention,
                                 input.rounding_mode,
-                                Some(anchor_day),
+                                effective_anchor_opt,
                                 &anchor_schedule,
                                 ppy,
                                 None,
@@ -2200,7 +2255,7 @@ fn verify_payoff_invariant(
                         &rate_overrides_m,
                         input.convention,
                         input.rounding_mode,
-                        Some(anchor_day),
+                        effective_anchor_opt,
                         &anchor_schedule,
                         ppy,
                         None,
@@ -2278,7 +2333,7 @@ fn verify_payoff_invariant(
                     &rate_overrides_m,
                     input.convention,
                     input.rounding_mode,
-                    Some(anchor_day),
+                    effective_anchor_opt,
                     &anchor_schedule,
                     ppy,
                     None,
@@ -2294,7 +2349,8 @@ fn verify_payoff_invariant(
                 (0, remaining_future_prepaid)
             };
 
-            let expected_prin = (rem_prin_raw - excess_future_prepaid).max(0);
+            let expected_prin = rem_prin_raw;
+            let expected_unearned = excess_future_prepaid;
             let expected_prepaid_overpayment = (excess_future_prepaid - rem_prin_raw).max(0);
             let mut trace_overpayment = 0i64;
             for t in report.deposit_traces.iter().filter(|t| t.active && t.applied_as_of_snapshot) {
@@ -2304,12 +2360,12 @@ fn verify_payoff_invariant(
                 }
             }
             let expected_overpayment = trace_overpayment.checked_add(expected_prepaid_overpayment);
-            if expected_prin != s.remaining_principal_cents {
+            if expected_prin != s.remaining_principal_cents || expected_unearned != s.unearned_interest_paid_cents {
                 return (
                     false,
                     format!(
-                        "Amortized remainingPrincipal mismatch: expected {} != summary {}.",
-                        expected_prin, s.remaining_principal_cents
+                        "Amortized remainingPrincipal/unearnedInterest mismatch: expected ({}, {}) != summary ({}, {}).",
+                        expected_prin, expected_unearned, s.remaining_principal_cents, s.unearned_interest_paid_cents
                     ),
                 );
             }
@@ -2329,6 +2385,8 @@ fn verify_payoff_invariant(
                 .map(|v| v.max(0));
             let expected_payoff = expected_accrued
                 .and_then(|ai| expected_prin.checked_add(ai))
+                .and_then(|v| v.checked_sub(expected_unearned))
+                .map(|v| v.max(0))
                 .and_then(|v| v.checked_add(s.unpaid_fees_cents));
             if expected_accrued != Some(s.accrued_interest_to_snapshot_cents)
                 || expected_payoff != Some(s.payoff_quote_cents)

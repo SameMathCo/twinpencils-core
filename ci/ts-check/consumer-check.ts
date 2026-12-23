@@ -34,24 +34,35 @@ import {
   generatePayoffSchedule,
   compareInterestMethods,
   certifyServicingLoan,
+  monthEndTotals,
+  monthEndPortfolioTotals,
+  splitBetweenOwners,
+  findModificationTerms,
   type FixedMonthlyInput,
   type FixedMonthlySchedule,
   type FixedMonthlyError,
   type TransactionLogResult,
   type TransactionLogChange,
   type LoanCase,
+  type ServicingVerifyCase,
   type FeeLedgerInput,
   type FeeLedgerResult,
   type TimingEvaluationInput,
+  type HolidayCalendar,
   type DsiInput,
   type DsiReamortInput,
   type ServicingLoanInput,
+  type ServicingReportSection,
   type CompareInterestMethodsInput,
   type CompareInterestMethodsReport,
   type DatedFeeKind,
   type PartialMonthMode,
   type PartialMonthRule,
   type ProofCertificateV1,
+  type MonthEndTotalsReport,
+  type MonthEndPortfolioTotalsReport,
+  type SplitBetweenOwnersReport,
+  type FindModificationTermsReport,
 } from '@samemathco/twinpencils-core';
 
 import type { InitInput, SyncInitInput } from '@samemathco/twinpencils-core/wasm';
@@ -259,10 +270,48 @@ async function checkAllApiTypes(bytes: Uint8Array, wasmMod: WebAssembly.Module):
   const projDate: string | null | undefined = servOut.summary.projectedPayoffDate;
   const unusedCredit: number = servOut.summary.unusedInterestCreditCents;
   const heldEarly: number = servOut.summary.heldEarlyPaymentsCents;
+  const curPmt: number = servOut.summary.currentPaymentCents;
+  const unearned: number = servOut.summary.unearnedInterestPaidCents;
+  const setAside: number = servOut.summary.setAsideCents;
   const accruedSince: number | undefined = servOut.closingSnapshot?.accruedSinceDueDateCents;
   const carryNum: string | undefined = servOut.closingSnapshot?.accrualCarryExactNum;
   const snapDueDay: number | undefined = servOut.closingSnapshot?.dueDay;
-  void [servOut.tila.annualPercentageRateBps, servBatch.succeeded, poSched.days, cmpOut.totalInterestDiffCents, cert.allInvariantsProved, held, projDate, unusedCredit, heldEarly, accruedSince, carryNum, snapDueDay];
+  const sections: ServicingReportSection[] = ['SUMMARY', 'HIGHLIGHTS'];
+  const batchProj = evaluateServicingPortfolio([servIn], { include: sections });
+  const holCal: HolidayCalendar = 'FEDERAL_OFFICE_OPM';
+  const timingOpm = evaluatePaymentTiming({ ...tIn, convention: 'ACTUAL_365', holidayCalendar: holCal, annualRatePct: 11.987 });
+  const svCase: ServicingVerifyCase = {
+    servicingLoan: servIn,
+    posted: [{ depositId: 'D1', feesCents: 0, interestCents: 10000, principalCents: 78849 }],
+  };
+  const svOut = verifyLoan(svCase, '2025-03-01');
+  const me: MonthEndTotalsReport = monthEndTotals({ loan: servIn, from: '2025-02-01', through: '2025-02-28' });
+  const mep: MonthEndPortfolioTotalsReport = monthEndPortfolioTotals({ loans: [servIn], from: '2025-02-01', through: '2025-02-28' });
+  const split: SplitBetweenOwnersReport = splitBetweenOwners({
+    report: servOut,
+    owners: [{ id: 'O1', shareBps: 6000 }, { id: 'O2', shareBps: 4000 }],
+  });
+  const modTerms: FindModificationTermsReport = findModificationTerms({
+    loan: servIn,
+    effectiveDate: '2025-03-01',
+    firstDueDate: '2025-04-01',
+    targetPaymentCents: 50_000,
+    minAnnualRatePct: 6,
+    maxAddedPayments: 12,
+    maxSetAsideCents: 100_000,
+  });
+  const subBpCal = compareCalendars('2024-01-01', '2024-02-01', 100_000, 0, 'ROUND_HALF_UP', 11.987);
+  const subBpInf = inferRoundingPolicy(1_200_000, 0, 24, [11987], 11.987);
+  const subBpPo = calculatePayoffQuote(1_000_000, 0, '2024-01-01', '2024-02-01', 'ACTUAL_365', 'ROUND_HALF_UP', 0, 11.987);
+  const subBpSched = calculateLoanSchedule('2025-01-01', 1_200_000, 0, 24, 11.987);
+  void [
+    servOut.tila.annualPercentageRateBps, servOut.warnings, servOut.lateFees, servOut.modifications,
+    servBatch.succeeded, servBatch.totals.remainingPrincipalCents, batchProj.totals.loanCount,
+    poSched.days, cmpOut.totalInterestDiffCents, cert.allInvariantsProved, cert.warningCount,
+    held, projDate, unusedCredit, heldEarly, curPmt, unearned, setAside, accruedSince, carryNum, snapDueDay,
+    timingOpm.outcomes, svOut.endingBalanceDelta, me.principal.closingCents, mep.succeeded,
+    split.ownerTotals, modTerms.reachedTarget, subBpCal.actualDays, subBpInf.diagnosis, subBpPo.totalPayoffCents, subBpSched.regularPaymentCents,
+  ];
 }
 
 void checkAllApiTypes;
