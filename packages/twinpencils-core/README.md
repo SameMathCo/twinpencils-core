@@ -91,7 +91,7 @@ const cert = certifyServicingLoan(loan); // cert.status === 'CERTIFIED'
 
 ## AI Agent Guidance & Contributing
 
-- See bundled [`llms.txt`](./llms.txt) for concise agent-readable API rules, enums, and servicing options, [`CALCULATION_SPEC.md`](./CALCULATION_SPEC.md) for the plain-text mathematical specification, and [`CHANGELOG.md`](./CHANGELOG.md) for exact release notes.
+- See bundled [`llms.txt`](./llms.txt) for concise agent-readable API rules, enums, and servicing options, plus bundled `CALCULATION_SPEC.md` (plain-text mathematical specification) and `CHANGELOG.md` (release notes) included in the published npm tarball.
 - Full integration recipes (`docs/INTEGRATION_GUIDE.md`) and `docs/llms-full.txt` live at `https://github.com/SameMathCo/twinpencils-core`.
 - Contributions are welcome under Apache-2.0 (Inbound = Outbound; no separate CLA); see [`CONTRIBUTING.md`](./CONTRIBUTING.md).
 
