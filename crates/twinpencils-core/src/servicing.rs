@@ -2061,6 +2061,7 @@ impl EffectiveRateTimeline {
 /// - Under `periodLength == BY_DAYS`, splits on all rate transitions strictly inside `(from, to)`.
 /// - Under `periodLength == WHOLE`, holds the contract rate active at `from` constant across `(from, to)`
 ///   and ONLY transitions between that contract rate and `0` on accrual suspension/resumption dates inside `(from, to)`.
+///
 /// When `agreed_cutoff` is `Some(c)`, suspensions dated `> c` are ignored (used by `#105` trial solver).
 pub(crate) fn mob_period_rate_plan(
     timeline: &EffectiveRateTimeline,
