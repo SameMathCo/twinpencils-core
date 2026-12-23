@@ -205,10 +205,43 @@ jobs:
             cargo test --locked --release --workspace
           cargo run --locked --release -p twinpencils-cli -- conformance .
 
-  publish-registries:
-    name: "Publish to crates.io & npm (OIDC Trusted Publishing + Live Verification)"
+  check-registry-state:
+    name: "Release Gate 4: Check Live Registry Publication State"
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [verify-rust-and-crates, verify-wasm-and-npm, verify-cross-os]
+    runs-on: ubuntu-24.04
+    permissions: {}
+    outputs:
+      already_published: ${{ steps.check.outputs.already_published }}
+    steps:
+      - name: Check whether this version is already live on crates.io and npm
+        id: check
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          ALL_LIVE="true"
+          for CRATE in twinpencils-core twinpencils-wasm twinpencils-cli; do
+            if curl -fsSI "https://static.crates.io/crates/${CRATE}/${CRATE}-${VER}.crate" >/dev/null 2>&1; then
+              echo "crates.io: ${CRATE}@${VER} is already live"
+            else
+              echo "crates.io: ${CRATE}@${VER} is NOT yet published"
+              ALL_LIVE="false"
+            fi
+          done
+          if curl -fsS "https://registry.npmjs.org/%40samemathco%2Ftwinpencils-core/${VER}" >/dev/null 2>&1; then
+            echo "npm: @samemathco/twinpencils-core@${VER} is already live"
+          else
+            echo "npm: @samemathco/twinpencils-core@${VER} is NOT yet published"
+            ALL_LIVE="false"
+          fi
+          echo "already_published=${ALL_LIVE}" >> "$GITHUB_OUTPUT"
+          if [ "${ALL_LIVE}" = "true" ]; then
+            echo "All packages for v${VER} are already published (e.g. via scripts/release/release-all.mjs); skipping duplicate OIDC publish gate so this workflow completes cleanly without a pending approval banner."
+          fi
+
+  publish-registries:
+    name: "Publish to crates.io & npm (OIDC Trusted Publishing + Live Verification)"
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.check-registry-state.outputs.already_published != 'true'
+    needs: [verify-rust-and-crates, verify-wasm-and-npm, verify-cross-os, check-registry-state]
     runs-on: ubuntu-24.04
     environment: release
     permissions:
@@ -241,23 +274,32 @@ jobs:
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1
         id: crates-auth
 
-      - name: Upload crates to crates.io
+      - name: Upload crates to crates.io (idempotent)
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates-auth.outputs.token }}
         run: |
           TAG="${GITHUB_REF_NAME}"
           VER="${TAG#v}"
-          cargo publish --locked --manifest-path crates/twinpencils-core/Cargo.toml
-          for _ in $(seq 1 18); do
-            curl -fsSI "https://static.crates.io/crates/twinpencils-core/twinpencils-core-${VER}.crate" >/dev/null && break
-            sleep 5
+          for CRATE in twinpencils-core twinpencils-wasm twinpencils-cli; do
+            if curl -fsSI "https://static.crates.io/crates/${CRATE}/${CRATE}-${VER}.crate" >/dev/null 2>&1; then
+              echo "${CRATE}@${VER} already live on crates.io; skipping."
+            else
+              cargo publish --locked --manifest-path "crates/${CRATE}/Cargo.toml"
+              for _ in $(seq 1 18); do
+                curl -fsSI "https://static.crates.io/crates/${CRATE}/${CRATE}-${VER}.crate" >/dev/null && break
+                sleep 5
+              done
+            fi
           done
-          cargo publish --locked --manifest-path crates/twinpencils-wasm/Cargo.toml
-          cargo publish --locked --manifest-path crates/twinpencils-cli/Cargo.toml
 
-      - name: Publish exact CI-verified npm tarball via OIDC Trusted Publishing (--provenance)
+      - name: Publish exact CI-verified npm tarball via OIDC Trusted Publishing (--provenance, idempotent)
         run: |
-          npm publish dist/tarballs/samemathco-twinpencils-core-*.tgz --access public --provenance
+          VER="${GITHUB_REF_NAME#v}"
+          if curl -fsS "https://registry.npmjs.org/%40samemathco%2Ftwinpencils-core/${VER}" >/dev/null 2>&1; then
+            echo "@samemathco/twinpencils-core@${VER} already live on npm; skipping."
+          else
+            npm publish dist/tarballs/samemathco-twinpencils-core-*.tgz --access public --provenance
+          fi
 
       - name: Download live registry artifacts, smoke-test, and attach checksums to GitHub Release
         env:
