@@ -576,11 +576,6 @@ pub fn verify_servicing_report_invariants(
             .iter()
             .filter(|b| b.remaining_due_cents > 0)
             .collect();
-        let has_hidden_future_fee = !input.fees_count_toward_delinquency
-            && report.bills.iter().any(|b| {
-                b.scheduled_fees_cents > b.paid_fees_cents
-                    && snap_ymd.is_some_and(|sd| Ymd::parse(&b.due_date).is_some_and(|d| d > sd))
-            });
         let last_open_due = open_bills
             .iter()
             .filter_map(|b| Ymd::parse(&b.due_date))
@@ -593,7 +588,6 @@ pub fn verify_servicing_report_invariants(
                 && report.summary.held_early_payments_cents == 0
                 && report.summary.written_off_small_balance_cents == 0
                 && waterfall_covers_all
-                && !has_hidden_future_fee
                 && lod >= sd
             {
                 let mut replay = input.clone();
@@ -711,8 +705,6 @@ pub fn verify_servicing_report_invariants(
                     "small_balance_writeoff"
                 } else if !waterfall_covers_all {
                     "partial_waterfall"
-                } else if has_hidden_future_fee {
-                    "hidden_future_fee"
                 } else {
                     "last_open_due_before_snapshot"
                 };
@@ -2162,7 +2154,7 @@ fn verify_payoff_invariant(
                                    last_a: &mut Ymd,
                                    mi: &mut usize,
                                    mh: &mut Vec<(Ymd, i64, bool)>,
-                                   pe: bool|
+                                   pe: &mut bool|
                  -> Result<(), String> {
                     loop {
                         let nm = if *mi < bal_mods.len() && bal_mods[*mi].0 <= target {
@@ -2170,7 +2162,7 @@ fn verify_payoff_invariant(
                         } else {
                             None
                         };
-                        let nd = if !pe && *nbi < bill_due_dates.len() && bill_due_dates[*nbi] <= target {
+                        let nd = if !*pe && *nbi < bill_due_dates.len() && bill_due_dates[*nbi] <= target {
                             Some(bill_due_dates[*nbi])
                         } else {
                             None
@@ -2185,6 +2177,14 @@ fn verify_payoff_invariant(
                                 let actual = *p - before;
                                 if actual != 0 {
                                     mh.push((md, actual, mob_extra_by_days_default));
+                                }
+                                if *pe && *p > 0 {
+                                    // An advance after the payoff reopens the loan.
+                                    *pe = false;
+                                    while *nbi < bill_due_dates.len() && bill_due_dates[*nbi] <= md {
+                                        *last_a = bill_due_dates[*nbi];
+                                        *nbi += 1;
+                                    }
                                 }
                             }
                             (None, Some(_)) => {
@@ -2248,7 +2248,7 @@ fn verify_payoff_invariant(
                         &mut last_assessed,
                         &mut mod_idx,
                         &mut mod_hist,
-                        paid_early,
+                        &mut paid_early,
                     ) {
                         return (false, e);
                     }
@@ -2440,7 +2440,7 @@ fn verify_payoff_invariant(
                     &mut last_assessed,
                     &mut mod_idx,
                     &mut mod_hist,
-                    paid_early,
+                    &mut paid_early,
                 ) {
                     return (false, e);
                 }
@@ -2679,18 +2679,18 @@ fn verify_payoff_invariant(
                 } else {
                     &bal_mods_all
                 };
-                let mut seg_bal = b.opening_balance_cents;
+                let in_window = |&&(md, _): &&(Ymd, i64)| (md > ps || (b.bill_no == 1 && md == ps)) && md <= due;
+                let period_mods: Vec<(Ymd, i64)> = bal_mods_all.iter().filter(in_window).copied().collect();
+                // A bill rebuilt after a balance change has it in its opening balance already.
+                let inside: i64 = crate::servicing::split_period_mods(&period_mods, b.balance_mod_cents)
+                    .0
+                    .iter()
+                    .map(|m| m.1)
+                    .sum();
+                let mut seg_bal = (b.opening_balance_cents - inside).max(0);
                 let mut seg_cursor = ps;
                 let mut acc = 0i64;
-                for &(md, amt) in period_changes {
-                    let in_window = if b.bill_no == 1 {
-                        md >= ps && md <= due
-                    } else {
-                        md > ps && md <= due
-                    };
-                    if !in_window {
-                        continue;
-                    }
+                for &(md, amt) in period_changes.iter().filter(in_window) {
                     if md > seg_cursor {
                         if seg_bal > 0 {
                             let Ok((si, _)) = accrue_across_rates_and_anchors(
@@ -2837,45 +2837,90 @@ fn verify_payoff_invariant(
 
             let accrual_anchor = last_billed_due.unwrap_or(start);
             let next_bill_idx = last_billed_idx.map_or(0, |i| i + 1);
+            // The balance changes since the last due date that are in the starting balance below already.
+            let mut since: Vec<(Ymd, i64)> =
+                bal_mods_all.iter().copied().filter(|&(md, _)| md > accrual_anchor && md <= snapshot).collect();
+            let mut inside: i64 = since.iter().map(|m| m.1).sum();
+            let next_bill = report.bills.get(next_bill_idx).filter(|b| b.opening_balance_cents > 0);
             let stub_basis_prin = if rem_prin_raw > 0 {
-                report
-                    .bills
-                    .get(next_bill_idx)
-                    .filter(|b| b.opening_balance_cents > 0)
-                    .map(|b| b.opening_balance_cents)
+                next_bill
+                    .map(|b| {
+                        inside = crate::servicing::split_period_mods(&since, b.balance_mod_cents).0.iter().map(|m| m.1).sum();
+                        b.opening_balance_cents
+                    })
                     .or_else(|| {
                         // If the next bill's display fields were zeroed by the #67/#108 list-final trim,
                         // recover its pre-trim scheduled opening balance from the previous bill's closing balance.
                         last_billed_idx
                             .and_then(|li| report.bills.get(li))
                             .filter(|b| b.closing_balance_cents > 0)
-                            .map(|b| b.closing_balance_cents)
+                            .map(|b| {
+                                inside = 0;
+                                b.closing_balance_cents
+                            })
                     })
                     .unwrap_or_else(|| rem_prin_raw.saturating_add(future_prepaid_prin))
             } else {
                 0
             };
             let (stub_unpaid, excess_future_prepaid) = if snapshot > accrual_anchor && stub_basis_prin > 0 {
-                match accrue_across_rates_and_anchors(
-                    stub_basis_prin,
-                    accrual_anchor,
-                    snapshot,
-                    effective_base_rate_m,
-                    &rate_overrides_m,
-                    input.convention,
-                    input.rounding_mode,
-                    effective_anchor_opt,
-                    &anchor_schedule,
-                    ppy,
-                    None,
-                    None,
-                ) {
-                    Ok((stub_gross, _)) => {
-                        let offset = stub_gross.min(remaining_future_prepaid);
-                        (stub_gross - offset, remaining_future_prepaid - offset)
+                // An advance or a reduction since the last due date counts from its own day.
+                if let Some(b) = next_bill {
+                    // So does principal paid ahead, when the bills were rebuilt after it.
+                    let before = last_billed_idx
+                        .and_then(|li| report.bills.get(li))
+                        .map_or(input.principal_cents, |p| p.closing_balance_cents);
+                    let ahead: Vec<(Ymd, i64)> = report
+                        .deposit_traces
+                        .iter()
+                        .filter(|t| t.active && t.applied_as_of_snapshot)
+                        .filter_map(|t| {
+                            let d = Ymd::parse(&t.effective_date).filter(|&d| d > accrual_anchor)?;
+                            let cents = if t.bill_allocations.is_empty() {
+                                t.allocated_principal_cents
+                            } else {
+                                t.excess_to_principal_cents
+                            };
+                            (cents > 0).then_some((d, -cents))
+                        })
+                        .collect();
+                    let absorbed = b.opening_balance_cents - before - inside;
+                    if let Some(n) =
+                        (1..=ahead.len()).rev().find(|&n| ahead[..n].iter().map(|m| m.1).sum::<i64>() == absorbed)
+                    {
+                        since.extend_from_slice(&ahead[..n]);
+                        since.sort_by_key(|&(d, _)| d);
+                        inside += absorbed;
                     }
-                    Err(e) => return (false, format!("Amortized stub accrual verification failed: {}", e)),
                 }
+                let mut held = (stub_basis_prin - inside).max(0);
+                let mut from = accrual_anchor;
+                let mut stub_gross = 0i64;
+                for (to, change) in since.into_iter().chain(std::iter::once((snapshot, 0))) {
+                    if held > 0 && to > from {
+                        match accrue_across_rates_and_anchors(
+                            held,
+                            from,
+                            to,
+                            effective_base_rate_m,
+                            &rate_overrides_m,
+                            input.convention,
+                            input.rounding_mode,
+                            effective_anchor_opt,
+                            &anchor_schedule,
+                            ppy,
+                            None,
+                            None,
+                        ) {
+                            Ok((part, _)) => stub_gross = stub_gross.saturating_add(part),
+                            Err(e) => return (false, format!("Amortized stub accrual verification failed: {}", e)),
+                        }
+                    }
+                    from = to;
+                    held = held.saturating_add(change).max(0);
+                }
+                let offset = stub_gross.min(remaining_future_prepaid);
+                (stub_gross - offset, remaining_future_prepaid - offset)
             } else {
                 (0, remaining_future_prepaid)
             };
