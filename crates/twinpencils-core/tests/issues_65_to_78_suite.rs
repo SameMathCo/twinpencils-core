@@ -651,7 +651,7 @@ fn issue_69_all_seven_closing_snapshot_to_opening_handoff_cases_and_exact_carry(
         DayCountConvention::ActualActualIcma,
         DayCountConvention::Thirty360,
     ];
-    let mut rng: u64 = 0x76_4_CAFE_BABE;
+    let mut rng: u64 = 0x0764_CAFE_BABE;
     let mut next_u64 = || {
         rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         rng
