@@ -20,6 +20,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 | Due-day 29th–31st Feb/Mar 30/360 | `$10,000 @ 12%`, 12m, made `2025-12-30` (`THIRTY_360` / `THIRTY_360_US`) | Billed `$85.97` Feb & `$89.70` Mar (28d/32d) | Due-day-aware Feb-EOM rule: exact `$92.12` Feb & `$84.15` Mar (30d/30d across all due days 1..=31, normal & leap years) | #42 |
 
 ### Added
+- **Billing Model `MONTHLY_ON_BALANCE` ("Flexible Amortization", #44):** Added third billing model (`billingModel: 'MONTHLY_ON_BALANCE'`) with configurable `earlyPaymentWindowDays` (default `15`). Bills exact `1/12` of the yearly rate on the real unpaid principal on each due date (payment-date invariant between due dates), handles early payments within the configurable window, lowers next-bill interest immediately on extra principal, accrues partial-month payoff interest using the contract day-count convention (#37), honors skipped-bill rules (`WAIVED` vs 1 month), and is supported across `evaluateServicingLoan`, `certifyServicingLoan`, `verifyLoan`, and `verifyPortfolio`.
 - **Day Count `ACTUAL_ACTUAL_ICMA` (#37):** Period-anchored Actual/Actual ICMA convention across `calendar`, `dsi`, `servicing`, `verify`, and `formal_proofs` (7 conventions total).
 - **DSI Billing-Period Rounding & Principal-Only Payments (#26):** Added `interestRoundingRule: 'PER_PAYMENT' | 'WITHIN_BILLING_PERIOD'`, `dueDay`, `openingUnpaidInterestCents`, and `DsiReceipt.principalOnly` in `replayDsiLoan`.
 - **Daily-Interest Portfolio Verification & Forensic Cause Explanation (#25, #38):**
@@ -35,7 +36,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Golden Test Vectors & Plain-Text Spec (#28, #39):**
   - Added `docs/CALCULATION_SPEC.md` describing every formula in plain text, `coreVersion` on servicing/verify reports, and `consistencyScope: 'SELF_CONSISTENT_RUNTIME_INVARIANTS'` on `ProofCertificateV1` (#28).
   - Fixed `THIRTY_360_US` documentation to accurately describe US / NASD Bond Basis with Feb EOM (#28).
-  - Added all 18 golden servicing loans (`contracts/golden-servicing-17/v1/loans.json` + `tests/golden_17_servicing_loans.rs`, 18/18 exact-cent match & certified including Loan C1, #39), all 18 printed Reg Z Appendix J examples (`tests/appendix_j_published.rs`, #27), comprehensive `#23`–`#42` integration tests (`tests/issues_23_to_40_suite.rs`), and expanded property-based suite to 8 families.
+  - Added all 18 golden servicing loans (`contracts/golden-servicing-17/v1/loans.json` + `tests/golden_17_servicing_loans.rs`, 18/18 exact-cent match & certified including Loan C1, #39), all 18 printed Reg Z Appendix J examples (`tests/appendix_j_published.rs`, #27), comprehensive `#23`–`#44` integration tests (`tests/issues_23_to_40_suite.rs`), and expanded property-based suite to 8 families.
 
 ## [0.1.3] - 2026-12-22 *(Superseded by 0.2.0)*
 

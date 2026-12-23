@@ -62,7 +62,7 @@ export type AccrualStartConvention =
   | 'BOTH_ENDPOINTS_INCLUSIVE'
   | 'BOTH_ENDPOINTS_EXCLUSIVE';
 
-export type BillingModel = 'AMORTIZED' | 'DAILY_SIMPLE_INTEREST';
+export type BillingModel = 'AMORTIZED' | 'DAILY_SIMPLE_INTEREST' | 'MONTHLY_ON_BALANCE';
 export type AllocationStrategy = 'FIFO' | 'LIFO' | 'CUSTOM_ORDER' | 'EQUAL_DISTRIBUTION';
 export type PaymentFrequency = 'MONTHLY' | 'SEMI_MONTHLY' | 'BI_WEEKLY' | 'WEEKLY';
 export type DsiInterestRoundingRule = 'PER_PAYMENT' | 'WITHIN_BILLING_PERIOD';
@@ -194,6 +194,7 @@ export interface Loan {
   interestRoundingRule?: DsiInterestRoundingRule;
   rateChanges?: DsiRateSegment[];
   fees?: ServicingDatedFee[];
+  earlyPaymentWindowDays?: number;
 }
 
 export type PostingField = 'interest' | 'fees' | 'principal' | 'balance';
@@ -1077,6 +1078,7 @@ export interface ServicingLoanInput {
   dueDateOverrides?: ServicingDueDateOverride[];
   convertExcessToPrincipal?: boolean;
   preBillDays?: number;
+  earlyPaymentWindowDays?: number;
 }
 
 export interface TilaPaymentRow {

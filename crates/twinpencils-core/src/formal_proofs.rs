@@ -1100,6 +1100,432 @@ fn verify_payoff_invariant(
                 ),
             )
         }
+        BillingModel::MonthlyOnBalance => {
+            if !has_forgive && s.written_off_small_balance_cents == 0 {
+                let schedule_start = input
+                    .opening
+                    .as_ref()
+                    .and_then(|o| Ymd::parse(&o.as_of))
+                    .unwrap_or(start);
+                let onboarding_unpaid_count = input
+                    .opening
+                    .as_ref()
+                    .map(|o| o.unpaid_bills.len())
+                    .unwrap_or(0);
+                let early_window_days = input.early_payment_window_days.unwrap_or(15);
+                let mut prin = input
+                    .opening
+                    .as_ref()
+                    .map(|o| o.principal_cents)
+                    .unwrap_or(input.principal_cents);
+                let mut unpaid_int = input
+                    .opening
+                    .as_ref()
+                    .map(|o| o.unpaid_interest_cents)
+                    .unwrap_or(0);
+                let mut last_assessed = schedule_start;
+                let mut next_bi = onboarding_unpaid_count;
+                let mut paid_early = false;
+
+                // Collect skipped periods & rules from input
+                let mut skipped_set: std::collections::HashSet<u32> =
+                    input.skipped_periods.iter().copied().collect();
+                let mut skip_rules: std::collections::HashMap<u32, crate::servicing::SkipInterestRule> =
+                    std::collections::HashMap::new();
+                let bill_due_dates: Vec<Ymd> = match report
+                    .bills
+                    .iter()
+                    .map(|b| Ymd::parse(&b.due_date))
+                    .collect::<Option<Vec<_>>>()
+                {
+                    Some(v) => v,
+                    None => return (false, "Invalid bill dueDate during MONTHLY_ON_BALANCE verification.".into()),
+                };
+                for (eff, _, ch) in &parsed_changes {
+                    if *eff > snapshot {
+                        continue;
+                    }
+                    let ServicingChange::Skip { due_date, interest, .. } = ch else {
+                        continue;
+                    };
+                    let Some(td) = Ymd::parse(due_date) else {
+                        continue;
+                    };
+                    if td < *eff {
+                        continue;
+                    }
+                    if let Some(pos) = bill_due_dates
+                        .iter()
+                        .skip(onboarding_unpaid_count)
+                        .position(|&d| d == td)
+                    {
+                        let pno = (pos + 1) as u32;
+                        skipped_set.insert(pno);
+                        skip_rules.insert(pno, *interest);
+                    }
+                }
+
+                let mut bal_mods: Vec<(Ymd, i64)> = Vec::new();
+                for bm in &input.balance_modifications {
+                    if !is_known(&bm.entered_date) {
+                        continue;
+                    }
+                    let Some(d) = Ymd::parse(&bm.effective_date) else {
+                        return (false, format!("Invalid balance mod date: {}", bm.effective_date));
+                    };
+                    if d >= schedule_start && d <= snapshot {
+                        bal_mods.push((d, bm.amount_cents));
+                    }
+                }
+                bal_mods.sort_by_key(|(d, _)| *d);
+                let mut mod_idx = 0usize;
+                let mut mod_hist: Vec<(Ymd, i64)> = Vec::new();
+
+                let mut int_adjs: Vec<(Ymd, usize, i64)> = Vec::new();
+                for (idx, adj) in input.interest_adjustments.iter().enumerate() {
+                    if !is_known(&adj.entered_date) {
+                        continue;
+                    }
+                    let Some(d) = Ymd::parse(&adj.effective_date) else {
+                        return (false, format!("Invalid interest adjustment date: {}", adj.effective_date));
+                    };
+                    if d <= snapshot {
+                        int_adjs.push((d, idx, adj.amount_cents));
+                    }
+                }
+                int_adjs.sort_by_key(|(d, idx, _)| (*d, *idx));
+                let mut adj_idx = 0usize;
+
+                let assess_bill = |bi: usize,
+                                   p: i64,
+                                   ui: &mut i64,
+                                   last_a: &mut Ymd|
+                 -> Result<(), String> {
+                    let due_d = bill_due_dates[bi];
+                    let sched_period = (bi.saturating_sub(onboarding_unpaid_count) + 1) as u32;
+                    if skipped_set.contains(&sched_period)
+                        && skip_rules.get(&sched_period).copied()
+                            == Some(crate::servicing::SkipInterestRule::Waived)
+                    {
+                        *last_a = due_d;
+                        return Ok(());
+                    }
+                    if p > 0 {
+                        let rate_m = rate_overrides_m
+                            .iter()
+                            .rev()
+                            .find(|(d, _)| *d <= due_d)
+                            .map(|(_, r)| *r)
+                            .unwrap_or(base_rate_m);
+                        let num = (p as i128)
+                            .checked_mul(rate_m as i128)
+                            .ok_or_else(|| "MONTHLY_ON_BALANCE verify interest overflow".to_string())?;
+                        let den = (ppy as i128) * 1_000_000i128;
+                        let monthly_int = crate::i128_to_i64_checked(
+                            round_rational(num, den, input.rounding_mode),
+                            "verifyMobMonthlyInt",
+                        )?;
+                        *ui = ui
+                            .checked_add(monthly_int)
+                            .ok_or_else(|| "MONTHLY_ON_BALANCE verify unpaid interest overflow".to_string())?;
+                    }
+                    *last_a = due_d;
+                    Ok(())
+                };
+
+                let advance_mob = |target: Ymd,
+                                   p: &mut i64,
+                                   ui: &mut i64,
+                                   nbi: &mut usize,
+                                   last_a: &mut Ymd,
+                                   mi: &mut usize,
+                                   mh: &mut Vec<(Ymd, i64)>,
+                                   pe: bool|
+                 -> Result<(), String> {
+                    loop {
+                        let nm = if *mi < bal_mods.len() && bal_mods[*mi].0 <= target {
+                            Some(bal_mods[*mi].0)
+                        } else {
+                            None
+                        };
+                        let nd = if !pe && *nbi < bill_due_dates.len() && bill_due_dates[*nbi] <= target {
+                            Some(bill_due_dates[*nbi])
+                        } else {
+                            None
+                        };
+                        match (nm, nd) {
+                            (None, None) => break,
+                            (Some(md), None) => {
+                                let (_, amt) = bal_mods[*mi];
+                                *mi += 1;
+                                let before = *p;
+                                *p = p.checked_add(amt).ok_or("verifyMob prin overflow")?.max(0);
+                                let actual = *p - before;
+                                if actual != 0 {
+                                    mh.push((md, actual));
+                                }
+                            }
+                            (None, Some(_)) => {
+                                let bi = *nbi;
+                                *nbi += 1;
+                                assess_bill(bi, *p, ui, last_a)?;
+                            }
+                            (Some(md), Some(dd)) => {
+                                if md < dd {
+                                    let (_, amt) = bal_mods[*mi];
+                                    *mi += 1;
+                                    let before = *p;
+                                    *p = p.checked_add(amt).ok_or("verifyMob prin overflow")?.max(0);
+                                    let actual = *p - before;
+                                    if actual != 0 {
+                                        mh.push((md, actual));
+                                    }
+                                } else {
+                                    let bi = *nbi;
+                                    *nbi += 1;
+                                    assess_bill(bi, *p, ui, last_a)?;
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                };
+
+                let calc_stub = |from_d: Ymd, to_d: Ymd, p_at_to: i64, mh: &[(Ymd, i64)]| -> Result<i64, String> {
+                    if p_at_to <= 0 || to_d <= from_d {
+                        return Ok(0);
+                    }
+                    let mid: Vec<(Ymd, i64)> = mh.iter().copied().filter(|&(d, _)| d > from_d && d <= to_d).collect();
+                    if mid.is_empty() {
+                        let (acc, _) = accrue_across_rates_exact(
+                            p_at_to,
+                            from_d,
+                            to_d,
+                            base_rate_m,
+                            &rate_overrides_m,
+                            input.convention,
+                            input.rounding_mode,
+                            Some(anchor_day),
+                            ppy,
+                            None,
+                            None,
+                        )?;
+                        return Ok(acc);
+                    }
+                    let delta_sum: i64 = mid.iter().map(|&(_, a)| a).sum();
+                    let mut sp = (p_at_to - delta_sum).max(0);
+                    let mut sc = from_d;
+                    let mut tot = 0i64;
+                    for (md, amt) in mid {
+                        if md > sc && sp > 0 {
+                            let (acc, _) = accrue_across_rates_exact(
+                                sp,
+                                sc,
+                                md,
+                                base_rate_m,
+                                &rate_overrides_m,
+                                input.convention,
+                                input.rounding_mode,
+                                Some(anchor_day),
+                                ppy,
+                                None,
+                                None,
+                            )?;
+                            tot = tot.checked_add(acc).ok_or("verifyMob stub overflow")?;
+                        }
+                        sc = md;
+                        sp = sp.checked_add(amt).ok_or("verifyMob seg prin overflow")?.max(0);
+                    }
+                    if to_d > sc && sp > 0 {
+                        let (acc, _) = accrue_across_rates_exact(
+                            sp,
+                            sc,
+                            to_d,
+                            base_rate_m,
+                            &rate_overrides_m,
+                            input.convention,
+                            input.rounding_mode,
+                            Some(anchor_day),
+                            ppy,
+                            None,
+                            None,
+                        )?;
+                        tot = tot.checked_add(acc).ok_or("verifyMob stub overflow")?;
+                    }
+                    Ok(tot)
+                };
+
+                // Track per-bill remaining due lightly so we know if past/current bills are unpaid for Rule 3
+                let mut bill_rem: Vec<i64> = report.bills.iter().map(|b| b.total_due_cents).collect();
+                let dep_meta: std::collections::HashMap<&str, &crate::servicing::ServicingDeposit> =
+                    input.deposits.iter().map(|d| (d.id.as_str(), d)).collect();
+
+                for t in &report.deposit_traces {
+                    if !t.active || !t.applied_as_of_snapshot || t.net_applied_cents == 0 {
+                        continue;
+                    }
+                    let Some(eff) = Ymd::parse(&t.effective_date) else {
+                        return (false, format!("Invalid deposit trace date: {}", t.effective_date));
+                    };
+                    if let Err(e) = advance_mob(
+                        eff,
+                        &mut prin,
+                        &mut unpaid_int,
+                        &mut next_bi,
+                        &mut last_assessed,
+                        &mut mod_idx,
+                        &mut mod_hist,
+                        paid_early,
+                    ) {
+                        return (false, e);
+                    }
+                    while adj_idx < int_adjs.len() && int_adjs[adj_idx].0 <= eff {
+                        unpaid_int = unpaid_int.saturating_add(int_adjs[adj_idx].2);
+                        if input.interest_adjustment_credit_to_principal && unpaid_int < 0 {
+                            let spill = (-unpaid_int).min(prin);
+                            prin -= spill;
+                            unpaid_int += spill;
+                        }
+                        adj_idx += 1;
+                    }
+
+                    let is_po = dep_meta
+                        .get(t.deposit_id.as_str())
+                        .is_some_and(|d| d.apply_to.len() == 1 && d.apply_to[0] == "PRINCIPAL");
+                    if !is_po && !paid_early && prin > 0 {
+                        let next_due_opt = bill_due_dates.get(next_bi).copied();
+                        let days_early = next_due_opt.map(|nd| eff.days_between(nd)).unwrap_or(0);
+                        let in_early_win = next_due_opt.is_some()
+                            && early_window_days > 0
+                            && days_early > 0
+                            && days_early <= early_window_days as i64;
+                        let has_more = next_bi + 1 < bill_due_dates.len();
+
+                        let mut settled_partial = false;
+                        if eff > last_assessed && (!in_early_win || has_more) {
+                            let Ok(stub) = calc_stub(last_assessed, eff, prin, &mod_hist) else {
+                                return (false, "Overflow computing MONTHLY_ON_BALANCE partial payoff stub.".into());
+                            };
+                            let net_cash = t.net_applied_cents + t.unallocated_excess_cents;
+                            let need = t.allocated_fees_cents + unpaid_int.max(0) + stub + prin;
+                            if net_cash >= need {
+                                unpaid_int += stub;
+                                last_assessed = eff;
+                                paid_early = true;
+                                settled_partial = true;
+                            }
+                        }
+                        if !settled_partial && in_early_win {
+                            let has_unpaid_past = bill_rem
+                                .iter()
+                                .zip(bill_due_dates.iter())
+                                .any(|(&r, &dy)| dy <= eff && r > 0);
+                            if unpaid_int <= 0 && !has_unpaid_past {
+                                let bi = next_bi;
+                                next_bi += 1;
+                                if let Err(e) = assess_bill(bi, prin, &mut unpaid_int, &mut last_assessed) {
+                                    return (false, e);
+                                }
+                            }
+                        }
+                    }
+
+                    unpaid_int -= t.allocated_interest_cents;
+                    prin -= t.allocated_principal_cents;
+                    if t.allocated_principal_cents > 0 {
+                        mod_hist.push((eff, -t.allocated_principal_cents));
+                    }
+                    if prin < 0
+                        || (unpaid_int < 0
+                            && !input.interest_adjustments.iter().any(|a| a.amount_cents < 0))
+                    {
+                        return (
+                            false,
+                            format!(
+                                "MONTHLY_ON_BALANCE deposit {} over-allocated principal/interest (prin={}, unpaidInt={}).",
+                                t.deposit_id, prin, unpaid_int
+                            ),
+                        );
+                    }
+                    for ba in &t.bill_allocations {
+                        if let Some(pos) = report.bills.iter().position(|b| b.bill_no == ba.bill_no) {
+                            bill_rem[pos] = ba.bill_remaining_after_cents;
+                        }
+                    }
+                    if prin == 0 && unpaid_int <= 0 {
+                        paid_early = true;
+                    }
+                }
+
+                if let Err(e) = advance_mob(
+                    snapshot,
+                    &mut prin,
+                    &mut unpaid_int,
+                    &mut next_bi,
+                    &mut last_assessed,
+                    &mut mod_idx,
+                    &mut mod_hist,
+                    paid_early,
+                ) {
+                    return (false, e);
+                }
+                while adj_idx < int_adjs.len() && int_adjs[adj_idx].0 <= snapshot {
+                    unpaid_int = unpaid_int.saturating_add(int_adjs[adj_idx].2);
+                    if input.interest_adjustment_credit_to_principal && unpaid_int < 0 {
+                        let spill = (-unpaid_int).min(prin);
+                        prin -= spill;
+                        unpaid_int += spill;
+                    }
+                    adj_idx += 1;
+                }
+                if !paid_early && prin > 0 && snapshot > last_assessed {
+                    match calc_stub(last_assessed, snapshot, prin, &mod_hist) {
+                        Ok(stub) => unpaid_int = unpaid_int.saturating_add(stub),
+                        Err(e) => return (false, e),
+                    }
+                }
+
+                let eff_unpaid_int = unpaid_int.max(0);
+                let expected_payoff = prin
+                    .checked_add(eff_unpaid_int)
+                    .and_then(|v| v.checked_add(s.unpaid_fees_cents));
+                let mut trace_overpayment = 0i64;
+                for t in report.deposit_traces.iter().filter(|t| t.active && t.applied_as_of_snapshot) {
+                    match trace_overpayment.checked_add(t.unallocated_excess_cents) {
+                        Some(v) => trace_overpayment = v,
+                        None => return (false, "Overflow summing MONTHLY_ON_BALANCE trace excess.".into()),
+                    }
+                }
+                if prin != s.remaining_principal_cents
+                    || eff_unpaid_int != s.accrued_interest_to_snapshot_cents
+                    || expected_payoff != Some(s.payoff_quote_cents)
+                    || trace_overpayment != s.unallocated_overpayment_cents
+                    || report.highlights.overpayment_cents != s.unallocated_overpayment_cents
+                {
+                    return (
+                        false,
+                        format!(
+                            "MONTHLY_ON_BALANCE ledger mismatch: expected(prin={}, unpaidInt={}, payoff={:?}, overpay={}) != summary(prin={}, unpaidInt={}, payoff={}, overpay={}).",
+                            prin,
+                            eff_unpaid_int,
+                            expected_payoff,
+                            trace_overpayment,
+                            s.remaining_principal_cents,
+                            s.accrued_interest_to_snapshot_cents,
+                            s.payoff_quote_cents,
+                            s.unallocated_overpayment_cents
+                        ),
+                    );
+                }
+            }
+            (
+                true,
+                format!(
+                    "Independently reconciled MONTHLY_ON_BALANCE payoff ({}¢ = {}¢ principal + {}¢ unpaid interest + {}¢ unpaid fees) with 0¢ drift.",
+                    s.payoff_quote_cents, s.remaining_principal_cents, s.accrued_interest_to_snapshot_cents, s.unpaid_fees_cents
+                ),
+            )
+        }
         BillingModel::Amortized => {
             // If paid off early on a payment date (#30), forgiven (#40), or small-balance written off (#36),
             // verify the zero-payoff closure & exact trace overpayment conservation.

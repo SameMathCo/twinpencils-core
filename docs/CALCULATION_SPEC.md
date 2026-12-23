@@ -82,6 +82,10 @@ Interest for a stretch `[a, b)` at rate millionths `R` (`R / 1_000_000`) on prin
 
 ## 5. Full Loan Servicing (`evaluateServicingLoan`)
 
+- **Billing Models (`AMORTIZED`, `DAILY_SIMPLE_INTEREST`, `MONTHLY_ON_BALANCE`):**
+  - `AMORTIZED`: Scheduled-interest billing with early payoff settlement on payment date (`#30`).
+  - `DAILY_SIMPLE_INTEREST`: Continuous day-count accrual across receipts, rate changes, and balance modifications.
+  - `MONTHLY_ON_BALANCE` (#44, flexible amortization): On each due date, adds `round_rational(unpaidPrincipal * annualRate, periodsPerYear * 1_000_000, roundingMode)` (exact 1/12 per month regardless of calendar length). Payments cover fees, then already-billed interest, then unpaid principal (payment-date invariant between due dates). A regular payment arriving within `earlyPaymentWindowDays` (default `15`; `0` disables) before the next due date with no unpaid prior bills pays that upcoming bill's full monthly interest. Extra principal reduces principal on arrival day so the next bill uses the lower balance. Payoffs between due dates (and snapshot payoff quotes) add partial-month interest using the contract's `convention` (`#37`). Skipped bills add `$0` under `WAIVED` or one month of interest otherwise (`#34`).
 - **Two-Date Filtering (`snapshotDate` & `asKnownOnDate`):**
   - If `asKnownOnDate` is set, any event (`deposit`, `refund`, `fee`, `change`, `balanceModification`, `rateOverride`) whose `enteredDate > asKnownOnDate` is excluded before replay.
   - Only events with `effectiveDate <= snapshotDate` are applied to the snapshot state. A deposit with `returnedDate <= snapshotDate` is treated as returned (not applied); for `snapshotDate < returnedDate`, the deposit remains active.
@@ -116,6 +120,6 @@ Interest for a stretch `[a, b)` at rate millionths `R` (`R / 1_000_000`) on prin
 
 ## 7. Verification, Forensics & Runtime Self-Consistency
 
-- **`verifyLoan` / `verifyPortfolio`:** Reconstructs expected splits for either `AMORTIZED` or `DAILY_SIMPLE_INTEREST` loans, supports 0-payment loans, applies `toleranceCents`, and isolates per-loan errors in `portfolioReport.errors`.
+- **`verifyLoan` / `verifyPortfolio`:** Reconstructs expected splits for `AMORTIZED`, `DAILY_SIMPLE_INTEREST`, and `MONTHLY_ON_BALANCE` loans, supports 0-payment loans, applies `toleranceCents`, and isolates per-loan errors in `portfolioReport.errors`.
 - **`explainLoanDifferences` / `explainPortfolioDifferences`:** For each differing payment (continuing from reported balance afterward to separate new errors from carry-over), tests exact-to-the-cent hypotheses (`DAY_COUNT`, `PAYMENT_DATE` `±5` days, `RATE_CHANGE_DATE` `±5` days, `SPLIT_REVERSED`, `FEE_SKIPPED`, `ROUNDING_MODE`, plus `INPUT_LIMITATION`), ranks matching causes by how many later payments they also explain, and groups portfolio loans by primary cause.
 - **`certifyServicingLoan` (`proof-certificate.v1`):** Runs 7 runtime **self-consistency & conservation** checks (`consistencyScope: "SELF_CONSISTENT_RUNTIME_INVARIANTS"`). `status: "CERTIFIED"` certifies that the library's outputs are internally self-consistent and satisfy conservation laws — it is **not** an external legal/regulatory audit.

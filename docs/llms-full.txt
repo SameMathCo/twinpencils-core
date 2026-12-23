@@ -51,7 +51,7 @@ All Rust enums serialize as `SCREAMING_SNAKE_CASE` JSON strings:
 - **`AccrualStartConvention`** (`timing.rs`):
   `DAY0_INCLUSIVE_HALF_OPEN`, `DAY1_EXCLUSIVE_HALF_OPEN`, `BOTH_ENDPOINTS_INCLUSIVE`, `BOTH_ENDPOINTS_EXCLUSIVE`
 - **`BillingModel`** (`servicing.rs`):
-  `AMORTIZED`, `DAILY_SIMPLE_INTEREST`
+  `AMORTIZED`, `DAILY_SIMPLE_INTEREST`, `MONTHLY_ON_BALANCE`
 - **`AllocationStrategy`** (`servicing.rs`):
   `FIFO`, `LIFO`, `CUSTOM_ORDER`, `EQUAL_DISTRIBUTION`
 - **`PaymentFrequency`** (`servicing.rs`):

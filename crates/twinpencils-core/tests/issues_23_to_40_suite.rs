@@ -49,11 +49,11 @@ fn issue_23_interest_exceeding_payment_never_overbills_and_ontime_never_past_due
         ..Default::default()
     };
     let rep = evaluate_servicing_loan(&loan).unwrap();
-    for idx in 0..3 {
-        assert_eq!(rep.bills[idx].total_due_cents, 20_000, "Bill #{} over-billed", idx + 1);
-        assert_eq!(rep.bills[idx].scheduled_interest_cents, 20_000);
-        assert_eq!(rep.bills[idx].scheduled_principal_cents, 0);
-        assert_eq!(rep.bills[idx].status, "PAID");
+    for (idx, bill) in rep.bills.iter().enumerate().take(3) {
+        assert_eq!(bill.total_due_cents, 20_000, "Bill #{} over-billed", idx + 1);
+        assert_eq!(bill.scheduled_interest_cents, 20_000);
+        assert_eq!(bill.scheduled_principal_cents, 0);
+        assert_eq!(bill.status, "PAID");
     }
     assert_eq!(rep.summary.total_past_due_cents, 0);
     assert_eq!(rep.highlights.days_past_due, 0);
@@ -832,4 +832,242 @@ fn issue_42_thirty_360_due_day_feb_eom_all_31_due_days_normal_and_leap() {
         assert_eq!(d1 + d2, 30);
         assert_eq!(days_30_360_anchored(a, b, 30), 30);
     }
+}
+
+#[test]
+fn issue_44_monthly_on_balance_flexible_amortization_all_rules_and_invariance() {
+    use twinpencils_core::servicing::{ServicingBalanceMod, ServicingChange, SkipInterestRule};
+    use twinpencils_core::verify::{reconstruct_loan, Loan, LoanPayment};
+
+    let pay = |id: &str, dt: &str, amt: i64| ServicingDeposit {
+        id: id.into(),
+        effective_date: dt.into(),
+        amount_cents: amt,
+        ..Default::default()
+    };
+    let overrides: Vec<ServicingPaymentOverride> = (1..=24)
+        .map(|p| ServicingPaymentOverride {
+            period: p,
+            payment_cents: 47_073,
+            reason: "Contract payment".into(),
+        })
+        .collect();
+    let base = |id: &str, deps: Vec<ServicingDeposit>, mods: Vec<ServicingBalanceMod>| ServicingLoanInput {
+        id: id.into(),
+        name: id.into(),
+        start_date: "2026-01-15".into(),
+        snapshot_date: "2026-05-15".into(),
+        principal_cents: 1_000_000,
+        annual_rate_bps: 1200,
+        term_months: 24,
+        billing_model: BillingModel::MonthlyOnBalance,
+        allocation_strategy: AllocationStrategy::Fifo,
+        convention: DayCountConvention::Thirty360,
+        rounding_mode: RoundingMode::RoundHalfUp,
+        payment_overrides: overrides.clone(),
+        deposits: deps,
+        balance_modifications: mods,
+        ..Default::default()
+    };
+
+    // Row 1: Every payment on time -> 100.00, 96.29, 92.55, 88.77
+    let r1 = base(
+        "MOB-R1",
+        vec![
+            pay("P1", "2026-02-15", 47_073),
+            pay("P2", "2026-03-15", 47_073),
+            pay("P3", "2026-04-15", 47_073),
+            pay("P4", "2026-05-15", 47_073),
+        ],
+        vec![],
+    );
+    let rep1 = evaluate_servicing_loan(&r1).unwrap();
+    let int1: Vec<i64> = rep1.deposit_traces.iter().map(|t| t.allocated_interest_cents).collect();
+    assert_eq!(int1, vec![10_000, 9_629, 9_255, 8_877]);
+    assert_eq!(certify_servicing_loan(&r1).unwrap().status, "CERTIFIED");
+
+    // Row 2: March payment 13 days late, May payment 3 days early -> 100.00, 96.29, 92.55, 88.77
+    let r2 = base(
+        "MOB-R2",
+        vec![
+            pay("P1", "2026-02-15", 47_073),
+            pay("P2", "2026-03-28", 47_073),
+            pay("P3", "2026-04-15", 47_073),
+            pay("P4", "2026-05-12", 47_073),
+        ],
+        vec![],
+    );
+    let rep2 = evaluate_servicing_loan(&r2).unwrap();
+    let int2: Vec<i64> = rep2.deposit_traces.iter().map(|t| t.allocated_interest_cents).collect();
+    assert_eq!(int2, vec![10_000, 9_629, 9_255, 8_877]);
+    assert_eq!(certify_servicing_loan(&r2).unwrap().status, "CERTIFIED");
+
+    // Rule 3 configurable setting: with earlyPaymentWindowDays = 0, paying May 12 (3 days early) goes to principal
+    let mut r2_zero_win = r2.clone();
+    r2_zero_win.early_payment_window_days = Some(0);
+    let rep2_zero = evaluate_servicing_loan(&r2_zero_win).unwrap();
+    assert_eq!(rep2_zero.deposit_traces[3].allocated_interest_cents, 0);
+    assert_eq!(certify_servicing_loan(&r2_zero_win).unwrap().status, "CERTIFIED");
+
+    // Row 3: March payment comes on April 20 with the April one -> 100.00, 192.58, 88.80
+    let r3 = base(
+        "MOB-R3",
+        vec![
+            pay("P1", "2026-02-15", 47_073),
+            pay("P2", "2026-04-20", 94_146),
+            pay("P3", "2026-05-15", 47_073),
+        ],
+        vec![],
+    );
+    let rep3 = evaluate_servicing_loan(&r3).unwrap();
+    let int3: Vec<i64> = rep3.deposit_traces.iter().map(|t| t.allocated_interest_cents).collect();
+    assert_eq!(int3, vec![10_000, 19_258, 8_880]);
+    assert_eq!(certify_servicing_loan(&r3).unwrap().status, "CERTIFIED");
+
+    // Row 4: $1,000 extra to principal on March 20 -> 100.00, 96.29, 82.55, 78.67
+    let r4 = base(
+        "MOB-R4",
+        vec![
+            pay("P1", "2026-02-15", 47_073),
+            pay("P2", "2026-03-15", 47_073),
+            pay("P3", "2026-04-15", 47_073),
+            pay("P4", "2026-05-15", 47_073),
+        ],
+        vec![ServicingBalanceMod {
+            id: "X1".into(),
+            effective_date: "2026-03-20".into(),
+            amount_cents: -100_000,
+            ..Default::default()
+        }],
+    );
+    let rep4 = evaluate_servicing_loan(&r4).unwrap();
+    let int4: Vec<i64> = rep4.deposit_traces.iter().map(|t| t.allocated_interest_cents).collect();
+    assert_eq!(int4, vec![10_000, 9_629, 8_255, 7_867]);
+    assert_eq!(certify_servicing_loan(&r4).unwrap().status, "CERTIFIED");
+
+    // Row 4b: Same $1,000 extra principal via principal-only deposit `applyTo: ["PRINCIPAL"]`
+    let r4_po = base(
+        "MOB-R4-PO",
+        vec![
+            pay("P1", "2026-02-15", 47_073),
+            pay("P2", "2026-03-15", 47_073),
+            ServicingDeposit {
+                id: "X1".into(),
+                effective_date: "2026-03-20".into(),
+                amount_cents: 100_000,
+                apply_to: vec!["PRINCIPAL".into()],
+                ..Default::default()
+            },
+            pay("P3", "2026-04-15", 47_073),
+            pay("P4", "2026-05-15", 47_073),
+        ],
+        vec![],
+    );
+    let rep4_po = evaluate_servicing_loan(&r4_po).unwrap();
+    let int4_po: Vec<i64> = rep4_po.deposit_traces.iter().map(|t| t.allocated_interest_cents).collect();
+    assert_eq!(int4_po, vec![10_000, 9_629, 0, 8_255, 7_867]);
+    assert_eq!(certify_servicing_loan(&r4_po).unwrap().status, "CERTIFIED");
+
+    // Property from #44: moving P2 to ANY day between 2026-03-15 and 2026-04-14 never changes any interest amount!
+    let d_start = Ymd::new(2026, 3, 15).unwrap();
+    for offset in 0i64..=30i64 {
+        let p2_date = d_start.add_days(offset).to_iso();
+        let probe = base(
+            &format!("MOB-PROP-{}", offset),
+            vec![
+                pay("P1", "2026-02-15", 47_073),
+                pay("P2", &p2_date, 47_073),
+                pay("P3", "2026-04-15", 47_073),
+                pay("P4", "2026-05-15", 47_073),
+            ],
+            vec![],
+        );
+        let rep = evaluate_servicing_loan(&probe).unwrap();
+        let ints: Vec<i64> = rep.deposit_traces.iter().map(|t| t.allocated_interest_cents).collect();
+        assert_eq!(
+            ints,
+            vec![10_000, 9_629, 9_255, 8_877],
+            "Payment date invariance violated at P2={}",
+            p2_date
+        );
+    }
+
+    // Rule 5: Payoff between two due dates adds partial-month interest using contract convention (#37 ICMA)
+    let mut payoff_loan = base(
+        "MOB-PAYOFF",
+        vec![pay("P1", "2026-02-15", 47_073)],
+        vec![],
+    );
+    payoff_loan.convention = DayCountConvention::ActualActualIcma;
+    payoff_loan.snapshot_date = "2026-03-01".into(); // 14 of 28 days in Feb 15 -> Mar 15 = exact 1/2 month!
+    let rep_po = evaluate_servicing_loan(&payoff_loan).unwrap();
+    // Half month on $9,629.27 at 12% = 962927 * 0.12 * (14/28) / 12 = 4814.635 -> 4815 cents
+    assert_eq!(rep_po.summary.accrued_interest_to_snapshot_cents, 4_815);
+    assert_eq!(rep_po.summary.payoff_quote_cents, 962_927 + 4_815);
+    assert_eq!(certify_servicing_loan(&payoff_loan).unwrap().status, "CERTIFIED");
+
+    // Paying off that exact amount on 2026-03-01 closes the loan cleanly to $0 on 2026-03-01
+    payoff_loan.deposits.push(pay("PAYOFF", "2026-03-01", 962_927 + 4_815));
+    payoff_loan.snapshot_date = "2026-05-15".into();
+    let rep_closed = evaluate_servicing_loan(&payoff_loan).unwrap();
+    assert!(rep_closed.highlights.is_paid_in_full);
+    assert_eq!(rep_closed.highlights.paid_off_date.as_deref(), Some("2026-03-01"));
+    assert_eq!(rep_closed.summary.payoff_quote_cents, 0);
+    assert_eq!(certify_servicing_loan(&payoff_loan).unwrap().status, "CERTIFIED");
+
+    // Rule 6: Skipped bill adds $0 interest when WAIVED vs 1 month of interest when NEXT_PAYMENTS
+    let mut skip_waived = base(
+        "MOB-SKIP-WAIVED",
+        vec![
+            pay("P1", "2026-02-15", 47_073),
+            pay("P3", "2026-04-15", 47_073),
+        ],
+        vec![],
+    );
+    skip_waived.snapshot_date = "2026-04-15".into();
+    skip_waived.changes = vec![ServicingChange::Skip {
+        id: "S1".into(),
+        effective_date: "2026-03-01".into(),
+        entered_date: None,
+        due_date: "2026-03-15".into(),
+        interest: SkipInterestRule::Waived,
+        extend_term: true,
+    }];
+    let rep_sw = evaluate_servicing_loan(&skip_waived).unwrap();
+    assert_eq!(rep_sw.deposit_traces[1].allocated_interest_cents, 9_629);
+    assert_eq!(certify_servicing_loan(&skip_waived).unwrap().status, "CERTIFIED");
+
+    let mut skip_accrues = skip_waived.clone();
+    skip_accrues.id = "MOB-SKIP-ACCRUES".into();
+    skip_accrues.changes = vec![ServicingChange::Skip {
+        id: "S1".into(),
+        effective_date: "2026-03-01".into(),
+        entered_date: None,
+        due_date: "2026-03-15".into(),
+        interest: SkipInterestRule::NextPayments,
+        extend_term: true,
+    }];
+    let rep_sa = evaluate_servicing_loan(&skip_accrues).unwrap();
+    assert_eq!(rep_sa.deposit_traces[1].allocated_interest_cents, 19_258);
+    assert_eq!(certify_servicing_loan(&skip_accrues).unwrap().status, "CERTIFIED");
+
+    // Verify `reconstruct_loan` (#25 + #44) supports MONTHLY_ON_BALANCE identically
+    let vloan = Loan {
+        id: "V-MOB".into(),
+        loan_amount: 10_000.0,
+        annual_interest_rate: 0.12,
+        term: 24,
+        start_date: "2026-01-15".into(),
+        billing_model: Some(BillingModel::MonthlyOnBalance),
+        rounding_mode: Some(RoundingMode::RoundHalfUp),
+        payments: vec![
+            LoanPayment { id: "P1".into(), date: "2026-02-15".into(), amount: 470.73 },
+            LoanPayment { id: "P2".into(), date: "2026-04-20".into(), amount: 941.46 },
+            LoanPayment { id: "P3".into(), date: "2026-05-15".into(), amount: 470.73 },
+        ],
+        ..Default::default()
+    };
+    let rec = reconstruct_loan(&vloan, "2026-05-15").unwrap();
+    let rec_ints: Vec<f64> = rec.iter().map(|r| r.expected.interest).collect();
+    assert_eq!(rec_ints, vec![100.00, 192.58, 88.80]);
 }

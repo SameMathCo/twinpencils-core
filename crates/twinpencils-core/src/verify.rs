@@ -9,7 +9,7 @@
 use crate::calendar::{resolve_rate_millionths, try_interest_cents_exact, DayCountConvention};
 use crate::date::Ymd;
 use crate::dsi::{accrue_across_rates_exact, DsiInterestRoundingRule, DsiRateSegment};
-use crate::rounding::RoundingMode;
+use crate::rounding::{round_rational, RoundingMode};
 use crate::servicing::{solve_level_payment_on_dates, BillingModel, ServicingDatedFee};
 use crate::{checked_add_i64, checked_sub_i64};
 use serde::{Deserialize, Serialize};
@@ -59,6 +59,9 @@ pub struct Loan {
     /// Optional dated fees for fee-aware reconstruction & `FEE_SKIPPED` forensics (#33/#38).
     #[serde(default)]
     pub fees: Vec<ServicingDatedFee>,
+    /// Optional early-payment window in days for `MONTHLY_ON_BALANCE` (#44; defaults to 15 when omitted).
+    #[serde(default)]
+    pub early_payment_window_days: Option<u32>,
 }
 
 impl Default for Loan {
@@ -79,6 +82,7 @@ impl Default for Loan {
             interest_rounding_rule: None,
             rate_changes: Vec::new(),
             fees: Vec::new(),
+            early_payment_window_days: None,
         }
     }
 }
@@ -486,6 +490,141 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
 
             if rem != 0 {
                 return Err(format!("{}/{} has unapplied cash", loan.id, p.id));
+            }
+            out.push(ReconstructedPayment {
+                id: p.id.clone(),
+                date: eff.to_iso(),
+                amount: cents_to_usd(amt_cents),
+                expected: Posting {
+                    interest: cents_to_usd(alloc_int),
+                    fees: cents_to_usd(alloc_fees),
+                    principal: cents_to_usd(alloc_prin),
+                    balance: cents_to_usd(bal),
+                },
+            });
+        }
+        return Ok(out);
+    }
+
+    if billing_model == BillingModel::MonthlyOnBalance {
+        let early_window_days = loan.early_payment_window_days.unwrap_or(15);
+        if early_window_days > 365 {
+            return Err(format!("{} earlyPaymentWindowDays must be 0..=365", loan.id));
+        }
+        let rate_changes = parse_rate_changes(&loan.rate_changes)?;
+        let anchor_day = loan.due_day.unwrap_or(start_date.day);
+        let due_dates: Vec<Ymd> = (1..=loan.term)
+            .map(|k| start_date.add_months(k as i32, Some(anchor_day)))
+            .collect();
+        let convention = loan.convention.unwrap_or(DayCountConvention::Thirty360);
+
+        let mut bal = principal_cents;
+        let mut unpaid_int = 0i64;
+        let mut next_bi = 0usize;
+        let mut last_assessed = start_date;
+        let mut paid_early = false;
+        let mut out = Vec::with_capacity(deposits.len());
+
+        let assess_one = |due_d: Ymd, p: i64, ui: &mut i64, last_a: &mut Ymd| -> Result<(), String> {
+            if p > 0 {
+                let rate_m = rate_changes
+                    .iter()
+                    .rev()
+                    .find(|(d, _)| *d <= due_d)
+                    .map(|(_, r)| *r)
+                    .unwrap_or(base_rate_m);
+                let num = (p as i128)
+                    .checked_mul(rate_m as i128)
+                    .ok_or_else(|| "verify MONTHLY_ON_BALANCE interest overflow".to_string())?;
+                let monthly_int = crate::i128_to_i64_checked(
+                    round_rational(num, 12_000_000i128, rounding_mode),
+                    "verifyMobMonthlyInt",
+                )?;
+                *ui = checked_add_i64(*ui, monthly_int, "verifyMobUnpaidInt")?;
+            }
+            *last_a = due_d;
+            Ok(())
+        };
+
+        for (eff, p, amt_cents) in deposits {
+            while !paid_early && next_bi < due_dates.len() && due_dates[next_bi] <= eff {
+                let due_d = due_dates[next_bi];
+                next_bi += 1;
+                assess_one(due_d, bal, &mut unpaid_int, &mut last_assessed)?;
+            }
+
+            let mut fees_due_now = 0i64;
+            for f in &fee_states {
+                if f.effective_date <= eff && f.waived_date.is_none_or(|w| eff < w) {
+                    fees_due_now += (f.amount_cents - f.paid_cents).max(0);
+                }
+            }
+
+            if !paid_early && bal > 0 {
+                let next_due_opt = due_dates.get(next_bi).copied();
+                let days_early = next_due_opt.map(|nd| eff.days_between(nd)).unwrap_or(0);
+                let in_early_win = next_due_opt.is_some()
+                    && early_window_days > 0
+                    && days_early > 0
+                    && days_early <= early_window_days as i64;
+                let has_more = next_bi + 1 < due_dates.len();
+
+                let mut settled_partial = false;
+                if eff > last_assessed && (!in_early_win || has_more) {
+                    let (stub, _) = accrue_across_rates_exact(
+                        bal,
+                        last_assessed,
+                        eff,
+                        base_rate_m,
+                        &rate_changes,
+                        convention,
+                        rounding_mode,
+                        Some(anchor_day),
+                        12,
+                        None,
+                        None,
+                    )?;
+                    if amt_cents >= fees_due_now + unpaid_int.max(0) + stub + bal {
+                        unpaid_int = checked_add_i64(unpaid_int, stub, "verifyMobPayoffStub")?;
+                        last_assessed = eff;
+                        paid_early = true;
+                        settled_partial = true;
+                    }
+                }
+                if !settled_partial && in_early_win && unpaid_int <= 0 {
+                    let due_d = due_dates[next_bi];
+                    next_bi += 1;
+                    assess_one(due_d, bal, &mut unpaid_int, &mut last_assessed)?;
+                }
+            }
+
+            let mut rem = amt_cents;
+            let mut alloc_fees = 0i64;
+            for f in &mut fee_states {
+                if rem <= 0 {
+                    break;
+                }
+                if f.effective_date <= eff && f.waived_date.is_none_or(|w| eff < w) {
+                    let due = (f.amount_cents - f.paid_cents).max(0);
+                    let pf = rem.min(due);
+                    f.paid_cents += pf;
+                    alloc_fees += pf;
+                    rem -= pf;
+                }
+            }
+            let alloc_int = rem.min(unpaid_int.max(0));
+            unpaid_int -= alloc_int;
+            rem -= alloc_int;
+
+            let alloc_prin = rem.min(bal);
+            bal -= alloc_prin;
+            rem -= alloc_prin;
+
+            if rem != 0 {
+                return Err(format!("{}/{} has unapplied cash", loan.id, p.id));
+            }
+            if bal == 0 && unpaid_int <= 0 {
+                paid_early = true;
             }
             out.push(ReconstructedPayment {
                 id: p.id.clone(),
@@ -1049,13 +1188,13 @@ pub fn explain_loan_differences(
     let billing_model = case.loan.billing_model.unwrap_or(BillingModel::Amortized);
     let default_conv = match billing_model {
         BillingModel::DailySimpleInterest => DayCountConvention::Actual365,
-        BillingModel::Amortized => DayCountConvention::Thirty360,
+        BillingModel::Amortized | BillingModel::MonthlyOnBalance => DayCountConvention::Thirty360,
     };
     let convention = case.loan.convention.unwrap_or(default_conv);
     let rounding_mode = case.loan.rounding_mode.unwrap_or(RoundingMode::RoundHalfEven);
     let anchor_day = case.loan.due_day.unwrap_or(start_date.day);
-    let expected_monthly_30_360 =
-        billing_model == BillingModel::Amortized && convention == DayCountConvention::Thirty360;
+    let expected_monthly_30_360 = billing_model == BillingModel::MonthlyOnBalance
+        || (billing_model == BillingModel::Amortized && convention == DayCountConvention::Thirty360);
 
     // Sort and validate payments + reported postings
     let mut steps: Vec<(Ymd, &LoanPayment, i64, SplitCents)> = Vec::with_capacity(case.loan.payments.len());

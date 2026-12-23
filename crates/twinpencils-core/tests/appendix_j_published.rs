@@ -63,7 +63,8 @@ fn appendix_j_all_18_published_single_advance_examples() {
         .collect();
     let one = |s: &str, c: i64| vec![(d(s), c)];
 
-    let cases: Vec<(&str, &str, i64, Vec<(Ymd, i64)>, f64, f64)> = vec![
+    type PublishedCase<'a> = (&'a str, &'a str, i64, Vec<(Ymd, i64)>, f64, f64);
+    let cases: Vec<PublishedCase<'_>> = vec![
         ("(c)(1)(i)", "1978-01-10", 500_000, every("1978-02-10", 24, 1, 0, 23_000), 12.0, 9.69),
         ("(c)(1)(ii)", "1978-02-10", 600_000, every("1978-04-01", 36, 1, 0, 20_000), 12.0, 11.82),
         ("(c)(1)(iii)", "1978-02-23", 500_000, semi, 24.0, 10.34),

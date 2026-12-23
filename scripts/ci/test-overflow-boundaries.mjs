@@ -1596,6 +1596,70 @@ for (const [label, amt, rate, term] of [
   const sPort = core.evaluateServicingPortfolio([icmaLoan, { ...icmaLoan, id: 'BAD', principalCents: -1 }]);
   assert.equal(sPort.succeeded, 1);
   assert.equal(sPort.failed, 1);
+
+  // Issue #41 (dated interestAdjustments), #42 (30/360 Feb-EOM due-day 30), #44 (MONTHLY_ON_BALANCE)
+  const feb30 = core.evaluateServicingLoan({
+    id: 'WASM-42',
+    name: 'WASM-42',
+    startDate: '2025-12-30',
+    snapshotDate: '2025-12-30',
+    principalCents: 1_000_000,
+    annualRateBps: 1200,
+    termMonths: 12,
+    billingModel: 'AMORTIZED',
+    allocationStrategy: 'FIFO',
+    convention: 'THIRTY_360',
+    roundingMode: 'ROUND_HALF_UP',
+  });
+  assert.deepEqual(
+    feb30.bills.slice(0, 4).map((b) => b.scheduledInterestCents),
+    [10000, 9212, 8415, 7611],
+  );
+
+  const mobOverrides = Array.from({ length: 24 }, (_, i) => ({ period: i + 1, paymentCents: 47073 }));
+  const mobBase = {
+    id: 'WASM-44',
+    name: 'WASM-44',
+    startDate: '2026-01-15',
+    snapshotDate: '2026-05-15',
+    principalCents: 1_000_000,
+    annualRateBps: 1200,
+    termMonths: 24,
+    billingModel: 'MONTHLY_ON_BALANCE',
+    allocationStrategy: 'FIFO',
+    convention: 'THIRTY_360',
+    roundingMode: 'ROUND_HALF_UP',
+    paymentOverrides: mobOverrides,
+  };
+  const mobMissed = core.evaluateServicingLoan({
+    ...mobBase,
+    deposits: [
+      { id: 'P1', effectiveDate: '2026-02-15', amountCents: 47073 },
+      { id: 'P2', effectiveDate: '2026-04-20', amountCents: 94146 },
+      { id: 'P3', effectiveDate: '2026-05-15', amountCents: 47073 },
+    ],
+  });
+  assert.deepEqual(
+    mobMissed.depositTraces.map((t) => t.allocatedInterestCents),
+    [10000, 19258, 8880],
+  );
+  assert.equal(core.certifyServicingLoan({
+    ...mobBase,
+    deposits: [
+      { id: 'P1', effectiveDate: '2026-02-15', amountCents: 47073 },
+      { id: 'P2', effectiveDate: '2026-03-28', amountCents: 47073 },
+      { id: 'P3', effectiveDate: '2026-04-15', amountCents: 47073 },
+      { id: 'P4', effectiveDate: '2026-05-12', amountCents: 47073 },
+    ],
+  }).status, 'CERTIFIED');
+
+  const adjLoan = core.evaluateServicingLoan({
+    ...icmaLoan,
+    id: 'WASM-41',
+    snapshotDate: '2026-03-15',
+    interestAdjustments: [{ id: 'A1', effectiveDate: '2026-03-01', amountCents: -2500, reason: 'Credit' }],
+  });
+  assert.equal(adjLoan.summary.totalInterestAdjustmentsCents, -2500);
   passed += 1;
 }
 
