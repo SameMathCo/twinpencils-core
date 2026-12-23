@@ -208,14 +208,14 @@ fn issue_119_exact_three_examples_all_models() {
             bm,
             BillingModel::DailySimpleInterest | BillingModel::MonthlyOnBalance
         ) {
-            for idx in 1..5 {
+            for (idx, bill) in r1.bills.iter().enumerate().take(5).skip(1) {
                 assert_eq!(
-                    r1.bills[idx].total_paid_cents, 9_600,
+                    bill.total_paid_cents, 9_600,
                     "#119.1 {bm:?} bill {} paid",
                     idx + 1
                 );
                 assert_eq!(
-                    r1.bills[idx].total_due_cents, 9_600,
+                    bill.total_due_cents, 9_600,
                     "#119.1 {bm:?} bill {} due",
                     idx + 1
                 );
