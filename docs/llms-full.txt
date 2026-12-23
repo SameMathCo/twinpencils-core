@@ -8,7 +8,7 @@
 
 - **What it is:** A single deterministic Rust library (`crates/twinpencils-core`, 14 modules) with only two direct dependencies (`serde`, `serde_json`), compiling to:
   1. Native Rust crate (`twinpencils-core`)
-  2. WebAssembly (`crates/twinpencils-wasm`, 25 `wasm-bindgen` exports; wrapped by `@samemathco/twinpencils-core`)
+  2. WebAssembly (`crates/twinpencils-wasm`, 29 `wasm-bindgen` exports; wrapped by `@samemathco/twinpencils-core`)
   3. Native CLI (`crates/twinpencils-cli`, commands: `conformance`, `eval-log`, `calculate`, `benchmark`)
 - **Arithmetic guarantees:**
   - Exact integer (`i128` + custom `BigUint`) rational arithmetic across all schedule, calendar, rounding, timing, DSI, fee-ledger, servicing, and transaction-log calculations.
@@ -50,6 +50,8 @@ All Rust enums serialize as `SCREAMING_SNAKE_CASE` JSON strings:
   `SAME_DAY_ZEROTH_HOUR`, `SAME_DAY_END_OF_DAY`, `INTRADAY_PRO_RATA`, `NEXT_CALENDAR_DAY`, `NEXT_BUSINESS_DAY`, `CUTOFF_TIME_ROLLOVER`
 - **`AccrualStartConvention`** (`timing.rs`):
   `DAY0_INCLUSIVE_HALF_OPEN`, `DAY1_EXCLUSIVE_HALF_OPEN`, `BOTH_ENDPOINTS_INCLUSIVE`, `BOTH_ENDPOINTS_EXCLUSIVE`
+- **`HolidayCalendar`** (`timing.rs`):
+  `FEDERAL_RESERVE` (default), `FEDERAL_OFFICE_OPM`
 - **`DsiInterestRoundingRule`** (`dsi.rs`):
   `PER_PAYMENT` (default), `WITHIN_BILLING_PERIOD` (exact rational accumulator reset on real due dates via `firstDueDate`/`dueDates`/`dueDateOverrides`/servicing bills, or monthly `dueDay`)
 - **`BillingModel`** (`servicing.rs`):
@@ -70,8 +72,18 @@ All Rust enums serialize as `SCREAMING_SNAKE_CASE` JSON strings:
   `PRINCIPAL`, `NEXT_BILLS`
 - **`DatedFeeKind`** (`servicing.rs`):
   `LATE`, `RETURNED_PAYMENT`, `OTHER`
-- **`ServicingChange.type`** (`servicing.rs` tagged union):
-  `SKIP`, `DUE_DATE`, `PAYMENT`, `RATE`, `TERM`, `ACCRUAL_SUSPEND`, `ACCRUAL_RESUME`, `FORGIVE`, `RE_AGE`, `CANCEL`
+- **`LateFeeCalcMode`** (`servicing.rs`):
+  `FLAT_CENTS`, `PERCENT_OF_INSTALLMENT`, `PERCENT_OF_UNPAID_INSTALLMENT`, `PERCENT_OF_PRINCIPAL`
+- **`SetAsideDueOn`** (`servicing.rs`):
+  `LAST_BILL`
+- **`ModifyUnpaidInterestRule`** (`servicing.rs`):
+  `KEEP`, `ADD_TO_PRINCIPAL`, `FORGIVE`
+- **`ModifyPastDueBillsRule`** (`servicing.rs`):
+  `KEEP`, `CLEAR`
+- **`ServicingReportSection`** (`servicing.rs`):
+  `SUMMARY`, `HIGHLIGHTS`, `TILA`, `BILLS`, `DEPOSIT_TRACES`, `FEE_LEDGER`, `INTEREST_ADJUSTMENTS`, `ACCRUAL_LINES`, `CLOSING_SNAPSHOT`, `MARKDOWN`, `LATE_FEES`, `MODIFICATIONS`, `WARNINGS`
+- **`ServicingChange.type`** (`servicing.rs` tagged union, 13 variants):
+  `SKIP`, `DUE_DATE`, `PAYMENT`, `RATE`, `TERM`, `ACCRUAL_SUSPEND`, `ACCRUAL_RESUME`, `FORGIVE`, `RE_AGE`, `ADD_TO_PRINCIPAL`, `SET_ASIDE`, `MODIFY`, `CANCEL`
 - **`SkipInterestRule`** (`servicing.rs`):
   `NEXT_PAYMENTS`, `NEXT_BILL`, `AT_END`, `WAIVED`
 - **`RateChangePaymentRule`** (`servicing.rs`):
@@ -79,7 +91,7 @@ All Rust enums serialize as `SCREAMING_SNAKE_CASE` JSON strings:
 - **`TermChangePaymentRule`** (`servicing.rs`):
   `KEEP`, `RECALCULATE`
 - **`DifferenceCause.code`** (`verify.rs` forensics):
-  `DAY_COUNT`, `PAYMENT_DATE`, `RATE_CHANGE_DATE`, `SPLIT_REVERSED`, `FEE_SKIPPED`, `ROUNDING_MODE`, `INPUT_LIMITATION`
+  `DAY_COUNT`, `PAYMENT_DATE`, `RATE_CHANGE_DATE`, `WRONG_RATE`, `RATE_CHANGE_MISSED`, `BOTH_ENDPOINTS_INCLUSIVE`, `DUPLICATE_PAYMENT`, `INTEREST_CAPITALIZED`, `SPLIT_REVERSED`, `FEE_SKIPPED`, `ROUNDING_MODE`, `INPUT_LIMITATION`
 - **Fee Ledger enums** (`fee_ledger.rs` string literals):
   - `waterfall`: `INTEREST_FEES_PRINCIPAL`, `FEES_INTEREST_PRINCIPAL`, `INTEREST_PRINCIPAL_FEES`
   - `calculation.mode`: `FLAT_CENTS`, `PERCENT_OF_INSTALLMENT`, `PERCENT_OF_PRINCIPAL`, `TIERED_BY_BALANCE`
@@ -115,10 +127,14 @@ All Rust enums serialize as `SCREAMING_SNAKE_CASE` JSON strings:
 | DSI Replay | `dsi::replay_dsi_loan(&input)` | `replay_dsi_loan_json(input)` | `replayDsiLoan(input)` |
 | DSI 3-View Re-Amort | `dsi::evaluate_dsi_three_view(&input)` | `evaluate_dsi_three_view_json(input)` | `evaluateDsiThreeView(input)` |
 | Full Loan Servicing | `servicing::evaluate_servicing_loan(&input)` | `evaluate_servicing_loan_json(input)` | `evaluateServicingLoan(input)` |
-| Batch Servicing | `servicing::evaluate_servicing_portfolio(&inputs)` | `evaluate_servicing_portfolio_json(inputs)` | `evaluateServicingPortfolio(inputs)` |
+| Batch Servicing | `servicing::evaluate_servicing_portfolio_with_options(&inputs, &opts)` | `evaluate_servicing_portfolio_json(inputs, options?)` | `evaluateServicingPortfolio(inputs, options?)` |
 | Payoff Letter Schedule | `servicing::generate_payoff_schedule(&input, from, through)` | `generate_payoff_schedule_json(input, from, through)` | `generatePayoffSchedule(input, from, through)` |
 | Runtime Invariants | `formal_proofs::certify_servicing_loan(&input)` | `certify_servicing_loan_json(input)` | `certifyServicingLoan(input)` |
 | Method Comparison | `servicing::compare_interest_methods(&input)` | `compare_interest_methods_json(input)` | `compareInterestMethods(input)` |
+| Monthly Rollforward | `servicing::month_end_totals(&input)` | `month_end_totals_json(input)` | `monthEndTotals(input)` |
+| Portfolio Rollforward | `servicing::month_end_portfolio_totals(&input)` | `month_end_portfolio_totals_json(input)` | `monthEndPortfolioTotals(input)` |
+| Multi-Owner Split | `servicing::split_between_owners(&input)` | `split_between_owners_json(input)` | `splitBetweenOwners(input)` |
+| Hardship Term Solver | `servicing::find_modification_terms(&input)` | `find_modification_terms_json(input)` | `findModificationTerms(input)` |
 
 Additional Rust-only primitives in `twinpencils-core` (not separately exposed in WASM):
 - `bigint::BigUint` (arbitrary-precision unsigned integer arithmetic for high-term rational powers)
@@ -186,16 +202,21 @@ Replays ordered `payment`, `fee_assess`, `fee_waive`, `fee_refund`, and `interes
 - **Rates & dates:** `annualRateBps` OR optional sub-bp `annualRatePct` (e.g., `11.375` = `11.375%`); optional `asKnownOnDate` filters any event (`deposits`, `refunds`, `fees`, `interestAdjustments`, `changes`, `balanceModifications`, `rateOverrides`) whose `enteredDate > asKnownOnDate`.
 - **Dated fees (`fees`) & delinquency (`#32`, `#33`, `#66`):** `fees: [{ id, effectiveDate, enteredDate?, amountCents, kind: 'LATE' | 'RETURNED_PAYMENT' | 'OTHER', waivedDate?, label? }]`. `feesCountTowardDelinquency` defaults to `false` (FTC `16 CFR § 444.4`): unpaid fees appear in `summary.unpaidFeesCents`, `feeLedger`, and `payoffQuoteCents` without making on-time installments past due.
 - **Dated interest adjustments (`interestAdjustments`, `#41`):** Signed cents (`amountCents < 0` lowers unpaid interest; `amountCents > 0` increases unpaid interest) without changing `totalPaidCents` or making an on-time borrower past due. Set `interestAdjustmentCreditToPrincipal: true` to spill negative credits exceeding unpaid interest into principal. Emits `summary.totalInterestAdjustmentsCents` and `report.interestAdjustments`.
-- **Dated loan changes (`changes`, `#34`, `#40`, `#65`, `#68`, `#78`):** Tagged by `type`, order-independent across overlapping rates & suspensions (`#65`), and never retroactively alter bills due before `effectiveDate`:
+- **Dated loan changes (`changes`, `#34`, `#40`, `#65`, `#68`, `#78`, `#96`, `#98`, `#99`):** Tagged by `type`, order-independent across overlapping rates, suspensions, and same-day combined changes (`#65`, `#98`), and never retroactively alter bills due before `effectiveDate`:
   - `SKIP`: `{ type: 'SKIP', id, effectiveDate, dueDate, interest: 'NEXT_PAYMENTS'|'NEXT_BILL'|'AT_END'|'WAIVED', extendTerm? }`
   - `DUE_DATE`: `{ type: 'DUE_DATE', id, effectiveDate, dueDate, newDueDate, dueDay? }` (optional `dueDay: 1..=31` carries month-end anchor forward, `#78`)
   - `PAYMENT`: `{ type: 'PAYMENT', id, effectiveDate, paymentCents, firstDueDate, lastDueDate? }`
-  - `RATE`: `{ type: 'RATE', id, effectiveDate, annualRateBps?, annualRatePct?, until?, payment: 'RECALCULATE'|'KEEP'|'REDUCE_BY_INTEREST_SAVED' }` (live chronological `RECALCULATE` / `REDUCE_BY_INTEREST_SAVED` on actual remaining balance, `#68`)
-  - `TERM`: `{ type: 'TERM', id, effectiveDate, addPayments, payment: 'KEEP'|'RECALCULATE' }` (live chronological `RECALCULATE`, `#68`)
-  - `ACCRUAL_SUSPEND` / `ACCRUAL_RESUME`: `{ type, id, effectiveDate, reason? }` (independent of contract rates and never triggers payment recalculation, `#65`)
+  - `RATE`: `{ type: 'RATE', id, effectiveDate, annualRateBps?, annualRatePct?, until?, payment: 'RECALCULATE'|'KEEP'|'REDUCE_BY_INTEREST_SAVED', firstDueDate? }` (live chronological `RECALCULATE` / `REDUCE_BY_INTEREST_SAVED` combining cleanly with same-day `TERM`/`RE_AGE`, `#68`, `#98`)
+  - `TERM`: `{ type: 'TERM', id, effectiveDate, addPayments, payment: 'KEEP'|'RECALCULATE', firstDueDate? }`
+  - `ACCRUAL_SUSPEND` / `ACCRUAL_RESUME`: `{ type, id, effectiveDate, reason? }`
   - `FORGIVE`: `{ type: 'FORGIVE', id, effectiveDate, principalCents?, interestCents?, feesCents?, forgiveRemaining?, reason? }`
   - `RE_AGE`: `{ type: 'RE_AGE', id, effectiveDate, moveMissedToEnd?, reason? }`
+  - `ADD_TO_PRINCIPAL`: `{ type: 'ADD_TO_PRINCIPAL', id, effectiveDate, interestCents?: 'ALL' | number, feesCents?: 'ALL' | number, reason? }` (`#96`)
+  - `SET_ASIDE`: `{ type: 'SET_ASIDE', id, effectiveDate, principalCents, interestCents?, dueOn?: 'LAST_BILL', reason? }` (`#96`)
+  - `MODIFY`: `{ type: 'MODIFY', id, effectiveDate, firstDueDate, annualRatePct?, payments?, paymentCents?, unpaidInterest?: 'KEEP'|'ADD_TO_PRINCIPAL'|'FORGIVE', pastDueBills?: 'KEEP'|'CLEAR', setAsideCents? }` (`#99`, emits `report.modifications[]`)
   - `CANCEL`: `{ type: 'CANCEL', id, effectiveDate, reason? }`
+- **Scheduling, late-fee rules, rollforwards, owner splits, hardship solver & batch projection (`#81`, `#84`–`#87`, `#89`–`#92`, `#94`, `#97`, `#99`, `#102`, `#103`):**
+  - Up to 40-year schedules (`480` monthly / `960` semi-monthly / `1,040` biweekly / `2,080` weekly), `firstDueDate`, `dueDay`, semi-monthly `dueDays: [day1, day2]`, dynamic IO bills + `recalculateAfterInterestOnly`, `returnEnteredDate`, `waiveEnteredDate`, `lateFeeRule` (`report.lateFees[]`), `opening.{interestOnlyPeriodsLeft, dueDays, setAsideCents}`, `summary.{currentPaymentCents, unearnedInterestPaidCents, setAsideCents}`, `warnings[]`, `include?: ServicingReportSection[]` & `ServicingPortfolioReport.totals`, `monthEndTotals` / `monthEndPortfolioTotals`, `splitBetweenOwners`, `findModificationTerms`.
 - **Mid-life onboarding (`opening`) & handoff (`closingSnapshot`, `#35`, `#52`, `#69`, `#76`):** Start partway through with `{ asOf, principalCents, unpaidInterestCents?, accruedSinceDueDateCents?, interestChargedThrough?, paidAheadCents?, unpaidFeesCents?, unpaidBills?, nextDueDate?, paymentsLeft, currentAnnualRatePct?, permanentAnnualRatePct?, temporaryRateUntil?, accrualSuspended?, dueDay?, currentPeriodStart?, currentPeriodAnchorDay?, scheduledPrincipalCents?, accrualCarryExactNum?, accrualCarryExactDen?, accrualCarryBookedCents? }`; every report emits `closingSnapshot` in the same shape for `0¢`-drift mid-month, paid-ahead, past-due, past-maturity, rate/suspension, and ICMA handoffs.
 - **Payment rules & projections (`#29`, `#31`, `#36`, `#60`, `#67`, `#75`):** `waterfallScope: 'PER_BILL' | 'ALL_DUE_BILLS'`, `earlyInstallments: 'ON_RECEIPT' | 'ON_DUE_DATE'` (holds early regular payments across **all 3 billing models** with `heldUntilDueDate` and `summary.heldEarlyPaymentsCents`, `#75`), `convertExcessToPrincipal`, `smallBalanceCents` maturity write-off, per-deposit `applyTo: ['PRINCIPAL']`, `excessTo: 'PRINCIPAL' | 'NEXT_BILLS'`, `earlyPaymentWindowDays`, `extraPrincipalRule`, `returnedDate`, `summary.totalPastDueCents <= summary.payoffQuoteCents` (`#67`), `summary.unusedInterestCreditCents` (`#74`), and `summary.{projectedPayoffDate, projectedFinalPaymentCents, projectedRemainingPayments}`.
 - **Side-by-side method comparison (`#58`):** `compareInterestMethods({ loan, deposits?, a, b, closeOn? })` compares two interest rule sets over the same payment history with per-payment diffs, totals, optional `closeOn` payoff comparison, and cause classification.
@@ -205,9 +226,9 @@ Replays ordered `payment`, `fee_assess`, `fee_waive`, `fee_refund`, and `interes
 Supports `annualRatePct`, `interestRoundingRule: 'PER_PAYMENT' | 'WITHIN_BILLING_PERIOD'` (also available directly on `ServicingLoanInput`, #62), `dueDay`, `firstDueDate`, `dueDates`, `dueDateOverrides`, `openingUnpaidInterestCents`, `rateChanges`, and per-receipt `principalOnly: true`.
 
 ### 5.7 Verification & Discrepancy Forensics (`verifyLoan` / `verifyPortfolio` / `explainLoanDifferences` / `explainPortfolioDifferences`)
-- `Loan` accepts `billingModel?: 'AMORTIZED' | 'DAILY_SIMPLE_INTEREST' | 'MONTHLY_ON_BALANCE'`, `convention?`, `roundingMode?`, `contractPaymentCents?`, `toleranceCents?`, `dueDay?`, `firstDueDate?`, `dueDates?`, `dueDateOverrides?`, `interestRoundingRule?`, `rateChanges?`, `fees?`, `earlyPaymentWindowDays?`, `LoanPayment.principalOnly?`, closing-payoff overpayment tolerance (#63), and 0-payment loans.
-- `verifyPortfolio` returns `{ coreVersion, asOf, checked, matched, flagged, largestDifference, affected, results, errors, totals }` (isolating bad loans into `errors[]`).
-- `explainLoanDifferences` tests exact-to-the-cent hypotheses (`DAY_COUNT`, `PAYMENT_DATE`, `RATE_CHANGE_DATE`, `SPLIT_REVERSED`, `FEE_SKIPPED`, `ROUNDING_MODE`, `INPUT_LIMITATION`), continues from the reported balance after each difference to separate new errors from carry-over, and ranks causes by `laterPaymentsExplained`. `explainPortfolioDifferences` aggregates loans into `causeGroups`.
+- Accepts either simplified `Loan` (`billingModel`, `convention`, `roundingMode`, `contractPaymentCents`, `toleranceCents`, `dueDay`, `firstDueDate`, `dueDates`, `dueDateOverrides`, `interestRoundingRule`, `rateChanges`, `fees`, `earlyPaymentWindowDays`, `LoanPayment.principalOnly`, 0-payment loans) OR a full `ServicingLoanInput` directly via `{ servicingLoan, posted, toleranceCents? }` (`#93`).
+- `verifyPortfolio` returns `{ coreVersion, asOf, checked, matched, flagged, largestDifference, affected, results, errors, totals }` with per-loan JSON error isolation & field paths in `errors[]` (`#103`).
+- `explainLoanDifferences` collects **all** exact-to-the-cent matches across `DAY_COUNT`, `ROUNDING_MODE`, `PAYMENT_DATE` (`±31d`), `RATE_CHANGE_DATE` (full range), `WRONG_RATE`, `RATE_CHANGE_MISSED`, `BOTH_ENDPOINTS_INCLUSIVE`, `DUPLICATE_PAYMENT`, `INTEREST_CAPITALIZED`, `SPLIT_REVERSED`, `FEE_SKIPPED`, and `INPUT_LIMITATION`, continues from the reported balance after each difference, and ranks causes by `laterPaymentsExplained` (`#88`). `explainPortfolioDifferences` aggregates loans into `causeGroups`.
 
 ---
 
@@ -373,10 +394,10 @@ assert_eq!(quote.total_payoff_cents, 3_693_500);
 
 | Language / Target | Target Ecosystem | Implementation Status | Notes |
 | --- | --- | --- | --- |
-| Rust library (`twinpencils-core`) | Rust / Cargo (`crates.io`) | **Published (`0.2.3`)** | `crates/twinpencils-core` (`serde` + `serde_json` only) |
-| JS / TS + WebAssembly (`@samemathco/twinpencils-core`) | JavaScript / TypeScript (`npm`) | **Published (`0.2.3`)** | `crates/twinpencils-wasm` + zero-dependency ESM/CJS wrapper and `.d.ts` declarations (25 WASM exports) |
-| JSON Specs & Conformance (`@samemathco/specs`) | JSON Schema / Node.js (`npm`) | **Published (`0.1.0`)** | Versioned draft-07 contracts, 51 conformance vectors, 18 golden servicing loans, zero-dependency comparator CLI (`twinpencils-conformance`) |
-| Native CLI (`twinpencils-cli`) | Native binary (`crates.io`) | **Published (`0.2.3`)** | `crates/twinpencils-cli` (`conformance`, `eval-log`, `calculate`, `benchmark`) |
+| Rust library (`twinpencils-core`) | Rust / Cargo (`crates.io`) | **Published (`0.3.0`)** | `crates/twinpencils-core` (`serde` + `serde_json` only) |
+| JS / TS + WebAssembly (`@samemathco/twinpencils-core`) | JavaScript / TypeScript (`npm`) | **Published (`0.3.0`)** | `crates/twinpencils-wasm` + zero-dependency ESM/CJS wrapper and `.d.ts` declarations (29 WASM exports) |
+| JSON Specs & Conformance (`@samemathco/specs`) | JSON Schema / Node.js (`npm`) | **Published (`0.1.0`)** | Versioned draft-07 contracts, 51 conformance vectors, 43 golden servicing loans (`18` + `25` in source repo), zero-dependency comparator CLI (`twinpencils-conformance`) |
+| Native CLI (`twinpencils-cli`) | Native binary (`crates.io`) | **Published (`0.3.0`)** | `crates/twinpencils-cli` (`conformance`, `eval-log`, `calculate`, `benchmark`) |
 | C ABI (`twinpencils-ffi`) | Shared library | **Planned (Wave 2)** | Hardened JSON-in/JSON-out C99 ABI unlocking Python, .NET, Java, Go, PHP, Perl, Ruby |
 | Python | PyPI | **Planned** | Via `twinpencils-ffi` / `PyO3` + `maturin` abi3 wheels |
 | WASI Component (WIT) | OCI / wa.dev | **Planned** | Via `wit-bindgen` for pure-WASM Go (`wazero`), Java (`Chicory`), .NET (`Wasmtime`) |

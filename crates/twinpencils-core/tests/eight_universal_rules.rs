@@ -173,6 +173,7 @@ fn issue_59_all_eight_universal_rules_100_pct_across_all_models() {
                 kind: DatedFeeKind::Late,
                 waived_date: None,
                 label: String::new(),
+                waive_entered_date: None,
             }];
             let rep = evaluate_servicing_loan(&loan).unwrap();
             assert_eq!(

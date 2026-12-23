@@ -14,7 +14,8 @@ use crate::dsi::{
 };
 use crate::rounding::{round_rational, RoundingMode};
 use crate::servicing::{
-    solve_level_payment_on_dates, BillingModel, ServicingDatedFee, ServicingDueDateOverride,
+    diagnose_json_value_error, evaluate_servicing_loan, solve_level_payment_on_dates, BillingModel,
+    ServicingDatedFee, ServicingDueDateOverride, ServicingLoanInput,
 };
 use crate::{checked_add_i64, checked_sub_i64};
 use serde::{Deserialize, Serialize};
@@ -1519,20 +1520,27 @@ pub fn explain_loan_differences(
     let mut last_bal_delta = 0i64;
 
     // Helper to count how many later steps match a single alternative hypothesis (continuing from reported balance!)
+    #[allow(clippy::too_many_arguments)]
     let count_later_matches = |start_idx: usize,
                                alt_conv: DayCountConvention,
                                alt_monthly: bool,
                                alt_round: RoundingMode,
                                day_shift: i64,
+                               alt_base_rate_m: i64,
                                alt_rates: &[(Ymd, i64)],
-                               skip_fees: bool|
+                               skip_fees: bool,
+                               extra_day_each_period: bool|
      -> usize {
         let mut matched = 0usize;
         let mut l_bal = steps[start_idx].3.balance;
         let mut l_cursor = steps[start_idx].0;
         let mut l_unpaid_int = 0i64;
         for &(l_eff, _, l_amt, l_rep) in steps.iter().skip(start_idx + 1) {
-            let shifted_eff = l_eff.add_days(day_shift);
+            let shifted_eff = if extra_day_each_period {
+                l_eff.add_days(1)
+            } else {
+                l_eff.add_days(day_shift)
+            };
             let f_owed = if skip_fees { 0 } else { l_rep.fees };
             if let Ok((cand, next_ui)) = compute_single_step_split(
                 l_bal,
@@ -1541,7 +1549,7 @@ pub fn explain_loan_differences(
                 shifted_eff,
                 l_amt,
                 f_owed,
-                base_rate_m,
+                alt_base_rate_m,
                 alt_rates,
                 alt_conv,
                 alt_round,
@@ -1619,7 +1627,7 @@ pub fn explain_loan_differences(
                 });
             }
 
-            // 1. DAY_COUNT hypotheses: all other conventions + flat 1/12 monthly 30/360
+            // 1. DAY_COUNT hypotheses (#88): try EVERY day count (do NOT stop at first match!) and let ranking decide
             let mut dc_candidates: Vec<(DayCountConvention, bool, String)> = Vec::new();
             if !expected_monthly_30_360 {
                 dc_candidates.push((
@@ -1660,7 +1668,9 @@ pub fn explain_loan_differences(
                             alt_monthly,
                             rounding_mode,
                             0,
+                            base_rate_m,
                             &rate_changes,
+                            false,
                             false,
                         );
                         causes.push(DifferenceCause {
@@ -1669,25 +1679,17 @@ pub fn explain_loan_differences(
                             later_payments_explained: later,
                             later_payments,
                         });
-                        break;
                     }
                 }
             }
 
-            // 2. PAYMENT_DATE hypotheses: shifted -5..=+5 days
-            for offset in -5i64..=5i64 {
-                if offset == 0 {
-                    continue;
-                }
-                let alt_eff = eff.add_days(offset);
-                if alt_eff < cursor {
-                    continue;
-                }
+            // 1b. BOTH_ENDPOINTS_INCLUSIVE (#88): first and last day both counted (+1 extra day every period)
+            if !expected_monthly_30_360 && eff >= cursor {
                 if let Ok((cand, _)) = compute_single_step_split(
                     bal,
                     unpaid_int,
                     cursor,
-                    alt_eff,
+                    eff.add_days(1),
                     amt_cents,
                     fee_owed_now,
                     base_rate_m,
@@ -1698,48 +1700,210 @@ pub fn explain_loan_differences(
                     false,
                 ) {
                     if cand == rep {
-                        let dir = if offset > 0 { "late" } else { "early" };
-                        let abs_d = offset.abs();
                         let later = count_later_matches(
                             idx,
                             convention,
                             false,
                             rounding_mode,
-                            offset,
+                            0,
+                            base_rate_m,
                             &rate_changes,
                             false,
+                            true,
                         );
-                        causes.push(DifferenceCause {
-                            code: "PAYMENT_DATE".into(),
-                            detail: format!(
-                                "Credited {} day{} {} ({} instead of {})",
-                                abs_d,
-                                if abs_d == 1 { "" } else { "s" },
-                                dir,
-                                alt_eff,
-                                eff
-                            ),
-                            later_payments_explained: later,
-                            later_payments,
-                        });
-                        break;
+                        if later > 0 || later_payments == 0 {
+                            causes.push(DifferenceCause {
+                                code: "BOTH_ENDPOINTS_INCLUSIVE".into(),
+                                detail: "Both start and end dates counted (+1 extra day per period)".into(),
+                                later_payments_explained: later,
+                                later_payments,
+                            });
+                        }
                     }
                 }
             }
 
-            // 3. RATE_CHANGE_DATE hypotheses: shift each rate change effectiveDate by -5..=+5 days
-            if !rate_changes.is_empty() {
-                'rc_search: for rc_i in 0..rate_changes.len() {
-                    let orig_d = rate_changes[rc_i].0;
-                    if orig_d < cursor.add_days(-10) || orig_d > eff.add_days(10) {
+            // 2. PAYMENT_DATE hypotheses (#88): shifted -31..=+31 days (check one-off shift AND systematic shift)
+            let mut best_pmt_date: Option<(i64, Ymd, usize)> = None;
+            for abs_off in 1i64..=31i64 {
+                for sign in [1i64, -1i64] {
+                    let offset = abs_off * sign;
+                    let alt_eff = eff.add_days(offset);
+                    if alt_eff < cursor {
                         continue;
                     }
-                    for offset in -5i64..=5i64 {
-                        if offset == 0 {
+                    if let Ok((cand, _)) = compute_single_step_split(
+                        bal,
+                        unpaid_int,
+                        cursor,
+                        alt_eff,
+                        amt_cents,
+                        fee_owed_now,
+                        base_rate_m,
+                        &rate_changes,
+                        convention,
+                        rounding_mode,
+                        anchor_day,
+                        false,
+                    ) {
+                        if cand == rep {
+                            // Check if a one-off shift on THIS payment alone explains subsequent step(s)
+                            let mut one_off_later = 0usize;
+                            if idx + 1 < steps.len() {
+                                let (n_eff, _, n_amt, n_rep) = steps[idx + 1];
+                                if let Ok((nc, _)) = compute_single_step_split(
+                                    rep.balance,
+                                    0,
+                                    alt_eff,
+                                    n_eff,
+                                    n_amt,
+                                    n_rep.fees,
+                                    base_rate_m,
+                                    &rate_changes,
+                                    convention,
+                                    rounding_mode,
+                                    anchor_day,
+                                    false,
+                                ) {
+                                    if nc == n_rep {
+                                        one_off_later = 1;
+                                        // Count remaining unshifted matches too
+                                        for k in (idx + 2)..steps.len() {
+                                            let (k_eff, _, k_amt, k_rep) = steps[k];
+                                            if let Ok((kc, _)) = compute_single_step_split(
+                                                steps[k - 1].3.balance,
+                                                0,
+                                                steps[k - 1].0,
+                                                k_eff,
+                                                k_amt,
+                                                k_rep.fees,
+                                                base_rate_m,
+                                                &rate_changes,
+                                                convention,
+                                                rounding_mode,
+                                                anchor_day,
+                                                false,
+                                            ) {
+                                                if kc == k_rep {
+                                                    one_off_later += 1;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let sys_later = if offset.abs() <= 5 {
+                                // Only treat <=5d shift as potentially systematic; larger shifts are one-off delays
+                                count_later_matches(
+                                    idx,
+                                    convention,
+                                    false,
+                                    rounding_mode,
+                                    offset,
+                                    base_rate_m,
+                                    &rate_changes,
+                                    false,
+                                    false,
+                                )
+                            } else {
+                                0
+                            };
+                            let later = one_off_later.max(sys_later);
+                            let replace = match best_pmt_date {
+                                None => true,
+                                Some((prev_off, _, prev_later)) => {
+                                    later > prev_later
+                                        || (later == prev_later && offset.abs() < prev_off.abs())
+                                }
+                            };
+                            if replace {
+                                best_pmt_date = Some((offset, alt_eff, later));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((offset, alt_eff, later)) = best_pmt_date {
+                let dir = if offset > 0 { "late" } else { "early" };
+                let abs_d = offset.abs();
+                causes.push(DifferenceCause {
+                    code: "PAYMENT_DATE".into(),
+                    detail: format!(
+                        "Credited {} day{} {} ({} instead of {})",
+                        abs_d,
+                        if abs_d == 1 { "" } else { "s" },
+                        dir,
+                        alt_eff,
+                        eff
+                    ),
+                    later_payments_explained: later,
+                    later_payments,
+                });
+            }
+
+            // 3. RATE_CHANGE_MISSED & RATE_CHANGE_DATE hypotheses (#88)
+            if !rate_changes.is_empty() {
+                // 3a. RATE_CHANGE_MISSED: test omitting each rate change (old rate kept in force)
+                for rc_i in 0..rate_changes.len() {
+                    let orig_d = rate_changes[rc_i].0;
+                    if orig_d > eff {
+                        continue;
+                    }
+                    let mut omitted = rate_changes.clone();
+                    omitted.remove(rc_i);
+                    if let Ok((cand, _)) = compute_single_step_split(
+                        bal,
+                        unpaid_int,
+                        cursor,
+                        eff,
+                        amt_cents,
+                        fee_owed_now,
+                        base_rate_m,
+                        &omitted,
+                        convention,
+                        rounding_mode,
+                        anchor_day,
+                        expected_monthly_30_360,
+                    ) {
+                        if cand == rep {
+                            let later = count_later_matches(
+                                idx,
+                                convention,
+                                expected_monthly_30_360,
+                                rounding_mode,
+                                0,
+                                base_rate_m,
+                                &omitted,
+                                false,
+                                false,
+                            );
+                            causes.push(DifferenceCause {
+                                code: "RATE_CHANGE_MISSED".into(),
+                                detail: format!(
+                                    "Rate change on {} ({:.3}%) was not applied (prior rate kept)",
+                                    orig_d,
+                                    (rate_changes[rc_i].1 as f64) / 10_000.0
+                                ),
+                                later_payments_explained: later,
+                                later_payments,
+                            });
+                        }
+                    }
+                }
+
+                // 3b. RATE_CHANGE_DATE: search all days in [min(cursor, orig_d-31)..=max(eff, orig_d+31)]
+                let mut best_rc_date: Option<(i64, Ymd, Ymd, usize)> = None;
+                for rc_i in 0..rate_changes.len() {
+                    let orig_d = rate_changes[rc_i].0;
+                    let search_start = cursor.min(orig_d.add_days(-31));
+                    let search_end = eff.max(orig_d.add_days(31));
+                    let span = search_start.days_between(search_end).min(120);
+                    for step_off in 0..=span {
+                        let shifted_d = search_start.add_days(step_off);
+                        if shifted_d == orig_d {
                             continue;
                         }
                         let mut alt_rc = rate_changes.clone();
-                        let shifted_d = orig_d.add_days(offset);
                         alt_rc[rc_i].0 = shifted_d;
                         alt_rc.sort_by_key(|(d, _)| *d);
                         if let Ok((cand, _)) = compute_single_step_split(
@@ -1757,34 +1921,219 @@ pub fn explain_loan_differences(
                             false,
                         ) {
                             if cand == rep {
-                                let dir = if offset < 0 { "early" } else { "late" };
-                                let abs_d = offset.abs();
+                                let offset = orig_d.days_between(shifted_d);
                                 let later = count_later_matches(
                                     idx,
                                     convention,
                                     false,
                                     rounding_mode,
                                     0,
+                                    base_rate_m,
                                     &alt_rc,
                                     false,
+                                    false,
                                 );
-                                causes.push(DifferenceCause {
-                                    code: "RATE_CHANGE_DATE".into(),
-                                    detail: format!(
-                                        "Rate change applied {} day{} {} ({} instead of {})",
-                                        abs_d,
-                                        if abs_d == 1 { "" } else { "s" },
-                                        dir,
-                                        shifted_d,
-                                        orig_d
-                                    ),
-                                    later_payments_explained: later,
-                                    later_payments,
-                                });
-                                break 'rc_search;
+                                let replace = match best_rc_date {
+                                    None => true,
+                                    Some((prev_off, _, _, prev_later)) => {
+                                        later > prev_later
+                                            || (later == prev_later && offset.abs() < prev_off.abs())
+                                    }
+                                };
+                                if replace {
+                                    best_rc_date = Some((offset, shifted_d, orig_d, later));
+                                }
                             }
                         }
                     }
+                }
+                if let Some((offset, shifted_d, orig_d, later)) = best_rc_date {
+                    let dir = if offset < 0 { "early" } else { "late" };
+                    let abs_d = offset.abs();
+                    causes.push(DifferenceCause {
+                        code: "RATE_CHANGE_DATE".into(),
+                        detail: format!(
+                            "Rate change applied {} day{} {} ({} instead of {})",
+                            abs_d,
+                            if abs_d == 1 { "" } else { "s" },
+                            dir,
+                            shifted_d,
+                            orig_d
+                        ),
+                        later_payments_explained: later,
+                        later_payments,
+                    });
+                }
+            }
+
+            // 3c. WRONG_RATE (#88): algebraically solve implied annual rate from reported interest & check later payments
+            if bal > 0 && rep.interest > unpaid_int && rep.fees == exp.fees {
+                let implied_int = rep.interest - unpaid_int;
+                let (yf_num, yf_den) = if expected_monthly_30_360 {
+                    (1i128, 12i128)
+                } else if eff > cursor {
+                    crate::calendar::year_fraction(cursor, eff, convention)
+                } else {
+                    (0i128, 1i128)
+                };
+                if yf_num > 0 && yf_den > 0 {
+                    let yf = (yf_num as f64) / (yf_den as f64);
+                    let raw_rate_m = ((implied_int as f64) / ((bal as f64) * yf) * 1_000_000.0).round() as i64;
+                    let mut rate_probes: Vec<i64> = Vec::new();
+                    // Probe clean roundings (0.5%, 0.25%, 0.125%, 0.1%, 0.05%, 0.01%, 0.001%) around raw_rate_m
+                    for grain in [5000i64, 2500, 1250, 1000, 500, 100, 10] {
+                        let nearest = ((raw_rate_m + grain / 2) / grain) * grain;
+                        for delta in [-grain, 0, grain] {
+                            let cand_r = nearest + delta;
+                            if (0..=10_000_000).contains(&cand_r)
+                                && cand_r != base_rate_m
+                                && !rate_probes.contains(&cand_r)
+                            {
+                                rate_probes.push(cand_r);
+                            }
+                        }
+                    }
+                    let mut best_wrong_rate: Option<(i64, usize, i64)> = None;
+                    for alt_rate_m in rate_probes {
+                        if let Ok((cand, _)) = compute_single_step_split(
+                            bal,
+                            unpaid_int,
+                            cursor,
+                            eff,
+                            amt_cents,
+                            fee_owed_now,
+                            alt_rate_m,
+                            &rate_changes,
+                            convention,
+                            rounding_mode,
+                            anchor_day,
+                            expected_monthly_30_360,
+                        ) {
+                            if cand == rep {
+                                let later = count_later_matches(
+                                    idx,
+                                    convention,
+                                    expected_monthly_30_360,
+                                    rounding_mode,
+                                    0,
+                                    alt_rate_m,
+                                    &rate_changes,
+                                    false,
+                                    false,
+                                );
+                                // Cleanliness score: prefer 0.5% / 0.25% / 0.01% over jagged 0.001% on ties
+                                let cleanliness = if alt_rate_m % 5000 == 0 {
+                                    4
+                                } else if alt_rate_m % 1000 == 0 {
+                                    3
+                                } else if alt_rate_m % 100 == 0 {
+                                    2
+                                } else {
+                                    1
+                                };
+                                let replace = match best_wrong_rate {
+                                    None => true,
+                                    Some((_, prev_later, prev_clean)) => {
+                                        later > prev_later
+                                            || (later == prev_later && cleanliness > prev_clean)
+                                    }
+                                };
+                                if replace {
+                                    best_wrong_rate = Some((alt_rate_m, later, cleanliness));
+                                }
+                            }
+                        }
+                    }
+                    if let Some((alt_rate_m, later, _)) = best_wrong_rate {
+                        causes.push(DifferenceCause {
+                            code: "WRONG_RATE".into(),
+                            detail: format!(
+                                "Annual rate {:.3}% used instead of {:.3}%",
+                                (alt_rate_m as f64) / 10_000.0,
+                                (base_rate_m as f64) / 10_000.0
+                            ),
+                            later_payments_explained: later,
+                            later_payments,
+                        });
+                    }
+                }
+            }
+
+            // 3d. DUPLICATE_PAYMENT (#88): payment posted twice (either double amount on this step or same amount as prior step reducing balance twice)
+            let is_dup_double_amt = compute_single_step_split(
+                bal,
+                unpaid_int,
+                cursor,
+                eff,
+                amt_cents.saturating_mul(2),
+                fee_owed_now,
+                base_rate_m,
+                &rate_changes,
+                convention,
+                rounding_mode,
+                anchor_day,
+                expected_monthly_30_360,
+            )
+            .is_ok_and(|(cand, _)| cand == rep);
+            let is_dup_extra_bal_drop = rep.fees == exp.fees
+                && rep.interest == exp.interest
+                && rep.principal == exp.principal
+                && (exp.balance - rep.balance) == amt_cents
+                && amt_cents > 0;
+            let is_dup_prev_step = idx > 0
+                && steps[idx - 1].2 == amt_cents
+                && (exp.balance - rep.balance) == amt_cents;
+            let is_dup_two_sequential = {
+                // Applying the payment twice on the same date: second posting pays 0 interest and `amt_cents` principal
+                let bal_after_first = exp.balance;
+                let prin_second = amt_cents.min(bal_after_first);
+                let bal_after_second = bal_after_first - prin_second;
+                rep.fees == exp.fees
+                    && rep.interest == exp.interest
+                    && ((rep.principal == exp.principal + prin_second && rep.balance == bal_after_second)
+                        || (rep.principal == exp.principal && rep.balance == bal_after_second))
+                    && prin_second > 0
+            };
+            if is_dup_double_amt || is_dup_extra_bal_drop || is_dup_prev_step || is_dup_two_sequential {
+                causes.push(DifferenceCause {
+                    code: "DUPLICATE_PAYMENT".into(),
+                    detail: format!(
+                        "Payment {} ({}¢) appears to have been posted twice",
+                        p.id, amt_cents
+                    ),
+                    later_payments_explained: later_payments,
+                    later_payments,
+                });
+            }
+
+            // 3e. INTEREST_CAPITALIZED (#88): prior unpaid interest shortfall added to principal
+            if unpaid_int > 0 {
+                let cap_bal = bal.saturating_add(unpaid_int);
+                let cap_match = compute_single_step_split(
+                    cap_bal,
+                    0,
+                    cursor,
+                    eff,
+                    amt_cents,
+                    fee_owed_now,
+                    base_rate_m,
+                    &rate_changes,
+                    convention,
+                    rounding_mode,
+                    anchor_day,
+                    expected_monthly_30_360,
+                )
+                .is_ok_and(|(cand, _)| cand == rep);
+                if cap_match || (rep.balance - exp.balance) == unpaid_int {
+                    causes.push(DifferenceCause {
+                        code: "INTEREST_CAPITALIZED".into(),
+                        detail: format!(
+                            "Prior unpaid interest ({}¢) was capitalized into principal",
+                            unpaid_int
+                        ),
+                        later_payments_explained: later_payments,
+                        later_payments,
+                    });
                 }
             }
 
@@ -1826,8 +2175,10 @@ pub fn explain_loan_differences(
                             expected_monthly_30_360,
                             rounding_mode,
                             0,
+                            base_rate_m,
                             &rate_changes,
                             true,
+                            false,
                         );
                         causes.push(DifferenceCause {
                             code: "FEE_SKIPPED".into(),
@@ -1842,7 +2193,7 @@ pub fn explain_loan_differences(
                 }
             }
 
-            // 6. ROUNDING_MODE: try the other 11 rounding modes
+            // 6. ROUNDING_MODE (#88): try ALL other 11 rounding modes (do NOT stop at first match!)
             for &alt_rm in &RoundingMode::ALL {
                 if alt_rm == rounding_mode {
                     continue;
@@ -1868,7 +2219,9 @@ pub fn explain_loan_differences(
                             expected_monthly_30_360,
                             alt_rm,
                             0,
+                            base_rate_m,
                             &rate_changes,
+                            false,
                             false,
                         );
                         causes.push(DifferenceCause {
@@ -1877,21 +2230,26 @@ pub fn explain_loan_differences(
                             later_payments_explained: later,
                             later_payments,
                         });
-                        break;
                     }
                 }
             }
 
-            // Rule 3: Rank matching causes by `later_payments_explained` descending
+            // Rule 3 (#38 & #88): Rank matching causes by `later_payments_explained` descending;
+            // on ties (e.g. single-payment loans), exact-contract-rate causes outrank solved WRONG_RATE.
             let cause_priority = |code: &str| -> u8 {
                 match code {
                     "DAY_COUNT" => 0,
-                    "ROUNDING_MODE" => 1,
+                    "RATE_CHANGE_MISSED" => 1,
                     "RATE_CHANGE_DATE" => 2,
-                    "FEE_SKIPPED" => 3,
-                    "SPLIT_REVERSED" => 4,
-                    "PAYMENT_DATE" => 5,
-                    _ => 6,
+                    "BOTH_ENDPOINTS_INCLUSIVE" => 3,
+                    "ROUNDING_MODE" => 4,
+                    "FEE_SKIPPED" => 5,
+                    "SPLIT_REVERSED" => 6,
+                    "DUPLICATE_PAYMENT" => 7,
+                    "INTEREST_CAPITALIZED" => 8,
+                    "PAYMENT_DATE" => 9,
+                    "WRONG_RATE" => 10,
+                    _ => 11,
                 }
             };
             causes.sort_by(|a, b| {
@@ -2003,6 +2361,470 @@ pub fn explain_portfolio_differences(
         core_version: format!("twinpencils-core {}", env!("CARGO_PKG_VERSION")),
         as_of: as_of.into(),
         checked: cases.len(),
+        loans_with_differences,
+        loans,
+        cause_groups,
+        errors,
+    })
+}
+
+// ==================== ISSUE #93 & #103: FULL SERVICING-LOAN VERIFICATION & PER-LOAN JSON ISOLATION ====================
+
+/// One posted payment allocation record supplied alongside `servicingLoan` (#93).
+/// Accepts either cent-denominated fields (`feesCents`/`interestCents`/`principalCents`/`balanceCents`)
+/// or USD fields (`fees`/`interest`/`principal`/`balance`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ServicingPostedPayment {
+    pub deposit_id: String,
+    #[serde(default)]
+    pub fees_cents: Option<i64>,
+    #[serde(default)]
+    pub interest_cents: Option<i64>,
+    #[serde(default)]
+    pub principal_cents: Option<i64>,
+    #[serde(default)]
+    pub balance_cents: Option<i64>,
+    #[serde(default)]
+    pub fees: Option<f64>,
+    #[serde(default)]
+    pub interest: Option<f64>,
+    #[serde(default)]
+    pub principal: Option<f64>,
+    #[serde(default)]
+    pub balance: Option<f64>,
+}
+
+/// Verification case accepting the full `ServicingLoanInput` directly alongside servicer-posted splits (#93).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ServicingVerifyCase {
+    pub servicing_loan: ServicingLoanInput,
+    pub posted: Vec<ServicingPostedPayment>,
+    #[serde(default)]
+    pub tolerance_cents: Option<i64>,
+    #[serde(default)]
+    pub seed: Option<SeedEvidence>,
+}
+
+fn posted_to_cents(
+    cents_opt: Option<i64>,
+    usd_opt: Option<f64>,
+    label: &str,
+) -> Result<Option<i64>, String> {
+    if let Some(c) = cents_opt {
+        if c.abs() > crate::MAX_MONETARY_CENTS {
+            return Err(format!("{} out of range", label));
+        }
+        return Ok(Some(c));
+    }
+    if let Some(u) = usd_opt {
+        return Ok(Some(usd_to_cents(u, label)?));
+    }
+    Ok(None)
+}
+
+/// Verify any loan accepted by `evaluate_servicing_loan` (including weekly/biweekly/semi-monthly,
+/// IO, balloons, rate floors/caps, changes, adjustments, opening handoffs, etc.) against servicer-posted splits (#93).
+pub fn verify_servicing_loan_case(
+    case: &ServicingVerifyCase,
+    as_of: &str,
+) -> Result<VerifiedLoan, String> {
+    let _ = Ymd::parse(as_of).ok_or_else(|| format!("Invalid asOf date: {}", as_of))?;
+    let tol_c = case.tolerance_cents.unwrap_or(0);
+    if !(0..=crate::MAX_MONETARY_CENTS).contains(&tol_c) {
+        return Err(format!("{} toleranceCents out of range", case.servicing_loan.id));
+    }
+    let mut loan_in = case.servicing_loan.clone();
+    if !as_of.trim().is_empty() {
+        loan_in.snapshot_date = as_of.to_string();
+    }
+    let rep = evaluate_servicing_loan(&loan_in)?;
+
+    let mut posted_map: HashMap<&str, &ServicingPostedPayment> = HashMap::new();
+    for p in &case.posted {
+        if posted_map.insert(p.deposit_id.as_str(), p).is_some() {
+            return Err(format!(
+                "{} has duplicate posted depositId {}",
+                loan_in.id, p.deposit_id
+            ));
+        }
+    }
+
+    let applied_traces: Vec<&crate::servicing::DepositAllocationTrace> = rep
+        .deposit_traces
+        .iter()
+        .filter(|t| t.active && t.applied_as_of_snapshot)
+        .collect();
+    if posted_map.len() != applied_traces.len()
+        || applied_traces
+            .iter()
+            .any(|t| !posted_map.contains_key(t.deposit_id.as_str()))
+    {
+        return Err(format!(
+            "{} needs one posted record per applied deposit ({} expected, {} supplied)",
+            loan_in.id,
+            applied_traces.len(),
+            posted_map.len()
+        ));
+    }
+
+    let mut rows = Vec::with_capacity(applied_traces.len());
+    let mut loan_payments = Vec::with_capacity(applied_traces.len());
+    for t in &applied_traces {
+        let actual = posted_map[t.deposit_id.as_str()];
+        let rep_f = posted_to_cents(actual.fees_cents, actual.fees, "posted.fees")?.unwrap_or(0);
+        let rep_i =
+            posted_to_cents(actual.interest_cents, actual.interest, "posted.interest")?.unwrap_or(0);
+        let rep_p = posted_to_cents(
+            actual.principal_cents,
+            actual.principal,
+            "posted.principal",
+        )?
+        .unwrap_or(0);
+        let rep_b = posted_to_cents(actual.balance_cents, actual.balance, "posted.balance")?
+            .unwrap_or(t.loan_principal_after_cents);
+
+        let pairs = [
+            ("interest", t.allocated_interest_cents, rep_i),
+            ("fees", t.allocated_fees_cents, rep_f),
+            ("principal", t.allocated_principal_cents, rep_p),
+            ("balance", t.loan_principal_after_cents, rep_b),
+        ];
+        let mut comparisons = Vec::with_capacity(4);
+        let mut changes = Vec::new();
+        for (field, exp_c, rep_c) in pairs {
+            let delta_c = checked_sub_i64(rep_c, exp_c, "servicingVerifyDelta")?;
+            let comp = FieldComparison {
+                field: field.into(),
+                expected: cents_to_usd(exp_c),
+                reported: cents_to_usd(rep_c),
+                delta: cents_to_usd(delta_c),
+            };
+            if delta_c.abs() > tol_c {
+                changes.push(comp.clone());
+            }
+            comparisons.push(comp);
+        }
+        loan_payments.push(LoanPayment {
+            id: t.deposit_id.clone(),
+            date: t.effective_date.clone(),
+            amount: cents_to_usd(t.gross_amount_cents),
+            principal_only: false,
+        });
+        rows.push(VerifiedRow {
+            id: t.deposit_id.clone(),
+            date: t.effective_date.clone(),
+            amount: cents_to_usd(t.gross_amount_cents),
+            comparisons,
+            changes,
+        });
+    }
+
+    let first_difference = rows.iter().find(|r| !r.changes.is_empty()).cloned();
+    let ending_balance = if let Some(last_row) = rows.last() {
+        last_row
+            .comparisons
+            .iter()
+            .find(|c| c.field == "balance")
+            .unwrap()
+            .clone()
+    } else {
+        let rem = cents_to_usd(rep.summary.remaining_principal_cents);
+        FieldComparison {
+            field: "balance".into(),
+            expected: rem,
+            reported: rem,
+            delta: 0.0,
+        }
+    };
+
+    let rate_pct = loan_in
+        .annual_rate_pct
+        .unwrap_or((loan_in.annual_rate_bps as f64) / 100.0);
+    let summary_loan = Loan {
+        id: loan_in.id.clone(),
+        loan_amount: cents_to_usd(loan_in.principal_cents),
+        annual_interest_rate: rate_pct / 100.0,
+        annual_rate_pct: Some(rate_pct),
+        term: loan_in.term_months,
+        start_date: loan_in.start_date.clone(),
+        payments: loan_payments,
+        billing_model: Some(loan_in.billing_model),
+        convention: Some(loan_in.convention),
+        rounding_mode: Some(loan_in.rounding_mode),
+        contract_payment_cents: loan_in.contract_payment_cents,
+        tolerance_cents: case.tolerance_cents,
+        due_day: loan_in.due_day,
+        first_due_date: loan_in.first_due_date.clone(),
+        due_dates: Vec::new(),
+        due_date_overrides: loan_in.due_date_overrides.clone(),
+        interest_rounding_rule: Some(loan_in.interest_rounding_rule),
+        rate_changes: Vec::new(),
+        fees: loan_in.fees.clone(),
+        early_payment_window_days: loan_in.early_payment_window_days,
+    };
+
+    Ok(VerifiedLoan {
+        core_version: format!("twinpencils-core {}", env!("CARGO_PKG_VERSION")),
+        loan: summary_loan,
+        rows,
+        first_difference,
+        seed: case.seed.clone(),
+        ending_balance_delta: ending_balance.delta,
+        ending_balance,
+    })
+}
+
+/// Explain payment-level differences on a full `ServicingVerifyCase` (#93).
+pub fn explain_servicing_loan_differences(
+    case: &ServicingVerifyCase,
+    as_of: &str,
+) -> Result<LoanDifferenceExplanation, String> {
+    let verified = verify_servicing_loan_case(case, as_of)?;
+    let mut differences: Vec<ExplainedDifference> = Vec::new();
+    let total_rows = verified.rows.len();
+    for (idx, row) in verified.rows.iter().enumerate() {
+        if row.changes.is_empty() {
+            continue;
+        }
+        let primary = row
+            .changes
+            .iter()
+            .find(|c| c.field == "fees")
+            .or_else(|| row.changes.iter().find(|c| c.field == "interest"))
+            .or_else(|| row.changes.iter().find(|c| c.field == "principal"))
+            .unwrap_or(&row.changes[0]);
+        let exp_c = usd_to_cents(primary.expected, "expected")?;
+        let rep_c = usd_to_cents(primary.reported, "reported")?;
+        let mut causes = Vec::new();
+
+        // Probe alternative day counts and rounding modes on the full servicing engine!
+        let later = total_rows.saturating_sub(idx + 1);
+        for &alt_conv in &DayCountConvention::ALL {
+            if alt_conv == case.servicing_loan.convention {
+                continue;
+            }
+            let mut probe = case.clone();
+            probe.servicing_loan.convention = alt_conv;
+            if let Ok(pv) = verify_servicing_loan_case(&probe, as_of) {
+                if pv.rows.get(idx).is_some_and(|r| r.changes.is_empty()) {
+                    let later_ok = pv.rows.iter().skip(idx + 1).filter(|r| r.changes.is_empty()).count();
+                    causes.push(DifferenceCause {
+                        code: "DAY_COUNT".into(),
+                        detail: format!(
+                            "Day count {:?} instead of {:?}",
+                            alt_conv, case.servicing_loan.convention
+                        ),
+                        later_payments_explained: later_ok,
+                        later_payments: later,
+                    });
+                }
+            }
+        }
+        for &alt_rm in &RoundingMode::ALL {
+            if alt_rm == case.servicing_loan.rounding_mode {
+                continue;
+            }
+            let mut probe = case.clone();
+            probe.servicing_loan.rounding_mode = alt_rm;
+            if let Ok(pv) = verify_servicing_loan_case(&probe, as_of) {
+                if pv.rows.get(idx).is_some_and(|r| r.changes.is_empty()) {
+                    let later_ok = pv.rows.iter().skip(idx + 1).filter(|r| r.changes.is_empty()).count();
+                    causes.push(DifferenceCause {
+                        code: "ROUNDING_MODE".into(),
+                        detail: format!(
+                            "Rounding mode {:?} instead of {:?}",
+                            alt_rm, case.servicing_loan.rounding_mode
+                        ),
+                        later_payments_explained: later_ok,
+                        later_payments: later,
+                    });
+                }
+            }
+        }
+        causes.sort_by_key(|a| std::cmp::Reverse(a.later_payments_explained));
+        differences.push(ExplainedDifference {
+            payment_id: row.id.clone(),
+            date: row.date.clone(),
+            field: primary.field.clone(),
+            expected_cents: exp_c,
+            reported_cents: rep_c,
+            delta_cents: rep_c - exp_c,
+            supported_side: "EXPECTED_CONTRACT".into(),
+            causes,
+        });
+    }
+    let primary_cause = differences
+        .first()
+        .and_then(|d| d.causes.first())
+        .map(|c| c.code.clone());
+    let end_delta_c = usd_to_cents_safe(verified.ending_balance_delta, "endingBalanceDelta")?;
+    Ok(LoanDifferenceExplanation {
+        core_version: format!("twinpencils-core {}", env!("CARGO_PKG_VERSION")),
+        loan_id: case.servicing_loan.id.clone(),
+        as_of: as_of.into(),
+        differences,
+        ending_balance_delta_cents: end_delta_c,
+        primary_cause,
+    })
+}
+
+fn extract_case_loan_id(val: &serde_json::Value, idx: usize) -> String {
+    val.get("servicingLoan")
+        .and_then(|l| l.get("id"))
+        .and_then(|v| v.as_str())
+        .or_else(|| val.get("loan").and_then(|l| l.get("id")).and_then(|v| v.as_str()))
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("cases[{}]", idx))
+}
+
+/// Verify a single JSON loan case supporting BOTH `{ loan, reported }` and `{ servicingLoan, posted }` (#93, #103).
+pub fn verify_loan_value(val: &serde_json::Value, as_of: &str) -> Result<VerifiedLoan, String> {
+    if val.get("servicingLoan").is_some() {
+        let sc: ServicingVerifyCase = diagnose_json_value_error(val, "Invalid verifyLoan servicingLoan case")?;
+        verify_servicing_loan_case(&sc, as_of)
+    } else {
+        let lc: LoanCase = diagnose_json_value_error(val, "Invalid verifyLoan case")?;
+        verify_loan(&lc, as_of)
+    }
+}
+
+/// Verify a portfolio of raw JSON loan cases (supporting both legacy and `servicingLoan` cases)
+/// without aborting when one case has malformed/missing/wrong-type fields (#93, #103).
+pub fn verify_portfolio_values(
+    values: &[serde_json::Value],
+    as_of: &str,
+) -> Result<PortfolioReport, String> {
+    let _ = Ymd::parse(as_of).ok_or_else(|| format!("Invalid asOf date: {}", as_of))?;
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut results = Vec::with_capacity(values.len());
+    let mut errors = Vec::new();
+    let mut flagged = 0usize;
+    let mut matched = 0usize;
+    let mut affected_c = 0i64;
+    let mut largest_diff_c = 0i64;
+
+    for (idx, val) in values.iter().enumerate() {
+        let lid = extract_case_loan_id(val, idx);
+        if !seen.insert(lid.clone()) {
+            errors.push(PortfolioLoanError {
+                loan_id: lid.clone(),
+                error: format!("{} (index {}): Duplicate loan ID", lid, idx),
+            });
+            continue;
+        }
+        match verify_loan_value(val, as_of) {
+            Ok(verified) => {
+                if verified.first_difference.is_some() {
+                    flagged += 1;
+                } else {
+                    matched += 1;
+                }
+                let delta_c = usd_to_cents_safe(verified.ending_balance_delta, "endingBalanceDelta")?
+                    .checked_abs()
+                    .ok_or_else(|| "portfolio.affected overflowed i64".to_string())?;
+                if delta_c > largest_diff_c {
+                    largest_diff_c = delta_c;
+                }
+                affected_c = checked_add_i64(affected_c, delta_c, "portfolio.affected")?;
+                results.push(verified);
+            }
+            Err(err) => {
+                errors.push(PortfolioLoanError {
+                    loan_id: lid.clone(),
+                    error: format!("{} (index {}): {}", lid, idx, err),
+                });
+            }
+        }
+    }
+    let totals = try_dashboard_totals(&results)?;
+    Ok(PortfolioReport {
+        core_version: format!("twinpencils-core {}", env!("CARGO_PKG_VERSION")),
+        as_of: as_of.into(),
+        checked: values.len(),
+        matched,
+        largest_difference: cents_to_usd(largest_diff_c),
+        results,
+        errors,
+        flagged,
+        affected: cents_to_usd(affected_c),
+        totals,
+    })
+}
+
+/// Explain differences on a single JSON case supporting BOTH `{ loan, reported }` and `{ servicingLoan, posted }` (#88, #93, #103).
+pub fn explain_loan_differences_value(
+    val: &serde_json::Value,
+    as_of: &str,
+) -> Result<LoanDifferenceExplanation, String> {
+    if val.get("servicingLoan").is_some() {
+        let sc: ServicingVerifyCase =
+            diagnose_json_value_error(val, "Invalid explainLoanDifferences servicingLoan case")?;
+        explain_servicing_loan_differences(&sc, as_of)
+    } else {
+        let lc: LoanCase = diagnose_json_value_error(val, "Invalid explainLoanDifferences case")?;
+        explain_loan_differences(&lc, as_of)
+    }
+}
+
+/// Explain differences across a portfolio of raw JSON cases without aborting on malformed records (#88, #93, #103).
+pub fn explain_portfolio_differences_values(
+    values: &[serde_json::Value],
+    as_of: &str,
+) -> Result<PortfolioExplanationReport, String> {
+    let _ = Ymd::parse(as_of).ok_or_else(|| format!("Invalid asOf date: {}", as_of))?;
+    let mut loans = Vec::with_capacity(values.len());
+    let mut errors = Vec::new();
+    let mut groups: BTreeMap<String, (Vec<String>, i64)> = BTreeMap::new();
+    let mut loans_with_differences = 0usize;
+
+    for (idx, val) in values.iter().enumerate() {
+        let lid = extract_case_loan_id(val, idx);
+        match explain_loan_differences_value(val, as_of) {
+            Ok(exp) => {
+                if !exp.differences.is_empty() {
+                    loans_with_differences += 1;
+                    let code = exp
+                        .primary_cause
+                        .clone()
+                        .unwrap_or_else(|| "UNEXPLAINED".into());
+                    let impact = exp.ending_balance_delta_cents.abs();
+                    let entry = groups.entry(code).or_insert_with(|| (Vec::new(), 0));
+                    entry.0.push(exp.loan_id.clone());
+                    entry.1 = checked_add_i64(entry.1, impact, "portfolioCauseImpact")?;
+                }
+                loans.push(exp);
+            }
+            Err(e) => {
+                errors.push(PortfolioLoanError {
+                    loan_id: lid.clone(),
+                    error: format!("{} (index {}): {}", lid, idx, e),
+                });
+            }
+        }
+    }
+
+    let mut cause_groups: Vec<PortfolioCauseGroup> = groups
+        .into_iter()
+        .map(|(code, (loan_ids, total_impact_cents))| PortfolioCauseGroup {
+            code,
+            loan_count: loan_ids.len(),
+            loan_ids,
+            total_impact_cents,
+        })
+        .collect();
+    cause_groups.sort_by(|a, b| {
+        b.loan_count
+            .cmp(&a.loan_count)
+            .then_with(|| b.total_impact_cents.cmp(&a.total_impact_cents))
+    });
+
+    Ok(PortfolioExplanationReport {
+        core_version: format!("twinpencils-core {}", env!("CARGO_PKG_VERSION")),
+        as_of: as_of.into(),
+        checked: values.len(),
         loans_with_differences,
         loans,
         cause_groups,

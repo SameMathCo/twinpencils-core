@@ -3,10 +3,51 @@
 //! & US federal holidays), cross-year leap/common accrual splits, Day-0 vs Day-1 conventions,
 //! and timing forensics.
 
+use crate::calendar::{resolve_rate_millionths, year_fraction, DayCountConvention};
 use crate::date::{is_leap_year, Ymd};
 use crate::rounding::{round_rational, RoundingMode};
 use crate::{checked_add_i64, checked_sub_i64, i128_to_i64_checked, MAX_MONETARY_CENTS};
 use serde::{Deserialize, Serialize};
+
+/// US holiday calendar used for business-day rollovers (#104).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum HolidayCalendar {
+    /// Federal Reserve Bank / ACH calendar (Saturday holidays do not close Friday; Sunday holidays close Monday).
+    #[default]
+    FederalReserve,
+    /// US Federal Office (OPM) calendar (Saturday holidays close Friday; Sunday holidays close Monday).
+    FederalOfficeOpm,
+}
+
+impl HolidayCalendar {
+    pub fn is_holiday(self, d: Ymd) -> bool {
+        match self {
+            Self::FederalReserve => d.is_us_federal_reserve_holiday(),
+            Self::FederalOfficeOpm => d.is_us_federal_office_holiday(),
+        }
+    }
+
+    pub fn is_business_day(self, d: Ymd, custom_holidays: &[Ymd]) -> bool {
+        !d.is_weekend() && !self.is_holiday(d) && !custom_holidays.contains(&d)
+    }
+
+    pub fn next_business_day(self, d: Ymd, custom_holidays: &[Ymd]) -> Ymd {
+        let mut cursor = d.add_days(1);
+        while !self.is_business_day(cursor, custom_holidays) {
+            cursor = cursor.add_days(1);
+        }
+        cursor
+    }
+
+    pub fn same_or_next_business_day(self, d: Ymd, custom_holidays: &[Ymd]) -> Ymd {
+        let mut cursor = d;
+        while !self.is_business_day(cursor, custom_holidays) {
+            cursor = cursor.add_days(1);
+        }
+        cursor
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -41,9 +82,10 @@ impl EffectiveDateRule {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum AccrualStartConvention {
+    #[default]
     Day0InclusiveHalfOpen,  // [start, end)
     Day1ExclusiveHalfOpen,  // (start, end]
     BothEndpointsInclusive, // [start, end]
@@ -180,7 +222,7 @@ pub fn parse_timestamp(ts: &str) -> Result<ParsedTimestamp, String> {
     })
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TimingEvaluationInput {
     pub origination_date: String,
@@ -188,10 +230,20 @@ pub struct TimingEvaluationInput {
     pub payment_captured_at: String,
     pub principal_cents: i64,
     pub payment_amount_cents: i64,
+    #[serde(default)]
     pub annual_rate_bps: i64,
+    /// Optional exact annual interest rate as a percentage (e.g. `11.987` = `11.987%`, overrides `annualRateBps`, #104).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annual_rate_pct: Option<f64>,
     pub cutoff_hour: u8,
     pub cutoff_minute: u8,
     pub accrual_start: AccrualStartConvention,
+    /// Optional day-count convention (defaults to `ACTUAL_ACTUAL`, #104).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub convention: Option<DayCountConvention>,
+    /// Optional holiday calendar (`FEDERAL_RESERVE` default, or `FEDERAL_OFFICE_OPM`, #104).
+    #[serde(default)]
+    pub holiday_calendar: HolidayCalendar,
     /// Optional servicer ledger timezone offset in minutes from UTC (e.g. -300 for EST, -480 for PST).
     /// When omitted, defaults to the capture timestamp's own offset.
     #[serde(default)]
@@ -244,6 +296,7 @@ fn effective_moment_seconds(
     rule: EffectiveDateRule,
     cutoff_hour: u8,
     cutoff_minute: u8,
+    holiday_calendar: HolidayCalendar,
     custom_holidays: &[Ymd],
 ) -> (Ymd, i64, String) {
     let cutoff_secs = (cutoff_hour as i64) * 3600 + (cutoff_minute as i64) * 60;
@@ -275,7 +328,7 @@ fn effective_moment_seconds(
             "Credited next calendar day at 00:00.".into(),
         ),
         EffectiveDateRule::NextBusinessDay => {
-            let next = parsed.local_date.next_business_day(custom_holidays);
+            let next = holiday_calendar.next_business_day(parsed.local_date, custom_holidays);
             let skip = parsed.local_date.days_between(next);
             (
                 next,
@@ -284,7 +337,7 @@ fn effective_moment_seconds(
             )
         }
         EffectiveDateRule::CutoffTimeRollover => {
-            let is_biz = parsed.local_date.is_business_day(custom_holidays);
+            let is_biz = holiday_calendar.is_business_day(parsed.local_date, custom_holidays);
             if is_biz && parsed.seconds_into_day < cutoff_secs {
                 (
                     parsed.local_date,
@@ -296,9 +349,9 @@ fn effective_moment_seconds(
                 )
             } else {
                 let rolled = if is_biz {
-                    parsed.local_date.next_business_day(custom_holidays)
+                    holiday_calendar.next_business_day(parsed.local_date, custom_holidays)
                 } else {
-                    parsed.local_date.same_or_next_business_day(custom_holidays)
+                    holiday_calendar.same_or_next_business_day(parsed.local_date, custom_holidays)
                 };
                 (
                     rolled,
@@ -348,6 +401,90 @@ fn accrual_window_epoch_secs(start: Ymd, end: Ymd, conv: AccrualStartConvention)
     }
 }
 
+/// Compute exact interest in cents over `[start_sec, end_sec)` under any `DayCountConvention`
+/// using exact rate millionths (`rate_m / 1_000_000`, #104).
+fn timing_segment_interest_cents(
+    principal_cents: i64,
+    rate_m: i64,
+    start_sec: i64,
+    end_sec: i64,
+    day_count: DayCountConvention,
+) -> Result<i64, String> {
+    if end_sec <= start_sec || principal_cents <= 0 || rate_m <= 0 {
+        return Ok(0);
+    }
+    match day_count {
+        DayCountConvention::ActualActual => {
+            let (leap, common) = split_leap_common_seconds(start_sec, end_sec);
+            let den = 1_000_000i128 * 366 * 365 * 86_400;
+            let weight = leap
+                .checked_mul(365)
+                .and_then(|a| common.checked_mul(366).and_then(|b| a.checked_add(b)))
+                .ok_or_else(|| "timing interest weight overflow".to_string())?;
+            let num = (principal_cents as i128)
+                .checked_mul(weight)
+                .and_then(|v| v.checked_mul(rate_m as i128))
+                .ok_or_else(|| "timing interest numerator overflow".to_string())?;
+            i128_to_i64_checked(round_rational(num, den, RoundingMode::RoundHalfEven), "timingInterestCents")
+        }
+        DayCountConvention::Actual365 | DayCountConvention::Actual360 => {
+            let basis: i128 = if day_count == DayCountConvention::Actual365 { 365 } else { 360 };
+            let secs = (end_sec - start_sec) as i128;
+            let den = 1_000_000i128 * basis * 86_400;
+            let num = (principal_cents as i128)
+                .checked_mul(secs)
+                .and_then(|v| v.checked_mul(rate_m as i128))
+                .ok_or_else(|| "timing interest numerator overflow".to_string())?;
+            i128_to_i64_checked(round_rational(num, den, RoundingMode::RoundHalfEven), "timingInterestCents")
+        }
+        _ => {
+            // Day-boundary conventions (`THIRTY_360`, `THIRTY_360_US`, `THIRTY_ACTUAL`, `ACTUAL_ACTUAL_ICMA`):
+            // split whole days via `year_fraction` + exact intraday pro-rata fractions of the boundary day.
+            let s_day_idx = start_sec.div_euclid(86_400);
+            let s_rem = start_sec.rem_euclid(86_400) as i128;
+            let e_day_idx = end_sec.div_euclid(86_400);
+            let e_rem = end_sec.rem_euclid(86_400) as i128;
+            let d_start = Ymd::from_epoch_days(s_day_idx);
+            let d_end = Ymd::from_epoch_days(e_day_idx);
+            let (base_n, base_d) = year_fraction(d_start, d_end, day_count);
+            // Adjust for intraday start/end seconds using the 1-day year fraction of the boundary day
+            let (mut num, mut den) = (base_n * 86_400, base_d * 86_400);
+            if s_rem > 0 {
+                let (sd_n, sd_d) = year_fraction(d_start, d_start.add_days(1), day_count);
+                // subtract (s_rem / 86400) * (sd_n / sd_d)
+                let new_num = num
+                    .checked_mul(sd_d)
+                    .and_then(|a| base_d.checked_mul(s_rem).and_then(|b| b.checked_mul(sd_n)).and_then(|c| a.checked_sub(c)))
+                    .ok_or_else(|| "timing intraday start overflow".to_string())?;
+                den = den.checked_mul(sd_d).ok_or_else(|| "timing intraday den overflow".to_string())?;
+                num = new_num;
+            }
+            if e_rem > 0 {
+                let (ed_n, ed_d) = year_fraction(d_end, d_end.add_days(1), day_count);
+                // add (e_rem / 86400) * (ed_n / ed_d)
+                let scale = den / 86_400;
+                let new_num = num
+                    .checked_mul(ed_d)
+                    .and_then(|a| scale.checked_mul(e_rem).and_then(|b| b.checked_mul(ed_n)).and_then(|c| a.checked_add(c)))
+                    .ok_or_else(|| "timing intraday end overflow".to_string())?;
+                den = den.checked_mul(ed_d).ok_or_else(|| "timing intraday den overflow".to_string())?;
+                num = new_num;
+            }
+            if num <= 0 {
+                return Ok(0);
+            }
+            let total_num = (principal_cents as i128)
+                .checked_mul(rate_m as i128)
+                .and_then(|v| v.checked_mul(num))
+                .ok_or_else(|| "timing interest numerator overflow".to_string())?;
+            let total_den = den
+                .checked_mul(1_000_000)
+                .ok_or_else(|| "timing interest denominator overflow".to_string())?;
+            i128_to_i64_checked(round_rational(total_num, total_den, RoundingMode::RoundHalfEven), "timingInterestCents")
+        }
+    }
+}
+
 pub fn evaluate_payment_timing(input: &TimingEvaluationInput) -> Result<TimingEvaluationReport, String> {
     let orig = Ymd::parse(&input.origination_date)
         .ok_or_else(|| format!("Invalid originationDate: {}", input.origination_date))?;
@@ -364,9 +501,8 @@ pub fn evaluate_payment_timing(input: &TimingEvaluationInput) -> Result<TimingEv
             MAX_MONETARY_CENTS
         ));
     }
-    if !(0..=100_000).contains(&input.annual_rate_bps) {
-        return Err("annualRateBps must be between 0 and 100000".into());
-    }
+    let rate_m = resolve_rate_millionths(input.annual_rate_bps, input.annual_rate_pct)?;
+    let day_count = input.convention.unwrap_or(DayCountConvention::ActualActual);
     if input.cutoff_hour > 23 || input.cutoff_minute > 59 {
         return Err("Cutoff hour must be 0..23 and minute 0..59".into());
     }
@@ -401,6 +537,7 @@ pub fn evaluate_payment_timing(input: &TimingEvaluationInput) -> Result<TimingEv
                 rule,
                 input.cutoff_hour,
                 input.cutoff_minute,
+                input.holiday_calendar,
                 &custom_holidays,
             );
             let (win_start, win_end) = accrual_window_epoch_secs(orig, end, conv);
@@ -409,36 +546,26 @@ pub fn evaluate_payment_timing(input: &TimingEvaluationInput) -> Result<TimingEv
             let pre_secs = (eff_epoch_sec - win_start).max(0);
             let post_secs = (win_end - eff_epoch_sec).max(0);
 
-            let (pre_leap, pre_common) = split_leap_common_seconds(win_start, eff_epoch_sec);
-            let (post_leap, post_common) = split_leap_common_seconds(eff_epoch_sec, win_end);
-
-            let den = 10_000i128 * 366 * 365 * 86_400;
-            let pre_weight = pre_leap
-                .checked_mul(365)
-                .and_then(|a| pre_common.checked_mul(366).and_then(|b| a.checked_add(b)))
-                .ok_or_else(|| "timing interest pre-payment weight overflow".to_string())?;
-            let pre_num = (input.principal_cents as i128)
-                .checked_mul(pre_weight)
-                .and_then(|v| v.checked_mul(input.annual_rate_bps as i128))
-                .ok_or_else(|| "timing interest pre-payment numerator overflow".to_string())?;
-            let pre_interest =
-                i128_to_i64_checked(round_rational(pre_num, den, RoundingMode::RoundHalfEven), "preInterestCents")?;
+            let pre_interest = timing_segment_interest_cents(
+                input.principal_cents,
+                rate_m,
+                win_start,
+                eff_epoch_sec,
+                day_count,
+            )?;
 
             // Apply payment to accrued pre-payment interest first, then principal (matching DSI waterfall)
             let applied_interest = input.payment_amount_cents.min(pre_interest);
             let applied_principal = (input.payment_amount_cents - applied_interest).min(input.principal_cents);
             let post_principal = (input.principal_cents - applied_principal).max(0);
 
-            let post_weight = post_leap
-                .checked_mul(365)
-                .and_then(|a| post_common.checked_mul(366).and_then(|b| a.checked_add(b)))
-                .ok_or_else(|| "timing interest post-payment weight overflow".to_string())?;
-            let post_num = (post_principal as i128)
-                .checked_mul(post_weight)
-                .and_then(|v| v.checked_mul(input.annual_rate_bps as i128))
-                .ok_or_else(|| "timing interest post-payment numerator overflow".to_string())?;
-            let post_interest =
-                i128_to_i64_checked(round_rational(post_num, den, RoundingMode::RoundHalfEven), "postInterestCents")?;
+            let post_interest = timing_segment_interest_cents(
+                post_principal,
+                rate_m,
+                eff_epoch_sec,
+                win_end,
+                day_count,
+            )?;
             let interest = checked_add_i64(pre_interest, post_interest, "totalInterestCents")?;
             Ok((eff_date, eff_sec, pre_secs, post_secs, interest, notes))
         };
@@ -489,8 +616,10 @@ pub fn evaluate_payment_timing(input: &TimingEvaluationInput) -> Result<TimingEv
         payment_captured_at: input.payment_captured_at.clone(),
         ledger_local_timestamp: ledger_parsed.format_iso(),
         timezone_shifted_date,
-        captured_date_is_business_day: ledger_parsed.local_date.is_business_day(&custom_holidays),
-        captured_date_is_holiday: ledger_parsed.local_date.is_us_federal_holiday()
+        captured_date_is_business_day: input
+            .holiday_calendar
+            .is_business_day(ledger_parsed.local_date, &custom_holidays),
+        captured_date_is_holiday: input.holiday_calendar.is_holiday(ledger_parsed.local_date)
             || custom_holidays.contains(&ledger_parsed.local_date),
         accrual_start: input.accrual_start,
         outcomes,
@@ -543,6 +672,7 @@ pub fn infer_payment_timing_rule(
     let exact_matches: Vec<TimingForensicsCandidate> =
         candidates.iter().filter(|c| c.exact_match).cloned().collect();
 
+    let day_count = input.convention.unwrap_or(DayCountConvention::ActualActual);
     let max_modeled = report
         .outcomes
         .iter()
@@ -551,8 +681,9 @@ pub fn infer_payment_timing_rule(
         .unwrap_or(0);
     let diagnosis = if exact_matches.len() == 1 {
         format!(
-            "Uniquely matched {} (effective {}, 0¢ error){}.",
+            "Uniquely matched {} under {} (effective {}, 0¢ error){}.",
             exact_matches[0].label,
+            day_count.label(),
             exact_matches[0].effective_date,
             if report.timezone_shifted_date {
                 " after ledger timezone date shift"
@@ -562,24 +693,58 @@ pub fn infer_payment_timing_rule(
         )
     } else if !exact_matches.is_empty() {
         format!(
-            "{} timing rules produce {}¢ (e.g. {}).",
+            "{} timing rules under {} produce {}¢ (e.g. {}).",
             exact_matches.len(),
+            day_count.label(),
             observed_interest_cents,
             exact_matches[0].label
         )
-    } else if observed_interest_cents > max_modeled {
-        let excess = checked_sub_i64(observed_interest_cents, max_modeled, "excessInterestCents")?;
-        format!(
-            "Observed {}¢ is higher than all six modeled posting rules (highest modeled rule: {}¢ by +{}¢); check for delayed clearing, custom holidays, or timezone offset differences.",
-            observed_interest_cents,
-            max_modeled,
-            excess
-        )
     } else {
-        format!(
-            "No standard effective-date rule matches {}¢ exactly (closest: {} off by {}¢).",
-            observed_interest_cents, candidates[0].label, candidates[0].delta_cents
-        )
+        // Issue #104: Try other day-count conventions before suggesting delayed clearing!
+        let mut alt_hits: Vec<String> = Vec::new();
+        for &alt_conv in &DayCountConvention::ALL {
+            if alt_conv == day_count {
+                continue;
+            }
+            let mut alt_in = input.clone();
+            alt_in.convention = Some(alt_conv);
+            if let Ok(alt_rep) = evaluate_payment_timing(&alt_in) {
+                let matched_labels: Vec<&str> = alt_rep
+                    .outcomes
+                    .iter()
+                    .filter(|o| o.total_interest_cents == observed_interest_cents)
+                    .map(|o| o.label.as_str())
+                    .collect();
+                if !matched_labels.is_empty() {
+                    alt_hits.push(format!("{} ({})", alt_conv.label(), matched_labels.join(" / ")));
+                }
+            }
+        }
+        if !alt_hits.is_empty() {
+            format!(
+                "No timing rule matched {}¢ under {}, but exact match found under alternate day count: {}.",
+                observed_interest_cents,
+                day_count.label(),
+                alt_hits.join("; ")
+            )
+        } else if observed_interest_cents > max_modeled {
+            let excess = checked_sub_i64(observed_interest_cents, max_modeled, "excessInterestCents")?;
+            format!(
+                "Observed {}¢ is higher than all six modeled posting rules under {} (highest modeled rule: {}¢ by +{}¢); check for delayed clearing, custom holidays, or timezone offset differences.",
+                observed_interest_cents,
+                day_count.label(),
+                max_modeled,
+                excess
+            )
+        } else {
+            format!(
+                "No standard effective-date rule under {} matches {}¢ exactly (closest: {} off by {}¢).",
+                day_count.label(),
+                observed_interest_cents,
+                candidates[0].label,
+                candidates[0].delta_cents
+            )
+        }
     };
 
     Ok(TimingForensicsReport {

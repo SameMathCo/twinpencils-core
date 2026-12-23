@@ -20,7 +20,7 @@ pub struct TilaPaymentRow {
     pub balance_cents: i64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TilaDisclosure {
     pub annual_percentage_rate_pct: f64,

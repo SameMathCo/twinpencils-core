@@ -131,6 +131,7 @@ fn golden_17_servicing_loans_match_every_cent_and_certify() {
                         label: "Late fee".into(),
                         waived_date: None,
                         entered_date: None,
+                        waive_entered_date: None,
                     });
                 }
                 "skip" => {
@@ -163,6 +164,7 @@ fn golden_17_servicing_loans_match_every_cent_and_certify() {
                         until: None,
                         payment: RateChangePaymentRule::Keep,
                         entered_date: None,
+                        first_due_date: None,
                     });
                 }
                 "payment_change" => {

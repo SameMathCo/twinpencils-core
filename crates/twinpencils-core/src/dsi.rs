@@ -508,6 +508,7 @@ pub(crate) fn accrue_across_rates_and_anchors(
 }
 
 /// Accrue exact interest over `[from, to)` honoring any mid-interval rate changes (integer bps wrapper).
+#[allow(dead_code)]
 pub(crate) fn accrue_across_rates(
     principal_cents: i64,
     from: Ymd,
@@ -1094,13 +1095,17 @@ pub fn replay_dsi_loan(input: &DsiInput) -> Result<DsiReport, String> {
 // View 3: DSI Re-Amortized View (Historical + Delinquent Carry + Re-projected Future)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DsiReamortInput {
     pub start_date: String,
     pub as_of_date: String,
     pub principal_cents: i64,
+    #[serde(default)]
     pub annual_rate_bps: i64,
+    /// Optional exact annual interest rate as a percentage (e.g. `11.987`, overrides `annualRateBps`, #104).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annual_rate_pct: Option<f64>,
     pub term_months: u32,
     pub convention: DayCountConvention,
     pub rounding_mode: RoundingMode,
@@ -1169,23 +1174,19 @@ pub fn evaluate_dsi_three_view(input: &DsiReamortInput) -> Result<DsiReamortRepo
     if !(1..=MAX_MONETARY_CENTS).contains(&input.principal_cents) {
         return Err(format!("principalCents must be 1..{}", MAX_MONETARY_CENTS));
     }
-    if !(0..=100_000).contains(&input.annual_rate_bps) {
-        return Err("annualRateBps must be 0..100000".into());
-    }
+    let base_rate_m = resolve_rate_millionths(input.annual_rate_bps, input.annual_rate_pct)?;
     if input.term_months == 0 || input.term_months > 360 {
         return Err("termMonths must be 1..360".into());
     }
 
-    let mut rates: Vec<(Ymd, i64)> = Vec::new();
+    let mut rates_m: Vec<(Ymd, i64)> = Vec::new();
     for rc in &input.rate_changes {
         let d = Ymd::parse(&rc.effective_date)
             .ok_or_else(|| format!("Invalid rate change date: {}", rc.effective_date))?;
-        if !(0..=100_000).contains(&rc.annual_rate_bps) {
-            return Err("Rate change annualRateBps must be 0..100000".into());
-        }
-        rates.push((d, rc.annual_rate_bps));
+        let rm = resolve_rate_millionths(rc.annual_rate_bps, rc.annual_rate_pct)?;
+        rates_m.push((d, rm));
     }
-    rates.sort_by_key(|(d, _)| *d);
+    rates_m.sort_by_key(|(d, _)| *d);
 
     let mut receipts: Vec<(Ymd, usize, &DsiReceipt)> = Vec::new();
     for (idx, p) in input.payments.iter().enumerate() {
@@ -1231,19 +1232,26 @@ pub fn evaluate_dsi_three_view(input: &DsiReamortInput) -> Result<DsiReamortRepo
     };
 
     // View 1: Original scheduled amortization
-    let orig_pmt =
-        crate::fixed_monthly::level_payment_cents(input.principal_cents, input.annual_rate_bps, input.term_months);
+    let orig_pmt = crate::fixed_monthly::try_level_payment_cents_millionths(
+        input.principal_cents,
+        base_rate_m,
+        input.term_months,
+    )?;
     let mut orig_bal = input.principal_cents;
     let mut orig_rows: Vec<(i64, i64, i64, i64, i64)> = Vec::with_capacity(periods.len());
     for &(t, p_start, p_end) in &periods {
-        let (interest, _) = accrue_across_rates(
+        let (interest, _) = accrue_across_rates_exact(
             orig_bal,
             p_start,
             p_end,
-            input.annual_rate_bps,
-            &rates,
+            base_rate_m,
+            &rates_m,
             input.convention,
             input.rounding_mode,
+            None,
+            12,
+            None,
+            None,
         )?;
         let prin = if t == input.term_months {
             orig_bal
@@ -1279,14 +1287,18 @@ pub fn evaluate_dsi_three_view(input: &DsiReamortInput) -> Result<DsiReamortRepo
     for (pay_date, _, p) in &receipts {
         let opening = act_bal;
         let days = days_between_convention(prev_pay_date, *pay_date, input.convention);
-        let (accrued, act_eff_rate) = accrue_across_rates(
+        let (accrued, act_eff_rate) = accrue_across_rates_exact(
             act_bal,
             prev_pay_date,
             *pay_date,
-            input.annual_rate_bps,
-            &rates,
+            base_rate_m,
+            &rates_m,
             input.convention,
             input.rounding_mode,
+            None,
+            12,
+            None,
+            None,
         )?;
         let int_due = checked_add_i64(act_unpaid_int, accrued, "actualInterestDueCents")?;
         let paid_int = p.amount_cents.min(int_due);
@@ -1365,14 +1377,18 @@ pub fn evaluate_dsi_three_view(input: &DsiReamortInput) -> Result<DsiReamortRepo
 
     // Trailing unpaid interest as of `as_of`
     let ending_unpaid_interest_cents = if as_of > prev_pay_date && act_bal > 0 {
-        let (trail, _) = accrue_across_rates(
+        let (trail, _) = accrue_across_rates_exact(
             act_bal,
             prev_pay_date,
             as_of,
-            input.annual_rate_bps,
-            &rates,
+            base_rate_m,
+            &rates_m,
             input.convention,
             input.rounding_mode,
+            None,
+            12,
+            None,
+            None,
         )?;
         checked_add_i64(act_unpaid_int, trail, "endingUnpaidInterestCents")?
     } else {
@@ -1437,14 +1453,18 @@ pub fn evaluate_dsi_three_view(input: &DsiReamortInput) -> Result<DsiReamortRepo
                             break;
                         }
                         if rd > cur_date && cur_bal > 0 {
-                            let (seg_i, sr) = accrue_across_rates(
+                            let (seg_i, sr) = accrue_across_rates_exact(
                                 cur_bal,
                                 cur_date,
                                 rd,
-                                input.annual_rate_bps,
-                                &rates,
+                                base_rate_m,
+                                &rates_m,
                                 input.convention,
                                 input.rounding_mode,
+                                None,
+                                12,
+                                None,
+                                None,
                             )?;
                             full_term_int =
                                 checked_add_i64(full_term_int, seg_i, "partialTermInterestCents")?;
@@ -1454,14 +1474,18 @@ pub fn evaluate_dsi_three_view(input: &DsiReamortInput) -> Result<DsiReamortRepo
                         cur_bal = r_bal;
                     }
                     if p_end > cur_date && cur_bal > 0 {
-                        let (tail_int, r2) = accrue_across_rates(
+                        let (tail_int, r2) = accrue_across_rates_exact(
                             cur_bal,
                             cur_date,
                             p_end,
-                            input.annual_rate_bps,
-                            &rates,
+                            base_rate_m,
+                            &rates_m,
                             input.convention,
                             input.rounding_mode,
+                            None,
+                            12,
+                            None,
+                            None,
                         )?;
                         full_term_int =
                             checked_add_i64(full_term_int, tail_int, "partialTermInterestCents")?;
@@ -1487,14 +1511,18 @@ pub fn evaluate_dsi_three_view(input: &DsiReamortInput) -> Result<DsiReamortRepo
                 } else {
                     (p_start, days_between_convention(p_start, p_end, input.convention))
                 };
-                let (interest, eff_rate) = accrue_across_rates(
+                let (interest, eff_rate) = accrue_across_rates_exact(
                     re_bal,
                     anchor_from,
                     p_end,
-                    input.annual_rate_bps,
-                    &rates,
+                    base_rate_m,
+                    &rates_m,
                     input.convention,
                     input.rounding_mode,
+                    None,
+                    12,
+                    None,
+                    None,
                 )?;
                 (re_bal, interest, 0, re_bal, dsi_days, true, "DELINQUENT".to_string(), eff_rate, p_end)
             } else {
@@ -1510,18 +1538,23 @@ pub fn evaluate_dsi_three_view(input: &DsiReamortInput) -> Result<DsiReamortRepo
                 } else {
                     (p_start, days_between_convention(p_start, p_end, input.convention))
                 };
-                let (interest, eff_rate) = accrue_across_rates(
+                let (interest, eff_rate) = accrue_across_rates_exact(
                     re_bal,
                     anchor_from,
                     p_end,
-                    input.annual_rate_bps,
-                    &rates,
+                    base_rate_m,
+                    &rates_m,
                     input.convention,
                     input.rounding_mode,
+                    None,
+                    12,
+                    None,
+                    None,
                 )?;
                 let pmt = *re_future_pmt.get_or_insert_with(|| {
                     if re_bal > 0 && rem_terms > 0 {
-                        crate::fixed_monthly::level_payment_cents(re_bal, eff_rate, rem_terms)
+                        crate::fixed_monthly::try_level_payment_cents_millionths(re_bal, eff_rate, rem_terms)
+                            .unwrap_or(0)
                     } else {
                         0
                     }
@@ -1539,7 +1572,7 @@ pub fn evaluate_dsi_three_view(input: &DsiReamortInput) -> Result<DsiReamortRepo
             };
 
         // True micro-cents (1 cent = 1,000,000 µ¢) matching calendar::calculate_payoff_quote:
-        // half-even rounding, active effective period rate, and leap-year-aware basis for ACTUAL_ACTUAL/THIRTY_ACTUAL.
+        // half-even rounding, active effective period rate (exact millionths), and leap-year-aware basis.
         let basis_days: i128 = match input.convention {
             DayCountConvention::ActualActual | DayCountConvention::ThirtyActual => {
                 crate::date::days_in_year(per_diem_date.year) as i128
@@ -1554,10 +1587,9 @@ pub fn evaluate_dsi_three_view(input: &DsiReamortInput) -> Result<DsiReamortRepo
         };
         let per_diem_num = (re_start as i128)
             .checked_mul(row_eff_rate as i128)
-            .and_then(|v| v.checked_mul(1_000_000))
             .ok_or_else(|| "reAmortizedPerDiemMicroCents overflow".to_string())?;
         let per_diem_micro = i128_to_i64_checked(
-            crate::rounding::round_rational(per_diem_num, 10_000 * basis_days, RoundingMode::RoundHalfEven),
+            crate::rounding::round_rational(per_diem_num, basis_days, RoundingMode::RoundHalfEven),
             "reAmortizedPerDiemMicroCents",
         )?;
         let re_total_payment = checked_add_i64(re_int, re_prin, "reAmortizedTotalPaymentCents")?;

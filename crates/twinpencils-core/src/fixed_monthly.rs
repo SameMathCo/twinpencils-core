@@ -9,6 +9,7 @@ use serde_json::Value;
 
 pub const FIXED_MONTHLY_VERSION: &str = "fixed-monthly.v1";
 const MONTHLY_DIVISOR: u64 = 120_000;
+const MONTHLY_DIVISOR_MILLIONTHS: u64 = 12_000_000;
 
 pub fn monthly_interest_cents(opening_cents: i64, annual_rate_bps: i64) -> i64 {
     if opening_cents <= 0 || annual_rate_bps <= 0 {
@@ -23,6 +24,70 @@ pub fn monthly_interest_cents(opening_cents: i64, annual_rate_bps: i64) -> i64 {
         "monthlyInterestCents",
     )
     .expect("monthly_interest_cents arithmetic overflow")
+}
+
+/// Exact monthly interest in cents using rate millionths (`120_000` = `12.00%`, `119_870` = `11.987%`, #104).
+pub fn try_monthly_interest_cents_millionths(
+    opening_cents: i64,
+    rate_millionths: i64,
+) -> Result<i64, String> {
+    if opening_cents <= 0 || rate_millionths <= 0 {
+        return Ok(0);
+    }
+    let num = (opening_cents as i128)
+        .checked_mul(rate_millionths as i128)
+        .ok_or_else(|| "monthlyInterestCents numerator overflow".to_string())?;
+    crate::i128_to_i64_checked(
+        round_rational(num, MONTHLY_DIVISOR_MILLIONTHS as i128, RoundingMode::RoundHalfEven),
+        "monthlyInterestCents",
+    )
+}
+
+/// Checked, bounded exact level monthly payment calculator using exact rate millionths (`0..=10_000_000`, #104).
+pub fn try_level_payment_cents_millionths(
+    principal_cents: i64,
+    rate_millionths: i64,
+    term_months: u32,
+) -> Result<i64, String> {
+    if !(0..=crate::MAX_MONETARY_CENTS).contains(&principal_cents) {
+        return Err(format!(
+            "principalCents must be 0..={}",
+            crate::MAX_MONETARY_CENTS
+        ));
+    }
+    if !(0..=10_000_000).contains(&rate_millionths) {
+        return Err("annualRate must be 0..=1000% (100000 bps)".into());
+    }
+    if term_months == 0 || term_months > 480 {
+        return Err("termMonths must be 1..=480".into());
+    }
+    if principal_cents == 0 {
+        return Ok(0);
+    }
+    let p = BigUint::from_u64(principal_cents as u64);
+    let n = BigUint::from_u64(term_months as u64);
+    if rate_millionths == 0 {
+        return half_even_big(&p, &n)
+            .to_i64()
+            .ok_or_else(|| "regularPaymentCents overflowed i64".to_string());
+    }
+    // Reduce r = rate_millionths / 12_000_000 by gcd for faster BigUint powers
+    let mut a = rate_millionths as u64;
+    let mut b = MONTHLY_DIVISOR_MILLIONTHS;
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    let rn = BigUint::from_u64((rate_millionths as u64) / a);
+    let rd = BigUint::from_u64(MONTHLY_DIVISOR_MILLIONTHS / a);
+    let growth = rd.add(&rn).pow(term_months);
+    let base_pow = rd.pow(term_months);
+    let numerator = p.mul(&rn).mul(&growth);
+    let denominator = rd.mul(&growth.sub(&base_pow));
+    half_even_big(&numerator, &denominator)
+        .to_i64()
+        .ok_or_else(|| "regularPaymentCents overflowed i64".to_string())
 }
 
 /// Checked, bounded exact level monthly payment calculator (BigUint half-even).
@@ -43,25 +108,7 @@ pub fn try_level_payment_cents(
     if term_months == 0 || term_months > 360 {
         return Err("termMonths must be 1..=360".into());
     }
-    if principal_cents == 0 {
-        return Ok(0);
-    }
-    let p = BigUint::from_u64(principal_cents as u64);
-    let b = BigUint::from_u64(annual_rate_bps as u64);
-    let n = BigUint::from_u64(term_months as u64);
-    if b.is_zero() {
-        return half_even_big(&p, &n)
-            .to_i64()
-            .ok_or_else(|| "regularPaymentCents overflowed i64".to_string());
-    }
-    let div = BigUint::from_u64(MONTHLY_DIVISOR);
-    let growth = div.add(&b).pow(term_months);
-    let base_pow = div.pow(term_months);
-    let numerator = p.mul(&b).mul(&growth);
-    let denominator = div.mul(&growth.sub(&base_pow));
-    half_even_big(&numerator, &denominator)
-        .to_i64()
-        .ok_or_else(|| "regularPaymentCents overflowed i64".to_string())
+    try_level_payment_cents_millionths(principal_cents, annual_rate_bps * 100, term_months)
 }
 
 pub fn level_payment_cents(principal_cents: i64, annual_rate_bps: i64, term_months: u32) -> i64 {
@@ -209,6 +256,66 @@ pub fn calculate_fixed_monthly_value(input: &Value) -> FixedMonthlyOutcome {
     }
 
     FixedMonthlyOutcome::Ok(build_fixed_monthly_schedule(start, ints[0], ints[1], ints[2] as u32))
+}
+
+pub fn try_build_fixed_monthly_schedule_with_rate_pct(
+    start: Ymd,
+    principal_cents: i64,
+    annual_rate_bps: i64,
+    annual_rate_pct: Option<f64>,
+    term_months: u32,
+) -> Result<FixedMonthlySchedule, String> {
+    if term_months == 0 || term_months > 360 {
+        return Err("termMonths must be 1..360".into());
+    }
+    let rate_m = crate::calendar::resolve_rate_millionths(annual_rate_bps, annual_rate_pct)?;
+    if !(1..=crate::MAX_MONETARY_CENTS).contains(&principal_cents) || !(0..=1_000_000).contains(&rate_m) {
+        return Err(format!(
+            "principalCents must be 1..={} and annual rate 0..=100% (10000 bps)",
+            crate::MAX_MONETARY_CENTS
+        ));
+    }
+    let regular_payment_cents = try_level_payment_cents_millionths(principal_cents, rate_m, term_months)?;
+    let mut schedule = Vec::with_capacity(term_months as usize);
+    let mut balance = principal_cents;
+    let mut total_interest_cents = 0i64;
+
+    for period in 1..=term_months {
+        let interest_cents = try_monthly_interest_cents_millionths(balance, rate_m)?;
+        let principal = if period == term_months {
+            balance
+        } else {
+            (regular_payment_cents - interest_cents).max(0).min(balance)
+        };
+        let payment_cents = crate::checked_add_i64(principal, interest_cents, "paymentCents")?;
+        let due = start
+            .try_add_months(period as i32, Some(start.day))
+            .filter(|d| (0..=9999).contains(&d.year))
+            .ok_or_else(|| format!("Schedule due date at period {} exceeds supported 4-digit ISO year range 0000..=9999", period))?;
+        let closing = balance - principal;
+        total_interest_cents = crate::checked_add_i64(total_interest_cents, interest_cents, "totalInterestCents")?;
+        schedule.push(FixedMonthlyPeriod {
+            period,
+            due_date: due.to_iso(),
+            opening_cents: balance,
+            interest_cents,
+            principal_cents: principal,
+            payment_cents,
+            closing_cents: closing,
+        });
+        balance = closing;
+    }
+
+    let total_payment_cents = crate::checked_add_i64(principal_cents, total_interest_cents, "totalPaymentCents")?;
+    Ok(FixedMonthlySchedule {
+        version: FIXED_MONTHLY_VERSION.into(),
+        ok: true,
+        currency: "USD".into(),
+        regular_payment_cents,
+        total_interest_cents,
+        total_payment_cents,
+        schedule,
+    })
 }
 
 pub(crate) fn try_build_fixed_monthly_schedule_with_max_rate(

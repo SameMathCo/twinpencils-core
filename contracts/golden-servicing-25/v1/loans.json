@@ -1,0 +1,3716 @@
+{
+  "about": "Made-up loans with exact expected results, second set. Amounts are in cents. lastBill is the last payment if every later bill is paid on its due date.",
+  "contracts": {
+    "D": {
+      "name": "Every two weeks, daily interest",
+      "method": "daily",
+      "principalCents": 600000,
+      "annualRatePct": "19.5",
+      "made": "2026-01-09",
+      "firstDue": "2026-01-23",
+      "payments": 52,
+      "due": "every 14 days",
+      "paymentCents": 13970,
+      "terms": [
+        "Payments are due every 14 days.",
+        "Interest builds up every day: unpaid principal x yearly rate / 365.",
+        "Interest is rounded to the cent, half up, when a payment is credited and on the report date. A rate change does not round.",
+        "No interest on unpaid interest or fees.",
+        "Payments go to fees, then interest, then principal. A payment counts on the day it arrives.",
+        "An unpaid fee is owed, but does not make a bill late.",
+        "The last payment is whatever is left. After the last due date, everything owed is past due."
+      ]
+    },
+    "E": {
+      "name": "Twice a month, daily interest",
+      "method": "daily",
+      "principalCents": 400000,
+      "annualRatePct": "24",
+      "made": "2026-01-20",
+      "firstDue": "2026-01-31",
+      "payments": 24,
+      "due": "on the 15th and the last day of the month",
+      "paymentCents": 18760,
+      "terms": [
+        "Payments are due on the 15th and on the last day of each month.",
+        "Interest builds up every day: unpaid principal x yearly rate / 365.",
+        "Interest is rounded to the cent, half up, when a payment is credited and on the report date. A rate change does not round.",
+        "No interest on unpaid interest or fees.",
+        "Payments go to fees, then interest, then principal. A payment counts on the day it arrives.",
+        "An unpaid fee is owed, but does not make a bill late.",
+        "The last payment is whatever is left. After the last due date, everything owed is past due."
+      ]
+    },
+    "F": {
+      "name": "Interest only for six months, then 30 equal payments",
+      "method": "monthly",
+      "principalCents": 1500000,
+      "annualRatePct": "14",
+      "made": "2026-01-15",
+      "firstDue": "2026-02-15",
+      "payments": 36,
+      "due": "on the 15th",
+      "interestOnlyPayments": 6,
+      "paymentCents": 59548,
+      "terms": [
+        "The first six bills are interest only. After that, 30 bills of the payment above. It was set when the loan was made and does not change when the borrower pays extra.",
+        "Each bill covers 1/12 of a year of interest on the principal owed on its due date, before that day's payment, however many days the month has.",
+        "A payment that arrives up to 15 days before a due date counts on the due date.",
+        "A late payment costs no extra interest when it arrives before the next due date.",
+        "Between two due dates, interest is the month's interest x days / 30, on 30-day months. This is for payoffs, report dates and the time after the last due date.",
+        "Payments go to fees, then all interest that is due, then principal.",
+        "The last payment is whatever is left. After the last due date, everything owed is past due."
+      ]
+    },
+    "G": {
+      "name": "A large last payment",
+      "method": "monthly",
+      "principalCents": 500000,
+      "annualRatePct": "15",
+      "made": "2026-01-15",
+      "firstDue": "2026-02-15",
+      "payments": 12,
+      "due": "on the 15th",
+      "paymentCents": 24243,
+      "terms": [
+        "The payment is worked out over 24 months, and everything that is left is due with the 12th.",
+        "Each bill covers 1/12 of a year of interest on the principal owed on its due date, before that day's payment, however many days the month has.",
+        "A payment that arrives up to 15 days before a due date counts on the due date.",
+        "A late payment costs no extra interest when it arrives before the next due date.",
+        "Between two due dates, interest is the month's interest x days / 30, on 30-day months. This is for payoffs, report dates and the time after the last due date.",
+        "Payments go to fees, then all interest that is due, then principal.",
+        "The last payment is whatever is left. After the last due date, everything owed is past due."
+      ]
+    },
+    "H": {
+      "name": "Daily interest, with changes during hardship",
+      "method": "daily",
+      "principalCents": 1200000,
+      "annualRatePct": "18",
+      "made": "2026-01-15",
+      "firstDue": "2026-02-15",
+      "payments": 36,
+      "due": "on the 15th",
+      "paymentCents": 43371,
+      "terms": [
+        "A change can ask for a new payment. It is level over the real due dates that are left, on the principal owed at the new rate, counted from the last due date. It starts with the next bill.",
+        "Missed payments that are moved to the end come after the last due date, at the regular payment.",
+        "Principal that is set aside carries no interest and is paid last.",
+        "Interest builds up every day: unpaid principal x yearly rate / 365.",
+        "Interest is rounded to the cent, half up, when a payment is credited and on the report date. A rate change does not round.",
+        "No interest on unpaid interest or fees.",
+        "Payments go to fees, then interest, then principal. A payment counts on the day it arrives.",
+        "An unpaid fee is owed, but does not make a bill late.",
+        "The last payment is whatever is left. After the last due date, everything owed is past due."
+      ]
+    },
+    "K": {
+      "name": "Daily interest, first bill after 46 days",
+      "method": "daily",
+      "principalCents": 1000000,
+      "annualRatePct": "12",
+      "made": "2026-01-10",
+      "firstDue": "2026-02-25",
+      "payments": 12,
+      "due": "on the 25th",
+      "paymentCents": 89259,
+      "terms": [
+        "The borrower picked the 25th. The payment is level over the real due dates, first period included.",
+        "Interest builds up every day: unpaid principal x yearly rate / 365.",
+        "Interest is rounded to the cent, half up, when a payment is credited and on the report date. A rate change does not round.",
+        "No interest on unpaid interest or fees.",
+        "Payments go to fees, then interest, then principal. A payment counts on the day it arrives.",
+        "An unpaid fee is owed, but does not make a bill late.",
+        "The last payment is whatever is left. After the last due date, everything owed is past due."
+      ]
+    },
+    "M": {
+      "name": "Monthly interest on the unpaid balance",
+      "method": "monthly",
+      "principalCents": 1000000,
+      "annualRatePct": "12",
+      "made": "2026-01-15",
+      "firstDue": "2026-02-15",
+      "payments": 24,
+      "due": "on the 15th",
+      "paymentCents": 47073,
+      "terms": [
+        "Each bill covers 1/12 of a year of interest on the principal owed on its due date, before that day's payment, however many days the month has.",
+        "A payment that arrives up to 15 days before a due date counts on the due date.",
+        "A late payment costs no extra interest when it arrives before the next due date.",
+        "Between two due dates, interest is the month's interest x days / 30, on 30-day months. This is for payoffs, report dates and the time after the last due date.",
+        "Payments go to fees, then all interest that is due, then principal.",
+        "The last payment is whatever is left. After the last due date, everything owed is past due."
+      ]
+    }
+  },
+  "scenarios": [
+    {
+      "id": "D1",
+      "contract": "D",
+      "title": "Every payment on time",
+      "events": [
+        {
+          "type": "payment",
+          "id": "P1",
+          "date": "2026-01-23",
+          "cents": 13970
+        },
+        {
+          "type": "payment",
+          "id": "P2",
+          "date": "2026-02-06",
+          "cents": 13970
+        },
+        {
+          "type": "payment",
+          "id": "P3",
+          "date": "2026-02-20",
+          "cents": 13970
+        },
+        {
+          "type": "payment",
+          "id": "P4",
+          "date": "2026-03-06",
+          "cents": 13970
+        },
+        {
+          "type": "payment",
+          "id": "P5",
+          "date": "2026-03-20",
+          "cents": 13970
+        },
+        {
+          "type": "payment",
+          "id": "P6",
+          "date": "2026-04-03",
+          "cents": 13970
+        }
+      ],
+      "expected": [
+        {
+          "reportDate": "2026-04-08",
+          "payments": [
+            {
+              "id": "P1",
+              "feesCents": 0,
+              "interestCents": 4488,
+              "principalCents": 9482,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P2",
+              "feesCents": 0,
+              "interestCents": 4417,
+              "principalCents": 9553,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P3",
+              "feesCents": 0,
+              "interestCents": 4345,
+              "principalCents": 9625,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P4",
+              "feesCents": 0,
+              "interestCents": 4273,
+              "principalCents": 9697,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P5",
+              "feesCents": 0,
+              "interestCents": 4201,
+              "principalCents": 9769,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P6",
+              "feesCents": 0,
+              "interestCents": 4128,
+              "principalCents": 9842,
+              "overpaidCents": 0
+            }
+          ],
+          "principalCents": 542032,
+          "unpaidInterestCents": 1448,
+          "unpaidFeesCents": 0,
+          "payoffCents": 543480,
+          "pastDueCents": 0,
+          "daysPastDue": 0,
+          "overpaidCents": 0,
+          "lastBill": {
+            "date": "2028-01-07",
+            "cents": 13967
+          }
+        }
+      ]
+    },
+    {
+      "id": "D2",
+      "contract": "D",
+      "title": "One payment skipped by agreement, added at the end",
+      "events": [
+        {
+          "type": "payment",
+          "id": "P1",
+          "date": "2026-01-23",
+          "cents": 13970
+        },
+        {
+          "type": "payment",
+          "id": "P2",
+          "date": "2026-02-06",
+          "cents": 13970
+        },
+        {
+          "type": "skip",
+          "date": "2026-02-10",
+          "dueDate": "2026-02-20"
+        },
+        {
+          "type": "payment",
+          "id": "P3",
+          "date": "2026-03-06",
+          "cents": 13970
+        },
+        {
+          "type": "payment",
+          "id": "P4",
+          "date": "2026-03-20",
+          "cents": 13970
+        }
+      ],
+      "expected": [
+        {
+          "reportDate": "2026-02-28",
+          "payments": [
+            {
+              "id": "P1",
+              "feesCents": 0,
+              "interestCents": 4488,
+              "principalCents": 9482,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P2",
+              "feesCents": 0,
+              "interestCents": 4417,
+              "principalCents": 9553,
+              "overpaidCents": 0
+            }
+          ],
+          "principalCents": 580965,
+          "unpaidInterestCents": 6828,
+          "unpaidFeesCents": 0,
+          "payoffCents": 587793,
+          "pastDueCents": 0,
+          "daysPastDue": 0,
+          "overpaidCents": 0,
+          "lastBill": {
+            "date": "2028-01-21",
+            "cents": 20230
+          }
+        },
+        {
+          "reportDate": "2026-03-25",
+          "payments": [
+            {
+              "id": "P1",
+              "feesCents": 0,
+              "interestCents": 4488,
+              "principalCents": 9482,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P2",
+              "feesCents": 0,
+              "interestCents": 4417,
+              "principalCents": 9553,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P3",
+              "feesCents": 0,
+              "interestCents": 8691,
+              "principalCents": 5279,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P4",
+              "feesCents": 0,
+              "interestCents": 4306,
+              "principalCents": 9664,
+              "overpaidCents": 0
+            }
+          ],
+          "principalCents": 566022,
+          "unpaidInterestCents": 1512,
+          "unpaidFeesCents": 0,
+          "payoffCents": 567534,
+          "pastDueCents": 0,
+          "daysPastDue": 0,
+          "overpaidCents": 0,
+          "lastBill": {
+            "date": "2028-01-21",
+            "cents": 20230
+          }
+        }
+      ]
+    },
+    {
+      "id": "D3",
+      "contract": "D",
+      "title": "Two bills paid at once, every four weeks",
+      "events": [
+        {
+          "type": "payment",
+          "id": "P1",
+          "date": "2026-02-06",
+          "cents": 27940
+        },
+        {
+          "type": "payment",
+          "id": "P2",
+          "date": "2026-03-06",
+          "cents": 27940
+        },
+        {
+          "type": "payment",
+          "id": "P3",
+          "date": "2026-04-03",
+          "cents": 27940
+        }
+      ],
+      "expected": [
+        {
+          "reportDate": "2026-02-05",
+          "payments": [],
+          "principalCents": 600000,
+          "unpaidInterestCents": 8655,
+          "unpaidFeesCents": 0,
+          "payoffCents": 608655,
+          "pastDueCents": 13970,
+          "daysPastDue": 13,
+          "overpaidCents": 0
+        },
+        {
+          "reportDate": "2026-02-06",
+          "payments": [
+            {
+              "id": "P1",
+              "feesCents": 0,
+              "interestCents": 8975,
+              "principalCents": 18965,
+              "overpaidCents": 0
+            }
+          ],
+          "principalCents": 581035,
+          "unpaidInterestCents": 0,
+          "unpaidFeesCents": 0,
+          "payoffCents": 581035,
+          "pastDueCents": 0,
+          "daysPastDue": 0,
+          "overpaidCents": 0,
+          "lastBill": {
+            "date": "2028-01-07",
+            "cents": 14070
+          }
+        },
+        {
+          "reportDate": "2026-03-05",
+          "payments": [
+            {
+              "id": "P1",
+              "feesCents": 0,
+              "interestCents": 8975,
+              "principalCents": 18965,
+              "overpaidCents": 0
+            }
+          ],
+          "principalCents": 581035,
+          "unpaidInterestCents": 8381,
+          "unpaidFeesCents": 0,
+          "payoffCents": 589416,
+          "pastDueCents": 13970,
+          "daysPastDue": 13,
+          "overpaidCents": 0
+        },
+        {
+          "reportDate": "2026-04-08",
+          "payments": [
+            {
+              "id": "P1",
+              "feesCents": 0,
+              "interestCents": 8975,
+              "principalCents": 18965,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P2",
+              "feesCents": 0,
+              "interestCents": 8692,
+              "principalCents": 19248,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P3",
+              "feesCents": 0,
+              "interestCents": 8404,
+              "principalCents": 19536,
+              "overpaidCents": 0
+            }
+          ],
+          "principalCents": 542251,
+          "unpaidInterestCents": 1448,
+          "unpaidFeesCents": 0,
+          "payoffCents": 543699,
+          "pastDueCents": 0,
+          "daysPastDue": 0,
+          "overpaidCents": 0,
+          "lastBill": {
+            "date": "2028-01-07",
+            "cents": 14275
+          }
+        }
+      ]
+    },
+    {
+      "id": "D4",
+      "contract": "D",
+      "title": "The next bill paid nine days early",
+      "events": [
+        {
+          "type": "payment",
+          "id": "P1",
+          "date": "2026-01-23",
+          "cents": 13970
+        },
+        {
+          "type": "payment",
+          "id": "P2",
+          "date": "2026-02-06",
+          "cents": 13970
+        },
+        {
+          "type": "payment",
+          "id": "P3",
+          "date": "2026-02-11",
+          "cents": 13970
+        },
+        {
+          "type": "payment",
+          "id": "P4",
+          "date": "2026-03-06",
+          "cents": 13970
+        }
+      ],
+      "expected": [
+        {
+          "reportDate": "2026-02-12",
+          "payments": [
+            {
+              "id": "P1",
+              "feesCents": 0,
+              "interestCents": 4488,
+              "principalCents": 9482,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P2",
+              "feesCents": 0,
+              "interestCents": 4417,
+              "principalCents": 9553,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P3",
+              "feesCents": 0,
+              "interestCents": 1552,
+              "principalCents": 12418,
+              "overpaidCents": 0
+            }
+          ],
+          "principalCents": 568547,
+          "unpaidInterestCents": 304,
+          "unpaidFeesCents": 0,
+          "payoffCents": 568851,
+          "pastDueCents": 0,
+          "daysPastDue": 0,
+          "overpaidCents": 0,
+          "lastBill": {
+            "date": "2028-01-07",
+            "cents": 13849
+          }
+        },
+        {
+          "reportDate": "2026-03-10",
+          "payments": [
+            {
+              "id": "P1",
+              "feesCents": 0,
+              "interestCents": 4488,
+              "principalCents": 9482,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P2",
+              "feesCents": 0,
+              "interestCents": 4417,
+              "principalCents": 9553,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P3",
+              "feesCents": 0,
+              "interestCents": 1552,
+              "principalCents": 12418,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P4",
+              "feesCents": 0,
+              "interestCents": 6986,
+              "principalCents": 6984,
+              "overpaidCents": 0
+            }
+          ],
+          "principalCents": 561563,
+          "unpaidInterestCents": 1200,
+          "unpaidFeesCents": 0,
+          "payoffCents": 562763,
+          "pastDueCents": 0,
+          "daysPastDue": 0,
+          "overpaidCents": 0,
+          "lastBill": {
+            "date": "2028-01-07",
+            "cents": 13849
+          }
+        }
+      ]
+    },
+    {
+      "id": "E1",
+      "contract": "E",
+      "title": "Every payment on time, over the end of February",
+      "events": [
+        {
+          "type": "payment",
+          "id": "P1",
+          "date": "2026-01-31",
+          "cents": 18760
+        },
+        {
+          "type": "payment",
+          "id": "P2",
+          "date": "2026-02-15",
+          "cents": 18760
+        },
+        {
+          "type": "payment",
+          "id": "P3",
+          "date": "2026-02-28",
+          "cents": 18760
+        },
+        {
+          "type": "payment",
+          "id": "P4",
+          "date": "2026-03-15",
+          "cents": 18760
+        },
+        {
+          "type": "payment",
+          "id": "P5",
+          "date": "2026-03-31",
+          "cents": 18760
+        },
+        {
+          "type": "payment",
+          "id": "P6",
+          "date": "2026-04-15",
+          "cents": 18760
+        }
+      ],
+      "expected": [
+        {
+          "reportDate": "2026-04-20",
+          "payments": [
+            {
+              "id": "P1",
+              "feesCents": 0,
+              "interestCents": 2893,
+              "principalCents": 15867,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P2",
+              "feesCents": 0,
+              "interestCents": 3789,
+              "principalCents": 14971,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P3",
+              "feesCents": 0,
+              "interestCents": 3156,
+              "principalCents": 15604,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P4",
+              "feesCents": 0,
+              "interestCents": 3487,
+              "principalCents": 15273,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P5",
+              "feesCents": 0,
+              "interestCents": 3559,
+              "principalCents": 15201,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P6",
+              "feesCents": 0,
+              "interestCents": 3187,
+              "principalCents": 15573,
+              "overpaidCents": 0
+            }
+          ],
+          "principalCents": 307511,
+          "unpaidInterestCents": 1011,
+          "unpaidFeesCents": 0,
+          "payoffCents": 308522,
+          "pastDueCents": 0,
+          "daysPastDue": 0,
+          "overpaidCents": 0,
+          "lastBill": {
+            "date": "2027-01-15",
+            "cents": 18750
+          }
+        }
+      ]
+    },
+    {
+      "id": "E2",
+      "contract": "E",
+      "title": "Paid off between two due dates",
+      "events": [
+        {
+          "type": "payment",
+          "id": "P1",
+          "date": "2026-01-31",
+          "cents": 18760
+        },
+        {
+          "type": "payment",
+          "id": "P2",
+          "date": "2026-02-15",
+          "cents": 18760
+        },
+        {
+          "type": "payment",
+          "id": "P3",
+          "date": "2026-02-28",
+          "cents": 18760
+        },
+        {
+          "type": "payment",
+          "id": "P4",
+          "date": "2026-03-15",
+          "cents": 18760
+        },
+        {
+          "type": "payment",
+          "id": "P5",
+          "date": "2026-03-20",
+          "cents": 339397,
+          "payoff": true
+        }
+      ],
+      "expected": [
+        {
+          "reportDate": "2026-03-20",
+          "payments": [
+            {
+              "id": "P1",
+              "feesCents": 0,
+              "interestCents": 2893,
+              "principalCents": 15867,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P2",
+              "feesCents": 0,
+              "interestCents": 3789,
+              "principalCents": 14971,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P3",
+              "feesCents": 0,
+              "interestCents": 3156,
+              "principalCents": 15604,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P4",
+              "feesCents": 0,
+              "interestCents": 3487,
+              "principalCents": 15273,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P5",
+              "feesCents": 0,
+              "interestCents": 1112,
+              "principalCents": 338285,
+              "overpaidCents": 0
+            }
+          ],
+          "principalCents": 0,
+          "unpaidInterestCents": 0,
+          "unpaidFeesCents": 0,
+          "payoffCents": 0,
+          "pastDueCents": 0,
+          "daysPastDue": 0,
+          "overpaidCents": 0,
+          "closed": "2026-03-20"
+        },
+        {
+          "reportDate": "2026-04-20",
+          "payments": [
+            {
+              "id": "P1",
+              "feesCents": 0,
+              "interestCents": 2893,
+              "principalCents": 15867,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P2",
+              "feesCents": 0,
+              "interestCents": 3789,
+              "principalCents": 14971,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P3",
+              "feesCents": 0,
+              "interestCents": 3156,
+              "principalCents": 15604,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P4",
+              "feesCents": 0,
+              "interestCents": 3487,
+              "principalCents": 15273,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P5",
+              "feesCents": 0,
+              "interestCents": 1112,
+              "principalCents": 338285,
+              "overpaidCents": 0
+            }
+          ],
+          "principalCents": 0,
+          "unpaidInterestCents": 0,
+          "unpaidFeesCents": 0,
+          "payoffCents": 0,
+          "pastDueCents": 0,
+          "daysPastDue": 0,
+          "overpaidCents": 0,
+          "closed": "2026-03-20"
+        }
+      ]
+    },
+    {
+      "id": "F1",
+      "contract": "F",
+      "title": "Every payment on time, from interest-only to full payments",
+      "events": [
+        {
+          "type": "payment",
+          "id": "P1",
+          "date": "2026-02-15",
+          "cents": 17500
+        },
+        {
+          "type": "payment",
+          "id": "P2",
+          "date": "2026-03-15",
+          "cents": 17500
+        },
+        {
+          "type": "payment",
+          "id": "P3",
+          "date": "2026-04-15",
+          "cents": 17500
+        },
+        {
+          "type": "payment",
+          "id": "P4",
+          "date": "2026-05-15",
+          "cents": 17500
+        },
+        {
+          "type": "payment",
+          "id": "P5",
+          "date": "2026-06-15",
+          "cents": 17500
+        },
+        {
+          "type": "payment",
+          "id": "P6",
+          "date": "2026-07-15",
+          "cents": 17500
+        },
+        {
+          "type": "payment",
+          "id": "P7",
+          "date": "2026-08-15",
+          "cents": 59548
+        },
+        {
+          "type": "payment",
+          "id": "P8",
+          "date": "2026-09-15",
+          "cents": 59548
+        }
+      ],
+      "expected": [
+        {
+          "reportDate": "2026-07-20",
+          "payments": [
+            {
+              "id": "P1",
+              "feesCents": 0,
+              "interestCents": 17500,
+              "principalCents": 0,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P2",
+              "feesCents": 0,
+              "interestCents": 17500,
+              "principalCents": 0,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P3",
+              "feesCents": 0,
+              "interestCents": 17500,
+              "principalCents": 0,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P4",
+              "feesCents": 0,
+              "interestCents": 17500,
+              "principalCents": 0,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P5",
+              "feesCents": 0,
+              "interestCents": 17500,
+              "principalCents": 0,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P6",
+              "feesCents": 0,
+              "interestCents": 17500,
+              "principalCents": 0,
+              "overpaidCents": 0
+            }
+          ],
+          "principalCents": 1500000,
+          "unpaidInterestCents": 2917,
+          "unpaidFeesCents": 0,
+          "payoffCents": 1502917,
+          "pastDueCents": 0,
+          "daysPastDue": 0,
+          "overpaidCents": 0,
+          "lastBill": {
+            "date": "2029-01-15",
+            "cents": 59530
+          }
+        },
+        {
+          "reportDate": "2026-09-20",
+          "payments": [
+            {
+              "id": "P1",
+              "feesCents": 0,
+              "interestCents": 17500,
+              "principalCents": 0,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P2",
+              "feesCents": 0,
+              "interestCents": 17500,
+              "principalCents": 0,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P3",
+              "feesCents": 0,
+              "interestCents": 17500,
+              "principalCents": 0,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P4",
+              "feesCents": 0,
+              "interestCents": 17500,
+              "principalCents": 0,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P5",
+              "feesCents": 0,
+              "interestCents": 17500,
+              "principalCents": 0,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P6",
+              "feesCents": 0,
+              "interestCents": 17500,
+              "principalCents": 0,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P7",
+              "feesCents": 0,
+              "interestCents": 17500,
+              "principalCents": 42048,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P8",
+              "feesCents": 0,
+              "interestCents": 17009,
+              "principalCents": 42539,
+              "overpaidCents": 0
+            }
+          ],
+          "principalCents": 1415413,
+          "unpaidInterestCents": 2752,
+          "unpaidFeesCents": 0,
+          "payoffCents": 1418165,
+          "pastDueCents": 0,
+          "daysPastDue": 0,
+          "overpaidCents": 0,
+          "lastBill": {
+            "date": "2029-01-15",
+            "cents": 59530
+          }
+        }
+      ]
+    },
+    {
+      "id": "F2",
+      "contract": "F",
+      "title": "Extra principal during the interest-only months",
+      "events": [
+        {
+          "type": "payment",
+          "id": "P1",
+          "date": "2026-02-15",
+          "cents": 17500
+        },
+        {
+          "type": "payment",
+          "id": "P2",
+          "date": "2026-03-15",
+          "cents": 17500
+        },
+        {
+          "type": "payment",
+          "id": "P3",
+          "date": "2026-03-16",
+          "cents": 300000,
+          "applyTo": [
+            "PRINCIPAL"
+          ]
+        },
+        {
+          "type": "payment",
+          "id": "P4",
+          "date": "2026-04-15",
+          "cents": 14000
+        },
+        {
+          "type": "payment",
+          "id": "P5",
+          "date": "2026-05-15",
+          "cents": 14000
+        },
+        {
+          "type": "payment",
+          "id": "P6",
+          "date": "2026-06-15",
+          "cents": 14000
+        },
+        {
+          "type": "payment",
+          "id": "P7",
+          "date": "2026-07-15",
+          "cents": 14000
+        },
+        {
+          "type": "payment",
+          "id": "P8",
+          "date": "2026-08-15",
+          "cents": 59548
+        }
+      ],
+      "expected": [
+        {
+          "reportDate": "2026-03-20",
+          "payments": [
+            {
+              "id": "P1",
+              "feesCents": 0,
+              "interestCents": 17500,
+              "principalCents": 0,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P2",
+              "feesCents": 0,
+              "interestCents": 17500,
+              "principalCents": 0,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P3",
+              "feesCents": 0,
+              "interestCents": 0,
+              "principalCents": 300000,
+              "overpaidCents": 0
+            }
+          ],
+          "principalCents": 1200000,
+          "unpaidInterestCents": 2333,
+          "unpaidFeesCents": 0,
+          "payoffCents": 1202333,
+          "pastDueCents": 0,
+          "daysPastDue": 0,
+          "overpaidCents": 0,
+          "lastBill": {
+            "date": "2028-07-15",
+            "cents": 6377
+          }
+        },
+        {
+          "reportDate": "2026-08-20",
+          "payments": [
+            {
+              "id": "P1",
+              "feesCents": 0,
+              "interestCents": 17500,
+              "principalCents": 0,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P2",
+              "feesCents": 0,
+              "interestCents": 17500,
+              "principalCents": 0,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P3",
+              "feesCents": 0,
+              "interestCents": 0,
+              "principalCents": 300000,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P4",
+              "feesCents": 0,
+              "interestCents": 14000,
+              "principalCents": 0,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P5",
+              "feesCents": 0,
+              "interestCents": 14000,
+              "principalCents": 0,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P6",
+              "feesCents": 0,
+              "interestCents": 14000,
+              "principalCents": 0,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P7",
+              "feesCents": 0,
+              "interestCents": 14000,
+              "principalCents": 0,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P8",
+              "feesCents": 0,
+              "interestCents": 14000,
+              "principalCents": 45548,
+              "overpaidCents": 0
+            }
+          ],
+          "principalCents": 1154452,
+          "unpaidInterestCents": 2245,
+          "unpaidFeesCents": 0,
+          "payoffCents": 1156697,
+          "pastDueCents": 0,
+          "daysPastDue": 0,
+          "overpaidCents": 0,
+          "lastBill": {
+            "date": "2028-07-15",
+            "cents": 6377
+          }
+        }
+      ]
+    },
+    {
+      "id": "F3",
+      "contract": "F",
+      "title": "Moved in from another system with three interest-only bills left",
+      "opening": {
+        "asOf": "2026-04-15",
+        "principalCents": 1500000,
+        "unpaidInterestCents": 0,
+        "nextDue": "2026-05-15",
+        "paymentsLeft": 33,
+        "interestOnlyLeft": 3
+      },
+      "events": [
+        {
+          "type": "payment",
+          "id": "P1",
+          "date": "2026-05-15",
+          "cents": 17500
+        },
+        {
+          "type": "payment",
+          "id": "P2",
+          "date": "2026-06-15",
+          "cents": 17500
+        },
+        {
+          "type": "payment",
+          "id": "P3",
+          "date": "2026-07-15",
+          "cents": 17500
+        },
+        {
+          "type": "payment",
+          "id": "P4",
+          "date": "2026-08-15",
+          "cents": 59548
+        }
+      ],
+      "expected": [
+        {
+          "reportDate": "2026-05-20",
+          "payments": [
+            {
+              "id": "P1",
+              "feesCents": 0,
+              "interestCents": 17500,
+              "principalCents": 0,
+              "overpaidCents": 0
+            }
+          ],
+          "principalCents": 1500000,
+          "unpaidInterestCents": 2917,
+          "unpaidFeesCents": 0,
+          "payoffCents": 1502917,
+          "pastDueCents": 0,
+          "daysPastDue": 0,
+          "overpaidCents": 0,
+          "lastBill": {
+            "date": "2029-01-15",
+            "cents": 59530
+          }
+        },
+        {
+          "reportDate": "2026-08-20",
+          "payments": [
+            {
+              "id": "P1",
+              "feesCents": 0,
+              "interestCents": 17500,
+              "principalCents": 0,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P2",
+              "feesCents": 0,
+              "interestCents": 17500,
+              "principalCents": 0,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P3",
+              "feesCents": 0,
+              "interestCents": 17500,
+              "principalCents": 0,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P4",
+              "feesCents": 0,
+              "interestCents": 17500,
+              "principalCents": 42048,
+              "overpaidCents": 0
+            }
+          ],
+          "principalCents": 1457952,
+          "unpaidInterestCents": 2835,
+          "unpaidFeesCents": 0,
+          "payoffCents": 1460787,
+          "pastDueCents": 0,
+          "daysPastDue": 0,
+          "overpaidCents": 0,
+          "lastBill": {
+            "date": "2029-01-15",
+            "cents": 59530
+          }
+        }
+      ]
+    },
+    {
+      "id": "G1",
+      "contract": "G",
+      "title": "Every payment on time, and the large one at the end",
+      "events": [
+        {
+          "type": "payment",
+          "id": "P1",
+          "date": "2026-02-15",
+          "cents": 24243
+        },
+        {
+          "type": "payment",
+          "id": "P2",
+          "date": "2026-03-15",
+          "cents": 24243
+        },
+        {
+          "type": "payment",
+          "id": "P3",
+          "date": "2026-04-15",
+          "cents": 24243
+        },
+        {
+          "type": "payment",
+          "id": "P4",
+          "date": "2026-05-15",
+          "cents": 24243
+        },
+        {
+          "type": "payment",
+          "id": "P5",
+          "date": "2026-06-15",
+          "cents": 24243
+        },
+        {
+          "type": "payment",
+          "id": "P6",
+          "date": "2026-07-15",
+          "cents": 24243
+        },
+        {
+          "type": "payment",
+          "id": "P7",
+          "date": "2026-08-15",
+          "cents": 24243
+        },
+        {
+          "type": "payment",
+          "id": "P8",
+          "date": "2026-09-15",
+          "cents": 24243
+        },
+        {
+          "type": "payment",
+          "id": "P9",
+          "date": "2026-10-15",
+          "cents": 24243
+        },
+        {
+          "type": "payment",
+          "id": "P10",
+          "date": "2026-11-15",
+          "cents": 24243
+        },
+        {
+          "type": "payment",
+          "id": "P11",
+          "date": "2026-12-15",
+          "cents": 24243
+        },
+        {
+          "type": "payment",
+          "id": "P12",
+          "date": "2027-01-15",
+          "cents": 292846
+        }
+      ],
+      "expected": [
+        {
+          "reportDate": "2026-12-20",
+          "payments": [
+            {
+              "id": "P1",
+              "feesCents": 0,
+              "interestCents": 6250,
+              "principalCents": 17993,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P2",
+              "feesCents": 0,
+              "interestCents": 6025,
+              "principalCents": 18218,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P3",
+              "feesCents": 0,
+              "interestCents": 5797,
+              "principalCents": 18446,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P4",
+              "feesCents": 0,
+              "interestCents": 5567,
+              "principalCents": 18676,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P5",
+              "feesCents": 0,
+              "interestCents": 5333,
+              "principalCents": 18910,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P6",
+              "feesCents": 0,
+              "interestCents": 5097,
+              "principalCents": 19146,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P7",
+              "feesCents": 0,
+              "interestCents": 4858,
+              "principalCents": 19385,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P8",
+              "feesCents": 0,
+              "interestCents": 4615,
+              "principalCents": 19628,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P9",
+              "feesCents": 0,
+              "interestCents": 4370,
+              "principalCents": 19873,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P10",
+              "feesCents": 0,
+              "interestCents": 4122,
+              "principalCents": 20121,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P11",
+              "feesCents": 0,
+              "interestCents": 3870,
+              "principalCents": 20373,
+              "overpaidCents": 0
+            }
+          ],
+          "principalCents": 289231,
+          "unpaidInterestCents": 603,
+          "unpaidFeesCents": 0,
+          "payoffCents": 289834,
+          "pastDueCents": 0,
+          "daysPastDue": 0,
+          "overpaidCents": 0,
+          "lastBill": {
+            "date": "2027-01-15",
+            "cents": 292846
+          }
+        },
+        {
+          "reportDate": "2027-01-20",
+          "payments": [
+            {
+              "id": "P1",
+              "feesCents": 0,
+              "interestCents": 6250,
+              "principalCents": 17993,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P2",
+              "feesCents": 0,
+              "interestCents": 6025,
+              "principalCents": 18218,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P3",
+              "feesCents": 0,
+              "interestCents": 5797,
+              "principalCents": 18446,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P4",
+              "feesCents": 0,
+              "interestCents": 5567,
+              "principalCents": 18676,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P5",
+              "feesCents": 0,
+              "interestCents": 5333,
+              "principalCents": 18910,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P6",
+              "feesCents": 0,
+              "interestCents": 5097,
+              "principalCents": 19146,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P7",
+              "feesCents": 0,
+              "interestCents": 4858,
+              "principalCents": 19385,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P8",
+              "feesCents": 0,
+              "interestCents": 4615,
+              "principalCents": 19628,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P9",
+              "feesCents": 0,
+              "interestCents": 4370,
+              "principalCents": 19873,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P10",
+              "feesCents": 0,
+              "interestCents": 4122,
+              "principalCents": 20121,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P11",
+              "feesCents": 0,
+              "interestCents": 3870,
+              "principalCents": 20373,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P12",
+              "feesCents": 0,
+              "interestCents": 3615,
+              "principalCents": 289231,
+              "overpaidCents": 0
+            }
+          ],
+          "principalCents": 0,
+          "unpaidInterestCents": 0,
+          "unpaidFeesCents": 0,
+          "payoffCents": 0,
+          "pastDueCents": 0,
+          "daysPastDue": 0,
+          "overpaidCents": 0,
+          "closed": "2027-01-15"
+        }
+      ]
+    },
+    {
+      "id": "G2",
+      "contract": "G",
+      "title": "Only the usual amount paid on the last due date",
+      "events": [
+        {
+          "type": "payment",
+          "id": "P1",
+          "date": "2026-02-15",
+          "cents": 24243
+        },
+        {
+          "type": "payment",
+          "id": "P2",
+          "date": "2026-03-15",
+          "cents": 24243
+        },
+        {
+          "type": "payment",
+          "id": "P3",
+          "date": "2026-04-15",
+          "cents": 24243
+        },
+        {
+          "type": "payment",
+          "id": "P4",
+          "date": "2026-05-15",
+          "cents": 24243
+        },
+        {
+          "type": "payment",
+          "id": "P5",
+          "date": "2026-06-15",
+          "cents": 24243
+        },
+        {
+          "type": "payment",
+          "id": "P6",
+          "date": "2026-07-15",
+          "cents": 24243
+        },
+        {
+          "type": "payment",
+          "id": "P7",
+          "date": "2026-08-15",
+          "cents": 24243
+        },
+        {
+          "type": "payment",
+          "id": "P8",
+          "date": "2026-09-15",
+          "cents": 24243
+        },
+        {
+          "type": "payment",
+          "id": "P9",
+          "date": "2026-10-15",
+          "cents": 24243
+        },
+        {
+          "type": "payment",
+          "id": "P10",
+          "date": "2026-11-15",
+          "cents": 24243
+        },
+        {
+          "type": "payment",
+          "id": "P11",
+          "date": "2026-12-15",
+          "cents": 24243
+        },
+        {
+          "type": "payment",
+          "id": "P12",
+          "date": "2027-01-15",
+          "cents": 24243
+        }
+      ],
+      "expected": [
+        {
+          "reportDate": "2027-01-25",
+          "payments": [
+            {
+              "id": "P1",
+              "feesCents": 0,
+              "interestCents": 6250,
+              "principalCents": 17993,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P2",
+              "feesCents": 0,
+              "interestCents": 6025,
+              "principalCents": 18218,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P3",
+              "feesCents": 0,
+              "interestCents": 5797,
+              "principalCents": 18446,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P4",
+              "feesCents": 0,
+              "interestCents": 5567,
+              "principalCents": 18676,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P5",
+              "feesCents": 0,
+              "interestCents": 5333,
+              "principalCents": 18910,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P6",
+              "feesCents": 0,
+              "interestCents": 5097,
+              "principalCents": 19146,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P7",
+              "feesCents": 0,
+              "interestCents": 4858,
+              "principalCents": 19385,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P8",
+              "feesCents": 0,
+              "interestCents": 4615,
+              "principalCents": 19628,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P9",
+              "feesCents": 0,
+              "interestCents": 4370,
+              "principalCents": 19873,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P10",
+              "feesCents": 0,
+              "interestCents": 4122,
+              "principalCents": 20121,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P11",
+              "feesCents": 0,
+              "interestCents": 3870,
+              "principalCents": 20373,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P12",
+              "feesCents": 0,
+              "interestCents": 3615,
+              "principalCents": 20628,
+              "overpaidCents": 0
+            }
+          ],
+          "principalCents": 268603,
+          "unpaidInterestCents": 1119,
+          "unpaidFeesCents": 0,
+          "payoffCents": 269722,
+          "pastDueCents": 269722,
+          "daysPastDue": 10,
+          "overpaidCents": 0
+        }
+      ]
+    },
+    {
+      "id": "H1",
+      "contract": "H",
+      "title": "Half payments for six months, the rest due at the end",
+      "events": [
+        {
+          "type": "payment",
+          "id": "P1",
+          "date": "2026-02-15",
+          "cents": 43371
+        },
+        {
+          "type": "payment",
+          "id": "P2",
+          "date": "2026-03-15",
+          "cents": 43371
+        },
+        {
+          "type": "payment",
+          "id": "P3",
+          "date": "2026-04-15",
+          "cents": 43371
+        },
+        {
+          "type": "payment",
+          "id": "P4",
+          "date": "2026-05-15",
+          "cents": 43371
+        },
+        {
+          "type": "payment",
+          "id": "P5",
+          "date": "2026-06-15",
+          "cents": 43371
+        },
+        {
+          "type": "payment_change",
+          "date": "2026-07-01",
+          "firstDue": "2026-07-15",
+          "lastDue": "2026-12-15",
+          "cents": 21685
+        },
+        {
+          "type": "payment",
+          "id": "P6",
+          "date": "2026-07-15",
+          "cents": 21685
+        },
+        {
+          "type": "payment",
+          "id": "P7",
+          "date": "2026-08-15",
+          "cents": 21685
+        },
+        {
+          "type": "payment",
+          "id": "P8",
+          "date": "2026-09-15",
+          "cents": 21685
+        },
+        {
+          "type": "payment",
+          "id": "P9",
+          "date": "2026-10-15",
+          "cents": 21685
+        },
+        {
+          "type": "payment",
+          "id": "P10",
+          "date": "2026-11-15",
+          "cents": 21685
+        },
+        {
+          "type": "payment",
+          "id": "P11",
+          "date": "2026-12-15",
+          "cents": 21685
+        }
+      ],
+      "expected": [
+        {
+          "reportDate": "2026-12-20",
+          "payments": [
+            {
+              "id": "P1",
+              "feesCents": 0,
+              "interestCents": 18345,
+              "principalCents": 25026,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P2",
+              "feesCents": 0,
+              "interestCents": 16224,
+              "principalCents": 27147,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P3",
+              "feesCents": 0,
+              "interestCents": 17548,
+              "principalCents": 25823,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P4",
+              "feesCents": 0,
+              "interestCents": 16600,
+              "principalCents": 26771,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P5",
+              "feesCents": 0,
+              "interestCents": 16744,
+              "principalCents": 26627,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P6",
+              "feesCents": 0,
+              "interestCents": 15810,
+              "principalCents": 5875,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P7",
+              "feesCents": 0,
+              "interestCents": 16247,
+              "principalCents": 5438,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P8",
+              "feesCents": 0,
+              "interestCents": 16164,
+              "principalCents": 5521,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P9",
+              "feesCents": 0,
+              "interestCents": 15560,
+              "principalCents": 6125,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P10",
+              "feesCents": 0,
+              "interestCents": 15986,
+              "principalCents": 5699,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P11",
+              "feesCents": 0,
+              "interestCents": 15386,
+              "principalCents": 6299,
+              "overpaidCents": 0
+            }
+          ],
+          "principalCents": 1033649,
+          "unpaidInterestCents": 2549,
+          "unpaidFeesCents": 0,
+          "payoffCents": 1036198,
+          "pastDueCents": 0,
+          "daysPastDue": 0,
+          "overpaidCents": 0,
+          "lastBill": {
+            "date": "2029-01-15",
+            "cents": 239562
+          }
+        }
+      ]
+    },
+    {
+      "id": "H2",
+      "contract": "H",
+      "title": "Rate cut to 9%, with a new payment",
+      "events": [
+        {
+          "type": "payment",
+          "id": "P1",
+          "date": "2026-02-15",
+          "cents": 43371
+        },
+        {
+          "type": "payment",
+          "id": "P2",
+          "date": "2026-03-15",
+          "cents": 43371
+        },
+        {
+          "type": "payment",
+          "id": "P3",
+          "date": "2026-04-15",
+          "cents": 43371
+        },
+        {
+          "type": "payment",
+          "id": "P4",
+          "date": "2026-05-15",
+          "cents": 43371
+        },
+        {
+          "type": "payment",
+          "id": "P5",
+          "date": "2026-06-15",
+          "cents": 43371
+        },
+        {
+          "type": "payment",
+          "id": "P6",
+          "date": "2026-07-15",
+          "cents": 43371
+        },
+        {
+          "type": "rate_change",
+          "date": "2026-07-16",
+          "annualRatePct": "9",
+          "newPayment": true,
+          "newPaymentCents": 38892
+        },
+        {
+          "type": "payment",
+          "id": "P7",
+          "date": "2026-08-15",
+          "cents": 38892
+        },
+        {
+          "type": "payment",
+          "id": "P8",
+          "date": "2026-09-15",
+          "cents": 38892
+        }
+      ],
+      "expected": [
+        {
+          "reportDate": "2026-07-20",
+          "payments": [
+            {
+              "id": "P1",
+              "feesCents": 0,
+              "interestCents": 18345,
+              "principalCents": 25026,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P2",
+              "feesCents": 0,
+              "interestCents": 16224,
+              "principalCents": 27147,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P3",
+              "feesCents": 0,
+              "interestCents": 17548,
+              "principalCents": 25823,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P4",
+              "feesCents": 0,
+              "interestCents": 16600,
+              "principalCents": 26771,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P5",
+              "feesCents": 0,
+              "interestCents": 16744,
+              "principalCents": 26627,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P6",
+              "feesCents": 0,
+              "interestCents": 15810,
+              "principalCents": 27561,
+              "overpaidCents": 0
+            }
+          ],
+          "principalCents": 1041045,
+          "unpaidInterestCents": 1540,
+          "unpaidFeesCents": 0,
+          "payoffCents": 1042585,
+          "pastDueCents": 0,
+          "daysPastDue": 0,
+          "overpaidCents": 0,
+          "lastBill": {
+            "date": "2029-01-15",
+            "cents": 39201
+          }
+        },
+        {
+          "reportDate": "2026-09-20",
+          "payments": [
+            {
+              "id": "P1",
+              "feesCents": 0,
+              "interestCents": 18345,
+              "principalCents": 25026,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P2",
+              "feesCents": 0,
+              "interestCents": 16224,
+              "principalCents": 27147,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P3",
+              "feesCents": 0,
+              "interestCents": 17548,
+              "principalCents": 25823,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P4",
+              "feesCents": 0,
+              "interestCents": 16600,
+              "principalCents": 26771,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P5",
+              "feesCents": 0,
+              "interestCents": 16744,
+              "principalCents": 26627,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P6",
+              "feesCents": 0,
+              "interestCents": 15810,
+              "principalCents": 27561,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P7",
+              "feesCents": 0,
+              "interestCents": 8214,
+              "principalCents": 30678,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P8",
+              "feesCents": 0,
+              "interestCents": 7723,
+              "principalCents": 31169,
+              "overpaidCents": 0
+            }
+          ],
+          "principalCents": 979198,
+          "unpaidInterestCents": 1207,
+          "unpaidFeesCents": 0,
+          "payoffCents": 980405,
+          "pastDueCents": 0,
+          "daysPastDue": 0,
+          "overpaidCents": 0,
+          "lastBill": {
+            "date": "2029-01-15",
+            "cents": 39201
+          }
+        }
+      ]
+    },
+    {
+      "id": "H3",
+      "contract": "H",
+      "title": "Twelve payments added, with a new payment",
+      "events": [
+        {
+          "type": "payment",
+          "id": "P1",
+          "date": "2026-02-15",
+          "cents": 43371
+        },
+        {
+          "type": "payment",
+          "id": "P2",
+          "date": "2026-03-15",
+          "cents": 43371
+        },
+        {
+          "type": "payment",
+          "id": "P3",
+          "date": "2026-04-15",
+          "cents": 43371
+        },
+        {
+          "type": "payment",
+          "id": "P4",
+          "date": "2026-05-15",
+          "cents": 43371
+        },
+        {
+          "type": "payment",
+          "id": "P5",
+          "date": "2026-06-15",
+          "cents": 43371
+        },
+        {
+          "type": "payment",
+          "id": "P6",
+          "date": "2026-07-15",
+          "cents": 43371
+        },
+        {
+          "type": "add_payments",
+          "date": "2026-07-16",
+          "payments": 12,
+          "newPayment": true,
+          "newPaymentCents": 33609
+        },
+        {
+          "type": "payment",
+          "id": "P7",
+          "date": "2026-08-15",
+          "cents": 33609
+        },
+        {
+          "type": "payment",
+          "id": "P8",
+          "date": "2026-09-15",
+          "cents": 33609
+        }
+      ],
+      "expected": [
+        {
+          "reportDate": "2026-07-20",
+          "payments": [
+            {
+              "id": "P1",
+              "feesCents": 0,
+              "interestCents": 18345,
+              "principalCents": 25026,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P2",
+              "feesCents": 0,
+              "interestCents": 16224,
+              "principalCents": 27147,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P3",
+              "feesCents": 0,
+              "interestCents": 17548,
+              "principalCents": 25823,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P4",
+              "feesCents": 0,
+              "interestCents": 16600,
+              "principalCents": 26771,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P5",
+              "feesCents": 0,
+              "interestCents": 16744,
+              "principalCents": 26627,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P6",
+              "feesCents": 0,
+              "interestCents": 15810,
+              "principalCents": 27561,
+              "overpaidCents": 0
+            }
+          ],
+          "principalCents": 1041045,
+          "unpaidInterestCents": 2567,
+          "unpaidFeesCents": 0,
+          "payoffCents": 1043612,
+          "pastDueCents": 0,
+          "daysPastDue": 0,
+          "overpaidCents": 0,
+          "lastBill": {
+            "date": "2030-01-15",
+            "cents": 33582
+          }
+        },
+        {
+          "reportDate": "2026-09-20",
+          "payments": [
+            {
+              "id": "P1",
+              "feesCents": 0,
+              "interestCents": 18345,
+              "principalCents": 25026,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P2",
+              "feesCents": 0,
+              "interestCents": 16224,
+              "principalCents": 27147,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P3",
+              "feesCents": 0,
+              "interestCents": 17548,
+              "principalCents": 25823,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P4",
+              "feesCents": 0,
+              "interestCents": 16600,
+              "principalCents": 26771,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P5",
+              "feesCents": 0,
+              "interestCents": 16744,
+              "principalCents": 26627,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P6",
+              "feesCents": 0,
+              "interestCents": 15810,
+              "principalCents": 27561,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P7",
+              "feesCents": 0,
+              "interestCents": 15915,
+              "principalCents": 17694,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P8",
+              "feesCents": 0,
+              "interestCents": 15645,
+              "principalCents": 17964,
+              "overpaidCents": 0
+            }
+          ],
+          "principalCents": 1005387,
+          "unpaidInterestCents": 2479,
+          "unpaidFeesCents": 0,
+          "payoffCents": 1007866,
+          "pastDueCents": 0,
+          "daysPastDue": 0,
+          "overpaidCents": 0,
+          "lastBill": {
+            "date": "2030-01-15",
+            "cents": 33582
+          }
+        }
+      ]
+    },
+    {
+      "id": "H4",
+      "contract": "H",
+      "title": "Three missed payments moved to the end",
+      "events": [
+        {
+          "type": "payment",
+          "id": "P1",
+          "date": "2026-02-15",
+          "cents": 43371
+        },
+        {
+          "type": "payment",
+          "id": "P2",
+          "date": "2026-03-15",
+          "cents": 43371
+        },
+        {
+          "type": "missed_to_end",
+          "date": "2026-06-20"
+        },
+        {
+          "type": "payment",
+          "id": "P3",
+          "date": "2026-07-15",
+          "cents": 43371
+        },
+        {
+          "type": "payment",
+          "id": "P4",
+          "date": "2026-08-15",
+          "cents": 43371
+        },
+        {
+          "type": "payment",
+          "id": "P5",
+          "date": "2026-09-15",
+          "cents": 43371
+        }
+      ],
+      "expected": [
+        {
+          "reportDate": "2026-06-19",
+          "payments": [
+            {
+              "id": "P1",
+              "feesCents": 0,
+              "interestCents": 18345,
+              "principalCents": 25026,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P2",
+              "feesCents": 0,
+              "interestCents": 16224,
+              "principalCents": 27147,
+              "overpaidCents": 0
+            }
+          ],
+          "principalCents": 1147827,
+          "unpaidInterestCents": 54341,
+          "unpaidFeesCents": 0,
+          "payoffCents": 1202168,
+          "pastDueCents": 130113,
+          "daysPastDue": 65,
+          "overpaidCents": 0
+        },
+        {
+          "reportDate": "2026-06-20",
+          "payments": [
+            {
+              "id": "P1",
+              "feesCents": 0,
+              "interestCents": 18345,
+              "principalCents": 25026,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P2",
+              "feesCents": 0,
+              "interestCents": 16224,
+              "principalCents": 27147,
+              "overpaidCents": 0
+            }
+          ],
+          "principalCents": 1147827,
+          "unpaidInterestCents": 54907,
+          "unpaidFeesCents": 0,
+          "payoffCents": 1202734,
+          "pastDueCents": 0,
+          "daysPastDue": 0,
+          "overpaidCents": 0,
+          "lastBill": {
+            "date": "2029-04-15",
+            "cents": 127348
+          }
+        },
+        {
+          "reportDate": "2026-09-20",
+          "payments": [
+            {
+              "id": "P1",
+              "feesCents": 0,
+              "interestCents": 18345,
+              "principalCents": 25026,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P2",
+              "feesCents": 0,
+              "interestCents": 16224,
+              "principalCents": 27147,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P3",
+              "feesCents": 0,
+              "interestCents": 43371,
+              "principalCents": 0,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P4",
+              "feesCents": 0,
+              "interestCents": 43235,
+              "principalCents": 136,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P5",
+              "feesCents": 0,
+              "interestCents": 17546,
+              "principalCents": 25825,
+              "overpaidCents": 0
+            }
+          ],
+          "principalCents": 1121866,
+          "unpaidInterestCents": 2766,
+          "unpaidFeesCents": 0,
+          "payoffCents": 1124632,
+          "pastDueCents": 0,
+          "daysPastDue": 0,
+          "overpaidCents": 0,
+          "lastBill": {
+            "date": "2029-04-15",
+            "cents": 127348
+          }
+        }
+      ]
+    },
+    {
+      "id": "H5",
+      "contract": "H",
+      "title": "Three missed payments moved to the end, and the unpaid interest added to principal",
+      "events": [
+        {
+          "type": "payment",
+          "id": "P1",
+          "date": "2026-02-15",
+          "cents": 43371
+        },
+        {
+          "type": "payment",
+          "id": "P2",
+          "date": "2026-03-15",
+          "cents": 43371
+        },
+        {
+          "type": "missed_to_end",
+          "date": "2026-06-20"
+        },
+        {
+          "type": "interest_to_principal",
+          "date": "2026-06-20",
+          "cents": 54907
+        },
+        {
+          "type": "payment",
+          "id": "P3",
+          "date": "2026-07-15",
+          "cents": 43371
+        },
+        {
+          "type": "payment",
+          "id": "P4",
+          "date": "2026-08-15",
+          "cents": 43371
+        }
+      ],
+      "expected": [
+        {
+          "reportDate": "2026-06-20",
+          "payments": [
+            {
+              "id": "P1",
+              "feesCents": 0,
+              "interestCents": 18345,
+              "principalCents": 25026,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P2",
+              "feesCents": 0,
+              "interestCents": 16224,
+              "principalCents": 27147,
+              "overpaidCents": 0
+            }
+          ],
+          "principalCents": 1202734,
+          "unpaidInterestCents": 0,
+          "unpaidFeesCents": 0,
+          "payoffCents": 1202734,
+          "pastDueCents": 0,
+          "daysPastDue": 0,
+          "overpaidCents": 0,
+          "lastBill": {
+            "date": "2029-04-15",
+            "cents": 129089
+          }
+        },
+        {
+          "reportDate": "2026-08-20",
+          "payments": [
+            {
+              "id": "P1",
+              "feesCents": 0,
+              "interestCents": 18345,
+              "principalCents": 25026,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P2",
+              "feesCents": 0,
+              "interestCents": 16224,
+              "principalCents": 27147,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P3",
+              "feesCents": 0,
+              "interestCents": 14828,
+              "principalCents": 28543,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P4",
+              "feesCents": 0,
+              "interestCents": 17951,
+              "principalCents": 25420,
+              "overpaidCents": 0
+            }
+          ],
+          "principalCents": 1148771,
+          "unpaidInterestCents": 2833,
+          "unpaidFeesCents": 0,
+          "payoffCents": 1151604,
+          "pastDueCents": 0,
+          "daysPastDue": 0,
+          "overpaidCents": 0,
+          "lastBill": {
+            "date": "2029-04-15",
+            "cents": 129089
+          }
+        }
+      ]
+    },
+    {
+      "id": "H6",
+      "contract": "H",
+      "title": "Three missed payments moved to the end, and $2,000.00 set aside without interest",
+      "events": [
+        {
+          "type": "payment",
+          "id": "P1",
+          "date": "2026-02-15",
+          "cents": 43371
+        },
+        {
+          "type": "payment",
+          "id": "P2",
+          "date": "2026-03-15",
+          "cents": 43371
+        },
+        {
+          "type": "missed_to_end",
+          "date": "2026-06-20"
+        },
+        {
+          "type": "set_aside",
+          "date": "2026-06-20",
+          "cents": 200000
+        },
+        {
+          "type": "payment",
+          "id": "P3",
+          "date": "2026-07-15",
+          "cents": 43371
+        },
+        {
+          "type": "payment",
+          "id": "P4",
+          "date": "2026-08-15",
+          "cents": 43371
+        }
+      ],
+      "expected": [
+        {
+          "reportDate": "2026-06-20",
+          "payments": [
+            {
+              "id": "P1",
+              "feesCents": 0,
+              "interestCents": 18345,
+              "principalCents": 25026,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P2",
+              "feesCents": 0,
+              "interestCents": 16224,
+              "principalCents": 27147,
+              "overpaidCents": 0
+            }
+          ],
+          "principalCents": 947827,
+          "setAsideCents": 200000,
+          "unpaidInterestCents": 54907,
+          "unpaidFeesCents": 0,
+          "payoffCents": 1202734,
+          "pastDueCents": 0,
+          "daysPastDue": 0,
+          "overpaidCents": 0,
+          "lastBill": {
+            "date": "2029-04-15",
+            "cents": 4508
+          }
+        },
+        {
+          "reportDate": "2026-08-20",
+          "payments": [
+            {
+              "id": "P1",
+              "feesCents": 0,
+              "interestCents": 18345,
+              "principalCents": 25026,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P2",
+              "feesCents": 0,
+              "interestCents": 16224,
+              "principalCents": 27147,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P3",
+              "feesCents": 0,
+              "interestCents": 43371,
+              "principalCents": 0,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P4",
+              "feesCents": 0,
+              "interestCents": 37712,
+              "principalCents": 5659,
+              "overpaidCents": 0
+            }
+          ],
+          "principalCents": 942168,
+          "setAsideCents": 200000,
+          "unpaidInterestCents": 2323,
+          "unpaidFeesCents": 0,
+          "payoffCents": 1144491,
+          "pastDueCents": 0,
+          "daysPastDue": 0,
+          "overpaidCents": 0,
+          "lastBill": {
+            "date": "2029-04-15",
+            "cents": 4508
+          }
+        }
+      ]
+    },
+    {
+      "id": "H7",
+      "contract": "H",
+      "title": "No interest from May 1 to July 31, and the rate is cut to 6% on June 1",
+      "events": [
+        {
+          "type": "payment",
+          "id": "P1",
+          "date": "2026-02-15",
+          "cents": 43371
+        },
+        {
+          "type": "payment",
+          "id": "P2",
+          "date": "2026-03-15",
+          "cents": 43371
+        },
+        {
+          "type": "payment",
+          "id": "P3",
+          "date": "2026-04-15",
+          "cents": 43371
+        },
+        {
+          "type": "payment",
+          "id": "P4",
+          "date": "2026-05-15",
+          "cents": 43371
+        },
+        {
+          "type": "payment",
+          "id": "P5",
+          "date": "2026-06-15",
+          "cents": 43371
+        },
+        {
+          "type": "payment",
+          "id": "P6",
+          "date": "2026-07-15",
+          "cents": 43371
+        },
+        {
+          "type": "payment",
+          "id": "P7",
+          "date": "2026-08-15",
+          "cents": 43371
+        },
+        {
+          "type": "payment",
+          "id": "P8",
+          "date": "2026-09-15",
+          "cents": 43371
+        },
+        {
+          "type": "interest_stops",
+          "date": "2026-05-01"
+        },
+        {
+          "type": "rate_change",
+          "date": "2026-06-01",
+          "annualRatePct": "6"
+        },
+        {
+          "type": "interest_starts",
+          "date": "2026-08-01"
+        }
+      ],
+      "expected": [
+        {
+          "reportDate": "2026-06-20",
+          "payments": [
+            {
+              "id": "P1",
+              "feesCents": 0,
+              "interestCents": 18345,
+              "principalCents": 25026,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P2",
+              "feesCents": 0,
+              "interestCents": 16224,
+              "principalCents": 27147,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P3",
+              "feesCents": 0,
+              "interestCents": 17548,
+              "principalCents": 25823,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P4",
+              "feesCents": 0,
+              "interestCents": 8853,
+              "principalCents": 34518,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P5",
+              "feesCents": 0,
+              "interestCents": 0,
+              "principalCents": 43371,
+              "overpaidCents": 0
+            }
+          ],
+          "principalCents": 1044115,
+          "unpaidInterestCents": 0,
+          "unpaidFeesCents": 0,
+          "payoffCents": 1044115,
+          "pastDueCents": 0,
+          "daysPastDue": 0,
+          "overpaidCents": 0
+        },
+        {
+          "reportDate": "2026-07-20",
+          "payments": [
+            {
+              "id": "P1",
+              "feesCents": 0,
+              "interestCents": 18345,
+              "principalCents": 25026,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P2",
+              "feesCents": 0,
+              "interestCents": 16224,
+              "principalCents": 27147,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P3",
+              "feesCents": 0,
+              "interestCents": 17548,
+              "principalCents": 25823,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P4",
+              "feesCents": 0,
+              "interestCents": 8853,
+              "principalCents": 34518,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P5",
+              "feesCents": 0,
+              "interestCents": 0,
+              "principalCents": 43371,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P6",
+              "feesCents": 0,
+              "interestCents": 0,
+              "principalCents": 43371,
+              "overpaidCents": 0
+            }
+          ],
+          "principalCents": 1000744,
+          "unpaidInterestCents": 0,
+          "unpaidFeesCents": 0,
+          "payoffCents": 1000744,
+          "pastDueCents": 0,
+          "daysPastDue": 0,
+          "overpaidCents": 0
+        },
+        {
+          "reportDate": "2026-09-20",
+          "payments": [
+            {
+              "id": "P1",
+              "feesCents": 0,
+              "interestCents": 18345,
+              "principalCents": 25026,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P2",
+              "feesCents": 0,
+              "interestCents": 16224,
+              "principalCents": 27147,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P3",
+              "feesCents": 0,
+              "interestCents": 17548,
+              "principalCents": 25823,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P4",
+              "feesCents": 0,
+              "interestCents": 8853,
+              "principalCents": 34518,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P5",
+              "feesCents": 0,
+              "interestCents": 0,
+              "principalCents": 43371,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P6",
+              "feesCents": 0,
+              "interestCents": 0,
+              "principalCents": 43371,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P7",
+              "feesCents": 0,
+              "interestCents": 2303,
+              "principalCents": 41068,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P8",
+              "feesCents": 0,
+              "interestCents": 4890,
+              "principalCents": 38481,
+              "overpaidCents": 0
+            }
+          ],
+          "principalCents": 921195,
+          "unpaidInterestCents": 757,
+          "unpaidFeesCents": 0,
+          "payoffCents": 921952,
+          "pastDueCents": 0,
+          "daysPastDue": 0,
+          "overpaidCents": 0,
+          "lastBill": {
+            "date": "2028-08-15",
+            "cents": 22131
+          }
+        }
+      ]
+    },
+    {
+      "id": "H8",
+      "contract": "H",
+      "title": "A payment returned in March and entered in April",
+      "events": [
+        {
+          "type": "payment",
+          "id": "P1",
+          "date": "2026-02-15",
+          "cents": 43371
+        },
+        {
+          "type": "payment",
+          "id": "P2",
+          "date": "2026-03-15",
+          "cents": 43371
+        },
+        {
+          "type": "returned_payment",
+          "returns": "P2",
+          "date": "2026-03-17",
+          "entered": "2026-04-03"
+        },
+        {
+          "type": "payment",
+          "id": "P3",
+          "date": "2026-04-15",
+          "cents": 43371
+        }
+      ],
+      "expected": [
+        {
+          "reportDate": "2026-03-31",
+          "knownOn": "2026-03-31",
+          "payments": [
+            {
+              "id": "P1",
+              "feesCents": 0,
+              "interestCents": 18345,
+              "principalCents": 25026,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P2",
+              "feesCents": 0,
+              "interestCents": 16224,
+              "principalCents": 27147,
+              "overpaidCents": 0
+            }
+          ],
+          "principalCents": 1147827,
+          "unpaidInterestCents": 9057,
+          "unpaidFeesCents": 0,
+          "payoffCents": 1156884,
+          "pastDueCents": 0,
+          "daysPastDue": 0,
+          "overpaidCents": 0,
+          "lastBill": {
+            "date": "2029-01-15",
+            "cents": 43381
+          }
+        },
+        {
+          "reportDate": "2026-03-31",
+          "knownOn": "2026-04-30",
+          "payments": [
+            {
+              "id": "P1",
+              "feesCents": 0,
+              "interestCents": 18345,
+              "principalCents": 25026,
+              "overpaidCents": 0
+            }
+          ],
+          "principalCents": 1174974,
+          "unpaidInterestCents": 25495,
+          "unpaidFeesCents": 0,
+          "payoffCents": 1200469,
+          "pastDueCents": 43371,
+          "daysPastDue": 16,
+          "overpaidCents": 0
+        },
+        {
+          "reportDate": "2026-04-30",
+          "payments": [
+            {
+              "id": "P1",
+              "feesCents": 0,
+              "interestCents": 18345,
+              "principalCents": 25026,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P3",
+              "feesCents": 0,
+              "interestCents": 34187,
+              "principalCents": 9184,
+              "overpaidCents": 0
+            }
+          ],
+          "principalCents": 1165790,
+          "unpaidInterestCents": 8624,
+          "unpaidFeesCents": 0,
+          "payoffCents": 1174414,
+          "pastDueCents": 43371,
+          "daysPastDue": 15,
+          "overpaidCents": 0
+        }
+      ]
+    },
+    {
+      "id": "K1",
+      "contract": "K",
+      "title": "Every payment on time to the end",
+      "events": [
+        {
+          "type": "payment",
+          "id": "P1",
+          "date": "2026-02-25",
+          "cents": 89259
+        },
+        {
+          "type": "payment",
+          "id": "P2",
+          "date": "2026-03-25",
+          "cents": 89259
+        },
+        {
+          "type": "payment",
+          "id": "P3",
+          "date": "2026-04-25",
+          "cents": 89259
+        },
+        {
+          "type": "payment",
+          "id": "P4",
+          "date": "2026-05-25",
+          "cents": 89259
+        },
+        {
+          "type": "payment",
+          "id": "P5",
+          "date": "2026-06-25",
+          "cents": 89259
+        },
+        {
+          "type": "payment",
+          "id": "P6",
+          "date": "2026-07-25",
+          "cents": 89259
+        },
+        {
+          "type": "payment",
+          "id": "P7",
+          "date": "2026-08-25",
+          "cents": 89259
+        },
+        {
+          "type": "payment",
+          "id": "P8",
+          "date": "2026-09-25",
+          "cents": 89259
+        },
+        {
+          "type": "payment",
+          "id": "P9",
+          "date": "2026-10-25",
+          "cents": 89259
+        },
+        {
+          "type": "payment",
+          "id": "P10",
+          "date": "2026-11-25",
+          "cents": 89259
+        },
+        {
+          "type": "payment",
+          "id": "P11",
+          "date": "2026-12-25",
+          "cents": 89259
+        },
+        {
+          "type": "payment",
+          "id": "P12",
+          "date": "2027-01-25",
+          "cents": 89261
+        }
+      ],
+      "expected": [
+        {
+          "reportDate": "2026-03-31",
+          "payments": [
+            {
+              "id": "P1",
+              "feesCents": 0,
+              "interestCents": 15123,
+              "principalCents": 74136,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P2",
+              "feesCents": 0,
+              "interestCents": 8523,
+              "principalCents": 80736,
+              "overpaidCents": 0
+            }
+          ],
+          "principalCents": 845128,
+          "unpaidInterestCents": 1667,
+          "unpaidFeesCents": 0,
+          "payoffCents": 846795,
+          "pastDueCents": 0,
+          "daysPastDue": 0,
+          "overpaidCents": 0,
+          "lastBill": {
+            "date": "2027-01-25",
+            "cents": 89261
+          }
+        },
+        {
+          "reportDate": "2027-01-25",
+          "payments": [
+            {
+              "id": "P1",
+              "feesCents": 0,
+              "interestCents": 15123,
+              "principalCents": 74136,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P2",
+              "feesCents": 0,
+              "interestCents": 8523,
+              "principalCents": 80736,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P3",
+              "feesCents": 0,
+              "interestCents": 8613,
+              "principalCents": 80646,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P4",
+              "feesCents": 0,
+              "interestCents": 7540,
+              "principalCents": 81719,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P5",
+              "feesCents": 0,
+              "interestCents": 6959,
+              "principalCents": 82300,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P6",
+              "feesCents": 0,
+              "interestCents": 5922,
+              "principalCents": 83337,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P7",
+              "feesCents": 0,
+              "interestCents": 5270,
+              "principalCents": 83989,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P8",
+              "feesCents": 0,
+              "interestCents": 4414,
+              "principalCents": 84845,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P9",
+              "feesCents": 0,
+              "interestCents": 3435,
+              "principalCents": 85824,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P10",
+              "feesCents": 0,
+              "interestCents": 2675,
+              "principalCents": 86584,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P11",
+              "feesCents": 0,
+              "interestCents": 1735,
+              "principalCents": 87524,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P12",
+              "feesCents": 0,
+              "interestCents": 901,
+              "principalCents": 88360,
+              "overpaidCents": 0
+            }
+          ],
+          "principalCents": 0,
+          "unpaidInterestCents": 0,
+          "unpaidFeesCents": 0,
+          "payoffCents": 0,
+          "pastDueCents": 0,
+          "daysPastDue": 0,
+          "overpaidCents": 0,
+          "closed": "2027-01-25"
+        }
+      ]
+    },
+    {
+      "id": "M1",
+      "contract": "M",
+      "title": "Five days early, on time and twelve days late",
+      "events": [
+        {
+          "type": "payment",
+          "id": "P1",
+          "date": "2026-02-10",
+          "cents": 47073
+        },
+        {
+          "type": "payment",
+          "id": "P2",
+          "date": "2026-03-15",
+          "cents": 47073
+        },
+        {
+          "type": "payment",
+          "id": "P3",
+          "date": "2026-04-27",
+          "cents": 47073
+        },
+        {
+          "type": "payment",
+          "id": "P4",
+          "date": "2026-05-15",
+          "cents": 47073
+        }
+      ],
+      "expected": [
+        {
+          "reportDate": "2026-04-20",
+          "payments": [
+            {
+              "id": "P1",
+              "feesCents": 0,
+              "interestCents": 10000,
+              "principalCents": 37073,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P2",
+              "feesCents": 0,
+              "interestCents": 9629,
+              "principalCents": 37444,
+              "overpaidCents": 0
+            }
+          ],
+          "principalCents": 925483,
+          "unpaidInterestCents": 10797,
+          "unpaidFeesCents": 0,
+          "payoffCents": 936280,
+          "pastDueCents": 47073,
+          "daysPastDue": 5,
+          "overpaidCents": 0
+        },
+        {
+          "reportDate": "2026-05-20",
+          "payments": [
+            {
+              "id": "P1",
+              "feesCents": 0,
+              "interestCents": 10000,
+              "principalCents": 37073,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P2",
+              "feesCents": 0,
+              "interestCents": 9629,
+              "principalCents": 37444,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P3",
+              "feesCents": 0,
+              "interestCents": 9255,
+              "principalCents": 37818,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P4",
+              "feesCents": 0,
+              "interestCents": 8877,
+              "principalCents": 38196,
+              "overpaidCents": 0
+            }
+          ],
+          "principalCents": 849469,
+          "unpaidInterestCents": 1416,
+          "unpaidFeesCents": 0,
+          "payoffCents": 850885,
+          "pastDueCents": 0,
+          "daysPastDue": 0,
+          "overpaidCents": 0,
+          "lastBill": {
+            "date": "2028-01-15",
+            "cents": 47086
+          }
+        }
+      ]
+    },
+    {
+      "id": "M2",
+      "contract": "M",
+      "title": "$1,000.00 of extra principal between two due dates",
+      "events": [
+        {
+          "type": "payment",
+          "id": "P1",
+          "date": "2026-02-15",
+          "cents": 47073
+        },
+        {
+          "type": "payment",
+          "id": "P2",
+          "date": "2026-03-15",
+          "cents": 47073
+        },
+        {
+          "type": "payment",
+          "id": "P3",
+          "date": "2026-03-30",
+          "cents": 100000,
+          "applyTo": [
+            "PRINCIPAL"
+          ]
+        },
+        {
+          "type": "payment",
+          "id": "P4",
+          "date": "2026-04-15",
+          "cents": 47073
+        }
+      ],
+      "expected": [
+        {
+          "reportDate": "2026-04-20",
+          "payments": [
+            {
+              "id": "P1",
+              "feesCents": 0,
+              "interestCents": 10000,
+              "principalCents": 37073,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P2",
+              "feesCents": 0,
+              "interestCents": 9629,
+              "principalCents": 37444,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P3",
+              "feesCents": 0,
+              "interestCents": 0,
+              "principalCents": 100000,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P4",
+              "feesCents": 0,
+              "interestCents": 8255,
+              "principalCents": 38818,
+              "overpaidCents": 0
+            }
+          ],
+          "principalCents": 786665,
+          "unpaidInterestCents": 1311,
+          "unpaidFeesCents": 0,
+          "payoffCents": 787976,
+          "pastDueCents": 0,
+          "daysPastDue": 0,
+          "overpaidCents": 0,
+          "lastBill": {
+            "date": "2027-11-15",
+            "cents": 17823
+          }
+        }
+      ]
+    },
+    {
+      "id": "M3",
+      "contract": "M",
+      "title": "One payment missed, then two at once",
+      "events": [
+        {
+          "type": "payment",
+          "id": "P1",
+          "date": "2026-02-15",
+          "cents": 47073
+        },
+        {
+          "type": "payment",
+          "id": "P2",
+          "date": "2026-04-15",
+          "cents": 94146
+        }
+      ],
+      "expected": [
+        {
+          "reportDate": "2026-03-25",
+          "payments": [
+            {
+              "id": "P1",
+              "feesCents": 0,
+              "interestCents": 10000,
+              "principalCents": 37073,
+              "overpaidCents": 0
+            }
+          ],
+          "principalCents": 962927,
+          "unpaidInterestCents": 12839,
+          "unpaidFeesCents": 0,
+          "payoffCents": 975766,
+          "pastDueCents": 47073,
+          "daysPastDue": 10,
+          "overpaidCents": 0
+        },
+        {
+          "reportDate": "2026-04-20",
+          "payments": [
+            {
+              "id": "P1",
+              "feesCents": 0,
+              "interestCents": 10000,
+              "principalCents": 37073,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P2",
+              "feesCents": 0,
+              "interestCents": 19258,
+              "principalCents": 74888,
+              "overpaidCents": 0
+            }
+          ],
+          "principalCents": 888039,
+          "unpaidInterestCents": 1480,
+          "unpaidFeesCents": 0,
+          "payoffCents": 889519,
+          "pastDueCents": 0,
+          "daysPastDue": 0,
+          "overpaidCents": 0,
+          "lastBill": {
+            "date": "2028-01-15",
+            "cents": 47547
+          }
+        }
+      ]
+    },
+    {
+      "id": "M4",
+      "contract": "M",
+      "title": "Paid off in the middle of a month",
+      "events": [
+        {
+          "type": "payment",
+          "id": "P1",
+          "date": "2026-02-15",
+          "cents": 47073
+        },
+        {
+          "type": "payment",
+          "id": "P2",
+          "date": "2026-03-15",
+          "cents": 47073
+        },
+        {
+          "type": "payment",
+          "id": "P3",
+          "date": "2026-03-27",
+          "cents": 929185,
+          "payoff": true
+        }
+      ],
+      "expected": [
+        {
+          "reportDate": "2026-03-27",
+          "payments": [
+            {
+              "id": "P1",
+              "feesCents": 0,
+              "interestCents": 10000,
+              "principalCents": 37073,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P2",
+              "feesCents": 0,
+              "interestCents": 9629,
+              "principalCents": 37444,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P3",
+              "feesCents": 0,
+              "interestCents": 3702,
+              "principalCents": 925483,
+              "overpaidCents": 0
+            }
+          ],
+          "principalCents": 0,
+          "unpaidInterestCents": 0,
+          "unpaidFeesCents": 0,
+          "payoffCents": 0,
+          "pastDueCents": 0,
+          "daysPastDue": 0,
+          "overpaidCents": 0,
+          "closed": "2026-03-27"
+        },
+        {
+          "reportDate": "2026-05-20",
+          "payments": [
+            {
+              "id": "P1",
+              "feesCents": 0,
+              "interestCents": 10000,
+              "principalCents": 37073,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P2",
+              "feesCents": 0,
+              "interestCents": 9629,
+              "principalCents": 37444,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P3",
+              "feesCents": 0,
+              "interestCents": 3702,
+              "principalCents": 925483,
+              "overpaidCents": 0
+            }
+          ],
+          "principalCents": 0,
+          "unpaidInterestCents": 0,
+          "unpaidFeesCents": 0,
+          "payoffCents": 0,
+          "pastDueCents": 0,
+          "daysPastDue": 0,
+          "overpaidCents": 0,
+          "closed": "2026-03-27"
+        }
+      ]
+    },
+    {
+      "id": "M5",
+      "contract": "M",
+      "title": "Due date moved from April 15 to May 1, with the longer period charged by days",
+      "events": [
+        {
+          "type": "payment",
+          "id": "P1",
+          "date": "2026-02-15",
+          "cents": 47073
+        },
+        {
+          "type": "payment",
+          "id": "P2",
+          "date": "2026-03-15",
+          "cents": 47073
+        },
+        {
+          "type": "move_due_date",
+          "date": "2026-03-20",
+          "dueDate": "2026-04-15",
+          "firstNewDueDate": "2026-05-01"
+        },
+        {
+          "type": "payment",
+          "id": "P3",
+          "date": "2026-05-01",
+          "cents": 47073
+        },
+        {
+          "type": "payment",
+          "id": "P4",
+          "date": "2026-06-01",
+          "cents": 47073
+        }
+      ],
+      "expected": [
+        {
+          "reportDate": "2026-04-20",
+          "payments": [
+            {
+              "id": "P1",
+              "feesCents": 0,
+              "interestCents": 10000,
+              "principalCents": 37073,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P2",
+              "feesCents": 0,
+              "interestCents": 9629,
+              "principalCents": 37444,
+              "overpaidCents": 0
+            }
+          ],
+          "principalCents": 925483,
+          "unpaidInterestCents": 10797,
+          "unpaidFeesCents": 0,
+          "payoffCents": 936280,
+          "pastDueCents": 0,
+          "daysPastDue": 0,
+          "overpaidCents": 0,
+          "lastBill": {
+            "date": "2028-02-01",
+            "cents": 53168
+          }
+        },
+        {
+          "reportDate": "2026-06-10",
+          "payments": [
+            {
+              "id": "P1",
+              "feesCents": 0,
+              "interestCents": 10000,
+              "principalCents": 37073,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P2",
+              "feesCents": 0,
+              "interestCents": 9629,
+              "principalCents": 37444,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P3",
+              "feesCents": 0,
+              "interestCents": 14191,
+              "principalCents": 32882,
+              "overpaidCents": 0
+            },
+            {
+              "id": "P4",
+              "feesCents": 0,
+              "interestCents": 8926,
+              "principalCents": 38147,
+              "overpaidCents": 0
+            }
+          ],
+          "principalCents": 854454,
+          "unpaidInterestCents": 2563,
+          "unpaidFeesCents": 0,
+          "payoffCents": 857017,
+          "pastDueCents": 0,
+          "daysPastDue": 0,
+          "overpaidCents": 0,
+          "lastBill": {
+            "date": "2028-02-01",
+            "cents": 53168
+          }
+        }
+      ]
+    }
+  ]
+}

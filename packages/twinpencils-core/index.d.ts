@@ -81,6 +81,26 @@ export type PartialMonthRule =
 export type SkipInterestRule = 'NEXT_PAYMENTS' | 'NEXT_BILL' | 'AT_END' | 'WAIVED';
 export type RateChangePaymentRule = 'KEEP' | 'RECALCULATE' | 'REDUCE_BY_INTEREST_SAVED';
 export type TermChangePaymentRule = 'KEEP' | 'RECALCULATE';
+export type HolidayCalendar = 'FEDERAL_RESERVE' | 'FEDERAL_OFFICE_OPM';
+export type AddToPrincipalAmount = 'ALL' | number;
+export type SetAsideDueOn = 'LAST_BILL';
+export type ModifyUnpaidInterestRule = 'KEEP' | 'ADD_TO_PRINCIPAL' | 'FORGIVE';
+export type ModifyPastDueBillsRule = 'KEEP' | 'CLEAR';
+export type ServicingReportSection =
+  | 'SUMMARY'
+  | 'HIGHLIGHTS'
+  | 'TILA'
+  | 'BILLS'
+  | 'DEPOSIT_TRACES'
+  | 'FEE_LEDGER'
+  | 'INTEREST_ADJUSTMENTS'
+  | 'ACCRUAL_LINES'
+  | 'CLOSING_SNAPSHOT'
+  | 'MARKDOWN'
+  | 'LATE_FEES'
+  | 'MODIFICATIONS'
+  | 'WARNINGS';
+export type LateFeeCalcMode = 'FLAT_CENTS' | 'PERCENT_OF_INSTALLMENT' | 'PERCENT_OF_UNPAID';
 
 // --- fixed-monthly.v1 ---
 
@@ -231,6 +251,27 @@ export interface LoanCase {
   reported: Record<string, Posting>;
   seed?: SeedEvidence;
 }
+
+export interface ServicingPostedPayment {
+  depositId: string;
+  feesCents?: number;
+  interestCents?: number;
+  principalCents?: number;
+  balanceCents?: number;
+  fees?: number;
+  interest?: number;
+  principal?: number;
+  balance?: number;
+}
+
+export interface ServicingVerifyCase {
+  servicingLoan: ServicingLoanInput;
+  posted: ServicingPostedPayment[];
+  toleranceCents?: number;
+  seed?: SeedEvidence;
+}
+
+export type VerifyCaseInput = LoanCase | ServicingVerifyCase;
 
 export interface FieldComparison {
   field: PostingField;
@@ -396,7 +437,8 @@ export interface FeeRuleDefinition {
 export interface FeeLedgerContract {
   startDate: string;
   principalCents: number;
-  annualRateBps: number;
+  annualRateBps?: number;
+  annualRatePct?: number;
   termMonths: number;
   waterfall: WaterfallOrder;
   feeRules: FeeRuleDefinition[];
@@ -580,7 +622,8 @@ export interface RoundingComparisonReport {
 
 export interface RoundingSimulationInput {
   principalCents: number;
-  annualRateBps: number;
+  annualRateBps?: number;
+  annualRatePct?: number;
   termMonths: number;
   mode: RoundingMode;
   residuePolicy: ResiduePolicy;
@@ -682,12 +725,15 @@ export interface TimingEvaluationInput {
   paymentCapturedAt: string;
   principalCents: number;
   paymentAmountCents: number;
-  annualRateBps: number;
+  annualRateBps?: number;
+  annualRatePct?: number;
   cutoffHour: number;
   cutoffMinute: number;
   accrualStart: AccrualStartConvention;
   ledgerTzOffsetMinutes?: number;
   customHolidays?: string[];
+  convention?: DayCountConvention;
+  holidayCalendar?: HolidayCalendar;
 }
 
 export interface TimingRuleOutcome {
@@ -818,7 +864,8 @@ export interface DsiReamortInput {
   startDate: string;
   asOfDate: string;
   principalCents: number;
-  annualRateBps: number;
+  annualRateBps?: number;
+  annualRatePct?: number;
   termMonths: number;
   convention: DayCountConvention;
   roundingMode: RoundingMode;
@@ -931,6 +978,7 @@ export interface ServicingDatedFee {
   kind?: DatedFeeKind;
   label?: string;
   waivedDate?: string;
+  waiveEnteredDate?: string;
   enteredDate?: string;
 }
 
@@ -964,6 +1012,9 @@ export interface ServicingOpeningState {
   accrualCarryExactNum?: string;
   accrualCarryExactDen?: string;
   accrualCarryBookedCents?: number;
+  interestOnlyPeriodsLeft?: number;
+  dueDays?: [number, number];
+  setAsideCents?: number;
 }
 
 export type ServicingChange =
@@ -1003,6 +1054,7 @@ export type ServicingChange =
       annualRatePct?: number;
       until?: string;
       payment?: RateChangePaymentRule;
+      firstDueDate?: string;
       enteredDate?: string;
     }
   | {
@@ -1011,6 +1063,7 @@ export type ServicingChange =
       effectiveDate: string;
       addPayments: number;
       payment?: TermChangePaymentRule;
+      firstDueDate?: string;
       enteredDate?: string;
     }
   | {
@@ -1052,7 +1105,93 @@ export type ServicingChange =
       effectiveDate: string;
       reason?: string;
       enteredDate?: string;
+    }
+  | {
+      type: 'ADD_TO_PRINCIPAL';
+      id: string;
+      effectiveDate: string;
+      interestCents: AddToPrincipalAmount;
+      feesCents?: AddToPrincipalAmount;
+      reason?: string;
+      enteredDate?: string;
+    }
+  | {
+      type: 'SET_ASIDE';
+      id: string;
+      effectiveDate: string;
+      principalCents?: number;
+      interestCents?: number;
+      dueOn?: SetAsideDueOn;
+      reason?: string;
+      enteredDate?: string;
+    }
+  | {
+      type: 'MODIFY';
+      id: string;
+      effectiveDate: string;
+      firstDueDate: string;
+      annualRateBps?: number;
+      annualRatePct?: number;
+      payments?: number;
+      paymentCents?: number;
+      unpaidInterest?: ModifyUnpaidInterestRule;
+      pastDueBills?: ModifyPastDueBillsRule;
+      setAsideCents?: number;
+      reason?: string;
+      enteredDate?: string;
     };
+
+export interface ServicingWarning {
+  code: string;
+  id?: string;
+  date?: string;
+  message: string;
+}
+
+export interface ServicingLateFeeCalculation {
+  mode?: LateFeeCalcMode;
+  flatCents?: number;
+  rateBps?: number;
+  ratePct?: number;
+  minCents?: number;
+  maxCents?: number;
+}
+
+export interface ServicingLateFeeRule {
+  graceDays: number;
+  extendGraceToBusinessDay?: boolean;
+  calculation: ServicingLateFeeCalculation;
+  maxOccurrencesPerPeriod?: number;
+  antiPyramiding?: boolean;
+  applyToLoan?: boolean;
+  assessOnSkipped?: boolean;
+  assessWhileSuspended?: boolean;
+}
+
+export interface ServicingLateFeeCheck {
+  billNo: number;
+  dueDate: string;
+  lastGraceDate: string;
+  feeDate: string;
+  unpaidDueCents: number;
+  expectedFeeCents: number;
+  chargedFeeCents: number;
+  status: 'MATCHES' | 'MISSING' | 'TOO_HIGH' | 'NOT_DUE';
+}
+
+export interface ServicingModificationRecord {
+  id: string;
+  effectiveDate: string;
+  firstDueDate: string;
+  newPrincipalCents: number;
+  setAsideCents: number;
+  annualRatePct: number;
+  paymentCents: number;
+  payments: number;
+  lastDueDate: string;
+  lastPaymentCents: number;
+  totalRemainingInterestCents: number;
+}
 
 export interface ServicingRefund {
   id: string;
@@ -1073,6 +1212,7 @@ export interface ServicingDeposit {
   refunds?: ServicingRefund[];
   note?: string;
   returnedDate?: string;
+  returnEnteredDate?: string;
   enteredDate?: string;
   applyTo?: Array<'FEES' | 'INTEREST' | 'PRINCIPAL'>;
   excessTo?: DepositExcessPolicy;
@@ -1130,6 +1270,18 @@ export interface ServicingLoanInput {
   creditUnusedDaysOnPayoff?: boolean;
   /** For `DAILY_SIMPLE_INTEREST` (#62): round at each payment (`PER_PAYMENT`, default) or accumulate exact interest within each real billing period (`WITHIN_BILLING_PERIOD`). */
   interestRoundingRule?: DsiInterestRoundingRule;
+  /** Optional first scheduled bill due date (`YYYY-MM-DD`, #91). */
+  firstDueDate?: string;
+  /** Optional monthly due day (`1..=31`, #91). */
+  dueDay?: number;
+  /** Optional two due days `[day1, day2]` for `SEMI_MONTHLY` loans (`31` means month-end, #91). */
+  dueDays?: [number, number];
+  /** When true, recalculates the post-interest-only regular payment from the actual principal owed at the end of the IO period (#97). */
+  recalculateAfterInterestOnly?: boolean;
+  /** Optional contract late-fee rule for automatic late-fee determination and/or charging (#92). */
+  lateFeeRule?: ServicingLateFeeRule;
+  /** Optional subset of report sections to compute & return (#90). */
+  include?: ServicingReportSection[];
 }
 
 export interface TilaPaymentRow {
@@ -1169,6 +1321,7 @@ export interface ServicingBill {
   openDate: string;
   dueDate: string;
   annualRateBps: number;
+  annualRatePct?: number;
   openingBalanceCents: number;
   balanceModCents: number;
   scheduledInterestCents: number;
@@ -1289,6 +1442,12 @@ export interface ServicingSummary {
   unusedInterestCreditCents: number;
   /** Total early installment cash held unapplied until its due date under `earlyInstallments: 'ON_DUE_DATE'`. */
   heldEarlyPaymentsCents: number;
+  /** Active regular payment currently in force on `snapshotDate` (#83). */
+  currentPaymentCents: number;
+  /** Unearned future scheduled interest paid early on an `AMORTIZED` loan (#80). */
+  unearnedInterestPaidCents: number;
+  /** Non-interest-bearing balance set aside via `SET_ASIDE` or `MODIFY` (#96). */
+  setAsideCents: number;
 }
 
 export interface ServicingEvaluationReport {
@@ -1306,6 +1465,9 @@ export interface ServicingEvaluationReport {
   accrualLines: AccrualStretchLine[];
   closingSnapshot: ServicingOpeningState;
   markdownExplanation: string;
+  warnings: ServicingWarning[];
+  lateFees: ServicingLateFeeCheck[];
+  modifications: ServicingModificationRecord[];
 }
 
 export interface PayoffScheduleDay {
@@ -1336,11 +1498,26 @@ export type ServicingPortfolioItem =
       error: string;
     };
 
+export interface ServicingPortfolioTotals {
+  loanCount: number;
+  remainingPrincipalCents: number;
+  setAsideCents: number;
+  accruedInterestCents: number;
+  unpaidFeesCents: number;
+  totalPastDueCents: number;
+  payoffQuoteCents: number;
+}
+
+export interface ServicingPortfolioOptions {
+  include?: ServicingReportSection[];
+}
+
 export interface ServicingPortfolioReport {
   coreVersion: string;
   totalLoans: number;
   succeeded: number;
   failed: number;
+  totals: ServicingPortfolioTotals;
   items: ServicingPortfolioItem[];
 }
 
@@ -1370,6 +1547,8 @@ export interface ProofCertificateV1 {
   consistencyScope: string;
   /** True iff all runtime self-consistency invariant checks in `invariants` passed (does not run Kani/Verus SMT solvers at runtime). */
   allInvariantsProved: boolean;
+  /** Count of non-fatal input warnings emitted during evaluation (#102). */
+  warningCount: number;
   coreVersion: string;
   invariants: FormalInvariantCheck[];
   engines: ProofEngineCapability[];
@@ -1383,26 +1562,26 @@ export declare function initSync(module: SyncInitInput): void;
 
 export declare function coreVersion(): string;
 export declare function calculateFixedMonthly(request: FixedMonthlyInput | unknown): FixedMonthlySchedule | FixedMonthlyError;
-export declare function calculateLoanSchedule(startDate: string, principalCents: number, annualRateBps: number, termMonths: number): FixedMonthlySchedule;
+export declare function calculateLoanSchedule(startDate: string, principalCents: number, annualRateBps: number, termMonths: number, annualRatePct?: number): FixedMonthlySchedule;
 export declare function validateTransactionLog(log: unknown, catalog: unknown): TransactionLogResult;
-export declare function verifyLoan(loanCase: LoanCase, asOf: string): VerifiedLoan;
-export declare function verifyPortfolio(cases: LoanCase[], asOf: string): PortfolioReport;
-export declare function explainLoanDifferences(loanCase: LoanCase, asOf: string): LoanDifferenceExplanation;
-export declare function explainPortfolioDifferences(cases: LoanCase[], asOf: string): PortfolioExplanationReport;
+export declare function verifyLoan(loanCase: VerifyCaseInput, asOf: string): VerifiedLoan;
+export declare function verifyPortfolio(cases: VerifyCaseInput[], asOf: string): PortfolioReport;
+export declare function explainLoanDifferences(loanCase: VerifyCaseInput, asOf: string): LoanDifferenceExplanation;
+export declare function explainPortfolioDifferences(cases: VerifyCaseInput[], asOf: string): PortfolioExplanationReport;
 export declare function replayFeeLedger(input: FeeLedgerInput): FeeLedgerResult;
 export declare function compareFeeLedger(result: FeeLedgerResult, statement?: ServicerFeeStatement): FeeComparisonVerdict;
-export declare function compareCalendars(startDate: string, endDate: string, principalCents: number, annualRateBps: number, roundingMode?: RoundingMode): CalendarComparisonReport;
+export declare function compareCalendars(startDate: string, endDate: string, principalCents: number, annualRateBps: number, roundingMode?: RoundingMode, annualRatePct?: number): CalendarComparisonReport;
 export declare function compareRoundingModes(inputDecimal: string, decimals: number): RoundingComparisonReport;
 export declare function simulateRoundingLifecycle(input: RoundingSimulationInput): RoundingSimulationReport;
-export declare function inferRoundingPolicy(principalCents: number, annualRateBps: number, termMonths: number, observedInterestCents: number[]): RoundingForensicsReport;
+export declare function inferRoundingPolicy(principalCents: number, annualRateBps: number, termMonths: number, observedInterestCents: number[], annualRatePct?: number): RoundingForensicsReport;
 export declare function evaluatePaymentTiming(input: TimingEvaluationInput): TimingEvaluationReport;
 export declare function inferPaymentTiming(input: TimingEvaluationInput, observedInterestCents: number): TimingForensicsReport;
 export declare function checkCalendarAdditivity(startDate: string, midDate: string, endDate: string): CalendarAdditivityReport;
-export declare function calculatePayoffQuote(principalCents: number, annualRateBps: number, lastPaymentDate: string, payoffDate: string, convention: DayCountConvention, roundingMode: RoundingMode, unpaidFeesCents?: number): PayoffQuoteReport;
+export declare function calculatePayoffQuote(principalCents: number, annualRateBps: number, lastPaymentDate: string, payoffDate: string, convention: DayCountConvention, roundingMode: RoundingMode, unpaidFeesCents?: number, annualRatePct?: number): PayoffQuoteReport;
 export declare function replayDsiLoan(input: DsiInput): DsiReport;
 export declare function evaluateDsiThreeView(input: DsiReamortInput): DsiReamortReport;
 export declare function evaluateServicingLoan(input: ServicingLoanInput): ServicingEvaluationReport;
-export declare function evaluateServicingPortfolio(inputs: ServicingLoanInput[]): ServicingPortfolioReport;
+export declare function evaluateServicingPortfolio(inputs: ServicingLoanInput[], options?: ServicingPortfolioOptions): ServicingPortfolioReport;
 export declare function generatePayoffSchedule(input: ServicingLoanInput, fromDate: string, throughDate: string): PayoffScheduleReport;
 export interface CompareInterestMethodRule {
   label?: string;
@@ -1472,8 +1651,173 @@ export interface CompareInterestMethodsReport {
   payoff?: ComparedPayoffSummary;
 }
 
+export interface MonthEndBucketActivity {
+  chargedCents: number;
+  paidCents: number;
+  forgivenCents: number;
+  waivedCents: number;
+  refundedCents: number;
+  correctedCents: number;
+  netChangeCents: number;
+}
+
+export interface MonthEndBucketRollforward {
+  openingCents: number;
+  corrections: MonthEndBucketActivity;
+  activity: MonthEndBucketActivity;
+  closingCents: number;
+}
+
+export interface MonthEndTotalsInput {
+  loan: ServicingLoanInput;
+  from: string;
+  through: string;
+  enteredThrough?: string;
+}
+
+export interface MonthEndTotalsReport {
+  coreVersion: string;
+  loanId: string;
+  from: string;
+  through: string;
+  enteredThrough: string;
+  principal: MonthEndBucketRollforward;
+  interest: MonthEndBucketRollforward;
+  fees: MonthEndBucketRollforward;
+}
+
+export interface MonthEndPortfolioTotalsInput {
+  loans: ServicingLoanInput[];
+  from: string;
+  through: string;
+  enteredThrough?: string;
+}
+
+export type MonthEndPortfolioItem =
+  | {
+      status: 'OK';
+      loanId: string;
+      report: MonthEndTotalsReport;
+    }
+  | {
+      status: 'ERROR';
+      loanId: string;
+      error: string;
+    };
+
+export interface MonthEndPortfolioTotalsReport {
+  coreVersion: string;
+  from: string;
+  through: string;
+  enteredThrough: string;
+  totalLoans: number;
+  succeeded: number;
+  failed: number;
+  principal: MonthEndBucketRollforward;
+  interest: MonthEndBucketRollforward;
+  fees: MonthEndBucketRollforward;
+  items: MonthEndPortfolioItem[];
+}
+
+export interface OwnerShareSpec {
+  id: string;
+  shareBps: number;
+  from?: string;
+  until?: string;
+}
+
+export interface OwnerSplitCashFlow {
+  depositId: string;
+  effectiveDate: string;
+  feesCents: number;
+  interestCents: number;
+  principalCents: number;
+  principalBeforeCents?: number;
+  daysInPeriod?: number;
+}
+
+export interface SplitBetweenOwnersInput {
+  report?: ServicingEvaluationReport;
+  payments?: OwnerSplitCashFlow[];
+  owners: OwnerShareSpec[];
+  servicingFeeAnnualBps?: number;
+  servicingFeeAnnualPct?: number;
+  servicingFeeYearDays?: number;
+  roundingMode?: RoundingMode;
+}
+
+export interface OwnerPaymentShare {
+  ownerId: string;
+  shareBps: number;
+  feesCents: number;
+  interestCents: number;
+  principalCents: number;
+  totalCents: number;
+}
+
+export interface OwnerSplitPaymentRow {
+  depositId: string;
+  effectiveDate: string;
+  feesCents: number;
+  grossInterestCents: number;
+  servicingFeeCents: number;
+  netInterestCents: number;
+  principalCents: number;
+  shares: OwnerPaymentShare[];
+}
+
+export interface OwnerTotalSummary {
+  ownerId: string;
+  feesCents: number;
+  interestCents: number;
+  principalCents: number;
+  totalCents: number;
+}
+
+export interface SplitBetweenOwnersReport {
+  coreVersion: string;
+  loanId: string;
+  totalServicingFeeCents: number;
+  payments: OwnerSplitPaymentRow[];
+  ownerTotals: OwnerTotalSummary[];
+}
+
+export interface FindModificationTermsInput {
+  loan: ServicingLoanInput;
+  effectiveDate: string;
+  firstDueDate: string;
+  targetPaymentCents: number;
+  minAnnualRatePct?: number;
+  maxAddedPayments?: number;
+  maxTotalPayments?: number;
+  maxSetAsideCents?: number;
+  unpaidInterest?: ModifyUnpaidInterestRule;
+  pastDueBills?: ModifyPastDueBillsRule;
+  rateStepBps?: number;
+}
+
+export interface FindModificationTermsReport {
+  coreVersion: string;
+  loanId: string;
+  reachedTarget: boolean;
+  targetPaymentCents: number;
+  achievedPaymentCents: number;
+  annualRatePct: number;
+  payments: number;
+  newPrincipalCents: number;
+  setAsideCents: number;
+  lastDueDate: string;
+  lastPaymentCents: number;
+  totalRemainingInterestCents: number;
+  proposedChange: ServicingChange;
+}
+
 export declare function certifyServicingLoan(input: ServicingLoanInput): ProofCertificateV1;
 export declare function compareInterestMethods(input: CompareInterestMethodsInput): CompareInterestMethodsReport;
+export declare function monthEndTotals(input: MonthEndTotalsInput): MonthEndTotalsReport;
+export declare function monthEndPortfolioTotals(input: MonthEndPortfolioTotalsInput): MonthEndPortfolioTotalsReport;
+export declare function splitBetweenOwners(input: SplitBetweenOwnersInput): SplitBetweenOwnersReport;
+export declare function findModificationTerms(input: FindModificationTermsInput): FindModificationTermsReport;
 
 export declare const BUILT_IN_FEE_CATALOG: readonly FeeRuleDefinition[];
 export declare function mergeFeeRules(overrides?: FeeRuleDefinition[]): FeeRuleDefinition[];

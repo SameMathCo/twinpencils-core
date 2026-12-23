@@ -357,7 +357,39 @@ testedFunctions.add('evaluateServicingLoan');
 
 const servPort = core.evaluateServicingPortfolio([servIn]);
 assertObjectMatchesFields(servPort, ifaces.ServicingPortfolioReport.fields, 'evaluateServicingPortfolio');
+assertObjectMatchesFields(servPort.totals, ifaces.ServicingPortfolioTotals.fields, 'evaluateServicingPortfolio.totals');
 testedFunctions.add('evaluateServicingPortfolio');
+
+const meOut = core.monthEndTotals({ loan: servIn, from: '2025-02-01', through: '2025-02-28' });
+assertObjectMatchesFields(meOut, ifaces.MonthEndTotalsReport.fields, 'monthEndTotals');
+assertObjectMatchesFields(meOut.principal, ifaces.MonthEndBucketRollforward.fields, 'monthEndTotals.principal');
+assertObjectMatchesFields(meOut.principal.activity, ifaces.MonthEndBucketActivity.fields, 'monthEndTotals.principal.activity');
+testedFunctions.add('monthEndTotals');
+
+const mePort = core.monthEndPortfolioTotals({ loans: [servIn], from: '2025-02-01', through: '2025-02-28' });
+assertObjectMatchesFields(mePort, ifaces.MonthEndPortfolioTotalsReport.fields, 'monthEndPortfolioTotals');
+testedFunctions.add('monthEndPortfolioTotals');
+
+const splitOut = core.splitBetweenOwners({
+  report: servOut,
+  owners: [{ id: 'O1', shareBps: 6000 }, { id: 'O2', shareBps: 4000 }],
+});
+assertObjectMatchesFields(splitOut, ifaces.SplitBetweenOwnersReport.fields, 'splitBetweenOwners');
+assertObjectMatchesFields(splitOut.payments[0], ifaces.OwnerSplitPaymentRow.fields, 'splitBetweenOwners.payments[0]');
+assertObjectMatchesFields(splitOut.payments[0].shares[0], ifaces.OwnerPaymentShare.fields, 'splitBetweenOwners.payments[0].shares[0]');
+assertObjectMatchesFields(splitOut.ownerTotals[0], ifaces.OwnerTotalSummary.fields, 'splitBetweenOwners.ownerTotals[0]');
+testedFunctions.add('splitBetweenOwners');
+
+const modTermsOut = core.findModificationTerms({
+  loan: servIn,
+  effectiveDate: '2025-03-01',
+  firstDueDate: '2025-04-01',
+  targetPaymentCents: 60_000,
+  minAnnualRatePct: 6,
+  maxAddedPayments: 12,
+});
+assertObjectMatchesFields(modTermsOut, ifaces.FindModificationTermsReport.fields, 'findModificationTerms');
+testedFunctions.add('findModificationTerms');
 
 const payoffSched = core.generatePayoffSchedule(servIn, '2025-03-01', '2025-03-03');
 assertObjectMatchesFields(payoffSched, ifaces.PayoffScheduleReport.fields, 'generatePayoffSchedule');
@@ -466,6 +498,30 @@ for (const interestRoundingRule of parseStringEnum(dts, 'DsiInterestRoundingRule
   core.replayDsiLoan({ startDate: '2025-01-01', principalCents: 100_000, annualRateBps: 1200, convention: 'ACTUAL_365', roundingMode: 'ROUND_HALF_UP', payments: [], interestRoundingRule });
   enumValuesVerified += 1;
 }
+for (const holidayCalendar of parseStringEnum(dts, 'HolidayCalendar')) {
+  core.evaluatePaymentTiming({ ...timingIn, holidayCalendar, convention: 'ACTUAL_365' });
+  enumValuesVerified += 1;
+}
+for (const sec of parseStringEnum(dts, 'ServicingReportSection')) {
+  core.evaluateServicingLoan({ ...servIn, include: [sec] });
+  enumValuesVerified += 1;
+}
+for (const mode of parseStringEnum(dts, 'LateFeeCalcMode')) {
+  core.evaluateServicingLoan({ ...servIn, lateFeeRule: { graceDays: 10, calculation: { mode, flatCents: 1500, rateBps: 500 } } });
+  enumValuesVerified += 1;
+}
+for (const dueOn of parseStringEnum(dts, 'SetAsideDueOn')) {
+  core.evaluateServicingLoan({ ...servIn, changes: [{ type: 'SET_ASIDE', id: 'SA', effectiveDate: '2025-02-15', principalCents: 100_000, dueOn }] });
+  enumValuesVerified += 1;
+}
+for (const unpaidInterest of parseStringEnum(dts, 'ModifyUnpaidInterestRule')) {
+  core.evaluateServicingLoan({ ...servIn, changes: [{ type: 'MODIFY', id: 'MOD', effectiveDate: '2025-02-15', firstDueDate: '2025-03-15', payments: 12, unpaidInterest }] });
+  enumValuesVerified += 1;
+}
+for (const pastDueBills of parseStringEnum(dts, 'ModifyPastDueBillsRule')) {
+  core.evaluateServicingLoan({ ...servIn, changes: [{ type: 'MODIFY', id: 'MOD', effectiveDate: '2025-02-15', firstDueDate: '2025-03-15', payments: 12, pastDueBills }] });
+  enumValuesVerified += 1;
+}
 // Omitting optional opening.unpaidInterestCents must succeed (#57), and closingSnapshot + unpaidBills parity (#69)
 const openingMin = core.evaluateServicingLoan({
   ...servIn,
@@ -489,7 +545,7 @@ assert.throws(
   /annualInterestRate is a fraction: use 0\.12 for 12%/,
 );
 
-assert.equal(testedFunctions.size, 25);
+assert.equal(testedFunctions.size, 29);
 
 console.log(
   JSON.stringify(

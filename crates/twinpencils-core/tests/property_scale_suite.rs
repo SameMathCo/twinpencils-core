@@ -833,6 +833,7 @@ fn prop_family_5_fee_ledger_conservation_and_counterfactual_monotonicity() {
                     accrues_interest: true,
                     description: None,
                 }],
+                annual_rate_pct: None,
             },
             events: vec![
                 FeeLedgerEvent::FeeAssess {
@@ -927,6 +928,7 @@ fn prop_family_6_dsi_three_view_partial_payment_and_boundary_oracle() {
             rounding_mode: RoundingMode::RoundHalfEven,
             rate_changes: vec![],
             payments: vec![],
+            annual_rate_pct: None,
         })
         .unwrap();
         assert_ne!(on_due.rows[0].term_status, "DELINQUENT");
@@ -937,6 +939,7 @@ fn prop_family_6_dsi_three_view_partial_payment_and_boundary_oracle() {
             as_of_date: "2025-04-15".into(),
             principal_cents: principal,
             annual_rate_bps: rate_bps,
+            annual_rate_pct: None,
             term_months: term,
             convention: conv,
             rounding_mode: RoundingMode::RoundHalfEven,
@@ -970,6 +973,7 @@ fn prop_family_6_dsi_three_view_partial_payment_and_boundary_oracle() {
             rounding_mode: RoundingMode::RoundHalfEven,
             rate_changes: vec![],
             payments: two_parts.clone(),
+            annual_rate_pct: None,
         })
         .unwrap();
         let dsi_two = replay_dsi_loan(&DsiInput {
@@ -1024,6 +1028,7 @@ fn prop_family_6_dsi_three_view_partial_payment_and_boundary_oracle() {
                 rounding_mode: RoundingMode::RoundHalfEven,
                 rate_changes: vec![],
                 payments: paid_resumed,
+                annual_rate_pct: None,
             })
             .unwrap();
             assert_eq!(
@@ -1063,6 +1068,9 @@ fn prop_family_7_payment_timing_dsi_parity_and_holiday_oracle() {
             accrual_start: AccrualStartConvention::Day0InclusiveHalfOpen,
             ledger_tz_offset_minutes: Some(-300),
             custom_holidays: vec![],
+            annual_rate_pct: None,
+            convention: None,
+            holiday_calendar: twinpencils_core::timing::HolidayCalendar::default(),
         };
 
         let rep = evaluate_payment_timing(&input).unwrap();
@@ -1162,6 +1170,7 @@ fn prop_family_8_issues_23_29_30_31_32_37_servicing_invariants() {
             label: "Late".into(),
             waived_date: None,
             entered_date: None,
+            waive_entered_date: None,
         });
         let ot_rep = evaluate_servicing_loan(&on_time).unwrap();
         assert_eq!(ot_rep.summary.total_past_due_cents, 0, "F8 case {}: on-time borrower past due!", i);
