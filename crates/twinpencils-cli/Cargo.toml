@@ -1,6 +1,6 @@
 [package]
 name = "twinpencils-cli"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 rust-version = "1.85"
 description = "Native high-throughput CLI & batch verifier powered by twinpencils-core"
@@ -22,5 +22,5 @@ include = [
 ]
 
 [dependencies]
-twinpencils-core = { version = "0.7.0", path = "../twinpencils-core" }
+twinpencils-core = { version = "0.8.0", path = "../twinpencils-core" }
 serde_json = "1.0"

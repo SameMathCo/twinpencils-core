@@ -243,6 +243,8 @@ pub fn verify_servicing_report_invariants(
                     && t.applied_as_of_snapshot
                     && t.deposit_id == p.deposit_id
                     && t.effective_date == b.due_date
+                    // Interest of a bill closed by `RE_AGE` is collected with a later bill, on top of that bill's own (#131).
+                    && !(has_re_age && t.allocated_interest_cents > b.paid_interest_cents)
                     && t.bills_touched.len() == 1
                     && t.bills_touched[0] == b.bill_no
                     && t.allocated_fees_cents == 0
@@ -275,8 +277,22 @@ pub fn verify_servicing_report_invariants(
                         })
                         .sum()
                 };
+                // Interest set aside in `(period_start, due_date]` may still be in the bill while no longer owed when the payment arrives (#134).
+                let set_aside_int: i64 = input
+                    .changes
+                    .iter()
+                    .filter_map(|c| match c {
+                        ServicingChange::SetAside { effective_date, interest_cents, .. }
+                            if effective_date.as_str() > b.period_start.as_str()
+                                && effective_date.as_str() <= b.due_date.as_str() =>
+                        {
+                            Some(*interest_cents)
+                        }
+                        _ => None,
+                    })
+                    .sum();
                 let older_int = t.allocated_interest_cents - b.paid_interest_cents;
-                if !(0..=pushed_out).contains(&older_int)
+                if !(-set_aside_int..=pushed_out).contains(&older_int)
                     || b.paid_principal_cents - t.allocated_principal_cents != older_int
                 {
                     bill_conservation_ok = false;
@@ -2637,10 +2653,36 @@ fn verify_payoff_invariant(
                     return (false, format!("Invalid dates on bill #{}", b.bill_no));
                 };
                 // Recompute exact period accrual across balance mods (#23: tracks carried interest on ANY bill!)
+                // For skipped IO bills (#131), also include mid-period principal deposits matching `refresh_io_bills`.
+                let is_skipped_io = bi >= onboarding_unpaid_count
+                    && (bi - onboarding_unpaid_count) < input.interest_only_periods as usize
+                    && bi + 1 < report.bills.len()
+                    && b.total_due_cents == 0;
+                let skipped_io_changes: Vec<(Ymd, i64)> = if is_skipped_io {
+                    let mut v = bal_mods_all.clone();
+                    for t in &report.deposit_traces {
+                        if t.active && t.applied_as_of_snapshot && t.allocated_principal_cents > 0 {
+                            if let Some(td) = Ymd::parse(&t.effective_date) {
+                                if td > ps && td < due {
+                                    v.push((td, -t.allocated_principal_cents));
+                                }
+                            }
+                        }
+                    }
+                    v.sort_by_key(|(d, _)| *d);
+                    v
+                } else {
+                    Vec::new()
+                };
+                let period_changes: &[(Ymd, i64)] = if is_skipped_io {
+                    &skipped_io_changes
+                } else {
+                    &bal_mods_all
+                };
                 let mut seg_bal = b.opening_balance_cents;
                 let mut seg_cursor = ps;
                 let mut acc = 0i64;
-                for &(md, amt) in &bal_mods_all {
+                for &(md, amt) in period_changes {
                     let in_window = if b.bill_no == 1 {
                         md >= ps && md <= due
                     } else {

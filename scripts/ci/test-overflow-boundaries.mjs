@@ -2906,6 +2906,146 @@ for (const [label, amt, rate, term] of [
       assert.equal(r130NB.last, 91_468, `#130 NEXT_BILL ${bm} last`);
     }
     passed += 1;
+
+    // #131, #132, #134: IO bill tracking, AMORTIZED hardship changes, same-day ordering
+    const base131 = {
+      id: 'A',
+      name: 'A',
+      startDate: '2026-01-01',
+      principalCents: 1_000_000,
+      annualRatePct: 12,
+      termMonths: 12,
+      allocationStrategy: 'FIFO',
+      convention: 'THIRTY_360',
+      roundingMode: 'ROUND_HALF_UP',
+    };
+    const paid131 = [pay11x('p1', '2026-02-01', 10_000)];
+    const extra131 = [...paid131, { id: 'x', effectiveDate: '2026-02-01', amountCents: 100_000, applyTo: ['PRINCIPAL'] }];
+    const cases131 = [
+      ['1. skip NEXT_BILL', paid131, { type: 'SKIP', effectiveDate: '2026-02-10', dueDate: '2026-03-01', interest: 'NEXT_BILL' }, 20_000],
+      ['2. skip extra', extra131, { type: 'SKIP', effectiveDate: '2026-02-10', dueDate: '2026-03-01', interest: 'NEXT_BILL' }, 18_000],
+      ['3. ADD_TO_PRINCIPAL', paid131, { type: 'ADD_TO_PRINCIPAL', effectiveDate: '2026-03-01', interestCents: 'ALL' }, 10_100],
+      ['4. FORGIVE', paid131, { type: 'FORGIVE', effectiveDate: '2026-03-01', interestCents: 10_000 }, 10_000],
+      ['5. SET_ASIDE', paid131, { type: 'SET_ASIDE', effectiveDate: '2026-03-01', interestCents: 10_000 }, 10_000],
+      ['6. RE_AGE false', paid131, { type: 'RE_AGE', effectiveDate: '2026-03-16', moveMissedToEnd: false }, 10_000],
+    ];
+    for (const [label, deps, ch, want] of cases131) {
+      for (const bm of ['DAILY_SIMPLE_INTEREST', 'MONTHLY_ON_BALANCE', 'AMORTIZED']) {
+        const rep = core.evaluateServicingLoan({
+          ...base131,
+          interestOnlyPeriods: 5,
+          billingModel: bm,
+          snapshotDate: '2026-04-01',
+          deposits: deps,
+          changes: [{ id: 'C', ...ch }],
+        });
+        assert.equal(askedDue127(rep, '2026-04-01'), want, `#131 ${label} ${bm}`);
+      }
+    }
+    {
+      const deps = [pay11x('p1', '2026-02-01', 10_000)];
+      let aug = 0;
+      let last = 0;
+      for (let n = 3; n <= 13; n++) {
+        const snap = day130(n);
+        const rep = core.evaluateServicingLoan({
+          ...base131,
+          interestOnlyPeriods: 5,
+          billingModel: 'DAILY_SIMPLE_INTEREST',
+          snapshotDate: snap,
+          deposits: deps,
+          changes: [{ id: 'C', type: 'SKIP', effectiveDate: '2026-02-10', dueDate: '2026-03-01', interest: 'NEXT_BILL' }],
+        });
+        const a = askedDue127(rep, snap);
+        if (snap === '2026-08-01') aug = a;
+        if (a > 0) {
+          last = a;
+          deps.push(pay11x(`q${n}`, snap, a));
+        }
+      }
+      assert.equal(aug, 148_628, '#131 DSI 2026-08-01');
+      assert.equal(last, 3, '#131 DSI last bill');
+    }
+    passed += 1;
+
+    // #132: AMORTIZED RE_AGE, SET_ASIDE $50 all 3 models, IO FORGIVE $100
+    {
+      const deps = [pay11x('p1', '2026-02-01', 88_849)];
+      const ch = { id: 'C', type: 'RE_AGE', effectiveDate: '2026-04-01' };
+      const r0 = core.evaluateServicingLoan({ ...base131, billingModel: 'AMORTIZED', snapshotDate: '2026-04-01', deposits: deps, changes: [ch] });
+      assert.equal(r0.summary.payoffQuoteCents, 938_778, '#132 AMORTIZED RE_AGE payoff');
+      let last = 0;
+      for (let n = 3; n <= 15; n++) {
+        const snap = n === 3 ? '2026-04-02' : day130(n);
+        const r = core.evaluateServicingLoan({ ...base131, billingModel: 'AMORTIZED', snapshotDate: snap, deposits: deps, changes: [ch] });
+        const a = askedDue127(r, snap);
+        if (a > 0) {
+          last = a;
+          deps.push(pay11x(`q${n}`, snap, a));
+        }
+      }
+      assert.equal(last, 106_474, '#132 AMORTIZED RE_AGE last');
+    }
+    for (const bm of ['DAILY_SIMPLE_INTEREST', 'MONTHLY_ON_BALANCE', 'AMORTIZED']) {
+      const deps = [pay11x('p1', '2026-02-01', 88_849)];
+      const ch = { id: 'C', type: 'SET_ASIDE', effectiveDate: '2026-03-01', interestCents: 5_000 };
+      const r0 = core.evaluateServicingLoan({ ...base131, billingModel: bm, snapshotDate: '2026-03-01', deposits: deps, changes: [ch] });
+      assert.equal(r0.summary.setAsideCents, 5_000, `#132 SET_ASIDE ${bm}`);
+      assert.equal(r0.bills[1].remainingDueCents, 83_849, `#132 SET_ASIDE ${bm} March`);
+      let last = 0;
+      for (let n = 2; n <= 13; n++) {
+        const snap = n === 2 ? '2026-03-02' : day130(n);
+        const r = core.evaluateServicingLoan({ ...base131, billingModel: bm, snapshotDate: snap, deposits: deps, changes: [ch] });
+        const a = askedDue127(r, snap);
+        if (a > 0) {
+          last = a;
+          deps.push(pay11x(`q${n}`, snap, a));
+        }
+      }
+      assert.equal(last, bm === 'DAILY_SIMPLE_INTEREST' ? 93_880 : 93_847, `#132 SET_ASIDE ${bm} last`);
+
+      const rForg = core.evaluateServicingLoan({
+        ...base131,
+        interestOnlyPeriods: 5,
+        billingModel: bm,
+        snapshotDate: '2026-03-01',
+        deposits: [pay11x('p1', '2026-02-01', 10_000)],
+        changes: [{ id: 'C', type: 'FORGIVE', effectiveDate: '2026-03-01', interestCents: 10_000 }],
+      });
+      assert.equal(rForg.summary.payoffQuoteCents, 1_000_000, `#132 IO FORGIVE ${bm} payoff`);
+      assert.equal(rForg.bills[1].remainingDueCents, 0, `#132 IO FORGIVE ${bm} March`);
+    }
+    passed += 1;
+
+    // #134: same-day ADD_TO_PRINCIPAL / SET_ASIDE + same-day payment, and TERM recalc after deposit
+    for (const bm of ['DAILY_SIMPLE_INTEREST', 'MONTHLY_ON_BALANCE', 'AMORTIZED']) {
+      for (const ch of [
+        { id: 'C', type: 'ADD_TO_PRINCIPAL', effectiveDate: '2026-03-01', interestCents: 5_000 },
+        { id: 'C', type: 'SET_ASIDE', effectiveDate: '2026-03-01', interestCents: 5_000 },
+      ]) {
+        const input = {
+          ...base131,
+          billingModel: bm,
+          snapshotDate: '2026-03-01',
+          deposits: [pay11x('p1', '2026-02-01', 88_849), pay11x('p2', '2026-03-01', 83_849)],
+          changes: [ch],
+        };
+        const r = core.evaluateServicingLoan(input);
+        assert.equal(r.bills[1].remainingDueCents, 0, `#134 ${ch.type} ${bm} March`);
+        assert.equal(core.certifyServicingLoan(input).status, 'CERTIFIED', `#134 ${ch.type} ${bm} cert`);
+      }
+    }
+    const run134Recalc = (extraDate) =>
+      core.evaluateServicingLoan({
+        ...base131,
+        billingModel: 'MONTHLY_ON_BALANCE',
+        snapshotDate: '2026-04-01',
+        deposits: [pay11x('p1', '2026-02-01', 88_849), { id: 'x', effectiveDate: extraDate, amountCents: 200_000, applyTo: ['PRINCIPAL'] }],
+        changes: [{ id: 'T', type: 'TERM', effectiveDate: '2026-03-16', addPayments: 6, payment: 'RECALCULATE' }],
+      }).bills[3].totalDueCents;
+    assert.equal(run134Recalc('2026-03-16'), 43_587, '#134 same-day extra + TERM recalc');
+    assert.equal(run134Recalc('2026-03-17'), 57_176, '#134 next-day extra + TERM recalc');
+    passed += 1;
   }
 }
 
