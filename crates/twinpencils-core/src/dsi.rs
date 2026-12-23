@@ -254,6 +254,83 @@ pub(crate) fn accrue_across_rates_exact(
     Ok((total_interest, end_rate))
 }
 
+/// Accrue exact interest over `[from, to)` honoring both mid-interval rate changes AND
+/// per-period anchor-day transitions (`anchor_schedule: &[(effective_date, anchor_day)]`, #53).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn accrue_across_rates_and_anchors(
+    principal_cents: i64,
+    from: Ymd,
+    to: Ymd,
+    base_rate_millionths: i64,
+    rate_changes_millionths: &[(Ymd, i64)],
+    conv: DayCountConvention,
+    mode: RoundingMode,
+    default_anchor_day: Option<u8>,
+    anchor_schedule: &[(Ymd, u8)],
+    periods_per_year: u32,
+    mut trace: Option<&mut Vec<AccrualStretchLine>>,
+    note: Option<&str>,
+) -> Result<(i64, i64), String> {
+    if anchor_schedule.is_empty() || to <= from || principal_cents <= 0 {
+        return accrue_across_rates_exact(
+            principal_cents,
+            from,
+            to,
+            base_rate_millionths,
+            rate_changes_millionths,
+            conv,
+            mode,
+            default_anchor_day,
+            periods_per_year,
+            trace,
+            note,
+        );
+    }
+    let anchor_at = |d: Ymd| -> Option<u8> {
+        anchor_schedule
+            .iter()
+            .rev()
+            .find(|(ad, _)| *ad <= d)
+            .map(|(_, day)| *day)
+            .or(default_anchor_day)
+    };
+    let mut splits: Vec<Ymd> = anchor_schedule
+        .iter()
+        .map(|&(d, _)| d)
+        .filter(|&d| d > from && d < to)
+        .collect();
+    splits.sort();
+    splits.dedup();
+    splits.push(to);
+
+    let mut cur = from;
+    let mut total_int = 0i64;
+    let mut last_rate = base_rate_millionths;
+    for seg_end in splits {
+        if seg_end <= cur {
+            continue;
+        }
+        let anc = anchor_at(cur);
+        let (seg_int, r_end) = accrue_across_rates_exact(
+            principal_cents,
+            cur,
+            seg_end,
+            base_rate_millionths,
+            rate_changes_millionths,
+            conv,
+            mode,
+            anc,
+            periods_per_year,
+            trace.as_deref_mut(),
+            note,
+        )?;
+        total_int = checked_add_i64(total_int, seg_int, "anchorSegmentInterestCents")?;
+        last_rate = r_end;
+        cur = seg_end;
+    }
+    Ok((total_int, last_rate))
+}
+
 /// Accrue exact interest over `[from, to)` honoring any mid-interval rate changes (integer bps wrapper).
 pub(crate) fn accrue_across_rates(
     principal_cents: i64,
@@ -386,6 +463,11 @@ pub fn replay_dsi_loan(input: &DsiInput) -> Result<DsiReport, String> {
                        booked: &mut i64|
      -> Result<(i64, i64), String> {
         if input.interest_rounding_rule == DsiInterestRoundingRule::PerPayment {
+            let eff_anchor = if input.convention == DayCountConvention::ActualActualIcma {
+                Some(due_day)
+            } else {
+                input.due_day
+            };
             let (acc, end_m) = accrue_across_rates_exact(
                 prin,
                 from,
@@ -394,7 +476,7 @@ pub fn replay_dsi_loan(input: &DsiInput) -> Result<DsiReport, String> {
                 &rates,
                 input.convention,
                 input.rounding_mode,
-                Some(due_day),
+                eff_anchor,
                 12,
                 None,
                 None,

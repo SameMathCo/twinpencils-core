@@ -2,6 +2,8 @@
 /dist/
 node_modules/
 /packages/twinpencils-core/wasm/
+/packages/twinpencils-core/CALCULATION_SPEC.md
+/packages/twinpencils-core/CHANGELOG.md
 /packages/specs/contracts/
 /packages/specs/products/
 /packages/specs/reference-data/

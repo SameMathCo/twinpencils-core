@@ -74,6 +74,7 @@ fn golden_17_servicing_loans_match_every_cent_and_certify() {
             unpaid_bills: vec![],
             next_due_date: "2026-05-15".into(),
             payments_left: 21,
+            ..Default::default()
         });
 
         let mut deposits: Vec<ServicingDeposit> = Vec::new();

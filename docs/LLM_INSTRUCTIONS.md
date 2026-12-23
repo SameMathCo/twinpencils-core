@@ -11,7 +11,7 @@ Drop this snippet into `AGENTS.md`, `CLAUDE.md`, `.cursor/rules/`, or an agent s
 2. **Enforce exact integer units at every call boundary:**
    - Money fields (`principalCents`, `amountCents`, `contractPaymentCents`, `unpaidFeesCents`, `originationFeeCents`, `balloonPaymentCents`, `smallBalanceCents`) are **integer cents** (`100000` = `$1,000.00`). Never pass dollar floats to `*Cents` fields.
    - Rate fields (`annualRateBps`, `rateFloorBps`, `rateCapBps`) are **integer basis points** (`1200` = `12.00%`, `525` = `5.25%`). When a contract needs sub-basis-point rates (e.g. `11.375%`), pass `annualRatePct: 11.375` (exact `10^-6` rate millionths; overrides `annualRateBps` when set).
-   - Only `verifyLoan`, `verifyPortfolio`, `explainLoanDifferences`, and `explainPortfolioDifferences` accept USD dollar decimals (`loanAmount`, `amount`, `Posting`) and decimal interest rates (`0.09` = `9%`), and they reject sub-cent fractional values.
+   - Only `verifyLoan`, `verifyPortfolio`, `explainLoanDifferences`, and `explainPortfolioDifferences` accept USD dollar decimals (`loanAmount`, `amount`, `Posting`) and either fraction `annualInterestRate` (`0.09` = `9%`) OR percent `annualRatePct` (`9` = `9%`), rejecting sub-cent fractional values.
 3. **Initialize WASM explicitly in portable JS/TS code:**
    - Call `await init()` once at application/worker startup before invoking calculation functions (auto-initializes synchronously on Node 20.16+/22+/24+, but `await init()` works uniformly across Node, browsers, and Web Workers).
 4. **Always inspect fail-closed return envelopes:**
@@ -40,6 +40,7 @@ Drop this snippet into `AGENTS.md`, `CLAUDE.md`, `.cursor/rules/`, or an agent s
      - Start a loan mid-life with `opening` and read `closingSnapshot` for clean handoff.
      - Configure payment rules with `waterfallScope: 'PER_BILL' | 'ALL_DUE_BILLS'`, `earlyInstallments: 'ON_RECEIPT' | 'ON_DUE_DATE'`, `convertExcessToPrincipal`, per-deposit `applyTo: ['PRINCIPAL']`, `excessTo: 'PRINCIPAL' | 'NEXT_BILLS'`, `returnedDate`, and `smallBalanceCents` maturity write-off.
      - Use two-date `enteredDate` + `asKnownOnDate` for point-in-time "what we knew on date X" queries; read `accrualLines` for hand-checkable interest stretches.
+   - **Comparing two interest-calculation rule sets on the same payment history** (e.g., daily interest vs `MONTHLY_ON_BALANCE` with optional `closeOn` payoff comparison and per-row cause classification): `compareInterestMethods`.
    - **Daily payoff letters & batch servicing:** `generatePayoffSchedule(input, fromDate, throughDate)` for exact day-by-day payoff quotes; `evaluateServicingPortfolio(inputs)` for error-isolated batch evaluation.
    - **Runtime 7-invariant self-consistency check (`proof-certificate.v1`, `consistencyScope: 'SELF_CONSISTENT_RUNTIME_INVARIANTS'`):** `certifyServicingLoan`.
 6. **Do not invent unpublished SDKs or endpoints:**

@@ -350,6 +350,7 @@ fn prop_family_2_servicing_dsi_differential_and_certificate_oracle() {
             rounding_mode: mode,
             rate_changes: dsi_rates.clone(),
             payments: dsi_payments.clone(),
+            due_day: Some(start.day),
             as_of: Some(snapshot.to_iso()),
             ..Default::default()
         })

@@ -15,6 +15,8 @@ import {
   validateTransactionLog,
   verifyLoan,
   verifyPortfolio,
+  explainLoanDifferences,
+  explainPortfolioDifferences,
   replayFeeLedger,
   compareFeeLedger,
   compareCalendars,
@@ -28,6 +30,9 @@ import {
   replayDsiLoan,
   evaluateDsiThreeView,
   evaluateServicingLoan,
+  evaluateServicingPortfolio,
+  generatePayoffSchedule,
+  compareInterestMethods,
   certifyServicingLoan,
   type FixedMonthlyInput,
   type FixedMonthlySchedule,
@@ -41,6 +46,10 @@ import {
   type DsiInput,
   type DsiReamortInput,
   type ServicingLoanInput,
+  type CompareInterestMethodsInput,
+  type CompareInterestMethodsReport,
+  type DatedFeeKind,
+  type PartialMonthRule,
   type ProofCertificateV1,
 } from '@samemathco/twinpencils-core';
 
@@ -120,7 +129,21 @@ async function checkAllApiTypes(bytes: Uint8Array, wasmMod: WebAssembly.Module):
   };
   const vl = verifyLoan(loanCase, '2024-02-01');
   const vp = verifyPortfolio([loanCase], '2024-02-01');
-  void [vl.endingBalanceDelta, vp.flagged];
+  const el = explainLoanDifferences(loanCase, '2024-02-01');
+  const ep = explainPortfolioDifferences([loanCase], '2024-02-01');
+  const pctCase: LoanCase = {
+    loan: {
+      id: 'L2',
+      loanAmount: 1000,
+      annualRatePct: 12,
+      term: 3,
+      startDate: '2024-01-01',
+      billingModel: 'MONTHLY_ON_BALANCE',
+      payments: [],
+    },
+    reported: {},
+  };
+  void [vl.endingBalanceDelta, vp.flagged, el.primaryCause, ep.causeGroups, pctCase];
 
   const rules = mergeFeeRules([...BUILT_IN_FEE_CATALOG]);
   const feeIn: FeeLedgerInput = {
@@ -191,6 +214,8 @@ async function checkAllApiTypes(bytes: Uint8Array, wasmMod: WebAssembly.Module):
   const dsi3Out = evaluateDsiThreeView(dsi3In);
   void [dsiOut.payoffAsOfCents, dsi3Out.rows];
 
+  const feeKind: DatedFeeKind = 'RETURNED_PAYMENT';
+  const partialRule: PartialMonthRule = 'WHOLE';
   const servIn: ServicingLoanInput = {
     id: 'SRV-1',
     name: 'TS Check',
@@ -199,14 +224,30 @@ async function checkAllApiTypes(bytes: Uint8Array, wasmMod: WebAssembly.Module):
     principalCents: 1_000_000,
     annualRateBps: 1200,
     termMonths: 12,
-    billingModel: 'AMORTIZED',
+    billingModel: 'MONTHLY_ON_BALANCE',
     allocationStrategy: 'FIFO',
     convention: 'THIRTY_360',
     roundingMode: 'ROUND_HALF_EVEN',
+    partialMonths: partialRule,
+    creditUnusedDaysOnPayoff: true,
+    fees: [{ id: 'F1', effectiveDate: '2025-02-10', amountCents: 1500, kind: feeKind }],
+    deposits: [{ id: 'D1', effectiveDate: '2025-02-01', amountCents: 88_849, earlyPaymentWindowDays: 10 }],
   };
   const servOut = evaluateServicingLoan(servIn);
+  const servBatch = evaluateServicingPortfolio([servIn]);
+  const poSched = generatePayoffSchedule(servIn, '2025-03-01', '2025-03-05');
+  const cmpIn: CompareInterestMethodsInput = {
+    loan: { startDate: '2025-01-01', principalCents: 1_000_000, annualRateBps: 1200, termMonths: 12 },
+    a: { billingModel: 'MONTHLY_ON_BALANCE', convention: 'ACTUAL_365' },
+    b: { billingModel: 'DAILY_SIMPLE_INTEREST', convention: 'ACTUAL_365' },
+    closeOn: '2025-06-01',
+  };
+  const cmpOut: CompareInterestMethodsReport = compareInterestMethods(cmpIn);
   const cert: ProofCertificateV1 = certifyServicingLoan(servIn);
-  void [servOut.tila.annualPercentageRateBps, cert.allInvariantsProved];
+  const held: string | null | undefined = servOut.depositTraces[0]?.heldUntilDueDate;
+  const projDate: string | null | undefined = servOut.summary.projectedPayoffDate;
+  const accruedSince: number | undefined = servOut.closingSnapshot?.accruedSinceDueDateCents;
+  void [servOut.tila.annualPercentageRateBps, servBatch.succeeded, poSched.days, cmpOut.totalInterestDiffCents, cert.allInvariantsProved, held, projDate, accruedSince];
 }
 
 void checkAllApiTypes;

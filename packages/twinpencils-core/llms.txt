@@ -4,13 +4,14 @@
 
 ## Critical Agent Rules
 - Always pass money as **integer cents** (`principalCents`, `amountCents`, `contractPaymentCents`, `unpaidFeesCents`, `smallBalanceCents`, capped at `MAX_MONETARY_CENTS = 100_000_000_000_000` = `$1T` on general calculators; narrower contract caps on `fixed-monthly.v1`/`transaction-log.v1`/`fee-ledger.v1`) and rates as **integer basis points** (`annualRateBps`: `1200` = 12%) OR optional sub-basis-point `annualRatePct` (`11.375` = `11.375%`, overrides `annualRateBps`). All scalar WASM numbers reject `NaN`, `±Infinity`, fractional floats, and `u32` wrap/truncation.
-- Exception: `verifyLoan` / `verifyPortfolio` / `explainLoanDifferences` / `explainPortfolioDifferences` accept whole-cent USD floats (`12000.0`, `0.12`, `<= $1T` per loan/reported field) and reject sub-cent fractional values.
+- Exception: `verifyLoan` / `verifyPortfolio` / `explainLoanDifferences` / `explainPortfolioDifferences` accept whole-cent USD floats (`12000.0`, `<= $1T` per loan/reported field) and either fraction `annualInterestRate` (`0.12` = 12%) OR percent `annualRatePct` (`12` = 12%); sub-cent fractional values are rejected.
+- Positional functions (`compareCalendars`, `checkCalendarAdditivity`, `calculatePayoffQuote`, `calculateLoanSchedule`, `compareRoundingModes`, `inferRoundingPolicy`) validate argument types upfront and throw `TypeError` if called with an object.
 - Precision note: `JSON.parse` rounds integers above `Number.MAX_SAFE_INTEGER` (`2^53 - 1`); all micro-cent fields (`perDiemMicroCents`, `reAmortizedPerDiemMicroCents`, `exactInterestMicroCents`, `residueMicroCents` — uniformly `1_000_000` µ¢ = `1` cent = `10^-8` USD) and extreme high-APR multi-decade totals can exceed `2^53 - 1` on multi-billion-dollar principals — parse raw `./wasm` JSON with `BigInt` if exact micro-cents are needed at that scale.
 - Always call `await init()` before calling functions in browsers, Web Workers, or Node.js environments without `process.getBuiltinModule` (verified in Node 20/22/24 and Chrome; Deno, Bun, and Cloudflare Workers are unverified).
 - Check `.ok` (for `calculateFixedMonthly`) or `.status === 'CALCULATED'` (for `validateTransactionLog` and `replayFeeLedger`) — contracts fail closed without throwing on domain/policy errors. Check `errors.length` on `verifyPortfolio` and `evaluateServicingPortfolio` (per-loan error isolation).
 - Dates are `YYYY-MM-DD` strings; `paymentCapturedAt` is RFC 3339 with offset (e.g. `2025-07-03T18:30:00-05:00`).
 
-## Exported Functions (24 WASM-backed + 2 Catalog Helpers)
+## Exported Functions (25 WASM-backed + 2 Catalog Helpers)
 - Initialization: `init(moduleOrPath?)`, `initSync(module)`, `isCoreReady()`, `coreVersion()`
 - Fixed Monthly: `calculateFixedMonthly(req)`, `calculateLoanSchedule(startDate, principalCents, annualRateBps, termMonths)`
 - Transaction Log Conformance: `validateTransactionLog(log, catalog)`
@@ -20,20 +21,22 @@
 - Rounding & Forensics: `compareRoundingModes(inputDecimal, decimals)`, `simulateRoundingLifecycle(input)`, `inferRoundingPolicy(principalCents, annualRateBps, termMonths, observedInterestCents)`
 - Payment Timing & Forensics: `evaluatePaymentTiming(input)`, `inferPaymentTiming(input, observedInterestCents)`
 - Daily Simple Interest (DSI): `replayDsiLoan(input)`, `evaluateDsiThreeView(input)`
-- Servicing, Payoff Letters, Batch & Runtime Invariants: `evaluateServicingLoan(input)`, `evaluateServicingPortfolio(inputs)`, `generatePayoffSchedule(input, fromDate, throughDate)`, `certifyServicingLoan(input)`
+- Servicing, Method Comparison, Payoff Letters, Batch & Runtime Invariants: `evaluateServicingLoan(input)`, `evaluateServicingPortfolio(inputs)`, `generatePayoffSchedule(input, fromDate, throughDate)`, `certifyServicingLoan(input)`, `compareInterestMethods(input)`
 
-## Servicing & DSI Key Options (`v0.2.0`)
-- `billingModel`: `AMORTIZED` (scheduled interest, early-payoff settlement on payment date), `DAILY_SIMPLE_INTEREST` (daily accrual), or `MONTHLY_ON_BALANCE` (flexible amortization: 1/12 monthly on real unpaid balance; configurable `earlyPaymentWindowDays`, default `15`, `0` disables; partial-month payoff via `convention`).
+## Servicing & DSI Key Options (`v0.2.2`)
+- `billingModel`: `AMORTIZED` (scheduled interest, early-payoff & near-payoff settlement on payment date), `DAILY_SIMPLE_INTEREST` (daily accrual), or `MONTHLY_ON_BALANCE` (flexible amortization: 1/12 monthly on real unpaid balance using rate at period start; `partialMonths: 'WHOLE' | 'BY_DAYS'`; configurable `earlyPaymentWindowDays` — default `15`, `0` disables, overridable per deposit; optional `creditUnusedDaysOnPayoff: true`; partial-month payoff via `convention`).
 - `contractPaymentCents`: signed regular payment (omit to solve exact level payment on real due dates).
-- `fees`: dated fees (`id`, `effectiveDate`, `enteredDate?`, `amountCents`, `kind`, `waivedDate?`); `feesCountTowardDelinquency` defaults to `false` (FTC `16 CFR § 444.4`).
-- `interestAdjustments`: signed dated interest corrections (`amountCents < 0` lowers unpaid interest; set `interestAdjustmentCreditToPrincipal: true` to spill excess credit into principal).
-- `changes`: dated loan modifications (`SKIP`, `DUE_DATE`, `PAYMENT`, `RATE` incl. SCRA `REDUCE_BY_INTEREST_SAVED` + `until`, `TERM`, `ACCRUAL_SUSPEND`, `ACCRUAL_RESUME`, `FORGIVE`, `RE_AGE`, `CANCEL`).
-- `opening` / `closingSnapshot`: mid-life onboarding and clean handoff state.
-- Payment rules: `waterfallScope` (`PER_BILL` | `ALL_DUE_BILLS`), `earlyInstallments` (`ON_RECEIPT` | `ON_DUE_DATE`), `convertExcessToPrincipal`, per-deposit `applyTo: ['PRINCIPAL']`, `excessTo` (`PRINCIPAL` | `NEXT_BILLS`), `returnedDate`, `smallBalanceCents` maturity write-off.
-- Two-date views & hand-checking: `enteredDate` + `asKnownOnDate`, `accrualLines`, `feeLedger`, `interestAdjustments`, `coreVersion`.
+- `fees`: dated fees (`id`, `effectiveDate`, `enteredDate?`, `amountCents`, `kind`, `waivedDate?`); `feesCountTowardDelinquency` defaults to `false` (FTC `16 CFR § 444.4`, fee cash only fills gaps created by the fee on due bills / full next bill).
+- `interestAdjustments`: signed dated interest corrections (`amountCents < 0` lowers unpaid interest and carries full credit forward across all 3 models; set `interestAdjustmentCreditToPrincipal: true` to spill excess credit into principal).
+- `changes`: dated loan modifications (`SKIP` with distinct `NEXT_PAYMENTS`/`NEXT_BILL`/`AT_END`/`WAIVED`, `DUE_DATE`, `PAYMENT`, `RATE` incl. `RECALCULATE` with `contractPaymentCents` & SCRA `REDUCE_BY_INTEREST_SAVED` + `until`, `TERM`, `ACCRUAL_SUSPEND`, `ACCRUAL_RESUME`, `FORGIVE`, chronological `RE_AGE` with `moveMissedToEnd`, `CANCEL`).
+- `opening` / `closingSnapshot`: mid-life onboarding and clean handoff state (`unpaidInterestCents` optional & signed, `accruedSinceDueDateCents`, `interestChargedThrough`, `paidAheadCents`, post-opening `dueDateOverrides`).
+- Payment rules & projections: `waterfallScope` (`PER_BILL` | `ALL_DUE_BILLS`), `earlyInstallments` (`ON_RECEIPT` | `ON_DUE_DATE` — holds early payment with `heldUntilDueDate` until due date), `convertExcessToPrincipal`, per-deposit `applyTo: ['PRINCIPAL']`, `excessTo` (`PRINCIPAL` | `NEXT_BILLS`), `earlyPaymentWindowDays`, `returnedDate`, `smallBalanceCents` maturity write-off, and `summary.{projectedPayoffDate, projectedFinalPaymentCents, projectedRemainingPayments}`.
+- Side-by-side method comparison: `compareInterestMethods({ loan, deposits?, a, b, closeOn? })` compares two interest rule sets over the same payment history with per-payment diffs, totals, optional `closeOn` payoff comparison, and cause classification.
+- Two-date views & bundled spec: `enteredDate` + `asKnownOnDate`, `accrualLines`, `feeLedger`, `interestAdjustments`, `coreVersion`; full `CALCULATION_SPEC.md` and `CHANGELOG.md` are bundled in the npm package.
 - `replayDsiLoan`: `interestRoundingRule` (`PER_PAYMENT` | `WITHIN_BILLING_PERIOD`), `dueDay`, `openingUnpaidInterestCents`, `DsiReceipt.principalOnly`, `annualRatePct`.
 
 ## Enum Literals (Exact SCREAMING_SNAKE_CASE)
+- `PartialMonthRule`: `WHOLE`, `BY_DAYS`
 - `DayCountConvention`: `ACTUAL_ACTUAL`, `ACTUAL_ACTUAL_ICMA`, `ACTUAL_360`, `ACTUAL_365`, `THIRTY_360`, `THIRTY_360_US`, `THIRTY_ACTUAL`
 - `RoundingMode`: `ROUND_UP`, `ROUND_DOWN`, `ROUND_CEIL`, `ROUND_FLOOR`, `ROUND_HALF_UP`, `ROUND_HALF_DOWN`, `ROUND_HALF_EVEN`, `ROUND_HALF_ODD`, `ROUND_HALF_CEIL`, `ROUND_HALF_FLOOR`, `ROUND_TO_EVEN`, `ROUND_TO_ODD`
 - `ResiduePolicy`: `SWALLOWED`, `FLUSH_AT_THRESHOLD`, `FLUSH_AT_MATURITY`, `COMPOUND_IN_BALANCE`

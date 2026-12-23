@@ -1660,6 +1660,94 @@ for (const [label, amt, rate, term] of [
     interestAdjustments: [{ id: 'A1', effectiveDate: '2026-03-01', amountCents: -2500, reason: 'Credit' }],
   });
   assert.equal(adjLoan.summary.totalInterestAdjustmentsCents, -2500);
+
+  // Issues #47-#60 WASM smoke regressions (v0.2.2)
+  // #58 compareInterestMethods exact diff ($556.54 vs $551.75 = $4.79) with omitted id/name defaults
+  const cmp = core.compareInterestMethods({
+    loan: {
+      startDate: '2026-01-01',
+      principalCents: 1_000_000,
+      annualRatePct: 12,
+      termMonths: 12,
+      contractPaymentCents: 88849,
+      allocationStrategy: 'FIFO',
+      roundingMode: 'ROUND_HALF_UP',
+    },
+    deposits: [
+      { id: 'P1', effectiveDate: '2026-02-01', amountCents: 88849 },
+      { id: 'P2', effectiveDate: '2026-03-11', amountCents: 88849 },
+      { id: 'P3', effectiveDate: '2026-04-01', amountCents: 88849 },
+      { id: 'P4', effectiveDate: '2026-05-21', amountCents: 88849 },
+      { id: 'P5', effectiveDate: '2026-06-01', amountCents: 88849 },
+      { id: 'P6', effectiveDate: '2026-07-01', amountCents: 88849 },
+      { id: 'P7', effectiveDate: '2026-08-01', amountCents: 88849 },
+    ],
+    a: { label: 'Daily ACTUAL/365', billingModel: 'DAILY_SIMPLE_INTEREST', convention: 'ACTUAL_365' },
+    b: { label: 'Monthly on balance', billingModel: 'MONTHLY_ON_BALANCE', convention: 'THIRTY_360', earlyPaymentWindowDays: 3 },
+    closeOn: '2026-08-15',
+  });
+  assert.equal(cmp.aTotalInterestCents, 55654);
+  assert.equal(cmp.bTotalInterestCents, 55175);
+  assert.equal(cmp.totalInterestDiffCents, 479);
+  assert.equal(cmp.payments.length, 8);
+
+  // #56 partialMonths: WHOLE ($100.00) vs BY_DAYS ($116.67) on long first period (2026-01-10 -> 2026-02-15)
+  const mobLongBase = {
+    ...mobBase,
+    id: 'WASM-56',
+    startDate: '2026-01-10',
+    snapshotDate: '2026-02-15',
+    convention: 'THIRTY_360',
+    dueDateOverrides: [{ period: 1, dueDate: '2026-02-15', reason: 'long first period' }],
+    deposits: [],
+  };
+  const mobWhole = core.evaluateServicingLoan({ ...mobLongBase, partialMonths: 'WHOLE' });
+  const mobByDays = core.evaluateServicingLoan({ ...mobLongBase, partialMonths: 'BY_DAYS' });
+  assert.equal(mobWhole.summary.accruedInterestToSnapshotCents, 10000);
+  assert.equal(mobByDays.summary.accruedInterestToSnapshotCents, 11667);
+  assert.equal(core.certifyServicingLoan({ ...mobLongBase, partialMonths: 'BY_DAYS' }).status, 'CERTIFIED');
+
+  // #60 heldUntilDueDate & projectedPayoffDate
+  const held = core.evaluateServicingLoan({
+    id: 'WASM-60',
+    name: 'WASM-60',
+    startDate: '2026-01-15',
+    snapshotDate: '2026-02-05',
+    principalCents: 1_000_000,
+    annualRateBps: 1200,
+    termMonths: 12,
+    contractPaymentCents: 88849,
+    billingModel: 'DAILY_SIMPLE_INTEREST',
+    allocationStrategy: 'FIFO',
+    convention: 'ACTUAL_365',
+    roundingMode: 'ROUND_HALF_UP',
+    earlyInstallments: 'ON_DUE_DATE',
+    deposits: [{ id: 'P1', effectiveDate: '2026-02-01', amountCents: 88849 }],
+  });
+  assert.equal(held.depositTraces[0].heldUntilDueDate, '2026-02-15');
+  assert.equal(held.depositTraces[0].allocatedPrincipalCents, 0);
+  assert.equal(held.summary.projectedPayoffDate, '2027-01-15');
+
+  // #55 verifyLoan MONTHLY_ON_BALANCE early-window parity
+  const mobVerify = core.verifyLoan(
+    {
+      loan: {
+        id: 'WASM-55',
+        loanAmount: 10000,
+        annualRatePct: 12,
+        term: 24,
+        startDate: '2026-01-15',
+        billingModel: 'MONTHLY_ON_BALANCE',
+        convention: 'ACTUAL_365',
+        roundingMode: 'ROUND_HALF_UP',
+        payments: [{ id: 'P1', date: '2026-02-10', amount: 470.73 }],
+      },
+      reported: { P1: { fees: 0, interest: 100, principal: 370.73, balance: 9629.27 } },
+    },
+    '2026-02-15',
+  );
+  assert.equal(mobVerify.firstDifference, undefined);
+  assert.equal(mobVerify.endingBalanceDelta, 0);
   passed += 1;
 }
 

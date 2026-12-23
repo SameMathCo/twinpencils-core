@@ -28,7 +28,12 @@ pub struct LoanPayment {
 pub struct Loan {
     pub id: String,
     pub loan_amount: f64,
+    /// Annual interest rate as a decimal fraction (e.g. `0.12` for 12%). Optional when `annualRatePct` is provided (#57).
+    #[serde(default)]
     pub annual_interest_rate: f64,
+    /// Optional annual interest rate as a percentage (e.g. `12` for 12%, matching `ServicingLoanInput`, #57).
+    #[serde(default)]
+    pub annual_rate_pct: Option<f64>,
     pub term: u32,
     pub start_date: String,
     pub payments: Vec<LoanPayment>,
@@ -70,6 +75,7 @@ impl Default for Loan {
             id: String::new(),
             loan_amount: 0.0,
             annual_interest_rate: 0.0,
+            annual_rate_pct: None,
             term: 12,
             start_date: "2026-01-01".into(),
             payments: Vec::new(),
@@ -284,12 +290,24 @@ fn cents_to_usd(cents: i64) -> f64 {
 }
 
 fn loan_rate_millionths(loan: &Loan) -> Result<i64, String> {
-    if !loan.annual_interest_rate.is_finite()
-        || loan.annual_interest_rate < 0.0
-        || loan.annual_interest_rate > 10.0
-    {
+    if let Some(pct) = loan.annual_rate_pct {
+        if !pct.is_finite() || !(0.0..=1000.0).contains(&pct) {
+            return Err(format!(
+                "{} needs a finite non-negative annualRatePct (0..=1000)",
+                loan.id
+            ));
+        }
+        return Ok((pct * 10_000.0).round() as i64);
+    }
+    if !loan.annual_interest_rate.is_finite() || loan.annual_interest_rate < 0.0 {
         return Err(format!(
             "{} needs a finite non-negative annual interest rate",
+            loan.id
+        ));
+    }
+    if loan.annual_interest_rate > 10.0 {
+        return Err(format!(
+            "{}: annualInterestRate is a fraction: use 0.12 for 12% (or pass annualRatePct)",
             loan.id
         ));
     }
@@ -389,7 +407,11 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
     if billing_model == BillingModel::DailySimpleInterest {
         let convention = loan.convention.unwrap_or(DayCountConvention::Actual365);
         let rate_changes = parse_rate_changes(&loan.rate_changes)?;
-        let anchor_day = loan.due_day.unwrap_or(start_date.day);
+        let anchor_day_opt = if convention == DayCountConvention::ActualActualIcma {
+            Some(loan.due_day.unwrap_or(start_date.day))
+        } else {
+            loan.due_day
+        };
         let rounding_rule = loan
             .interest_rounding_rule
             .unwrap_or(DsiInterestRoundingRule::PerPayment);
@@ -400,11 +422,11 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
                 start_date: loan.start_date.clone(),
                 principal_cents,
                 annual_rate_bps: (base_rate_m + 50) / 100,
-                annual_rate_pct: Some(loan.annual_interest_rate * 100.0),
+                annual_rate_pct: Some((base_rate_m as f64) / 10_000.0),
                 convention,
                 rounding_mode,
                 interest_rounding_rule: rounding_rule,
-                due_day: Some(anchor_day),
+                due_day: anchor_day_opt,
                 opening_unpaid_interest_cents: 0,
                 rate_changes: loan.rate_changes.clone(),
                 payments: deposits
@@ -455,7 +477,7 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
                     &rate_changes,
                     convention,
                     rounding_mode,
-                    Some(anchor_day),
+                    anchor_day_opt,
                     12,
                     None,
                     None,
@@ -518,6 +540,45 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
             .collect();
         let convention = loan.convention.unwrap_or(DayCountConvention::Thirty360);
 
+        // Compute scheduled bill amounts so early-window checks match `evaluateServicingLoan` (#55)
+        let sched_pmt = if let Some(cp) = loan.contract_payment_cents {
+            cp
+        } else if base_rate_m == 0 {
+            (principal_cents + loan.term as i64 - 1) / (loan.term as i64)
+        } else {
+            let r = (base_rate_m as f64) / 12_000_000.0;
+            let n = loan.term as f64;
+            let factor = (1.0 + r).powf(n);
+            if factor.is_finite() && factor > 1.0 {
+                ((principal_cents as f64) * (r * factor) / (factor - 1.0)).round() as i64
+            } else {
+                ((principal_cents as f64) * r).round() as i64
+            }
+        };
+        let mut bill_rem: Vec<i64> = Vec::with_capacity(due_dates.len());
+        {
+            let mut sb = principal_cents;
+            for idx in 0..due_dates.len() {
+                let period_int = if sb > 0 {
+                    let num = (sb as i128).saturating_mul(base_rate_m as i128);
+                    crate::i128_to_i64_checked(
+                        round_rational(num, 12_000_000i128, rounding_mode),
+                        "verifyMobSchedInt",
+                    )?
+                } else {
+                    0
+                };
+                let td = if idx + 1 == due_dates.len() {
+                    checked_add_i64(sb, period_int, "verifyMobSchedFinal")?
+                } else {
+                    let prin_part = (sched_pmt - period_int).max(0).min(sb);
+                    sb -= prin_part;
+                    checked_add_i64(period_int, prin_part, "verifyMobSchedBill")?
+                };
+                bill_rem.push(td);
+            }
+        }
+
         let mut bal = principal_cents;
         let mut unpaid_int = 0i64;
         let mut next_bi = 0usize;
@@ -526,11 +587,13 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
         let mut out = Vec::with_capacity(deposits.len());
 
         let assess_one = |due_d: Ymd, p: i64, ui: &mut i64, last_a: &mut Ymd| -> Result<(), String> {
+            let period_start = *last_a;
             if p > 0 {
+                // Issue #56: use rate active at period start (never reach back over prior month)
                 let rate_m = rate_changes
                     .iter()
                     .rev()
-                    .find(|(d, _)| *d <= due_d)
+                    .find(|(d, _)| *d <= period_start)
                     .map(|(_, r)| *r)
                     .unwrap_or(base_rate_m);
                 let num = (p as i128)
@@ -560,41 +623,60 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
                 }
             }
 
+            // Issue #49 & #55: Compare against payoff quote BEFORE early-window/regular logic!
             if !paid_early && bal > 0 {
-                let next_due_opt = due_dates.get(next_bi).copied();
-                let days_early = next_due_opt.map(|nd| eff.days_between(nd)).unwrap_or(0);
-                let in_early_win = next_due_opt.is_some()
-                    && early_window_days > 0
-                    && days_early > 0
-                    && days_early <= early_window_days as i64;
-                let has_more = next_bi + 1 < due_dates.len();
-
-                let mut settled_partial = false;
-                if eff > last_assessed && (!in_early_win || has_more) {
-                    let (stub, _) = accrue_across_rates_exact(
+                let stub = if eff > last_assessed {
+                    let sr = rate_changes
+                        .iter()
+                        .rev()
+                        .find(|(d, _)| *d <= last_assessed)
+                        .map(|(_, r)| *r)
+                        .unwrap_or(base_rate_m);
+                    accrue_across_rates_exact(
                         bal,
                         last_assessed,
                         eff,
-                        base_rate_m,
-                        &rate_changes,
+                        sr,
+                        &[],
                         convention,
                         rounding_mode,
                         Some(anchor_day),
                         12,
                         None,
                         None,
-                    )?;
-                    if amt_cents >= fees_due_now + unpaid_int.max(0) + stub + bal {
-                        unpaid_int = checked_add_i64(unpaid_int, stub, "verifyMobPayoffStub")?;
-                        last_assessed = eff;
-                        paid_early = true;
-                        settled_partial = true;
-                    }
+                    )?
+                    .0
+                } else {
+                    0
+                };
+                let full_need = fees_due_now + unpaid_int.max(0) + stub + bal;
+                let mut settled_or_near = false;
+                if amt_cents >= full_need {
+                    unpaid_int = checked_add_i64(unpaid_int, stub, "verifyMobPayoffStub")?;
+                    last_assessed = eff;
+                    paid_early = true;
+                    settled_or_near = true;
+                } else if amt_cents >= bal {
+                    unpaid_int = checked_add_i64(unpaid_int, stub, "verifyMobNearPayoffStub")?;
+                    last_assessed = eff;
+                    settled_or_near = true;
                 }
-                if !settled_partial && in_early_win && unpaid_int <= 0 {
-                    let due_d = due_dates[next_bi];
-                    next_bi += 1;
-                    assess_one(due_d, bal, &mut unpaid_int, &mut last_assessed)?;
+                if !settled_or_near {
+                    let next_due_opt = due_dates.get(next_bi).copied();
+                    let days_early = next_due_opt.map(|nd| eff.days_between(nd)).unwrap_or(0);
+                    let in_early_win = next_due_opt.is_some()
+                        && early_window_days > 0
+                        && days_early > 0
+                        && days_early <= early_window_days as i64;
+                    let has_unpaid_past_or_current_bill = bill_rem
+                        .iter()
+                        .zip(due_dates.iter())
+                        .any(|(&r, &dy)| dy <= eff && r > 0);
+                    if in_early_win && unpaid_int <= 0 && !has_unpaid_past_or_current_bill {
+                        let due_d = due_dates[next_bi];
+                        next_bi += 1;
+                        assess_one(due_d, bal, &mut unpaid_int, &mut last_assessed)?;
+                    }
                 }
             }
 
@@ -623,6 +705,45 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
             if rem != 0 {
                 return Err(format!("{}/{} has unapplied cash", loan.id, p.id));
             }
+            // Track bill satisfaction FIFO (matches evaluateServicingLoan for #55 early-window check!)
+            let mut bill_budget = alloc_int + alloc_prin;
+            let rem_before: Vec<i64> = bill_rem.clone();
+            for r in &mut bill_rem {
+                if bill_budget <= 0 {
+                    break;
+                }
+                let take = bill_budget.min(*r);
+                *r -= take;
+                bill_budget -= take;
+            }
+            // Match #48 dated fee gap credit on due bills
+            if alloc_fees > 0 {
+                let mut fc = alloc_fees;
+                let due_rem_before: i64 = due_dates
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &dy)| dy <= eff)
+                    .map(|(i, _)| rem_before[i])
+                    .sum();
+                let cash_after_due = (amt_cents - due_rem_before).max(0);
+                for (i, r) in bill_rem.iter_mut().enumerate() {
+                    if fc <= 0 {
+                        break;
+                    }
+                    if *r <= 0 {
+                        continue;
+                    }
+                    if due_dates[i] <= eff {
+                        let take = fc.min(*r);
+                        *r -= take;
+                        fc -= take;
+                    } else if cash_after_due >= rem_before[i] && rem_before[i] > 0 {
+                        let take = fc.min(*r);
+                        *r -= take;
+                        break;
+                    }
+                }
+            }
             if bal == 0 && unpaid_int <= 0 {
                 paid_early = true;
             }
@@ -650,7 +771,11 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
     }
 
     // Preserve sub-basis-point rates (e.g. 7.125% = 0.07125)
-    let rate_nano = (loan.annual_interest_rate * 1_000_000_000.0).round() as i128;
+    let eff_rate_fraction = loan
+        .annual_rate_pct
+        .map(|p| p / 100.0)
+        .unwrap_or(loan.annual_interest_rate);
+    let rate_nano = (eff_rate_fraction * 1_000_000_000.0).round() as i128;
     let exact_whole_bps = rate_nano % 100_000 == 0;
     let annual_rate_bps = (rate_nano / 100_000) as i64;
 
@@ -679,7 +804,7 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
     } else if rate_nano == 0 {
         (principal_cents + loan.term as i64 - 1) / (loan.term as i64)
     } else {
-        let r = loan.annual_interest_rate / 12.0;
+        let r = eff_rate_fraction / 12.0;
         let n = loan.term as f64;
         let factor = (1.0 + r).powf(n);
         let raw = if factor.is_finite() {
