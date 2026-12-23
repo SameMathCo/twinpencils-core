@@ -28,10 +28,10 @@ fn sample_templates() -> (Vec<LoanCase>, Vec<LoanCase>) {
                 term: 12,
                 start_date: "2025-01-01".into(),
                 payments: vec![
-                    LoanPayment { id: "P01".into(), date: "2025-02-01".into(), amount: 1066.19 },
-                    LoanPayment { id: "P02".into(), date: "2025-03-01".into(), amount: 1066.19 },
-                    LoanPayment { id: "P03".into(), date: "2025-04-01".into(), amount: 1066.19 },
-                    LoanPayment { id: "P04".into(), date: "2025-05-01".into(), amount: 1066.19 },
+                    LoanPayment { id: "P01".into(), date: "2025-02-01".into(), amount: 1066.19, principal_only: false },
+                    LoanPayment { id: "P02".into(), date: "2025-03-01".into(), amount: 1066.19, principal_only: false },
+                    LoanPayment { id: "P03".into(), date: "2025-04-01".into(), amount: 1066.19, principal_only: false },
+                    LoanPayment { id: "P04".into(), date: "2025-05-01".into(), amount: 1066.19, principal_only: false },
                 ],
                 ..Default::default()
             },
@@ -56,10 +56,10 @@ fn sample_templates() -> (Vec<LoanCase>, Vec<LoanCase>) {
                 term: 12,
                 start_date: "2025-01-01".into(),
                 payments: vec![
-                    LoanPayment { id: "P01".into(), date: "2025-02-01".into(), amount: 516.4 },
-                    LoanPayment { id: "P02".into(), date: "2025-03-01".into(), amount: 516.4 },
-                    LoanPayment { id: "P03".into(), date: "2025-04-01".into(), amount: 516.4 },
-                    LoanPayment { id: "P04".into(), date: "2025-05-01".into(), amount: 516.4 },
+                    LoanPayment { id: "P01".into(), date: "2025-02-01".into(), amount: 516.4, principal_only: false },
+                    LoanPayment { id: "P02".into(), date: "2025-03-01".into(), amount: 516.4, principal_only: false },
+                    LoanPayment { id: "P03".into(), date: "2025-04-01".into(), amount: 516.4, principal_only: false },
+                    LoanPayment { id: "P04".into(), date: "2025-05-01".into(), amount: 516.4, principal_only: false },
                 ],
                 ..Default::default()
             },
@@ -84,11 +84,11 @@ fn sample_templates() -> (Vec<LoanCase>, Vec<LoanCase>) {
                 term: 12,
                 start_date: "2025-01-01".into(),
                 payments: vec![
-                    LoanPayment { id: "P01".into(), date: "2025-02-01".into(), amount: 100.0 },
-                    LoanPayment { id: "P02".into(), date: "2025-02-05".into(), amount: 337.26 },
-                    LoanPayment { id: "P03".into(), date: "2025-03-01".into(), amount: 437.26 },
-                    LoanPayment { id: "P04".into(), date: "2025-04-01".into(), amount: 437.26 },
-                    LoanPayment { id: "P05".into(), date: "2025-05-01".into(), amount: 437.26 },
+                    LoanPayment { id: "P01".into(), date: "2025-02-01".into(), amount: 100.0, principal_only: false },
+                    LoanPayment { id: "P02".into(), date: "2025-02-05".into(), amount: 337.26, principal_only: false },
+                    LoanPayment { id: "P03".into(), date: "2025-03-01".into(), amount: 437.26, principal_only: false },
+                    LoanPayment { id: "P04".into(), date: "2025-04-01".into(), amount: 437.26, principal_only: false },
+                    LoanPayment { id: "P05".into(), date: "2025-05-01".into(), amount: 437.26, principal_only: false },
                 ],
                 ..Default::default()
             },

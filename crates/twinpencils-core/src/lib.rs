@@ -313,11 +313,11 @@ mod tests {
                 term: 12,
                 start_date: "2025-01-01".into(),
                 payments: vec![
-                    LoanPayment { id: "P01".into(), date: "2025-02-01".into(), amount: 100.0 },
-                    LoanPayment { id: "P02".into(), date: "2025-02-05".into(), amount: 337.26 },
-                    LoanPayment { id: "P03".into(), date: "2025-03-01".into(), amount: 437.26 },
-                    LoanPayment { id: "P04".into(), date: "2025-04-01".into(), amount: 437.26 },
-                    LoanPayment { id: "P05".into(), date: "2025-05-01".into(), amount: 437.26 },
+                    LoanPayment { id: "P01".into(), date: "2025-02-01".into(), amount: 100.0, principal_only: false },
+                    LoanPayment { id: "P02".into(), date: "2025-02-05".into(), amount: 337.26, principal_only: false },
+                    LoanPayment { id: "P03".into(), date: "2025-03-01".into(), amount: 437.26, principal_only: false },
+                    LoanPayment { id: "P04".into(), date: "2025-04-01".into(), amount: 437.26, principal_only: false },
+                    LoanPayment { id: "P05".into(), date: "2025-05-01".into(), amount: 437.26, principal_only: false },
                 ],
                 ..Default::default()
             },
@@ -1566,6 +1566,7 @@ mod tests {
                     id: "P1".into(),
                     date: "2025-02-01".into(),
                     amount: 53_309_273_171.73,
+                    principal_only: false,
                 }],
                 ..Default::default()
             },
@@ -3055,7 +3056,7 @@ mod tests {
                     annual_interest_rate: 0.07125,
                     term: 12,
                     start_date: "2025-01-01".into(),
-                    payments: vec![LoanPayment { id: "P1".into(), date: "2025-02-01".into(), amount: 500.0 }],
+                    payments: vec![LoanPayment { id: "P1".into(), date: "2025-02-01".into(), amount: 500.0, principal_only: false }],
                     ..Default::default()
                 },
                 reported: rep7,
@@ -3078,7 +3079,7 @@ mod tests {
                     annual_interest_rate: 0.07125,
                     term: 12,
                     start_date: "2025-01-01".into(),
-                    payments: vec![LoanPayment { id: "P1".into(), date: "2025-02-01".into(), amount: 500.0 }],
+                    payments: vec![LoanPayment { id: "P1".into(), date: "2025-02-01".into(), amount: 500.0, principal_only: false }],
                     ..Default::default()
                 },
                 reported: rep7_bad,

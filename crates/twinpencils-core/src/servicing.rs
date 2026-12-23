@@ -10,7 +10,10 @@ use crate::calendar::{
     try_interest_cents_exact, year_fraction_with_anchor, DayCountConvention,
 };
 use crate::date::{days_in_month, days_in_year, Ymd};
-use crate::dsi::{accrue_across_rates_and_anchors, accrue_across_rates_exact, AccrualStretchLine};
+use crate::dsi::{
+    accrue_across_rates_and_anchors, accrue_across_rates_exact, accrue_within_billing_period,
+    AccrualStretchLine, DsiInterestRoundingRule, WithinBillingPeriodAccrual,
+};
 use crate::fixed_monthly::level_payment_cents;
 use crate::rounding::{round_rational, RoundingMode};
 use crate::tila::{generate_tila_disclosure_dated, TilaDisclosure, TilaPaymentRow};
@@ -585,6 +588,9 @@ pub struct ServicingLoanInput {
     /// For `MONTHLY_ON_BALANCE` (#56): when true, paying off before a due date whose full month was already paid early credits back unused days.
     #[serde(default)]
     pub credit_unused_days_on_payoff: bool,
+    /// For `DAILY_SIMPLE_INTEREST` (#62): round accrued interest at each payment (`PER_PAYMENT`, default) or accumulate exact rational interest within each real billing period (`WITHIN_BILLING_PERIOD`).
+    #[serde(default)]
+    pub interest_rounding_rule: DsiInterestRoundingRule,
 }
 
 impl Default for ServicingLoanInput {
@@ -634,6 +640,7 @@ impl Default for ServicingLoanInput {
             early_payment_window_days: None,
             partial_months: PartialMonthRule::Whole,
             credit_unused_days_on_payoff: false,
+            interest_rounding_rule: DsiInterestRoundingRule::PerPayment,
         }
     }
 }
@@ -2583,6 +2590,7 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
         let mut int_adj_idx = 0usize;
         let mut dsi_at_end_deferred_int = 0i64;
         let mut dsi_at_end_released = false;
+        let mut dsi_wbp_state = WithinBillingPeriodAccrual::new();
         let final_due_date_dsi = bill_dates.last().map(|&(_, d)| d);
         let apply_int_adjs_up_to = |up_to: Ymd,
                                     a_idx: &mut usize,
@@ -2602,33 +2610,55 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
             Ok(())
         };
 
-        // Helper for DSI accrual honoring waived SKIP intervals, AT_END SKIP intervals (#51), and anchor transitions (#53)
+        // Helper for DSI accrual honoring waived SKIP intervals, AT_END SKIP intervals (#51), anchor transitions (#53), and WITHIN_BILLING_PERIOD (#62)
         let accrue_dsi_segment = |prin: i64,
                                   from: Ymd,
                                   to: Ymd,
                                   unpaid_int: &mut i64,
                                   at_end_int: &mut i64,
+                                  wbp: &mut WithinBillingPeriodAccrual,
+                                  cur_bill_dates: &[(Ymd, Ymd)],
                                   lines: &mut Vec<AccrualStretchLine>,
                                   note: &str|
          -> Result<(), String> {
             if prin <= 0 || to <= from {
                 return Ok(());
             }
+            let due_dates_now: Vec<Ymd> = cur_bill_dates.iter().map(|&(_, d)| d).collect();
             if waived_skip_intervals.is_empty() && at_end_skip_intervals.is_empty() {
-                let (acc, _) = accrue_across_rates_and_anchors(
-                    prin,
-                    from,
-                    to,
-                    base_rate_m,
-                    &rate_overrides_m,
-                    input.convention,
-                    input.rounding_mode,
-                    Some(effective_first_anchor),
-                    &anchor_schedule,
-                    ppy_u32,
-                    Some(lines),
-                    Some(note),
-                )?;
+                let (acc, _) = if input.interest_rounding_rule == DsiInterestRoundingRule::WithinBillingPeriod {
+                    accrue_within_billing_period(
+                        prin,
+                        from,
+                        to,
+                        base_rate_m,
+                        &rate_overrides_m,
+                        input.convention,
+                        input.rounding_mode,
+                        effective_first_anchor,
+                        &anchor_schedule,
+                        ppy_u32,
+                        &due_dates_now,
+                        wbp,
+                        Some(lines),
+                        Some(note),
+                    )?
+                } else {
+                    accrue_across_rates_and_anchors(
+                        prin,
+                        from,
+                        to,
+                        base_rate_m,
+                        &rate_overrides_m,
+                        input.convention,
+                        input.rounding_mode,
+                        Some(effective_first_anchor),
+                        &anchor_schedule,
+                        ppy_u32,
+                        Some(lines),
+                        Some(note),
+                    )?
+                };
                 *unpaid_int = checked_add_i64(*unpaid_int, acc, "dsiUnpaidInterestCents")?;
                 return Ok(());
             }
@@ -2654,20 +2684,41 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
                     continue;
                 }
                 let in_at_end = at_end_skip_intervals.iter().any(|&(a, b)| cur >= a && seg_end <= b);
-                let (acc, _) = accrue_across_rates_and_anchors(
-                    prin,
-                    cur,
-                    seg_end,
-                    base_rate_m,
-                    &rate_overrides_m,
-                    input.convention,
-                    input.rounding_mode,
-                    Some(effective_first_anchor),
-                    &anchor_schedule,
-                    ppy_u32,
-                    Some(lines),
-                    Some(if in_at_end { "DSI skipped period interest (AT_END)" } else { note }),
-                )?;
+                let (acc, _) = if !in_at_end
+                    && input.interest_rounding_rule == DsiInterestRoundingRule::WithinBillingPeriod
+                {
+                    accrue_within_billing_period(
+                        prin,
+                        cur,
+                        seg_end,
+                        base_rate_m,
+                        &rate_overrides_m,
+                        input.convention,
+                        input.rounding_mode,
+                        effective_first_anchor,
+                        &anchor_schedule,
+                        ppy_u32,
+                        &due_dates_now,
+                        wbp,
+                        Some(lines),
+                        Some(note),
+                    )?
+                } else {
+                    accrue_across_rates_and_anchors(
+                        prin,
+                        cur,
+                        seg_end,
+                        base_rate_m,
+                        &rate_overrides_m,
+                        input.convention,
+                        input.rounding_mode,
+                        Some(effective_first_anchor),
+                        &anchor_schedule,
+                        ppy_u32,
+                        Some(lines),
+                        Some(if in_at_end { "DSI skipped period interest (AT_END)" } else { note }),
+                    )?
+                };
                 if in_at_end {
                     *at_end_int = checked_add_i64(*at_end_int, acc, "dsiAtEndDeferredInt")?;
                 } else {
@@ -2685,6 +2736,8 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
                               at_end_rel: &mut bool,
                               cursor: &mut Ymd,
                               m_idx: &mut usize,
+                              wbp: &mut WithinBillingPeriodAccrual,
+                              cur_bill_dates: &[(Ymd, Ymd)],
                               lines: &mut Vec<AccrualStretchLine>|
          -> Result<(), String> {
             while *m_idx < bal_mods_as_of_snapshot.len() && bal_mods_as_of_snapshot[*m_idx].0 <= target {
@@ -2697,6 +2750,8 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
                         md,
                         unpaid_int,
                         at_end_int,
+                        wbp,
+                        cur_bill_dates,
                         lines,
                         "DSI accrual before balance modification",
                     )?;
@@ -2708,7 +2763,17 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
                 }
             }
             if target > *cursor {
-                accrue_dsi_segment(*prin, *cursor, target, unpaid_int, at_end_int, lines, "DSI accrual")?;
+                accrue_dsi_segment(
+                    *prin,
+                    *cursor,
+                    target,
+                    unpaid_int,
+                    at_end_int,
+                    wbp,
+                    cur_bill_dates,
+                    lines,
+                    "DSI accrual",
+                )?;
                 *cursor = target;
             }
             if !*at_end_rel {
@@ -2733,6 +2798,8 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
                                        at_end_rel: &mut bool,
                                        cursor: &mut Ymd,
                                        m_idx: &mut usize,
+                                       wbp: &mut WithinBillingPeriodAccrual,
+                                       cur_bill_dates: &[(Ymd, Ymd)],
                                        total_forg: &mut i64,
                                        closed: &mut Option<Ymd>,
                                        df_list: &mut [DatedFeeState],
@@ -2751,7 +2818,18 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
                 // Issue #50: Accrue interest up to `fd` whenever principal changes (fp > 0 or charge-off f_rem);
                 // for pure interest/fee forgiveness, subtract directly without splitting the accrual interval!
                 if (f_rem || fp > 0) && fd >= *cursor {
-                    advance_dsi_to(fd, prin, unpaid_int, at_end_int, at_end_rel, cursor, m_idx, lines)?;
+                    advance_dsi_to(
+                        fd,
+                        prin,
+                        unpaid_int,
+                        at_end_int,
+                        at_end_rel,
+                        cursor,
+                        m_idx,
+                        wbp,
+                        cur_bill_dates,
+                        lines,
+                    )?;
                 }
                 apply_int_adjs_up_to(fd, a_idx, prin, unpaid_int)?;
                 if f_rem {
@@ -2876,6 +2954,8 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
                 &mut dsi_at_end_released,
                 &mut dsi_cursor,
                 &mut dsi_bal_mod_idx,
+                &mut dsi_wbp_state,
+                &bill_dates,
                 &mut total_forgiven_cents,
                 &mut paid_off_date,
                 &mut dated_fees,
@@ -2931,6 +3011,8 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
                     &mut dsi_at_end_released,
                     &mut dsi_cursor,
                     &mut dsi_bal_mod_idx,
+                    &mut dsi_wbp_state,
+                    &bill_dates,
                     &mut accrual_lines,
                 )?;
             }
@@ -3243,6 +3325,8 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
             &mut dsi_at_end_released,
             &mut dsi_cursor,
             &mut dsi_bal_mod_idx,
+            &mut dsi_wbp_state,
+            &bill_dates,
             &mut total_forgiven_cents,
             &mut paid_off_date,
             &mut dated_fees,
@@ -3267,6 +3351,8 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
                 &mut dsi_at_end_released,
                 &mut dsi_cursor,
                 &mut dsi_bal_mod_idx,
+                &mut dsi_wbp_state,
+                &bill_dates,
                 &mut accrual_lines,
             )?;
         }
@@ -6367,6 +6453,8 @@ pub struct CompareInterestMethodRule {
     pub credit_unused_days_on_payoff: Option<bool>,
     #[serde(default)]
     pub early_installments: Option<EarlyInstallmentRule>,
+    #[serde(default)]
+    pub interest_rounding_rule: Option<DsiInterestRoundingRule>,
 }
 
 /// Input for `compare_interest_methods` (#58).
@@ -6456,6 +6544,9 @@ fn apply_compare_rule(base: &ServicingLoanInput, rule: &CompareInterestMethodRul
     }
     if let Some(ei) = rule.early_installments {
         out.early_installments = ei;
+    }
+    if let Some(irr) = rule.interest_rounding_rule {
+        out.interest_rounding_rule = irr;
     }
     out
 }

@@ -680,6 +680,7 @@ fn issue_55_and_57_verify_loan_mob_early_window_and_annual_rate_pct() {
                     id: format!("P{}", i + 1),
                     date: d.into(),
                     amount: (a as f64) / 100.0,
+                    principal_only: false,
                 })
                 .collect(),
             ..Default::default()
@@ -903,4 +904,576 @@ fn issue_60_held_early_payment_and_projected_payoff_date() {
     assert_eq!(rproj.summary.projected_payoff_date.as_deref(), Some("2026-12-01"));
     assert_eq!(rproj.summary.projected_remaining_payments, 9);
     assert!(rproj.summary.projected_final_payment_cents.unwrap() < 88_849);
+}
+
+#[test]
+fn issue_62_within_billing_period_real_due_dates_across_all_three_apis() {
+    use twinpencils_core::dsi::{DsiInterestRoundingRule, DsiReceipt};
+    use twinpencils_core::verify::{verify_loan, Loan, LoanCase, LoanPayment, Posting};
+
+    // Case 1: Due day moves from 15th to 28th starting period 3 (2026-04-28)
+    let dates1 = ["2026-02-15", "2026-03-12", "2026-04-27", "2026-05-31", "2026-07-04", "2026-08-01"];
+    let expected1 = vec![15279i64, 12065, 21653, 15763, 15420, 12413];
+    let ov1 = vec![ServicingDueDateOverride {
+        period: 3,
+        due_date: "2026-04-28".into(),
+        reason: "Move due day to 28th".into(),
+    }];
+
+    // 1a. replay_dsi_loan with due_date_overrides
+    let dsi1 = replay_dsi_loan(&DsiInput {
+        start_date: "2026-01-15".into(),
+        principal_cents: 1_000_000,
+        annual_rate_pct: Some(17.99),
+        convention: DayCountConvention::Actual365,
+        rounding_mode: RoundingMode::RoundHalfUp,
+        interest_rounding_rule: DsiInterestRoundingRule::WithinBillingPeriod,
+        due_day: Some(15),
+        due_date_overrides: ov1.clone(),
+        payments: dates1
+            .iter()
+            .enumerate()
+            .map(|(i, &d)| DsiReceipt {
+                id: format!("P{}", i + 1),
+                date: d.into(),
+                amount_cents: 36_138,
+                principal_only: false,
+            })
+            .collect(),
+        as_of: Some("2026-08-10".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    let dsi1_ints: Vec<i64> = dsi1.steps.iter().map(|s| s.applied_interest_cents).collect();
+    assert_eq!(dsi1_ints, expected1);
+    assert_eq!(dsi1.payoff_as_of_cents, 879_650);
+
+    // 1b. evaluate_servicing_loan + certify_servicing_loan with interest_rounding_rule = WITHIN_BILLING_PERIOD
+    let mut srv1 = base_10k_loan(BillingModel::DailySimpleInterest);
+    srv1.start_date = "2026-01-15".into();
+    srv1.snapshot_date = "2026-08-10".into();
+    srv1.annual_rate_bps = 0;
+    srv1.annual_rate_pct = Some(17.99);
+    srv1.term_months = 36;
+    srv1.contract_payment_cents = Some(36_138);
+    srv1.convention = DayCountConvention::Actual365;
+    srv1.rounding_mode = RoundingMode::RoundHalfUp;
+    srv1.interest_rounding_rule = DsiInterestRoundingRule::WithinBillingPeriod;
+    srv1.changes = vec![ServicingChange::DueDate {
+        id: "MV".into(),
+        effective_date: "2026-04-01".into(),
+        entered_date: None,
+        due_date: "2026-04-15".into(),
+        new_due_date: "2026-04-28".into(),
+    }];
+    srv1.deposits = dates1
+        .iter()
+        .enumerate()
+        .map(|(i, &d)| ServicingDeposit {
+            id: format!("P{}", i + 1),
+            effective_date: d.into(),
+            amount_cents: 36_138,
+            ..Default::default()
+        })
+        .collect();
+    let r_srv1 = evaluate_servicing_loan(&srv1).unwrap();
+    let srv1_ints: Vec<i64> = r_srv1.deposit_traces.iter().map(|t| t.allocated_interest_cents).collect();
+    assert_eq!(srv1_ints, expected1);
+    assert_eq!(r_srv1.summary.payoff_quote_cents, 879_650);
+    assert_eq!(certify_servicing_loan(&srv1).unwrap().status, "CERTIFIED");
+
+    // 1c. verify_loan with due_date_overrides
+    let mut rep1 = HashMap::new();
+    for s in &dsi1.steps {
+        rep1.insert(
+            s.id.clone(),
+            Posting {
+                fees: 0.0,
+                interest: (s.applied_interest_cents as f64) / 100.0,
+                principal: (s.applied_principal_cents as f64) / 100.0,
+                balance: (s.closing_principal_cents as f64) / 100.0,
+            },
+        );
+    }
+    let vl1 = verify_loan(
+        &LoanCase {
+            loan: Loan {
+                id: "M62-1".into(),
+                loan_amount: 10_000.0,
+                annual_rate_pct: Some(17.99),
+                term: 36,
+                start_date: "2026-01-15".into(),
+                billing_model: Some(BillingModel::DailySimpleInterest),
+                convention: Some(DayCountConvention::Actual365),
+                rounding_mode: Some(RoundingMode::RoundHalfUp),
+                interest_rounding_rule: Some(DsiInterestRoundingRule::WithinBillingPeriod),
+                due_day: Some(15),
+                due_date_overrides: ov1,
+                payments: dates1
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &d)| LoanPayment {
+                        id: format!("P{}", i + 1),
+                        date: d.into(),
+                        amount: 361.38,
+                        principal_only: false,
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+            reported: rep1,
+            seed: None,
+        },
+        "2026-08-10",
+    )
+    .unwrap();
+    assert!(vl1.first_difference.is_none());
+
+    // Case 2: First bill February 28 (44-day first period, no bogus Jan 28 reset!)
+    let dates2 = ["2026-03-03", "2026-04-03", "2026-05-03", "2026-05-24", "2026-06-26", "2026-07-29"];
+    let expected2 = vec![23166i64, 15081, 14284, 9772, 14927, 14583];
+    let dsi2 = replay_dsi_loan(&DsiInput {
+        start_date: "2026-01-15".into(),
+        principal_cents: 1_000_000,
+        annual_rate_pct: Some(17.99),
+        convention: DayCountConvention::Actual365,
+        rounding_mode: RoundingMode::RoundHalfUp,
+        interest_rounding_rule: DsiInterestRoundingRule::WithinBillingPeriod,
+        due_day: Some(28),
+        first_due_date: Some("2026-02-28".into()),
+        payments: dates2
+            .iter()
+            .enumerate()
+            .map(|(i, &d)| DsiReceipt {
+                id: format!("P{}", i + 1),
+                date: d.into(),
+                amount_cents: 36_138,
+                principal_only: false,
+            })
+            .collect(),
+        as_of: Some("2026-08-10".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    let dsi2_ints: Vec<i64> = dsi2.steps.iter().map(|s| s.applied_interest_cents).collect();
+    assert_eq!(dsi2_ints, expected2);
+    assert_eq!(dsi2.payoff_as_of_cents, 880_160);
+
+    // 2b. evaluate_servicing_loan + certify_servicing_loan with long first period 2026-02-28
+    let mut srv2 = srv1.clone();
+    srv2.changes.clear();
+    srv2.due_date_overrides = (0..36u32)
+        .map(|i| ServicingDueDateOverride {
+            period: i + 1,
+            due_date: Ymd::new(2026, 2, 28).unwrap().add_months(i as i32, Some(28)).to_iso(),
+            reason: String::new(),
+        })
+        .collect();
+    srv2.deposits = dates2
+        .iter()
+        .enumerate()
+        .map(|(i, &d)| ServicingDeposit {
+            id: format!("P{}", i + 1),
+            effective_date: d.into(),
+            amount_cents: 36_138,
+            ..Default::default()
+        })
+        .collect();
+    let r_srv2 = evaluate_servicing_loan(&srv2).unwrap();
+    let srv2_ints: Vec<i64> = r_srv2.deposit_traces.iter().map(|t| t.allocated_interest_cents).collect();
+    assert_eq!(srv2_ints, expected2);
+    assert_eq!(r_srv2.summary.payoff_quote_cents, 880_160);
+    assert_eq!(certify_servicing_loan(&srv2).unwrap().status, "CERTIFIED");
+
+    // 2c. verify_loan with first_due_date
+    let mut rep2 = HashMap::new();
+    for s in &dsi2.steps {
+        rep2.insert(
+            s.id.clone(),
+            Posting {
+                fees: 0.0,
+                interest: (s.applied_interest_cents as f64) / 100.0,
+                principal: (s.applied_principal_cents as f64) / 100.0,
+                balance: (s.closing_principal_cents as f64) / 100.0,
+            },
+        );
+    }
+    let vl2 = verify_loan(
+        &LoanCase {
+            loan: Loan {
+                id: "M62-2".into(),
+                loan_amount: 10_000.0,
+                annual_rate_pct: Some(17.99),
+                term: 36,
+                start_date: "2026-01-15".into(),
+                billing_model: Some(BillingModel::DailySimpleInterest),
+                convention: Some(DayCountConvention::Actual365),
+                rounding_mode: Some(RoundingMode::RoundHalfUp),
+                interest_rounding_rule: Some(DsiInterestRoundingRule::WithinBillingPeriod),
+                due_day: Some(28),
+                first_due_date: Some("2026-02-28".into()),
+                payments: dates2
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &d)| LoanPayment {
+                        id: format!("P{}", i + 1),
+                        date: d.into(),
+                        amount: 361.38,
+                        principal_only: false,
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+            reported: rep2,
+            seed: None,
+        },
+        "2026-08-10",
+    )
+    .unwrap();
+    assert!(vl2.first_difference.is_none());
+
+    // 3. Randomized parity check (#62): 100 moved-due-date loans + 100 long-first-period (>1 month) loans
+    // verify 0 differences across replay_dsi_loan, evaluate_servicing_loan (+ certify), and verify_loan!
+    let mut seed: u64 = 0xC0DE_0062_9911_7733;
+    let mut next_u64 = || -> u64 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for mode_idx in 0..2 {
+        for case_i in 0..100u32 {
+            let start_day = 1 + (next_u64() % 28) as u8;
+            let start = Ymd::new(2026, 1, start_day).unwrap();
+            let prin = 500_000 + ((next_u64() % 20) as i64) * 50_000;
+            let rate_bps = 799 + ((next_u64() % 1800) as i64);
+            let pmt = 45_000 + ((next_u64() % 30_000) as i64);
+
+            let (due_dates_ymd, first_due_opt, ov_list): (Vec<Ymd>, Option<String>, Vec<ServicingDueDateOverride>) =
+                if mode_idx == 0 {
+                    // Moved due date on period 3..12
+                    let new_day = 1 + ((start_day as u64 + 5 + (next_u64() % 18)) % 28) as u8;
+                    let mut dd = Vec::new();
+                    let d1 = start.add_months(1, Some(start_day));
+                    let d2 = d1.add_months(1, Some(start_day));
+                    let d3_base = d2.add_months(1, Some(start_day));
+                    let d3 = Ymd::new(d3_base.year, d3_base.month, new_day).unwrap();
+                    let d3 = if d3 <= d2 { d3.add_months(1, Some(new_day)) } else { d3 };
+                    dd.push(d1);
+                    dd.push(d2);
+                    dd.push(d3);
+                    for _ in 4..=12 {
+                        let prev = *dd.last().unwrap();
+                        dd.push(prev.add_months(1, Some(new_day)));
+                    }
+                    let ovs: Vec<ServicingDueDateOverride> = dd
+                        .iter()
+                        .enumerate()
+                        .skip(2)
+                        .map(|(i, &d)| ServicingDueDateOverride {
+                            period: (i + 1) as u32,
+                            due_date: d.to_iso(),
+                            reason: String::new(),
+                        })
+                        .collect();
+                    (dd, None, ovs)
+                } else {
+                    // First bill 32..50 days after startDate (> 1 month)
+                    let gap_days = 32 + (next_u64() % 19) as i64;
+                    let d1 = Ymd::from_epoch_days(start.to_epoch_days() + gap_days);
+                    let mut dd = vec![d1];
+                    for _ in 2..=12 {
+                        let prev = *dd.last().unwrap();
+                        dd.push(prev.add_months(1, Some(d1.day)));
+                    }
+                    let ovs: Vec<ServicingDueDateOverride> = dd
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &d)| ServicingDueDateOverride {
+                            period: (i + 1) as u32,
+                            due_date: d.to_iso(),
+                            reason: String::new(),
+                        })
+                        .collect();
+                    (dd, Some(d1.to_iso()), ovs)
+                };
+
+            let mut pay_dates = Vec::new();
+            let mut cur_epoch = start.to_epoch_days() + 10;
+            for k in 0..8usize {
+                let target = due_dates_ymd[k].to_epoch_days() + ((next_u64() % 15) as i64 - 6);
+                cur_epoch = cur_epoch.max(target);
+                pay_dates.push(Ymd::from_epoch_days(cur_epoch));
+                cur_epoch += 1;
+            }
+            let as_of = Ymd::from_epoch_days(pay_dates.last().unwrap().to_epoch_days() + 12);
+
+            let dsi_r = replay_dsi_loan(&DsiInput {
+                start_date: start.to_iso(),
+                principal_cents: prin,
+                annual_rate_bps: rate_bps,
+                convention: DayCountConvention::Actual365,
+                rounding_mode: RoundingMode::RoundHalfUp,
+                interest_rounding_rule: DsiInterestRoundingRule::WithinBillingPeriod,
+                due_day: Some(if mode_idx == 0 { start_day } else { due_dates_ymd[0].day }),
+                first_due_date: first_due_opt.clone(),
+                due_date_overrides: if mode_idx == 0 { ov_list.clone() } else { Vec::new() },
+                payments: pay_dates
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &d)| DsiReceipt {
+                        id: format!("P{}", i + 1),
+                        date: d.to_iso(),
+                        amount_cents: pmt,
+                        principal_only: false,
+                    })
+                    .collect(),
+                as_of: Some(as_of.to_iso()),
+                ..Default::default()
+            })
+            .unwrap();
+
+            let mut s_in = base_10k_loan(BillingModel::DailySimpleInterest);
+            s_in.id = format!("R62-{}-{}", mode_idx, case_i);
+            s_in.start_date = start.to_iso();
+            s_in.snapshot_date = as_of.to_iso();
+            s_in.principal_cents = prin;
+            s_in.annual_rate_bps = rate_bps;
+            s_in.annual_rate_pct = None;
+            s_in.term_months = 12;
+            s_in.contract_payment_cents = Some(pmt);
+            s_in.convention = DayCountConvention::Actual365;
+            s_in.rounding_mode = RoundingMode::RoundHalfUp;
+            s_in.interest_rounding_rule = DsiInterestRoundingRule::WithinBillingPeriod;
+            s_in.due_date_overrides = ov_list.clone();
+            s_in.deposits = pay_dates
+                .iter()
+                .enumerate()
+                .map(|(i, &d)| ServicingDeposit {
+                    id: format!("P{}", i + 1),
+                    effective_date: d.to_iso(),
+                    amount_cents: pmt,
+                    ..Default::default()
+                })
+                .collect();
+            let s_r = evaluate_servicing_loan(&s_in).unwrap();
+            assert_eq!(
+                s_r.summary.payoff_quote_cents, dsi_r.payoff_as_of_cents,
+                "mode={} case={} payoff mismatch",
+                mode_idx, case_i
+            );
+            for (st, tr) in dsi_r.steps.iter().zip(s_r.deposit_traces.iter()) {
+                assert_eq!(st.applied_interest_cents, tr.allocated_interest_cents);
+                assert_eq!(st.applied_principal_cents, tr.allocated_principal_cents);
+            }
+            assert_eq!(certify_servicing_loan(&s_in).unwrap().status, "CERTIFIED");
+
+            let mut rep_m = HashMap::new();
+            for st in &dsi_r.steps {
+                rep_m.insert(
+                    st.id.clone(),
+                    Posting {
+                        fees: 0.0,
+                        interest: (st.applied_interest_cents as f64) / 100.0,
+                        principal: (st.applied_principal_cents as f64) / 100.0,
+                        balance: (st.closing_principal_cents as f64) / 100.0,
+                    },
+                );
+            }
+            let vl_r = verify_loan(
+                &LoanCase {
+                    loan: Loan {
+                        id: format!("V62-{}-{}", mode_idx, case_i),
+                        loan_amount: (prin as f64) / 100.0,
+                        annual_rate_pct: Some((rate_bps as f64) / 100.0),
+                        term: 12,
+                        start_date: start.to_iso(),
+                        billing_model: Some(BillingModel::DailySimpleInterest),
+                        convention: Some(DayCountConvention::Actual365),
+                        rounding_mode: Some(RoundingMode::RoundHalfUp),
+                        interest_rounding_rule: Some(DsiInterestRoundingRule::WithinBillingPeriod),
+                        due_day: Some(if mode_idx == 0 { start_day } else { due_dates_ymd[0].day }),
+                        first_due_date: first_due_opt,
+                        due_date_overrides: if mode_idx == 0 { ov_list } else { Vec::new() },
+                        payments: pay_dates
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &d)| LoanPayment {
+                                id: format!("P{}", i + 1),
+                                date: d.to_iso(),
+                                amount: (pmt as f64) / 100.0,
+                                principal_only: false,
+                            })
+                            .collect(),
+                        ..Default::default()
+                    },
+                    reported: rep_m,
+                    seed: None,
+                },
+                &as_of.to_iso(),
+            )
+            .unwrap();
+            assert!(vl_r.first_difference.is_none(), "mode={} case={} verifyLoan diff", mode_idx, case_i);
+        }
+    }
+}
+
+#[test]
+fn issue_63_verify_loan_payoff_overpayment_tolerance_and_principal_only() {
+    use twinpencils_core::verify::{verify_loan, Loan, LoanCase, LoanPayment, Posting};
+
+    let post = |interest: f64, principal: f64, balance: f64| Posting {
+        interest,
+        fees: 0.0,
+        principal,
+        balance,
+    };
+    let two = vec![
+        LoanPayment { id: "P1".into(), date: "2026-02-15".into(), amount: 444.24, principal_only: false },
+        LoanPayment { id: "P2".into(), date: "2026-03-15".into(), amount: 444.24, principal_only: false },
+    ];
+    let mut base_rep = HashMap::new();
+    base_rep.insert("P1".into(), post(50.96, 393.28, 4606.72));
+    base_rep.insert("P2".into(), post(42.41, 401.83, 4204.89));
+
+    // 1. Payoff tolerance (-1c, 0c, +1c pass; +2c flags P3 difference, NEVER throws!)
+    for (cents, expect_diff) in [(-1i64, false), (0, false), (1, false), (2, true)] {
+        let mut pmts = two.clone();
+        pmts.push(LoanPayment {
+            id: "P3".into(),
+            date: "2026-04-02".into(),
+            amount: ((422_977 + cents) as f64) / 100.0,
+            principal_only: false,
+        });
+        let mut rep = base_rep.clone();
+        rep.insert("P3".into(), post(((2488 + cents) as f64) / 100.0, 4204.89, 0.0));
+        let res = verify_loan(
+            &LoanCase {
+                loan: Loan {
+                    id: "A".into(),
+                    loan_amount: 5000.0,
+                    annual_interest_rate: 0.12,
+                    term: 12,
+                    start_date: "2026-01-15".into(),
+                    billing_model: Some(BillingModel::DailySimpleInterest),
+                    convention: Some(DayCountConvention::Actual365),
+                    rounding_mode: Some(RoundingMode::RoundHalfUp),
+                    tolerance_cents: Some(1),
+                    payments: pmts,
+                    ..Default::default()
+                },
+                reported: rep,
+                seed: None,
+            },
+            "2026-04-10",
+        )
+        .unwrap();
+        if expect_diff {
+            assert_eq!(res.first_difference.as_ref().map(|d| d.id.as_str()), Some("P3"));
+        } else {
+            assert!(res.first_difference.is_none(), "cents={} should pass within tolerance", cents);
+        }
+    }
+
+    // 1b. MONTHLY_ON_BALANCE payoff 1c over tolerance also passes without throwing (+2c flags diff)
+    for (cents, expect_diff) in [(1i64, false), (2, true)] {
+        // $5,000 at 12% from 2026-01-15, P1 2026-02-15 ($444.24 -> int $50.00, prin $394.24, bal $4,605.76)
+        // Payoff on 2026-03-02 (15d ACT/365 on 4605.76 = 22.71 -> exact payoff 4628.47)
+        let mut rep = HashMap::new();
+        rep.insert("P1".into(), post(50.0, 394.24, 4605.76));
+        rep.insert("P2".into(), post(((2271 + cents) as f64) / 100.0, 4605.76, 0.0));
+        let res = verify_loan(
+            &LoanCase {
+                loan: Loan {
+                    id: "MOB-PO".into(),
+                    loan_amount: 5000.0,
+                    annual_interest_rate: 0.12,
+                    term: 12,
+                    start_date: "2026-01-15".into(),
+                    billing_model: Some(BillingModel::MonthlyOnBalance),
+                    convention: Some(DayCountConvention::Actual365),
+                    rounding_mode: Some(RoundingMode::RoundHalfUp),
+                    tolerance_cents: Some(1),
+                    payments: vec![
+                        LoanPayment { id: "P1".into(), date: "2026-02-15".into(), amount: 444.24, principal_only: false },
+                        LoanPayment {
+                            id: "P2".into(),
+                            date: "2026-03-02".into(),
+                            amount: ((462_847 + cents) as f64) / 100.0,
+                            principal_only: false,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                reported: rep,
+                seed: None,
+            },
+            "2026-03-10",
+        )
+        .unwrap();
+        assert_eq!(res.first_difference.is_some(), expect_diff);
+    }
+
+    // 2. Principal-only payment ($500 on Feb 20) passes on DSI (exact table from #63)
+    let mut extra_rep = HashMap::new();
+    extra_rep.insert("P1".into(), post(50.96, 393.28, 4606.72));
+    extra_rep.insert("X".into(), post(0.0, 500.0, 4106.72));
+    extra_rep.insert("P2".into(), post(38.62, 405.62, 3701.10));
+    let res_x = verify_loan(
+        &LoanCase {
+            loan: Loan {
+                id: "A".into(),
+                loan_amount: 5000.0,
+                annual_interest_rate: 0.12,
+                term: 12,
+                start_date: "2026-01-15".into(),
+                billing_model: Some(BillingModel::DailySimpleInterest),
+                convention: Some(DayCountConvention::Actual365),
+                rounding_mode: Some(RoundingMode::RoundHalfUp),
+                tolerance_cents: Some(1),
+                payments: vec![
+                    two[0].clone(),
+                    LoanPayment { id: "X".into(), date: "2026-02-20".into(), amount: 500.0, principal_only: true },
+                    two[1].clone(),
+                ],
+                ..Default::default()
+            },
+            reported: extra_rep,
+            seed: None,
+        },
+        "2026-04-10",
+    )
+    .unwrap();
+    assert!(res_x.first_difference.is_none());
+
+    // 2b. Principal-only payment also works cleanly on MONTHLY_ON_BALANCE and AMORTIZED
+    for model in [BillingModel::MonthlyOnBalance, BillingModel::Amortized] {
+        let mut rep = HashMap::new();
+        rep.insert("P1".into(), post(50.0, 394.24, 4605.76));
+        rep.insert("X".into(), post(0.0, 500.0, 4105.76));
+        let res_m = verify_loan(
+            &LoanCase {
+                loan: Loan {
+                    id: "PO-M".into(),
+                    loan_amount: 5000.0,
+                    annual_interest_rate: 0.12,
+                    term: 12,
+                    start_date: "2026-01-15".into(),
+                    billing_model: Some(model),
+                    convention: Some(DayCountConvention::Thirty360),
+                    rounding_mode: Some(RoundingMode::RoundHalfUp),
+                    payments: vec![
+                        LoanPayment { id: "P1".into(), date: "2026-02-15".into(), amount: 444.24, principal_only: false },
+                        LoanPayment { id: "X".into(), date: "2026-02-20".into(), amount: 500.0, principal_only: true },
+                    ],
+                    ..Default::default()
+                },
+                reported: rep,
+                seed: None,
+            },
+            "2026-03-01",
+        )
+        .unwrap();
+        assert!(res_m.first_difference.is_none(), "principalOnly failed for {:?}", model);
+    }
 }

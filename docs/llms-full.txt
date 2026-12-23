@@ -51,7 +51,7 @@ All Rust enums serialize as `SCREAMING_SNAKE_CASE` JSON strings:
 - **`AccrualStartConvention`** (`timing.rs`):
   `DAY0_INCLUSIVE_HALF_OPEN`, `DAY1_EXCLUSIVE_HALF_OPEN`, `BOTH_ENDPOINTS_INCLUSIVE`, `BOTH_ENDPOINTS_EXCLUSIVE`
 - **`DsiInterestRoundingRule`** (`dsi.rs`):
-  `PER_PAYMENT` (default), `WITHIN_BILLING_PERIOD` (exact rational accumulator reset on monthly `dueDay`)
+  `PER_PAYMENT` (default), `WITHIN_BILLING_PERIOD` (exact rational accumulator reset on real due dates via `firstDueDate`/`dueDates`/`dueDateOverrides`/servicing bills, or monthly `dueDay`)
 - **`BillingModel`** (`servicing.rs`):
   `AMORTIZED`, `DAILY_SIMPLE_INTEREST`, `MONTHLY_ON_BALANCE`
 - **`PartialMonthRule`** (`servicing.rs`):
@@ -200,10 +200,10 @@ Replays ordered `payment`, `fee_assess`, `fee_waive`, `fee_refund`, and `interes
 - **Observability & batch (`#28`, `#40`):** Every report includes `coreVersion`, hand-checkable `accrualLines`, `feeLedger`, `interestAdjustments`, `closingSnapshot`, `highlights.paidOffDate`, and `tila`. Use `generatePayoffSchedule(input, fromDate, throughDate)` for exact daily payoff letters and `evaluateServicingPortfolio(inputs)` for error-isolated batch runs.
 
 ### 5.6 Daily Simple Interest (`DsiInput` / `replayDsiLoan`)
-Supports `annualRatePct`, `interestRoundingRule: 'PER_PAYMENT' | 'WITHIN_BILLING_PERIOD'`, `dueDay` (1..=31 anchor for billing-period rounding and `ACTUAL_ACTUAL_ICMA`), `openingUnpaidInterestCents`, `rateChanges`, and per-receipt `principalOnly: true`.
+Supports `annualRatePct`, `interestRoundingRule: 'PER_PAYMENT' | 'WITHIN_BILLING_PERIOD'` (also available directly on `ServicingLoanInput`, #62), `dueDay`, `firstDueDate`, `dueDates`, `dueDateOverrides`, `openingUnpaidInterestCents`, `rateChanges`, and per-receipt `principalOnly: true`.
 
 ### 5.7 Verification & Discrepancy Forensics (`verifyLoan` / `verifyPortfolio` / `explainLoanDifferences` / `explainPortfolioDifferences`)
-- `Loan` accepts `billingModel?: 'AMORTIZED' | 'DAILY_SIMPLE_INTEREST' | 'MONTHLY_ON_BALANCE'`, `convention?`, `roundingMode?`, `contractPaymentCents?`, `toleranceCents?`, `dueDay?`, `interestRoundingRule?`, `rateChanges?`, `fees?`, `earlyPaymentWindowDays?`, and 0-payment loans.
+- `Loan` accepts `billingModel?: 'AMORTIZED' | 'DAILY_SIMPLE_INTEREST' | 'MONTHLY_ON_BALANCE'`, `convention?`, `roundingMode?`, `contractPaymentCents?`, `toleranceCents?`, `dueDay?`, `firstDueDate?`, `dueDates?`, `dueDateOverrides?`, `interestRoundingRule?`, `rateChanges?`, `fees?`, `earlyPaymentWindowDays?`, `LoanPayment.principalOnly?`, closing-payoff overpayment tolerance (#63), and 0-payment loans.
 - `verifyPortfolio` returns `{ coreVersion, asOf, checked, matched, flagged, largestDifference, affected, results, errors, totals }` (isolating bad loans into `errors[]`).
 - `explainLoanDifferences` tests exact-to-the-cent hypotheses (`DAY_COUNT`, `PAYMENT_DATE`, `RATE_CHANGE_DATE`, `SPLIT_REVERSED`, `FEE_SKIPPED`, `ROUNDING_MODE`, `INPUT_LIMITATION`), continues from the reported balance after each difference to separate new errors from carry-over, and ranks causes by `laterPaymentsExplained`. `explainPortfolioDifferences` aggregates loans into `causeGroups`.
 

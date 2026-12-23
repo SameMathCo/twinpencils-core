@@ -33,7 +33,7 @@
 - Payment rules & projections: `waterfallScope` (`PER_BILL` | `ALL_DUE_BILLS`), `earlyInstallments` (`ON_RECEIPT` | `ON_DUE_DATE` — holds early payment with `heldUntilDueDate` until due date), `convertExcessToPrincipal`, per-deposit `applyTo: ['PRINCIPAL']`, `excessTo` (`PRINCIPAL` | `NEXT_BILLS`), `earlyPaymentWindowDays`, `returnedDate`, `smallBalanceCents` maturity write-off, and `summary.{projectedPayoffDate, projectedFinalPaymentCents, projectedRemainingPayments}`.
 - Side-by-side method comparison: `compareInterestMethods({ loan, deposits?, a, b, closeOn? })` compares two interest rule sets over the same payment history with per-payment diffs, totals, optional `closeOn` payoff comparison, and cause classification.
 - Two-date views & bundled spec: `enteredDate` + `asKnownOnDate`, `accrualLines`, `feeLedger`, `interestAdjustments`, `coreVersion`; full `CALCULATION_SPEC.md` and `CHANGELOG.md` are bundled in the npm package.
-- `replayDsiLoan`: `interestRoundingRule` (`PER_PAYMENT` | `WITHIN_BILLING_PERIOD`), `dueDay`, `openingUnpaidInterestCents`, `DsiReceipt.principalOnly`, `annualRatePct`.
+- `replayDsiLoan` / `evaluateServicingLoan` / `verifyLoan`: `interestRoundingRule` (`PER_PAYMENT` | `WITHIN_BILLING_PERIOD`), `dueDay`, `firstDueDate`, `dueDates`, `dueDateOverrides`, `openingUnpaidInterestCents`, `DsiReceipt.principalOnly` / `LoanPayment.principalOnly`, `annualRatePct`.
 
 ## Enum Literals (Exact SCREAMING_SNAKE_CASE)
 - `PartialMonthRule`: `WHOLE`, `BY_DAYS`

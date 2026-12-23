@@ -1748,6 +1748,81 @@ for (const [label, amt, rate, term] of [
   );
   assert.equal(mobVerify.firstDifference, undefined);
   assert.equal(mobVerify.endingBalanceDelta, 0);
+
+  // #62 WITHIN_BILLING_PERIOD real due dates across replayDsiLoan, evaluateServicingLoan, and verifyLoan
+  const dsi62 = core.replayDsiLoan({
+    startDate: '2026-01-15',
+    principalCents: 1_000_000,
+    annualRatePct: 17.99,
+    convention: 'ACTUAL_365',
+    roundingMode: 'ROUND_HALF_UP',
+    interestRoundingRule: 'WITHIN_BILLING_PERIOD',
+    dueDay: 28,
+    firstDueDate: '2026-02-28',
+    asOf: '2026-08-10',
+    payments: ['2026-03-03', '2026-04-03', '2026-05-03', '2026-05-24', '2026-06-26', '2026-07-29'].map((date, i) => ({
+      id: `P${i + 1}`,
+      date,
+      amountCents: 36138,
+    })),
+  });
+  assert.deepEqual(
+    dsi62.steps.map((s) => s.appliedInterestCents),
+    [23166, 15081, 14284, 9772, 14927, 14583],
+  );
+  assert.equal(dsi62.payoffAsOfCents, 880160);
+
+  // #63 verifyLoan closing payoff +1c passes, +2c flags P3, and principalOnly passes
+  const base63Loan = {
+    id: 'WASM-63',
+    loanAmount: 5000,
+    annualInterestRate: 0.12,
+    term: 12,
+    startDate: '2026-01-15',
+    billingModel: 'DAILY_SIMPLE_INTEREST',
+    convention: 'ACTUAL_365',
+    roundingMode: 'ROUND_HALF_UP',
+    toleranceCents: 1,
+  };
+  const base63Pmts = [
+    { id: 'P1', date: '2026-02-15', amount: 444.24 },
+    { id: 'P2', date: '2026-03-15', amount: 444.24 },
+  ];
+  const base63Rep = {
+    P1: { interest: 50.96, fees: 0, principal: 393.28, balance: 4606.72 },
+    P2: { interest: 42.41, fees: 0, principal: 401.83, balance: 4204.89 },
+  };
+  const v63Plus1 = core.verifyLoan(
+    {
+      loan: { ...base63Loan, payments: [...base63Pmts, { id: 'P3', date: '2026-04-02', amount: 4229.78 }] },
+      reported: { ...base63Rep, P3: { interest: 24.89, fees: 0, principal: 4204.89, balance: 0 } },
+    },
+    '2026-04-10',
+  );
+  assert.equal(v63Plus1.firstDifference, undefined);
+  const v63Plus2 = core.verifyLoan(
+    {
+      loan: { ...base63Loan, payments: [...base63Pmts, { id: 'P3', date: '2026-04-02', amount: 4229.79 }] },
+      reported: { ...base63Rep, P3: { interest: 24.9, fees: 0, principal: 4204.89, balance: 0 } },
+    },
+    '2026-04-10',
+  );
+  assert.equal(v63Plus2.firstDifference?.id, 'P3');
+  const v63PrinOnly = core.verifyLoan(
+    {
+      loan: {
+        ...base63Loan,
+        payments: [base63Pmts[0], { id: 'X', date: '2026-02-20', amount: 500, principalOnly: true }, base63Pmts[1]],
+      },
+      reported: {
+        P1: base63Rep.P1,
+        X: { interest: 0, fees: 0, principal: 500, balance: 4106.72 },
+        P2: { interest: 38.62, fees: 0, principal: 405.62, balance: 3701.1 },
+      },
+    },
+    '2026-04-10',
+  );
+  assert.equal(v63PrinOnly.firstDifference, undefined);
   passed += 1;
 }
 

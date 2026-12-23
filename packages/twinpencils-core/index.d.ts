@@ -177,6 +177,8 @@ export interface LoanPayment {
   id: string;
   date: string;
   amount: number;
+  /** When true, applies the payment directly to principal across all 3 billing models (#63). */
+  principalOnly?: boolean;
 }
 
 export interface Loan {
@@ -195,6 +197,12 @@ export interface Loan {
   contractPaymentCents?: number;
   toleranceCents?: number;
   dueDay?: number;
+  /** Optional first scheduled due date (`YYYY-MM-DD`, #62) for `WITHIN_BILLING_PERIOD` rounding. */
+  firstDueDate?: string;
+  /** Optional explicit ordered list of billing due dates (`YYYY-MM-DD`, #62). */
+  dueDates?: string[];
+  /** Optional per-period due-date overrides (`{ period, dueDate, reason? }`, #62). */
+  dueDateOverrides?: ServicingDueDateOverride[];
   interestRoundingRule?: DsiInterestRoundingRule;
   rateChanges?: DsiRateSegment[];
   fees?: ServicingDatedFee[];
@@ -760,6 +768,12 @@ export interface DsiInput {
   asOf?: string;
   interestRoundingRule?: DsiInterestRoundingRule;
   dueDay?: number;
+  /** Optional first scheduled due date (`YYYY-MM-DD`, #62). */
+  firstDueDate?: string;
+  /** Optional explicit ordered list of billing due dates (`YYYY-MM-DD`, #62). */
+  dueDates?: string[];
+  /** Optional per-period due-date overrides (`{ period, dueDate, reason? }`, #62). */
+  dueDateOverrides?: ServicingDueDateOverride[];
   openingUnpaidInterestCents?: number;
 }
 
@@ -1089,6 +1103,8 @@ export interface ServicingLoanInput {
   earlyPaymentWindowDays?: number;
   partialMonths?: PartialMonthRule;
   creditUnusedDaysOnPayoff?: boolean;
+  /** For `DAILY_SIMPLE_INTEREST` (#62): round at each payment (`PER_PAYMENT`, default) or accumulate exact interest within each real billing period (`WITHIN_BILLING_PERIOD`). */
+  interestRoundingRule?: DsiInterestRoundingRule;
 }
 
 export interface TilaPaymentRow {
@@ -1368,6 +1384,7 @@ export interface CompareInterestMethodRule {
   partialMonths?: PartialMonthRule;
   creditUnusedDaysOnPayoff?: boolean;
   earlyInstallments?: EarlyInstallmentRule;
+  interestRoundingRule?: DsiInterestRoundingRule;
 }
 
 export interface CompareInterestMethodsInput {

@@ -139,7 +139,10 @@ async function checkAllApiTypes(bytes: Uint8Array, wasmMod: WebAssembly.Module):
       term: 3,
       startDate: '2024-01-01',
       billingModel: 'MONTHLY_ON_BALANCE',
-      payments: [],
+      firstDueDate: '2024-02-28',
+      dueDates: ['2024-02-28'],
+      dueDateOverrides: [{ period: 1, dueDate: '2024-02-28', reason: 'long first' }],
+      payments: [{ id: 'X', date: '2024-01-20', amount: 100, principalOnly: true }],
     },
     reported: {},
   };
@@ -199,7 +202,11 @@ async function checkAllApiTypes(bytes: Uint8Array, wasmMod: WebAssembly.Module):
     annualRateBps: 1200,
     convention: 'ACTUAL_365',
     roundingMode: 'ROUND_HALF_EVEN',
-    payments: [{ id: 'P1', date: '2025-02-01', amountCents: 90_000 }],
+    interestRoundingRule: 'WITHIN_BILLING_PERIOD',
+    firstDueDate: '2025-02-28',
+    dueDates: ['2025-02-28'],
+    dueDateOverrides: [{ period: 1, dueDate: '2025-02-28' }],
+    payments: [{ id: 'P1', date: '2025-02-01', amountCents: 90_000, principalOnly: true }],
   };
   const dsiOut = replayDsiLoan(dsiIn);
   const dsi3In: DsiReamortInput = {
@@ -230,6 +237,7 @@ async function checkAllApiTypes(bytes: Uint8Array, wasmMod: WebAssembly.Module):
     roundingMode: 'ROUND_HALF_EVEN',
     partialMonths: partialRule,
     creditUnusedDaysOnPayoff: true,
+    interestRoundingRule: 'WITHIN_BILLING_PERIOD',
     fees: [{ id: 'F1', effectiveDate: '2025-02-10', amountCents: 1500, kind: feeKind }],
     deposits: [{ id: 'D1', effectiveDate: '2025-02-01', amountCents: 88_849, earlyPaymentWindowDays: 10 }],
   };

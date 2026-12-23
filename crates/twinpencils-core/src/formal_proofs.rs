@@ -18,8 +18,8 @@ use crate::calendar::{
 };
 use crate::date::Ymd;
 use crate::dsi::{
-    accrue_across_rates_and_anchors, replay_dsi_loan, DsiInput, DsiInterestRoundingRule,
-    DsiRateSegment, DsiReceipt,
+    accrue_across_rates_and_anchors, accrue_within_billing_period, replay_dsi_loan, DsiInput,
+    DsiInterestRoundingRule, DsiRateSegment, DsiReceipt, WithinBillingPeriodAccrual,
 };
 use crate::fixed_monthly::try_build_fixed_monthly_schedule;
 use crate::rounding::{round_rational, RoundingMode};
@@ -1006,8 +1006,15 @@ fn verify_payoff_invariant(
                     annual_rate_pct: Some((base_rate_m as f64) / 10_000.0),
                     convention: input.convention,
                     rounding_mode: input.rounding_mode,
-                    interest_rounding_rule: DsiInterestRoundingRule::PerPayment,
+                    interest_rounding_rule: input.interest_rounding_rule,
                     due_day: Some(anchor_day),
+                    first_due_date: None,
+                    due_dates: if input.interest_rounding_rule == DsiInterestRoundingRule::WithinBillingPeriod {
+                        bill_due_dates_all.iter().map(|d| d.to_iso()).collect()
+                    } else {
+                        Vec::new()
+                    },
+                    due_date_overrides: Vec::new(),
                     opening_unpaid_interest_cents: 0,
                     rate_changes: dsi_rates,
                     payments: dsi_payments,
@@ -1089,31 +1096,52 @@ fn verify_payoff_invariant(
 
             let mut at_end_int = 0i64;
             let mut at_end_rel = false;
+            let mut wbp_state = WithinBillingPeriodAccrual::new();
             let final_due_dsi = bill_due_dates_all.last().copied();
             let accrue_seg = |p: i64,
                               from: Ymd,
                               to: Ymd,
                               ui: &mut i64,
-                              aei: &mut i64|
+                              aei: &mut i64,
+                              wbp: &mut WithinBillingPeriodAccrual|
              -> Result<(), String> {
                 if p <= 0 || to <= from {
                     return Ok(());
                 }
                 if waived_skip_intervals.is_empty() && at_end_skip_intervals.is_empty() {
-                    let (acc, _) = accrue_across_rates_and_anchors(
-                        p,
-                        from,
-                        to,
-                        base_rate_m,
-                        &rate_overrides_m,
-                        input.convention,
-                        input.rounding_mode,
-                        Some(anchor_day),
-                        &anchor_schedule,
-                        ppy,
-                        None,
-                        None,
-                    )?;
+                    let (acc, _) = if input.interest_rounding_rule == DsiInterestRoundingRule::WithinBillingPeriod {
+                        accrue_within_billing_period(
+                            p,
+                            from,
+                            to,
+                            base_rate_m,
+                            &rate_overrides_m,
+                            input.convention,
+                            input.rounding_mode,
+                            anchor_day,
+                            &anchor_schedule,
+                            ppy,
+                            &bill_due_dates_all,
+                            wbp,
+                            None,
+                            None,
+                        )?
+                    } else {
+                        accrue_across_rates_and_anchors(
+                            p,
+                            from,
+                            to,
+                            base_rate_m,
+                            &rate_overrides_m,
+                            input.convention,
+                            input.rounding_mode,
+                            Some(anchor_day),
+                            &anchor_schedule,
+                            ppy,
+                            None,
+                            None,
+                        )?
+                    };
                     *ui = checked_add_i64(*ui, acc, "verifyDsiUnpaidInt")?;
                     return Ok(());
                 }
@@ -1138,20 +1166,41 @@ fn verify_payoff_invariant(
                         continue;
                     }
                     let in_at_end = at_end_skip_intervals.iter().any(|&(a, b)| cur >= a && seg_end <= b);
-                    let (acc, _) = accrue_across_rates_and_anchors(
-                        p,
-                        cur,
-                        seg_end,
-                        base_rate_m,
-                        &rate_overrides_m,
-                        input.convention,
-                        input.rounding_mode,
-                        Some(anchor_day),
-                        &anchor_schedule,
-                        ppy,
-                        None,
-                        None,
-                    )?;
+                    let (acc, _) = if !in_at_end
+                        && input.interest_rounding_rule == DsiInterestRoundingRule::WithinBillingPeriod
+                    {
+                        accrue_within_billing_period(
+                            p,
+                            cur,
+                            seg_end,
+                            base_rate_m,
+                            &rate_overrides_m,
+                            input.convention,
+                            input.rounding_mode,
+                            anchor_day,
+                            &anchor_schedule,
+                            ppy,
+                            &bill_due_dates_all,
+                            wbp,
+                            None,
+                            None,
+                        )?
+                    } else {
+                        accrue_across_rates_and_anchors(
+                            p,
+                            cur,
+                            seg_end,
+                            base_rate_m,
+                            &rate_overrides_m,
+                            input.convention,
+                            input.rounding_mode,
+                            Some(anchor_day),
+                            &anchor_schedule,
+                            ppy,
+                            None,
+                            None,
+                        )?
+                    };
                     if in_at_end {
                         *aei = checked_add_i64(*aei, acc, "verifyDsiAtEndInt")?;
                     } else {
@@ -1168,13 +1217,14 @@ fn verify_payoff_invariant(
                            aei: &mut i64,
                            aer: &mut bool,
                            c: &mut Ymd,
-                           mi: &mut usize|
+                           mi: &mut usize,
+                           wbp: &mut WithinBillingPeriodAccrual|
              -> Result<(), String> {
                 while *mi < bal_mods.len() && bal_mods[*mi].0 <= target {
                     let (md, amt) = bal_mods[*mi];
                     *mi += 1;
                     if md > *c {
-                        accrue_seg(*p, *c, md, ui, aei)?;
+                        accrue_seg(*p, *c, md, ui, aei, wbp)?;
                         *c = md;
                     }
                     let next_p = checked_add_i64(*p, amt, "verifyDsiPrin")?.max(0);
@@ -1184,7 +1234,7 @@ fn verify_payoff_invariant(
                     *p = next_p;
                 }
                 if target > *c && *p > 0 {
-                    accrue_seg(*p, *c, target, ui, aei)?;
+                    accrue_seg(*p, *c, target, ui, aei, wbp)?;
                     *c = target;
                 } else if target > *c {
                     *c = target;
@@ -1223,7 +1273,7 @@ fn verify_payoff_invariant(
                     let Some(eff) = Ymd::parse(&t.effective_date) else {
                         return (false, format!("Invalid trace effectiveDate: {}", t.effective_date));
                     };
-                    if let Err(e) = advance(eff, &mut prin, &mut unpaid_int, &mut at_end_int, &mut at_end_rel, &mut cursor, &mut mod_idx) {
+                    if let Err(e) = advance(eff, &mut prin, &mut unpaid_int, &mut at_end_int, &mut at_end_rel, &mut cursor, &mut mod_idx, &mut wbp_state) {
                         return (false, format!("DSI independent replay error: {}", e));
                     }
                     while adj_idx < int_adjs.len() && int_adjs[adj_idx].0 <= eff {
@@ -1248,7 +1298,7 @@ fn verify_payoff_invariant(
                     prin -= t.allocated_principal_cents;
                 }
                 if snapshot >= cursor {
-                    if let Err(e) = advance(snapshot, &mut prin, &mut unpaid_int, &mut at_end_int, &mut at_end_rel, &mut cursor, &mut mod_idx) {
+                    if let Err(e) = advance(snapshot, &mut prin, &mut unpaid_int, &mut at_end_int, &mut at_end_rel, &mut cursor, &mut mod_idx, &mut wbp_state) {
                         return (false, format!("DSI trailing accrual replay error: {}", e));
                     }
                 }

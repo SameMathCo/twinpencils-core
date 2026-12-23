@@ -8,19 +8,27 @@
 
 use crate::calendar::{resolve_rate_millionths, try_interest_cents_exact, DayCountConvention};
 use crate::date::Ymd;
-use crate::dsi::{accrue_across_rates_exact, DsiInterestRoundingRule, DsiRateSegment};
+use crate::dsi::{
+    accrue_across_rates_and_anchors, accrue_across_rates_exact, accrue_within_billing_period,
+    resolve_dsi_due_dates, DsiInterestRoundingRule, DsiRateSegment, WithinBillingPeriodAccrual,
+};
 use crate::rounding::{round_rational, RoundingMode};
-use crate::servicing::{solve_level_payment_on_dates, BillingModel, ServicingDatedFee};
+use crate::servicing::{
+    solve_level_payment_on_dates, BillingModel, ServicingDatedFee, ServicingDueDateOverride,
+};
 use crate::{checked_add_i64, checked_sub_i64};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LoanPayment {
     pub id: String,
     pub date: String,
     pub amount: f64,
+    /// When true, applies the payment directly to principal across all 3 billing models (#63).
+    #[serde(default)]
+    pub principal_only: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -55,6 +63,15 @@ pub struct Loan {
     /// Optional scheduled due day (1..=31) for `ACTUAL_ACTUAL_ICMA` or billing-period rounding.
     #[serde(default)]
     pub due_day: Option<u8>,
+    /// Optional first scheduled due date (`YYYY-MM-DD`, #62) for `WITHIN_BILLING_PERIOD` and real-due-date schedules.
+    #[serde(default)]
+    pub first_due_date: Option<String>,
+    /// Optional explicit ordered list of billing due dates (`YYYY-MM-DD`, #62).
+    #[serde(default)]
+    pub due_dates: Vec<String>,
+    /// Optional per-period due-date overrides (`{ period, dueDate, reason? }`, #62), matching `ServicingLoanInput.dueDateOverrides`.
+    #[serde(default)]
+    pub due_date_overrides: Vec<ServicingDueDateOverride>,
     /// Optional DSI interest rounding rule (`PER_PAYMENT` or `WITHIN_BILLING_PERIOD`, #26).
     #[serde(default)]
     pub interest_rounding_rule: Option<DsiInterestRoundingRule>,
@@ -85,6 +102,9 @@ impl Default for Loan {
             contract_payment_cents: None,
             tolerance_cents: None,
             due_day: None,
+            first_due_date: None,
+            due_dates: Vec::new(),
+            due_date_overrides: Vec::new(),
             interest_rounding_rule: None,
             rate_changes: Vec::new(),
             fees: Vec::new(),
@@ -412,107 +432,94 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
         } else {
             loan.due_day
         };
+        let due_day = loan.due_day.unwrap_or(start_date.day);
         let rounding_rule = loan
             .interest_rounding_rule
             .unwrap_or(DsiInterestRoundingRule::PerPayment);
-
-        // If no dated fees and WithinBillingPeriod is requested, delegate directly to replay_dsi_loan
-        if fee_states.is_empty() && rounding_rule == DsiInterestRoundingRule::WithinBillingPeriod {
-            let dsi_in = crate::dsi::DsiInput {
-                start_date: loan.start_date.clone(),
-                principal_cents,
-                annual_rate_bps: (base_rate_m + 50) / 100,
-                annual_rate_pct: Some((base_rate_m as f64) / 10_000.0),
-                convention,
-                rounding_mode,
-                interest_rounding_rule: rounding_rule,
-                due_day: anchor_day_opt,
-                opening_unpaid_interest_cents: 0,
-                rate_changes: loan.rate_changes.clone(),
-                payments: deposits
-                    .iter()
-                    .map(|(eff, p, amt)| crate::dsi::DsiReceipt {
-                        id: p.id.clone(),
-                        date: eff.to_iso(),
-                        amount_cents: *amt,
-                        principal_only: false,
-                    })
-                    .collect(),
-                as_of: Some(as_of.into()),
-            };
-            let dsi = crate::dsi::replay_dsi_loan(&dsi_in)?;
-            let mut out = Vec::with_capacity(dsi.steps.len());
-            for ev in dsi.steps {
-                let unapplied = ev.payment_cents - ev.applied_interest_cents - ev.applied_principal_cents;
-                if unapplied != 0 {
-                    return Err(format!("{}/{} has unapplied cash", loan.id, ev.id));
-                }
-                out.push(ReconstructedPayment {
-                    id: ev.id,
-                    date: ev.date,
-                    amount: cents_to_usd(ev.payment_cents),
-                    expected: Posting {
-                        interest: cents_to_usd(ev.applied_interest_cents),
-                        fees: 0.0,
-                        principal: cents_to_usd(ev.applied_principal_cents),
-                        balance: cents_to_usd(ev.closing_principal_cents),
-                    },
-                });
-            }
-            return Ok(out);
-        }
+        let (resolved_due_dates, anchor_schedule) = resolve_dsi_due_dates(
+            start_date,
+            current_date,
+            loan.due_day,
+            loan.first_due_date.as_deref(),
+            &loan.due_dates,
+            &loan.due_date_overrides,
+        )?;
 
         let mut bal = principal_cents;
         let mut unpaid_int = 0i64;
         let mut cursor = start_date;
+        let mut wbp_state = WithinBillingPeriodAccrual::new();
         let mut out = Vec::with_capacity(deposits.len());
 
         for (eff, p, amt_cents) in deposits {
             if eff > cursor && bal > 0 {
-                let (acc, _) = accrue_across_rates_exact(
-                    bal,
-                    cursor,
-                    eff,
-                    base_rate_m,
-                    &rate_changes,
-                    convention,
-                    rounding_mode,
-                    anchor_day_opt,
-                    12,
-                    None,
-                    None,
-                )?;
+                let (acc, _) = if rounding_rule == DsiInterestRoundingRule::WithinBillingPeriod {
+                    accrue_within_billing_period(
+                        bal,
+                        cursor,
+                        eff,
+                        base_rate_m,
+                        &rate_changes,
+                        convention,
+                        rounding_mode,
+                        due_day,
+                        &anchor_schedule,
+                        12,
+                        &resolved_due_dates,
+                        &mut wbp_state,
+                        None,
+                        None,
+                    )?
+                } else {
+                    accrue_across_rates_and_anchors(
+                        bal,
+                        cursor,
+                        eff,
+                        base_rate_m,
+                        &rate_changes,
+                        convention,
+                        rounding_mode,
+                        anchor_day_opt,
+                        &anchor_schedule,
+                        12,
+                        None,
+                        None,
+                    )?
+                };
                 unpaid_int = checked_add_i64(unpaid_int, acc, "verifyDsiInterest")?;
                 cursor = eff;
             } else if eff > cursor {
                 cursor = eff;
             }
 
-            let mut rem = amt_cents;
-            let mut alloc_fees = 0i64;
-            for f in &mut fee_states {
-                if rem <= 0 {
-                    break;
+            let (alloc_fees, alloc_int, alloc_prin) = if p.principal_only {
+                let ap = amt_cents.min(bal);
+                bal -= ap;
+                (0i64, 0i64, ap)
+            } else {
+                let mut rem = amt_cents;
+                let mut af = 0i64;
+                for f in &mut fee_states {
+                    if rem <= 0 {
+                        break;
+                    }
+                    if f.effective_date <= eff && f.waived_date.is_none_or(|w| eff < w) {
+                        let due = (f.amount_cents - f.paid_cents).max(0);
+                        let pf = rem.min(due);
+                        f.paid_cents += pf;
+                        af += pf;
+                        rem -= pf;
+                    }
                 }
-                if f.effective_date <= eff && f.waived_date.is_none_or(|w| eff < w) {
-                    let due = (f.amount_cents - f.paid_cents).max(0);
-                    let pf = rem.min(due);
-                    f.paid_cents += pf;
-                    alloc_fees += pf;
-                    rem -= pf;
-                }
-            }
-            let alloc_int = rem.min(unpaid_int);
-            unpaid_int -= alloc_int;
-            rem -= alloc_int;
+                let ai = rem.min(unpaid_int);
+                unpaid_int -= ai;
+                rem -= ai;
 
-            let alloc_prin = rem.min(bal);
-            bal -= alloc_prin;
-            rem -= alloc_prin;
-
-            if rem != 0 {
-                return Err(format!("{}/{} has unapplied cash", loan.id, p.id));
-            }
+                let ap = rem.min(bal);
+                bal -= ap;
+                // Issue #63: do NOT throw on closing payoff overpayment; report via field comparisons + toleranceCents!
+                (af, ai, ap)
+            };
             out.push(ReconstructedPayment {
                 id: p.id.clone(),
                 date: eff.to_iso(),
@@ -616,6 +623,27 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
                 assess_one(due_d, bal, &mut unpaid_int, &mut last_assessed)?;
             }
 
+            // Issue #63: principal-only payment skips payoff/early-window & fee/interest allocation
+            if p.principal_only {
+                let alloc_prin = amt_cents.min(bal);
+                bal -= alloc_prin;
+                if bal == 0 && unpaid_int <= 0 {
+                    paid_early = true;
+                }
+                out.push(ReconstructedPayment {
+                    id: p.id.clone(),
+                    date: eff.to_iso(),
+                    amount: cents_to_usd(amt_cents),
+                    expected: Posting {
+                        interest: 0.0,
+                        fees: 0.0,
+                        principal: cents_to_usd(alloc_prin),
+                        balance: cents_to_usd(bal),
+                    },
+                });
+                continue;
+            }
+
             let mut fees_due_now = 0i64;
             for f in &fee_states {
                 if f.effective_date <= eff && f.waived_date.is_none_or(|w| eff < w) {
@@ -700,11 +728,7 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
 
             let alloc_prin = rem.min(bal);
             bal -= alloc_prin;
-            rem -= alloc_prin;
-
-            if rem != 0 {
-                return Err(format!("{}/{} has unapplied cash", loan.id, p.id));
-            }
+            // Issue #63: do NOT throw on closing payoff overpayment; report via field comparisons + toleranceCents!
             // Track bill satisfaction FIFO (matches evaluateServicingLoan for #55 early-window check!)
             let mut bill_budget = alloc_int + alloc_prin;
             let rem_before: Vec<i64> = bill_rem.clone();
@@ -885,6 +909,33 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
         let mut alloc_fees = 0i64;
         let mut alloc_principal = 0i64;
 
+        if p.principal_only {
+            let ap = remaining.min(balance_cents);
+            alloc_principal = ap;
+            let mut trim = ap;
+            for bill in bills.iter_mut().rev() {
+                if trim <= 0 {
+                    break;
+                }
+                let take = trim.min(bill.principal_rem);
+                bill.principal_rem -= take;
+                trim -= take;
+            }
+            balance_cents -= alloc_principal;
+            out.push(ReconstructedPayment {
+                id: p.id.clone(),
+                date: eff.to_iso(),
+                amount: cents_to_usd(amt_cents),
+                expected: Posting {
+                    interest: 0.0,
+                    fees: 0.0,
+                    principal: cents_to_usd(alloc_principal),
+                    balance: cents_to_usd(balance_cents),
+                },
+            });
+            continue;
+        }
+
         // Collect dated fees due on or before `eff` first
         for f in &mut fee_states {
             if remaining <= 0 {
@@ -923,9 +974,7 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
             remaining -= pay_prin;
         }
 
-        if remaining != 0 {
-            return Err(format!("{}/{} has unapplied cash", loan.id, p.id));
-        }
+        // Issue #63: do NOT throw on closing payoff overpayment; report via field comparisons + toleranceCents!
         balance_cents -= alloc_principal;
         out.push(ReconstructedPayment {
             id: p.id.clone(),

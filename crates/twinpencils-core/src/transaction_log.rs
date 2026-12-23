@@ -215,6 +215,7 @@ fn confirms_receipts(
                 id: e.id.clone(),
                 date: e.effective_date.clone(),
                 amount: (amount_cents as f64) / 100.0,
+                principal_only: false,
             }),
             _ => None,
         })

@@ -123,7 +123,7 @@ fn issue_25_verify_loan_and_portfolio_daily_interest_zero_payments_tolerance_and
             annual_interest_rate: 0.24,
             term: 60,
             start_date: "2026-01-10".into(),
-            payments: vec![LoanPayment { id: "P1".into(), date: "2026-02-10".into(), amount: 575.36 }],
+            payments: vec![LoanPayment { id: "P1".into(), date: "2026-02-10".into(), amount: 575.36, principal_only: false }],
             billing_model: Some(BillingModel::DailySimpleInterest),
             convention: Some(DayCountConvention::Actual365),
             rounding_mode: Some(RoundingMode::RoundHalfEven),
@@ -578,7 +578,7 @@ fn issue_38_explain_loan_and_portfolio_differences_all_six_causes() {
         billing_model: Some(BillingModel::DailySimpleInterest),
         convention: Some(DayCountConvention::Actual365),
         rounding_mode: Some(RoundingMode::RoundHalfUp),
-        payments: vec![LoanPayment { id: "P1".into(), date: "2026-04-15".into(), amount: 470.73 }],
+        payments: vec![LoanPayment { id: "P1".into(), date: "2026-04-15".into(), amount: 470.73, principal_only: false }],
         ..Default::default()
     };
 
@@ -1061,9 +1061,9 @@ fn issue_44_monthly_on_balance_flexible_amortization_all_rules_and_invariance() 
         billing_model: Some(BillingModel::MonthlyOnBalance),
         rounding_mode: Some(RoundingMode::RoundHalfUp),
         payments: vec![
-            LoanPayment { id: "P1".into(), date: "2026-02-15".into(), amount: 470.73 },
-            LoanPayment { id: "P2".into(), date: "2026-04-20".into(), amount: 941.46 },
-            LoanPayment { id: "P3".into(), date: "2026-05-15".into(), amount: 470.73 },
+            LoanPayment { id: "P1".into(), date: "2026-02-15".into(), amount: 470.73, principal_only: false },
+            LoanPayment { id: "P2".into(), date: "2026-04-20".into(), amount: 941.46, principal_only: false },
+            LoanPayment { id: "P3".into(), date: "2026-05-15".into(), amount: 470.73, principal_only: false },
         ],
         ..Default::default()
     };

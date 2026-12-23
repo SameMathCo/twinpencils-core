@@ -393,6 +393,7 @@ fn issue_59_all_eight_universal_rules_100_pct_across_all_models() {
                             id: d.id.clone(),
                             date: d.effective_date.clone(),
                             amount: (d.amount_cents as f64) / 100.0,
+                            principal_only: false,
                         })
                         .collect(),
                     ..Default::default()
