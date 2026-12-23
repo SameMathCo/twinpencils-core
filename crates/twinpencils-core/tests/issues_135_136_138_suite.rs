@@ -124,6 +124,7 @@ fn per_term_fees_all(term: u32, fee_cents: i64) -> Vec<ServicingFeeItem> {
             period: p,
             fee_cents,
             label: "Service".into(),
+            ..Default::default()
         })
         .collect()
 }
@@ -1037,6 +1038,7 @@ fn issue_138_exact_nine_row_table_all_models() {
                 period: 1,
                 fee_cents: 2500,
                 label: "Service".into(),
+                ..Default::default()
             }];
             l.rate_overrides = vec![ServicingRateOverride {
                 effective_date: "2026-04-01".into(),

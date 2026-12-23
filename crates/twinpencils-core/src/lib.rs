@@ -645,6 +645,7 @@ mod tests {
                 period: 2,
                 fee_cents: 2500,
                 label: "Late fee".into(),
+                ..Default::default()
             }],
             payment_frequency: crate::servicing::PaymentFrequency::Monthly,
             interest_only_periods: 0,
@@ -2752,7 +2753,7 @@ mod tests {
         assert!(!rep3_base.markdown_explanation.contains("initial APR"));
 
         let mut r3_late = r3_base.clone();
-        r3_late.per_term_fees.push(ServicingFeeItem { period: 3, fee_cents: 2_500, label: "Late fee".into() });
+        r3_late.per_term_fees.push(ServicingFeeItem { period: 3, fee_cents: 2_500, label: "Late fee".into(), ..Default::default() });
         let rep3_late = evaluate_servicing_loan(&r3_late).unwrap();
         assert_eq!(rep3_late.tila.annual_percentage_rate_pct, rep3_base.tila.annual_percentage_rate_pct);
         assert_eq!(rep3_late.tila.finance_charge_cents, rep3_base.tila.finance_charge_cents);
@@ -3149,7 +3150,7 @@ mod tests {
         assert_eq!(PaymentFrequency::SemiMonthly.periods_per_year(), 24.0);
         let mut lifo_l = mk_loan(BillingModel::Amortized, "2025-04-15");
         lifo_l.allocation_strategy = AllocationStrategy::Lifo;
-        lifo_l.per_term_fees.push(ServicingFeeItem { period: 1, fee_cents: 2_500, label: "Fee".into() });
+        lifo_l.per_term_fees.push(ServicingFeeItem { period: 1, fee_cents: 2_500, label: "Fee".into(), ..Default::default() });
         lifo_l.deposits.push(mk_dep("D1", "2025-04-05", 33_214));
         let lifo_r = evaluate_servicing_loan(&lifo_l).unwrap();
         assert_eq!(lifo_r.deposit_traces[0].bills_touched[0], 3); // newest due bill first!
@@ -3734,7 +3735,7 @@ mod tests {
         // 2. DSI unpaid fees included in payoff
         let mut dsi_fee = mk_base(BillingModel::DailySimpleInterest, "2025-02-15");
         let r_dsi_nofee = evaluate_servicing_loan(&dsi_fee).unwrap();
-        dsi_fee.per_term_fees.push(ServicingFeeItem { period: 1, fee_cents: 3_500, label: "Late".into() });
+        dsi_fee.per_term_fees.push(ServicingFeeItem { period: 1, fee_cents: 3_500, label: "Late".into(), ..Default::default() });
         let r_dsi_fee = evaluate_servicing_loan(&dsi_fee).unwrap();
         assert_eq!(r_dsi_fee.summary.payoff_quote_cents - r_dsi_nofee.summary.payoff_quote_cents, 3_500);
 

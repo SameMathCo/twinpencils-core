@@ -199,6 +199,7 @@ fn issue_59_all_eight_universal_rules_100_pct_across_all_models() {
                 period: fee_period,
                 fee_cents: 2500,
                 label: "Future fee".into(),
+                ..Default::default()
             }];
             let rep = evaluate_servicing_loan(&loan).unwrap();
             assert!(

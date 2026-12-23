@@ -221,6 +221,72 @@ pub fn verify_servicing_report_invariants(
             }
         }
     }
+    // Issue #140: Verify bill-vs-trace interest split parity on clean loans without IO-overpay moves,
+    // opening unpaid interest, post-near-payoff residual settlement, unused-day/unearned interest credits,
+    // or dated-fee bill-gap credits (#48).
+    let has_dated_fee_gap = !input.fees_count_toward_delinquency
+        && report.deposit_traces.iter().any(|t| {
+            t.active && t.applied_as_of_snapshot && {
+                let per_term: i64 = t.bill_allocations.iter().map(|a| a.allocated_fees_cents).sum();
+                t.allocated_fees_cents > per_term
+            }
+        });
+    if bill_conservation_ok
+        && input.opening.is_none()
+        && s.unused_interest_credit_cents == 0
+        && s.unearned_interest_paid_cents == 0
+        && !has_dated_fee_gap
+        && input.interest_only_periods == 0
+        && !report.deposit_traces.iter().any(|t| {
+            t.active && t.applied_as_of_snapshot && t.allocated_interest_cents < 0
+        })
+        && !report.accrual_lines.iter().any(|l| {
+            matches!(
+                l.note.as_deref(),
+                Some("Amortized post-near-payoff accrual" | "Amortized near-payoff settlement")
+            )
+        })
+        && report.summary.total_forgiven_cents == 0
+        && report.summary.total_interest_adjustments_cents == 0
+    {
+        for t in report.deposit_traces.iter().filter(|t| t.active && t.applied_as_of_snapshot) {
+            if t.bill_allocations.is_empty() || t.allocated_interest_cents < 0 {
+                continue;
+            }
+            let ba_int: i64 = t.bill_allocations.iter().map(|a| a.allocated_interest_cents).sum();
+            let ba_cash: i64 = t
+                .bill_allocations
+                .iter()
+                .map(|a| a.allocated_interest_cents + a.allocated_principal_cents)
+                .sum();
+            if ba_cash >= t.allocated_interest_cents && ba_int != t.allocated_interest_cents {
+                bill_conservation_ok = false;
+                bill_fail_detail = format!(
+                    "Deposit {} billAllocations interest ({}¢) disagrees with trace allocatedInterestCents ({}¢).",
+                    t.deposit_id, ba_int, t.allocated_interest_cents
+                );
+                break;
+            }
+        }
+        if bill_conservation_ok {
+            let bills_int_sum: i64 = report.bills.iter().map(|b| b.paid_interest_cents).sum();
+            let all_int_in_bills = report.deposit_traces.iter().filter(|t| t.active && t.applied_as_of_snapshot).all(|t| {
+                t.allocated_interest_cents == 0
+                    || t.bill_allocations
+                        .iter()
+                        .map(|a| a.allocated_interest_cents + a.allocated_principal_cents)
+                        .sum::<i64>()
+                        >= t.allocated_interest_cents
+            });
+            if all_int_in_bills && bills_int_sum != s.total_paid_interest_cents {
+                bill_conservation_ok = false;
+                bill_fail_detail = format!(
+                    "Sum of bill paidInterestCents ({}¢) disagrees with summary totalPaidInterestCents ({}¢).",
+                    bills_int_sum, s.total_paid_interest_cents
+                );
+            }
+        }
+    }
     // Issue #107: Verify MONTHLY_ON_BALANCE bills paid cleanly on their due date agree with deposit traces.
     if bill_conservation_ok
         && input.billing_model == BillingModel::MonthlyOnBalance
@@ -1964,6 +2030,21 @@ fn verify_payoff_invariant(
                 let mut mod_hist: Vec<(Ymd, i64, bool)> = Vec::new();
                 let mob_period_by_days = input.partial_months.period_length_is_by_days();
                 let mob_extra_by_days_default = input.partial_months.extra_principal_is_by_days();
+                // Twice a month (#143): the two due days the loan starts with, and the ones it has now.
+                let sm_first = input
+                    .opening
+                    .as_ref()
+                    .and_then(|o| o.due_days)
+                    .or(input.due_days)
+                    .unwrap_or_else(|| {
+                        let first = input
+                            .first_due_date
+                            .as_deref()
+                            .and_then(Ymd::parse)
+                            .unwrap_or(schedule_start);
+                        crate::servicing::PaymentFrequency::default_semi_monthly_pair(first.day)
+                    });
+                let sm_now = report.closing_snapshot.due_days.unwrap_or(sm_first);
 
                 let mut int_adjs: Vec<(Ymd, usize, i64)> = Vec::new();
                 for (idx, adj) in input.interest_adjustments.iter().enumerate() {
@@ -2007,10 +2088,12 @@ fn verify_payoff_invariant(
                         None
                     };
                     let eff_rates_s: &[(Ymd, i64)] = &eff_rates_s;
+                    // After the last due date no whole month follows, so every change counts from its own date (#141).
+                    let past_last_due = final_due_mob.is_some_and(|last| from_d >= last);
                     let mid: Vec<(Ymd, i64)> = mh
                         .iter()
                         .copied()
-                        .filter(|&(d, a, split)| split && a != 0 && d > from_d && d <= to_d)
+                        .filter(|&(d, a, split)| (split || past_last_due) && a != 0 && d > from_d && d <= to_d)
                         .map(|(d, a, _)| (d, a))
                         .collect();
                     if mid.is_empty() {
@@ -2109,12 +2192,11 @@ fn verify_payoff_invariant(
                             .iter()
                             .any(|&(d, a, split)| split && a != 0 && d > period_start && d < due_d);
                         let anc = period_anchors.get(bi).copied().unwrap_or(anchor_day);
-                        let is_std = if input.payment_frequency == crate::servicing::PaymentFrequency::Monthly {
-                            period_start.add_months(1, Some(anc)) == due_d
-                                || period_start.add_months(1, Some(period_start.day)) == due_d
-                        } else {
-                            input.payment_frequency.due_date_for_period(period_start, 1) == due_d
-                        };
+                        let is_std = [sm_first, sm_now].iter().any(|&pair| {
+                            input
+                                .payment_frequency
+                                .is_whole_period(period_start, due_d, anc, pair)
+                        });
                         let use_by_days = has_mid_split || (mob_period_by_days && !is_std) || has_split_bal;
                         let monthly_int = if use_by_days {
                             calc_stub(period_start, due_d, p, mh, false)?
@@ -2230,6 +2312,7 @@ fn verify_payoff_invariant(
                 let dep_meta: std::collections::HashMap<&str, &crate::servicing::ServicingDeposit> =
                     input.deposits.iter().map(|d| (d.id.as_str(), d)).collect();
                 let mut mob_unused_credit_total = 0i64;
+                let mut mob_day_state: Option<(Ymd, bool)> = None;
 
                 for t in &report.deposit_traces {
                     if !t.active || !t.applied_as_of_snapshot || t.held_until_due_date.is_some() || t.net_applied_cents == 0 {
@@ -2262,6 +2345,18 @@ fn verify_payoff_invariant(
                         adj_idx += 1;
                     }
 
+                    let day_started_current = match mob_day_state {
+                        Some((d, cur)) if d == eff => cur,
+                        _ => {
+                            let has_unpaid_past = bill_rem
+                                .iter()
+                                .zip(bill_due_dates.iter())
+                                .any(|(&r, &dy)| dy <= eff && r > 0);
+                            let cur = unpaid_int <= 0 && !has_unpaid_past;
+                            mob_day_state = Some((eff, cur));
+                            cur
+                        }
+                    };
                     let dep_ref = dep_meta.get(t.deposit_id.as_str()).copied();
                     let is_po = dep_ref.is_some_and(|d| d.apply_to.len() == 1 && d.apply_to[0] == "PRINCIPAL");
                     let dep_split_by_days = dep_ref
@@ -2269,7 +2364,9 @@ fn verify_payoff_invariant(
                         .map(|r| r == PartialMonthMode::ByDays)
                         .unwrap_or(mob_extra_by_days_default);
                     let mut unused_credit_this_dep = 0i64;
-                    if !is_po && !paid_early && prin > 0 {
+                    // After the last due date every payment charges the days since then first (#141).
+                    let after_last_due = next_bi >= bill_due_dates.len();
+                    if (!is_po || after_last_due) && !paid_early && prin > 0 {
                         let has_upcoming = next_bi < bill_due_dates.len() && eff < bill_due_dates[next_bi];
                         let stub_preview = if eff > last_assessed {
                             match calc_stub(last_assessed, eff, prin, &mod_hist, has_upcoming) {
@@ -2292,8 +2389,21 @@ fn verify_payoff_invariant(
                             prin
                         };
                         let need = t.allocated_fees_cents + quote_int.max(0) + eff_prin;
+                        let dep_order = dep_ref
+                            .map(|d| crate::servicing::payment_order(input, d))
+                            .unwrap_or_else(|| vec!["FEES".into(), "INTEREST".into(), "PRINCIPAL".into()]);
+                        let pays = |part: &str| dep_order.iter().any(|b| b == part);
+                        let pays_all = pays("PRINCIPAL")
+                            && (pays("INTEREST") || quote_int <= 0)
+                            && (pays("FEES") || t.allocated_fees_cents == 0);
+                        let clears_principal = crate::servicing::cash_to_clear_principal(
+                            &dep_order,
+                            t.allocated_fees_cents,
+                            unpaid_int,
+                            prin,
+                        );
                         let mut settled_or_near = false;
-                        if net_cash >= need {
+                        if pays_all && net_cash >= need {
                             if stub_preview > 0 {
                                 unpaid_int += stub_preview;
                             } else if stub_preview < 0 {
@@ -2311,14 +2421,19 @@ fn verify_payoff_invariant(
                             last_assessed = eff;
                             paid_early = true;
                             settled_or_near = true;
-                        } else if net_cash >= prin {
+                        } else if after_last_due || clears_principal.is_some_and(|cash| net_cash >= cash) {
                             if stub_preview > 0 {
                                 unpaid_int += stub_preview;
                             }
                             last_assessed = eff;
                             settled_or_near = true;
                         }
-                        if !settled_or_near {
+                        let int_pos = dep_order.iter().position(|b| b == "INTEREST");
+                        let fees_before_int = int_pos
+                            .is_some_and(|ip| dep_order[..ip].iter().any(|b| b == "FEES"));
+                        let can_reach_interest =
+                            int_pos.is_some() && (!fees_before_int || net_cash > t.allocated_fees_cents);
+                        if !settled_or_near && can_reach_interest {
                             let dep_win = dep_ref.and_then(|d| d.early_payment_window_days).unwrap_or(early_window_days);
                             let next_due_opt = bill_due_dates.get(next_bi).copied();
                             let days_early = next_due_opt.map(|nd| eff.days_between(nd)).unwrap_or(0);
@@ -2331,7 +2446,7 @@ fn verify_payoff_invariant(
                                     .iter()
                                     .zip(bill_due_dates.iter())
                                     .any(|(&r, &dy)| dy <= eff && r > 0);
-                                if unpaid_int <= 0 && !has_unpaid_past {
+                                if day_started_current && unpaid_int <= 0 && !has_unpaid_past {
                                     let bi = next_bi;
                                     next_bi += 1;
                                     if let Err(e) = assess_bill(

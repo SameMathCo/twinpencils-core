@@ -525,6 +525,7 @@ fn prop_family_3_servicing_amortized_allocations_and_invariance_oracle() {
                 period: 1,
                 fee_cents: rng.range_i64(500, 5_000),
                 label: "Late Fee".into(),
+                ..Default::default()
             });
         }
         if rng.chance(1, 3) {
@@ -635,6 +636,7 @@ fn prop_family_3_servicing_amortized_allocations_and_invariance_oracle() {
             period: 1,
             fee_cents: 25_000,
             label: "Late Fee".into(),
+            ..Default::default()
         });
         mod_tila.rate_overrides.push(ServicingRateOverride {
             effective_date: start.add_days(45).to_iso(),
