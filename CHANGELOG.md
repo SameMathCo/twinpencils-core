@@ -4,6 +4,12 @@ All notable changes to `twinpencils-core`, `twinpencils-wasm`, `twinpencils-cli`
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-22
+
+### Documentation & AI / LLM Package Guidance
+- Published complete `v0.2.0` feature documentation, runnable integration recipes, enum references, and agent guardrails directly inside all published crate and npm packages (`crates/twinpencils-core/{README.md,llms.txt}`, `crates/twinpencils-wasm/{README.md,llms.txt}`, `packages/twinpencils-core/{README.md,llms.txt}`, root `llms.txt`, `README.md`, `ROADMAP.md`, `docs/{llms.txt,llms-full.txt,LLM_INSTRUCTIONS.md,INTEGRATION_GUIDE.md}`).
+- No calculation or behavioral changes relative to `0.2.0`.
+
 ## [0.2.0] - 2026-12-22
 
 ### Behavioral & Numeric Changes (Before vs. After per #28)
