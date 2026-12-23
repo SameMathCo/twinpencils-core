@@ -7628,7 +7628,7 @@ fn evaluate_servicing_loan_inner(
             }
         }
 
-        if let Some(hook) = late_fee_hook.as_deref_mut() {
+        if let Some(hook) = late_fee_hook {
             flush_late_fee_cutoffs(
                 None,
                 hook,
@@ -9376,7 +9376,7 @@ fn evaluate_servicing_loan_inner(
         }
 
         // Capture billed unpaid interest BEFORE adding snapshot partial-month stub (for clean closingSnapshot handoff, #52, #117)
-        if let Some(hook) = late_fee_hook.as_deref_mut() {
+        if let Some(hook) = late_fee_hook {
             flush_late_fee_cutoffs(
                 None,
                 hook,
@@ -11192,7 +11192,7 @@ fn evaluate_servicing_loan_inner(
             &period_anchor_days,
             &is_io_bill,
         )?;
-        if let Some(hook) = late_fee_hook.as_deref_mut() {
+        if let Some(hook) = late_fee_hook {
             flush_late_fee_cutoffs(
                 None,
                 hook,
