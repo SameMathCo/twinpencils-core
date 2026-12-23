@@ -1199,8 +1199,8 @@ fn issue_62_within_billing_period_real_due_dates_across_all_three_apis() {
 
             let mut pay_dates = Vec::new();
             let mut cur_epoch = start.to_epoch_days() + 10;
-            for k in 0..8usize {
-                let target = due_dates_ymd[k].to_epoch_days() + ((next_u64() % 15) as i64 - 6);
+            for dd in due_dates_ymd.iter().take(8) {
+                let target = dd.to_epoch_days() + ((next_u64() % 15) as i64 - 6);
                 cur_epoch = cur_epoch.max(target);
                 pay_dates.push(Ymd::from_epoch_days(cur_epoch));
                 cur_epoch += 1;
