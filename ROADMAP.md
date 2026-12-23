@@ -21,6 +21,11 @@ This document tracks post-`v0.1.x` features (including items raised in [Issue #1
 - **Daily-Interest & Flexible-Amortization Verification, Forensic Cause Explanation, Payoff Letters & Batch Servicing** (#25, #38, #40): `verifyLoan`/`verifyPortfolio` daily-interest, flexible-amortization & 0-payment support with per-loan `errors[]`, `explainLoanDifferences`/`explainPortfolioDifferences`, `generatePayoffSchedule`, and `evaluateServicingPortfolio`.
 - **Plain-Text Spec, Published Appendix J Suite & 18 Golden Servicing Loans** (#27, #28, #39): `docs/CALCULATION_SPEC.md`, `contracts/golden-servicing-17/v1/loans.json` (**18/18** exact-cent match & `CERTIFIED`, including Loan `C1`), and **18/18** published Reg Z Appendix J examples.
 
+## Shipped in `v0.2.2`
+- **All `#47`–`#60` Correctness Fixes, `compareInterestMethods` & Universal Rule Suite:**
+  - Fixed `perTermFees` early collection (#47 + certificate enforcement), dated fee double-counting (#48), near-payoff & MOB exact-quote closure (#49), forgiveness/charge-off persistence (#50), `SKIP`/`RATE RECALCULATE`/`RE_AGE` changes (#51), mid-month & paid-ahead `closingSnapshot -> opening` handoffs (#52), per-period `ACTUAL_ACTUAL_ICMA` anchors (#53), `THIRTY_360_US` 31st-rule parity (#54), `verifyLoan` MOB early-window parity (#55), MOB rate-change lookback & partial-month consistency (#56), TypeScript/WASM enum & positional-argument parity (#57), and held early payments under `ON_DUE_DATE` (#60).
+  - Added `compareInterestMethods` (25th WASM export, #58), `partialMonths: 'WHOLE' | 'BY_DAYS'`, per-deposit `earlyPaymentWindowDays`, `creditUnusedDaysOnPayoff` (#56), `projectedPayoffDate` / `projectedFinalPaymentCents` / `projectedRemainingPayments` (#60), bundled `CALCULATION_SPEC.md` + `CHANGELOG.md` inside `@samemathco/twinpencils-core` (#60), and the 8-universal-rules CI suite (`tests/eight_universal_rules.rs`, 300/300 across all 3 models, #59).
+
 ## Planned for `v0.3.0`+
 1. **Standalone Dated APR API:** Expose `calculateDatedApr(advances, payments, frequency)` directly in Rust, WASM, and C ABI.
 2. **Versioned `v2` JSON Schemas:** Formal JSON Schemas (`servicing.v2`, `dsi.v2`) published in `@samemathco/specs`.

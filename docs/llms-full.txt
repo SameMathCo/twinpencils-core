@@ -8,7 +8,7 @@
 
 - **What it is:** A single deterministic Rust library (`crates/twinpencils-core`, 14 modules) with only two direct dependencies (`serde`, `serde_json`), compiling to:
   1. Native Rust crate (`twinpencils-core`)
-  2. WebAssembly (`crates/twinpencils-wasm`, 24 `wasm-bindgen` exports; wrapped by `@samemathco/twinpencils-core`)
+  2. WebAssembly (`crates/twinpencils-wasm`, 25 `wasm-bindgen` exports; wrapped by `@samemathco/twinpencils-core`)
   3. Native CLI (`crates/twinpencils-cli`, commands: `conformance`, `eval-log`, `calculate`, `benchmark`)
 - **Arithmetic guarantees:**
   - Exact integer (`i128` + custom `BigUint`) rational arithmetic across all schedule, calendar, rounding, timing, DSI, fee-ledger, servicing, and transaction-log calculations.
@@ -51,9 +51,11 @@ All Rust enums serialize as `SCREAMING_SNAKE_CASE` JSON strings:
 - **`AccrualStartConvention`** (`timing.rs`):
   `DAY0_INCLUSIVE_HALF_OPEN`, `DAY1_EXCLUSIVE_HALF_OPEN`, `BOTH_ENDPOINTS_INCLUSIVE`, `BOTH_ENDPOINTS_EXCLUSIVE`
 - **`DsiInterestRoundingRule`** (`dsi.rs`):
-  `PER_PAYMENT` (default), `WITHIN_BILLING_PERIOD` (exact rational accumulator reset on monthly `dueDay`)
+  `PER_PAYMENT` (default), `WITHIN_BILLING_PERIOD` (exact rational accumulator reset on real due dates via `firstDueDate`/`dueDates`/`dueDateOverrides`/servicing bills, or monthly `dueDay`)
 - **`BillingModel`** (`servicing.rs`):
   `AMORTIZED`, `DAILY_SIMPLE_INTEREST`, `MONTHLY_ON_BALANCE`
+- **`PartialMonthRule`** (`servicing.rs`):
+  `WHOLE` (default), `BY_DAYS` (split mid-month rate/principal/odd-period changes by contract `convention`)
 - **`AllocationStrategy`** (`servicing.rs`):
   `FIFO`, `LIFO`, `CUSTOM_ORDER`, `EQUAL_DISTRIBUTION`
 - **`PaymentFrequency`** (`servicing.rs`):
@@ -114,6 +116,7 @@ All Rust enums serialize as `SCREAMING_SNAKE_CASE` JSON strings:
 | Batch Servicing | `servicing::evaluate_servicing_portfolio(&inputs)` | `evaluate_servicing_portfolio_json(inputs)` | `evaluateServicingPortfolio(inputs)` |
 | Payoff Letter Schedule | `servicing::generate_payoff_schedule(&input, from, through)` | `generate_payoff_schedule_json(input, from, through)` | `generatePayoffSchedule(input, from, through)` |
 | Runtime Invariants | `formal_proofs::certify_servicing_loan(&input)` | `certify_servicing_loan_json(input)` | `certifyServicingLoan(input)` |
+| Method Comparison | `servicing::compare_interest_methods(&input)` | `compare_interest_methods_json(input)` | `compareInterestMethods(input)` |
 
 Additional Rust-only primitives in `twinpencils-core` (not separately exposed in WASM):
 - `bigint::BigUint` (arbitrary-precision unsigned integer arithmetic for high-term rational powers)
@@ -177,7 +180,7 @@ Replays ordered `payment`, `fee_assess`, `fee_waive`, `fee_refund`, and `interes
 - **Billing models:**
   - `AMORTIZED`: Scheduled-interest billing with non-compounding excess-interest carry (`#23`), real-date payment solver or explicit `contractPaymentCents` (`#24`), and payment-date early payoff settlement (`#30`).
   - `DAILY_SIMPLE_INTEREST`: Continuous day-count accrual across receipts, rate overrides, and balance modifications.
-  - `MONTHLY_ON_BALANCE` (`#44`, flexible amortization): Adds `round(unpaidPrincipal * annualRate / periodsPerYear)` on each due date (day-of-payment invariant between due dates); `earlyPaymentWindowDays` (default `15`, `0` disables) controls when an early regular payment pays the upcoming bill's full month interest; extra principal lowers next-bill interest immediately; payoffs between due dates & snapshot quotes accrue partial-month interest via `convention` (`#37`); skipped bills honor `WAIVED` vs 1-month accrual (`#34`).
+  - `MONTHLY_ON_BALANCE` (`#44`, `#49`, `#56`, flexible amortization): Adds `round(unpaidPrincipal * rateAtPeriodStart / periodsPerYear)` on each due date (day-of-payment invariant between due dates; rate changes never reach back over the prior month); `partialMonths: 'WHOLE' | 'BY_DAYS'` governs mid-month rate/principal/odd-period splits consistently across bills and payoff quotes; `earlyPaymentWindowDays` (default `15`, `0` disables, overridable per deposit) controls when an early regular payment pays the upcoming bill's full month interest; optional `creditUnusedDaysOnPayoff: true` credits unused days if paid off before that early-paid due date; exact quotes and near-payoffs are evaluated before early-window rules (`#49`).
 - **Rates & dates:** `annualRateBps` OR optional sub-bp `annualRatePct` (e.g., `11.375` = `11.375%`); optional `asKnownOnDate` filters any event (`deposits`, `refunds`, `fees`, `interestAdjustments`, `changes`, `balanceModifications`, `rateOverrides`) whose `enteredDate > asKnownOnDate`.
 - **Dated fees (`fees`) & delinquency (`#32`, `#33`):** `fees: [{ id, effectiveDate, enteredDate?, amountCents, kind: 'LATE' | 'RETURNED_PAYMENT' | 'OTHER', waivedDate?, label? }]`. `feesCountTowardDelinquency` defaults to `false` (FTC `16 CFR § 444.4`): unpaid fees appear in `summary.unpaidFeesCents`, `feeLedger`, and `payoffQuoteCents` without making on-time installments past due.
 - **Dated interest adjustments (`interestAdjustments`, `#41`):** Signed cents (`amountCents < 0` lowers unpaid interest; `amountCents > 0` increases unpaid interest) without changing `totalPaidCents` or making an on-time borrower past due. Set `interestAdjustmentCreditToPrincipal: true` to spill negative credits exceeding unpaid interest into principal. Emits `summary.totalInterestAdjustmentsCents` and `report.interestAdjustments`.
@@ -191,15 +194,16 @@ Replays ordered `payment`, `fee_assess`, `fee_waive`, `fee_refund`, and `interes
   - `FORGIVE`: `{ type: 'FORGIVE', id, effectiveDate, principalCents?, interestCents?, feesCents?, forgiveRemaining?, reason? }`
   - `RE_AGE`: `{ type: 'RE_AGE', id, effectiveDate, moveMissedToEnd?, reason? }`
   - `CANCEL`: `{ type: 'CANCEL', id, effectiveDate, reason? }`
-- **Mid-life onboarding (`opening`) & handoff (`closingSnapshot`, `#35`):** Start partway through with `{ asOf, principalCents, unpaidInterestCents, unpaidFeesCents, unpaidBills: [{ dueDate, remainingDueCents }], nextDueDate, paymentsLeft }`; every report emits `closingSnapshot` in the same shape.
-- **Payment rules (`#29`, `#31`, `#36`):** `waterfallScope: 'PER_BILL' | 'ALL_DUE_BILLS'`, `earlyInstallments: 'ON_RECEIPT' | 'ON_DUE_DATE'`, `convertExcessToPrincipal`, `smallBalanceCents` maturity write-off, and per-deposit `applyTo: ['PRINCIPAL']`, `excessTo: 'PRINCIPAL' | 'NEXT_BILLS'`, `returnedDate` (active before `returnedDate`, returned on/after `returnedDate`).
+- **Mid-life onboarding (`opening`) & handoff (`closingSnapshot`, `#35`, `#52`):** Start partway through with `{ asOf, principalCents, unpaidInterestCents?, accruedSinceDueDateCents?, interestChargedThrough?, paidAheadCents?, unpaidFeesCents?, unpaidBills?, nextDueDate, paymentsLeft }` (post-opening `dueDateOverrides` supported; signed `unpaidInterestCents` preserves interest credits); every report emits `closingSnapshot` in the same shape.
+- **Payment rules & projections (`#29`, `#31`, `#36`, `#60`):** `waterfallScope: 'PER_BILL' | 'ALL_DUE_BILLS'`, `earlyInstallments: 'ON_RECEIPT' | 'ON_DUE_DATE'` (holds early regular payment with `heldUntilDueDate` until due date), `convertExcessToPrincipal`, `smallBalanceCents` maturity write-off, per-deposit `applyTo: ['PRINCIPAL']`, `excessTo: 'PRINCIPAL' | 'NEXT_BILLS'`, `earlyPaymentWindowDays`, `returnedDate`, and `summary.{projectedPayoffDate, projectedFinalPaymentCents, projectedRemainingPayments}`.
+- **Side-by-side method comparison (`#58`):** `compareInterestMethods({ loan, deposits?, a, b, closeOn? })` compares two interest rule sets over the same payment history with per-payment diffs, totals, optional `closeOn` payoff comparison, and cause classification.
 - **Observability & batch (`#28`, `#40`):** Every report includes `coreVersion`, hand-checkable `accrualLines`, `feeLedger`, `interestAdjustments`, `closingSnapshot`, `highlights.paidOffDate`, and `tila`. Use `generatePayoffSchedule(input, fromDate, throughDate)` for exact daily payoff letters and `evaluateServicingPortfolio(inputs)` for error-isolated batch runs.
 
 ### 5.6 Daily Simple Interest (`DsiInput` / `replayDsiLoan`)
-Supports `annualRatePct`, `interestRoundingRule: 'PER_PAYMENT' | 'WITHIN_BILLING_PERIOD'`, `dueDay` (1..=31 anchor for billing-period rounding and `ACTUAL_ACTUAL_ICMA`), `openingUnpaidInterestCents`, `rateChanges`, and per-receipt `principalOnly: true`.
+Supports `annualRatePct`, `interestRoundingRule: 'PER_PAYMENT' | 'WITHIN_BILLING_PERIOD'` (also available directly on `ServicingLoanInput`, #62), `dueDay`, `firstDueDate`, `dueDates`, `dueDateOverrides`, `openingUnpaidInterestCents`, `rateChanges`, and per-receipt `principalOnly: true`.
 
 ### 5.7 Verification & Discrepancy Forensics (`verifyLoan` / `verifyPortfolio` / `explainLoanDifferences` / `explainPortfolioDifferences`)
-- `Loan` accepts `billingModel?: 'AMORTIZED' | 'DAILY_SIMPLE_INTEREST' | 'MONTHLY_ON_BALANCE'`, `convention?`, `roundingMode?`, `contractPaymentCents?`, `toleranceCents?`, `dueDay?`, `interestRoundingRule?`, `rateChanges?`, `fees?`, `earlyPaymentWindowDays?`, and 0-payment loans.
+- `Loan` accepts `billingModel?: 'AMORTIZED' | 'DAILY_SIMPLE_INTEREST' | 'MONTHLY_ON_BALANCE'`, `convention?`, `roundingMode?`, `contractPaymentCents?`, `toleranceCents?`, `dueDay?`, `firstDueDate?`, `dueDates?`, `dueDateOverrides?`, `interestRoundingRule?`, `rateChanges?`, `fees?`, `earlyPaymentWindowDays?`, `LoanPayment.principalOnly?`, closing-payoff overpayment tolerance (#63), and 0-payment loans.
 - `verifyPortfolio` returns `{ coreVersion, asOf, checked, matched, flagged, largestDifference, affected, results, errors, totals }` (isolating bad loans into `errors[]`).
 - `explainLoanDifferences` tests exact-to-the-cent hypotheses (`DAY_COUNT`, `PAYMENT_DATE`, `RATE_CHANGE_DATE`, `SPLIT_REVERSED`, `FEE_SKIPPED`, `ROUNDING_MODE`, `INPUT_LIMITATION`), continues from the reported balance after each difference to separate new errors from carry-over, and ranks causes by `laterPaymentsExplained`. `explainPortfolioDifferences` aggregates loans into `causeGroups`.
 

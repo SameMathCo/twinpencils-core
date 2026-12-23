@@ -69,6 +69,8 @@ for (const [label, dir, needsThirdParty] of [
     assert.ok(fs.existsSync(path.join(dir, reqFile)), `${label} missing ${reqFile}`);
   }
   if (needsThirdParty) {
+    assert.ok(fs.existsSync(path.join(dir, 'CALCULATION_SPEC.md')), `${label} missing CALCULATION_SPEC.md`);
+    assert.ok(fs.existsSync(path.join(dir, 'CHANGELOG.md')), `${label} missing CHANGELOG.md`);
     const tp = fs.readFileSync(path.join(dir, 'THIRD_PARTY_NOTICES.md'), 'utf8');
     for (const needle of ['zmij-1.0.23', 'memchr-2.8.4', 'wasm-bindgen-0.2.130', 'unicode-ident-1.0.27', 'Unicode, Inc.', 'Andrew Gallant', 'Alex Crichton', 'Nick Fitzgerald', 'Rust Standard Library']) {
       assert.ok(tp.includes(needle), `${label} THIRD_PARTY_NOTICES.md missing ${needle}`);
@@ -110,7 +112,7 @@ for (const sym of runtimeExports) {
   }
 }
 const wasmFns = [...wasmDtsText.matchAll(/^export function (\w+)\(/gm)].map((m) => m[1]).filter((n) => n !== 'initSync');
-assert.equal(wasmFns.length, 24);
+assert.equal(wasmFns.length, 25);
 for (const wfn of wasmFns) {
   assert.ok(fullLlms.includes(wfn), `WASM export ${wfn} missing from llms-full.txt`);
 }
@@ -121,7 +123,7 @@ for (const fn of [
   'checkCalendarAdditivity', 'calculatePayoffQuote', 'compareRoundingModes', 'simulateRoundingLifecycle',
   'inferRoundingPolicy', 'evaluatePaymentTiming', 'inferPaymentTiming', 'replayDsiLoan',
   'evaluateDsiThreeView', 'evaluateServicingLoan', 'evaluateServicingPortfolio',
-  'generatePayoffSchedule', 'certifyServicingLoan',
+  'generatePayoffSchedule', 'certifyServicingLoan', 'compareInterestMethods',
 ]) {
   assert.equal(typeof core[fn], 'function');
   assert.ok(fullLlms.includes(`${fn}(`));

@@ -69,7 +69,8 @@ export type DsiInterestRoundingRule = 'PER_PAYMENT' | 'WITHIN_BILLING_PERIOD';
 export type WaterfallScope = 'PER_BILL' | 'ALL_DUE_BILLS';
 export type EarlyInstallmentRule = 'ON_RECEIPT' | 'ON_DUE_DATE';
 export type DepositExcessPolicy = 'NEXT_BILLS' | 'PRINCIPAL';
-export type DatedFeeKind = 'LATE' | 'NSF' | 'ORIGINATION' | 'SERVICING' | 'OTHER';
+export type DatedFeeKind = 'LATE' | 'RETURNED_PAYMENT' | 'OTHER';
+export type PartialMonthRule = 'WHOLE' | 'BY_DAYS';
 export type SkipInterestRule = 'NEXT_PAYMENTS' | 'NEXT_BILL' | 'AT_END' | 'WAIVED';
 export type RateChangePaymentRule = 'KEEP' | 'RECALCULATE' | 'REDUCE_BY_INTEREST_SAVED';
 export type TermChangePaymentRule = 'KEEP' | 'RECALCULATE';
@@ -176,12 +177,17 @@ export interface LoanPayment {
   id: string;
   date: string;
   amount: number;
+  /** When true, applies the payment directly to principal across all 3 billing models (#63). */
+  principalOnly?: boolean;
 }
 
 export interface Loan {
   id: string;
   loanAmount: number;
-  annualInterestRate: number;
+  /** Annual interest rate as a decimal fraction (e.g. `0.12` for 12%). Optional when `annualRatePct` is provided. */
+  annualInterestRate?: number;
+  /** Optional annual interest rate as a percentage (e.g. `12` for 12%, matching `ServicingLoanInput`). */
+  annualRatePct?: number;
   term: number;
   startDate: string;
   payments: LoanPayment[];
@@ -191,6 +197,12 @@ export interface Loan {
   contractPaymentCents?: number;
   toleranceCents?: number;
   dueDay?: number;
+  /** Optional first scheduled due date (`YYYY-MM-DD`, #62) for `WITHIN_BILLING_PERIOD` rounding. */
+  firstDueDate?: string;
+  /** Optional explicit ordered list of billing due dates (`YYYY-MM-DD`, #62). */
+  dueDates?: string[];
+  /** Optional per-period due-date overrides (`{ period, dueDate, reason? }`, #62). */
+  dueDateOverrides?: ServicingDueDateOverride[];
   interestRoundingRule?: DsiInterestRoundingRule;
   rateChanges?: DsiRateSegment[];
   fees?: ServicingDatedFee[];
@@ -756,6 +768,12 @@ export interface DsiInput {
   asOf?: string;
   interestRoundingRule?: DsiInterestRoundingRule;
   dueDay?: number;
+  /** Optional first scheduled due date (`YYYY-MM-DD`, #62). */
+  firstDueDate?: string;
+  /** Optional explicit ordered list of billing due dates (`YYYY-MM-DD`, #62). */
+  dueDates?: string[];
+  /** Optional per-period due-date overrides (`{ period, dueDate, reason? }`, #62). */
+  dueDateOverrides?: ServicingDueDateOverride[];
   openingUnpaidInterestCents?: number;
 }
 
@@ -918,6 +936,9 @@ export interface ServicingOpeningState {
   asOf: string;
   principalCents: number;
   unpaidInterestCents?: number;
+  accruedSinceDueDateCents?: number;
+  interestChargedThrough?: string;
+  paidAheadCents?: number;
   unpaidFeesCents?: number;
   unpaidBills?: ServicingOpeningUnpaidBill[];
   nextDueDate: string;
@@ -1032,6 +1053,7 @@ export interface ServicingDeposit {
   enteredDate?: string;
   applyTo?: Array<'FEES' | 'INTEREST' | 'PRINCIPAL'>;
   excessTo?: DepositExcessPolicy;
+  earlyPaymentWindowDays?: number;
 }
 
 export interface ServicingLoanInput {
@@ -1079,6 +1101,10 @@ export interface ServicingLoanInput {
   convertExcessToPrincipal?: boolean;
   preBillDays?: number;
   earlyPaymentWindowDays?: number;
+  partialMonths?: PartialMonthRule;
+  creditUnusedDaysOnPayoff?: boolean;
+  /** For `DAILY_SIMPLE_INTEREST` (#62): round at each payment (`PER_PAYMENT`, default) or accumulate exact interest within each real billing period (`WITHIN_BILLING_PERIOD`). */
+  interestRoundingRule?: DsiInterestRoundingRule;
 }
 
 export interface TilaPaymentRow {
@@ -1178,6 +1204,7 @@ export interface DepositAllocationTrace {
   refunds: ServicingRefund[];
   active: boolean;
   appliedAsOfSnapshot: boolean;
+  heldUntilDueDate?: string;
 }
 
 export interface ServicingHighlights {
@@ -1230,6 +1257,9 @@ export interface ServicingSummary {
   nextUpcomingDueDate: string | null;
   billsPaid: number;
   billsTotal: number;
+  projectedPayoffDate?: string | null;
+  projectedFinalPaymentCents?: number | null;
+  projectedRemainingPayments: number;
 }
 
 export interface ServicingEvaluationReport {
@@ -1345,7 +1375,76 @@ export declare function evaluateDsiThreeView(input: DsiReamortInput): DsiReamort
 export declare function evaluateServicingLoan(input: ServicingLoanInput): ServicingEvaluationReport;
 export declare function evaluateServicingPortfolio(inputs: ServicingLoanInput[]): ServicingPortfolioReport;
 export declare function generatePayoffSchedule(input: ServicingLoanInput, fromDate: string, throughDate: string): PayoffScheduleReport;
+export interface CompareInterestMethodRule {
+  label?: string;
+  billingModel?: BillingModel;
+  convention?: DayCountConvention;
+  roundingMode?: RoundingMode;
+  earlyPaymentWindowDays?: number;
+  partialMonths?: PartialMonthRule;
+  creditUnusedDaysOnPayoff?: boolean;
+  earlyInstallments?: EarlyInstallmentRule;
+  interestRoundingRule?: DsiInterestRoundingRule;
+}
+
+export interface CompareInterestMethodsInput {
+  loan: Partial<ServicingLoanInput> & {
+    id?: string;
+    name?: string;
+    startDate: string;
+    principalCents: number;
+    termMonths: number;
+  };
+  deposits?: ServicingDeposit[];
+  a: CompareInterestMethodRule;
+  b: CompareInterestMethodRule;
+  closeOn?: string;
+}
+
+export interface ComparedPaymentRow {
+  depositId: string;
+  effectiveDate: string;
+  isClosingPayoff: boolean;
+  aInterestCents: number;
+  bInterestCents: number;
+  interestDiffCents: number;
+  aPrincipalCents: number;
+  bPrincipalCents: number;
+  principalDiffCents: number;
+  aBalanceAfterCents: number;
+  bBalanceAfterCents: number;
+  balanceDiffCents: number;
+  cause: string | null;
+}
+
+export interface ComparedPayoffSummary {
+  closeOn: string;
+  aPayoffCents: number;
+  bPayoffCents: number;
+  payoffDiffCents: number;
+  aPayoffInterestCents: number;
+  bPayoffInterestCents: number;
+  payoffInterestDiffCents: number;
+}
+
+export interface CompareInterestMethodsReport {
+  coreVersion: string;
+  loanId: string;
+  aLabel: string;
+  bLabel: string;
+  snapshotDate: string;
+  payments: ComparedPaymentRow[];
+  aTotalInterestCents: number;
+  bTotalInterestCents: number;
+  totalInterestDiffCents: number;
+  aEndingPrincipalCents: number;
+  bEndingPrincipalCents: number;
+  endingPrincipalDiffCents: number;
+  payoff?: ComparedPayoffSummary;
+}
+
 export declare function certifyServicingLoan(input: ServicingLoanInput): ProofCertificateV1;
+export declare function compareInterestMethods(input: CompareInterestMethodsInput): CompareInterestMethodsReport;
 
 export declare const BUILT_IN_FEE_CATALOG: readonly FeeRuleDefinition[];
 export declare function mergeFeeRules(overrides?: FeeRuleDefinition[]): FeeRuleDefinition[];

@@ -1,6 +1,6 @@
 {
   "name": "@samemathco/twinpencils-core",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "publishConfig": {
     "access": "public"
   },
@@ -33,6 +33,8 @@
     },
     "./wasm/twinpencils_wasm_bg.wasm": "./wasm/twinpencils_wasm_bg.wasm",
     "./llms.txt": "./llms.txt",
+    "./CALCULATION_SPEC.md": "./CALCULATION_SPEC.md",
+    "./CHANGELOG.md": "./CHANGELOG.md",
     "./package.json": "./package.json"
   },
   "main": "./index.mjs",
@@ -46,6 +48,8 @@
     "wasm/twinpencils_wasm_bg.wasm.d.ts",
     "README.md",
     "llms.txt",
+    "CALCULATION_SPEC.md",
+    "CHANGELOG.md",
     "LICENSE",
     "NOTICE",
     "THIRD_PARTY_NOTICES.md",

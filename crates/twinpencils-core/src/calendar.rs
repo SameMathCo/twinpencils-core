@@ -235,7 +235,7 @@ pub fn year_fraction_icma(
     (sign * num / g, den / g)
 }
 
-/// Due-day-aware 30/360 count (#42): when a date is the last day of February and the loan's
+/// Due-day-aware 30E/360 count (#42): when a date is the last day of February and the loan's
 /// `anchor_day` is later (29, 30, or 31), count it as `anchor_day.min(30)`. Every monthly
 /// payment period (including Jan->Feb->Mar across normal & leap years) equals exactly 30 days,
 /// and splitting any month at any intermediate day is strictly additive.
@@ -255,9 +255,35 @@ pub fn days_30_360_anchored(start: Ymd, end: Ymd, anchor_day: u8) -> i64 {
         + (d2 - d1)
 }
 
+/// Due-day-aware 30U/360 US (NASD Bond Basis) count (#42 + #54):
+/// - Applies the exact US/NASD 31st rule: `d2 == 31` becomes `30` ONLY when `d1` (after its own
+///   adjustment) is `30`.
+/// - Applies the due-day Feb-EOM rule when `anchor_day > 28/29` on the last day of February,
+///   preserving 30-day Feb/Mar bills for loans due on the 29th–31st while matching `days_30u_360`
+///   and QuantLib on all non-Feb-anchor intervals.
+pub fn days_30u_360_anchored(start: Ymd, end: Ymd, anchor_day: u8) -> i64 {
+    let start_feb_eom = start.month == 2 && start.day == days_in_month(start.year, 2);
+    let end_feb_eom = end.month == 2 && end.day == days_in_month(end.year, 2);
+    let d1 = if start_feb_eom && anchor_day > start.day {
+        anchor_day.min(30) as i64
+    } else {
+        start.day.min(30) as i64
+    };
+    let d2 = if end_feb_eom && anchor_day > end.day {
+        anchor_day.min(30) as i64
+    } else if end.day == 31 && d1 == 30 {
+        30
+    } else {
+        end.day as i64
+    };
+    (end.year as i64 - start.year as i64) * 360
+        + (end.month as i64 - start.month as i64) * 30
+        + (d2 - d1)
+}
+
 /// Exact year-fraction as `(numerator, denominator)` with `denominator > 0`,
 /// using optional ICMA anchor day and frequency when `conv == ActualActualIcma`,
-/// and due-day-aware Feb-EOM 30/360 when `anchor_day` is supplied for 30/360 (#42).
+/// and due-day-aware Feb-EOM 30/360 when `anchor_day` is supplied for 30/360 (#42, #54).
 pub fn year_fraction_with_anchor(
     start: Ymd,
     end: Ymd,
@@ -269,8 +295,11 @@ pub fn year_fraction_with_anchor(
         return year_fraction_icma(start, end, anchor_day.unwrap_or(start.day), periods_per_year);
     }
     if let Some(ad) = anchor_day {
-        if matches!(conv, DayCountConvention::Thirty360 | DayCountConvention::Thirty360Us) {
+        if conv == DayCountConvention::Thirty360 {
             return (days_30_360_anchored(start, end, ad) as i128, 360);
+        }
+        if conv == DayCountConvention::Thirty360Us {
+            return (days_30u_360_anchored(start, end, ad) as i128, 360);
         }
     }
     year_fraction(start, end, conv)

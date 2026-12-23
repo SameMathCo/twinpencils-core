@@ -370,7 +370,113 @@ assertObjectMatchesFields(certOut.invariants[0], ifaces.FormalInvariantCheck.fie
 assertObjectMatchesFields(certOut.engines[0], ifaces.ProofEngineCapability.fields, 'certifyServicingLoan.engines[0]');
 testedFunctions.add('certifyServicingLoan');
 
-assert.equal(testedFunctions.size, 24);
+const cmpMethods = core.compareInterestMethods({
+  loan: {
+    id: 'CMP-1',
+    name: 'Compare Methods',
+    startDate: '2026-01-01',
+    principalCents: 1_000_000,
+    annualRatePct: 12,
+    termMonths: 12,
+    contractPaymentCents: 88_849,
+    allocationStrategy: 'FIFO',
+    roundingMode: 'ROUND_HALF_UP',
+  },
+  deposits: [
+    { id: 'P1', effectiveDate: '2026-02-01', amountCents: 88_849 },
+    { id: 'P2', effectiveDate: '2026-03-11', amountCents: 88_849 },
+  ],
+  a: { billingModel: 'DAILY_SIMPLE_INTEREST', convention: 'ACTUAL_365' },
+  b: { billingModel: 'MONTHLY_ON_BALANCE', convention: 'THIRTY_360', earlyPaymentWindowDays: 3 },
+  closeOn: '2026-03-20',
+});
+assertObjectMatchesFields(cmpMethods, ifaces.CompareInterestMethodsReport.fields, 'compareInterestMethods');
+assertObjectMatchesFields(cmpMethods.payments[0], ifaces.ComparedPaymentRow.fields, 'compareInterestMethods.payments[0]');
+assertObjectMatchesFields(cmpMethods.payoff, ifaces.ComparedPayoffSummary.fields, 'compareInterestMethods.payoff');
+testedFunctions.add('compareInterestMethods');
+
+// Issue #57 CI gate: parse EVERY published string-literal enum from index.d.ts and send EVERY value to the live WASM engine,
+// plus verify omitted optional opening fields and positional TypeError guards!
+function parseStringEnum(src, typeName) {
+  const m = src.match(new RegExp(`export type ${typeName} =([\\s\\S]*?);`));
+  assert.ok(m, `Missing enum type ${typeName} in index.d.ts`);
+  return [...m[1].matchAll(/'([^']+)'/g)].map((x) => x[1]);
+}
+let enumValuesVerified = 0;
+for (const kind of parseStringEnum(dts, 'DatedFeeKind')) {
+  const r = core.evaluateServicingLoan({ ...servIn, fees: [{ id: 'F', effectiveDate: '2025-02-10', amountCents: 1500, kind }] });
+  assert.equal(r.feeLedger[0].kind, kind);
+  enumValuesVerified += 1;
+}
+for (const billingModel of parseStringEnum(dts, 'BillingModel')) {
+  core.evaluateServicingLoan({ ...servIn, billingModel });
+  enumValuesVerified += 1;
+}
+for (const allocationStrategy of parseStringEnum(dts, 'AllocationStrategy')) {
+  core.evaluateServicingLoan({ ...servIn, allocationStrategy });
+  enumValuesVerified += 1;
+}
+for (const paymentFrequency of parseStringEnum(dts, 'PaymentFrequency')) {
+  core.evaluateServicingLoan({ ...servIn, paymentFrequency });
+  enumValuesVerified += 1;
+}
+for (const convention of parseStringEnum(dts, 'DayCountConvention')) {
+  core.evaluateServicingLoan({ ...servIn, convention });
+  enumValuesVerified += 1;
+}
+for (const roundingMode of parseStringEnum(dts, 'RoundingMode')) {
+  core.evaluateServicingLoan({ ...servIn, roundingMode });
+  enumValuesVerified += 1;
+}
+for (const waterfallScope of parseStringEnum(dts, 'WaterfallScope')) {
+  core.evaluateServicingLoan({ ...servIn, waterfallScope });
+  enumValuesVerified += 1;
+}
+for (const earlyInstallments of parseStringEnum(dts, 'EarlyInstallmentRule')) {
+  core.evaluateServicingLoan({ ...servIn, earlyInstallments });
+  enumValuesVerified += 1;
+}
+for (const excessTo of parseStringEnum(dts, 'DepositExcessPolicy')) {
+  core.evaluateServicingLoan({ ...servIn, deposits: [{ id: 'D1', effectiveDate: '2025-02-01', amountCents: 88_849, excessTo }] });
+  enumValuesVerified += 1;
+}
+for (const interest of parseStringEnum(dts, 'SkipInterestRule')) {
+  core.evaluateServicingLoan({ ...servIn, changes: [{ type: 'SKIP', id: 'S', effectiveDate: '2025-01-20', dueDate: '2025-02-01', interest }] });
+  enumValuesVerified += 1;
+}
+for (const payment of parseStringEnum(dts, 'RateChangePaymentRule')) {
+  core.evaluateServicingLoan({ ...servIn, changes: [{ type: 'RATE', id: 'R', effectiveDate: '2025-02-01', annualRatePct: 10, payment }] });
+  enumValuesVerified += 1;
+}
+for (const payment of parseStringEnum(dts, 'TermChangePaymentRule')) {
+  core.evaluateServicingLoan({ ...servIn, changes: [{ type: 'TERM', id: 'T', effectiveDate: '2025-02-01', addPayments: 2, payment }] });
+  enumValuesVerified += 1;
+}
+for (const partialMonths of parseStringEnum(dts, 'PartialMonthRule')) {
+  core.evaluateServicingLoan({ ...servIn, billingModel: 'MONTHLY_ON_BALANCE', partialMonths });
+  enumValuesVerified += 1;
+}
+for (const interestRoundingRule of parseStringEnum(dts, 'DsiInterestRoundingRule')) {
+  core.replayDsiLoan({ startDate: '2025-01-01', principalCents: 100_000, annualRateBps: 1200, convention: 'ACTUAL_365', roundingMode: 'ROUND_HALF_UP', payments: [], interestRoundingRule });
+  enumValuesVerified += 1;
+}
+// Omitting optional opening.unpaidInterestCents must succeed (#57)
+const openingMin = core.evaluateServicingLoan({
+  ...servIn,
+  opening: { asOf: '2025-02-01', principalCents: 900_000, nextDueDate: '2025-03-01', paymentsLeft: 11 },
+});
+assertObjectMatchesFields(openingMin.closingSnapshot, ifaces.ServicingOpeningState.fields, 'evaluateServicingLoan.closingSnapshot');
+// Passing an object to positional compareCalendars must throw TypeError, not WASM OOB (#57)
+assert.throws(() => core.compareCalendars({ startDate: '2025-01-01' }), TypeError);
+// verifyLoan with annualRatePct and fraction hint (#57)
+const vlPct = core.verifyLoan({ ...sampleCase, loan: { ...sampleCase.loan, annualInterestRate: undefined, annualRatePct: 12 } }, '2024-02-01');
+assert.equal(vlPct.firstDifference, undefined);
+assert.throws(
+  () => core.verifyLoan({ ...sampleCase, loan: { ...sampleCase.loan, annualInterestRate: 12 } }, '2024-02-01'),
+  /annualInterestRate is a fraction: use 0\.12 for 12%/,
+);
+
+assert.equal(testedFunctions.size, 25);
 
 console.log(
   JSON.stringify(
@@ -380,6 +486,7 @@ console.log(
       nodeVersion: process.version,
       schemaParityChecksPassed: 8,
       wasmFunctionsParityTested: testedFunctions.size,
+      enumValuesVerified,
       goldenCasesChecked: 30,
       fixedMonthlyVectorsChecked: 21,
       staleFieldsAbsent: ['recastPaymentCents', 'appliedCount'],

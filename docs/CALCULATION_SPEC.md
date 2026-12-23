@@ -1,4 +1,4 @@
-# TwinPencils Core — Plain-Text Calculation Specification (`v0.2.0`)
+# TwinPencils Core — Plain-Text Calculation Specification (`v0.2.2`)
 
 This document states the exact mathematical rules behind every calculation in `twinpencils-core` in plain text, so an auditor, regulator, or independent implementer can reproduce every result to the cent without reading the Rust source.
 
@@ -39,15 +39,24 @@ Given civil dates `start` and `end` (proleptic Gregorian `YYYY-MM-DD`, half-open
 5. **`THIRTY_360` (30E/360 Eurobond) & Due-Day Feb-EOM Rule (#42):**
    - Pure two-date 30E/360: `d1 = min(start.day, 30)`, `d2 = min(end.day, 30)`; `days = 360*(y2-y1) + 30*(m2-m1) + (d2-d1)`; `yearFraction = days / 360`.
    - Scheduled loan servicing / DSI with loan `anchorDay` (`1..=31`): when a date is the last day of February (Feb 28 common / Feb 29 leap) and `anchorDay > date.day`, treat that date's day as `min(anchorDay, 30)`. Every monthly period across due days `1..=31` equals exactly `30` days (`1/12` year) and mid-month splits are strictly additive.
-6. **`THIRTY_360_US` (US / NASD Bond Basis with Feb EOM):**
-   - If `start` is the last day of February (Feb 28 common / Feb 29 leap), set `d1 = 30`; if `end` is also the last day of February, set `d2 = 30`.
-   - If `d1 == 31`, set `d1 = 30`; if `d2 == 31` and `d1 == 30`, set `d2 = 30`.
-   - `yearFraction = (360*(y2-y1) + 30*(m2-m1) + (d2-d1)) / 360`.
+6. **`THIRTY_360_US` (US / NASD Bond Basis with Feb EOM & Servicing Due-Day Rule, #42, #54):**
+   - Pure two-date 30U/360 (`calculatePayoffQuote`, `compareCalendars`, `replayDsiLoan` without `dueDay`): if `start` is the last day of February (Feb 28 common / Feb 29 leap), set `d1 = 30`; if `end` is also the last day of February, set `d2 = 30`. If `d1 == 31`, set `d1 = 30`; if `d2 == 31` and `d1 == 30`, set `d2 = 30`.
+   - Scheduled loan servicing / `replayDsiLoan` with `dueDay` (`anchorDay` `1..=31`): keeps the exact US/NASD 31st rule (`end.day == 31` becomes `30` **only** when `d1 == 30`, matching `calculatePayoffQuote` and QuantLib on all non-Feb-EOM intervals), while applying the due-day Feb-EOM rule (`feb_last && anchorDay > date.day => min(anchorDay, 30)`) so Feb/Mar bills on loans due on the 29th–31st remain exact 30-day months.
    - Note: Intentionally non-additive across February EOM per the US/NASD Bond Basis definition.
 7. **`THIRTY_ACTUAL`:** 30E/360 numerator divided by `daysInYear(year)` split at January 1 boundaries (`366` leap / `365` common).
 
 Interest for a stretch `[a, b)` at rate millionths `R` (`R / 1_000_000`) on principal `P`:
 `interestCents = round_rational(P * R * yf_num, 1_000_000 * yf_den, roundingMode)`.
+
+### Split-Period Rounding & Same-Day Event Ordering (#60)
+- **Split-period rounding:** Whenever an accrual span is split across a mid-period rate change, balance modification, or `BY_DAYS` extra principal event, each sub-segment `[a, m)` and `[m, b)` is rounded independently via `round_rational(..., roundingMode)` and summed. Because `round(x) + round(y)` can differ from `round(x + y)` by at most `±1¢` per split boundary, split-period totals may differ by `1¢` from an unsplit period (unless `interestRoundingRule: 'WITHIN_BILLING_PERIOD'` is selected in `replayDsiLoan`, `verifyLoan`, or `evaluateServicingLoan`, #62). Pure interest/fee forgiveness (`principalCents == 0`, `forgiveRemaining == false`) deducts directly from unpaid interest without splitting the active accrual segment.
+- **Same-day event ordering:** On a given civil date `d`, events are processed in deterministic order before cash deposits on `d`:
+  1. `RE_AGE` changes with `effectiveDate <= d`
+  2. Prior-date `FORGIVE` changes (`effectiveDate < d`); same-day `FORGIVE` settles after deposits on `d`
+  3. Balance modifications and due-date billing events with `effectiveDate <= d`
+  4. Dated `fees` (`effectiveDate <= d`, not waived on `d`) and `interestAdjustments` (`effectiveDate <= d`)
+  5. Cash `deposits` with `effectiveDate == d` (in input order for ties)
+- **Period-anchored `ACTUAL_ACTUAL_ICMA` after moved due dates (#53):** Each period uses its own due-day anchor. When a due date moves (via `DUE_DATE` change or `dueDateOverrides`), the transition period counts whole months from the **previous** due day plus remaining days, and subsequent periods switch to the new due day. When starting from `opening`, the first period counts backward from `opening.nextDueDate.day`.
 
 ---
 
@@ -73,7 +82,7 @@ Interest for a stretch `[a, b)` at rate millionths `R` (`R / 1_000_000`) on prin
   - Between consecutive dates `cursor` and `paymentDate` (splitting across any intermediate `rateChanges`), accrue `round_rational(principal * rate * yf)` and add to `unpaidInterest`.
   - If `principalOnly == true`: apply `min(payment, principal)` directly to principal; `unpaidInterest` carries forward unchanged.
   - Otherwise: apply `min(payment, unpaidInterest)` to interest, then `min(remaining, principal)` to principal. Unpaid interest never capitalizes into principal.
-- **Within-Billing-Period Rounding (`WITHIN_BILLING_PERIOD`):**
+- **Within-Billing-Period Rounding (`WITHIN_BILLING_PERIOD`, #26 & #62):** Available in `replayDsiLoan`, `verifyLoan`, and `evaluateServicingLoan` (`certifyServicingLoan` verified). Resets on the loan's real due dates (`firstDueDate`, `dueDates`, `dueDateOverrides`, or servicing bills — falling back to monthly `dueDay` when omitted).
   - Maintain an exact reduced rational accumulator `exact_num / exact_den` of interest accrued since the last monthly due date (anchored on `dueDay`, clamped to month length), alongside integer `booked_since_due`.
   - At every due date boundary and every payment date: add the exact rational segment interest to the accumulator, book `delta = max(round_rational(exact_num, exact_den, mode) - booked_since_due, 0)` into `unpaidInterest`, and update `booked_since_due += delta`.
   - On every monthly due date boundary, reset the rational accumulator and `booked_since_due` to `0`.
@@ -85,27 +94,36 @@ Interest for a stretch `[a, b)` at rate millionths `R` (`R / 1_000_000`) on prin
 - **Billing Models (`AMORTIZED`, `DAILY_SIMPLE_INTEREST`, `MONTHLY_ON_BALANCE`):**
   - `AMORTIZED`: Scheduled-interest billing with early payoff settlement on payment date (`#30`).
   - `DAILY_SIMPLE_INTEREST`: Continuous day-count accrual across receipts, rate changes, and balance modifications.
-  - `MONTHLY_ON_BALANCE` (#44, flexible amortization): On each due date, adds `round_rational(unpaidPrincipal * annualRate, periodsPerYear * 1_000_000, roundingMode)` (exact 1/12 per month regardless of calendar length). Payments cover fees, then already-billed interest, then unpaid principal (payment-date invariant between due dates). A regular payment arriving within `earlyPaymentWindowDays` (default `15`; `0` disables) before the next due date with no unpaid prior bills pays that upcoming bill's full monthly interest. Extra principal reduces principal on arrival day so the next bill uses the lower balance. Payoffs between due dates (and snapshot payoff quotes) add partial-month interest using the contract's `convention` (`#37`). Skipped bills add `$0` under `WAIVED` or one month of interest otherwise (`#34`).
+  - `MONTHLY_ON_BALANCE` (#44, #49, #56, flexible amortization):
+    - On each due date, charges `round_rational(unpaidPrincipal * rateAtPeriodStart, periodsPerYear * 1_000_000, roundingMode)` (exact `1/12` per month; rate changes never reach back over the month before their `effectiveDate`).
+    - **`partialMonths: 'WHOLE' | 'BY_DAYS'` (#56):**
+      - `'WHOLE'` (default): whole-period bills and partial-month payoff stubs both use the current principal balance and the rate active at period start (bill and payoff quote follow the same rule, eliminating day-before-bill payoff jumps).
+      - `'BY_DAYS'`: a month with a mid-period rate change, mid-period extra principal/balance modification, or non-standard period length is split by days using the contract's `convention` (both on bills and on payoff quotes); normal whole months remain exact `1/12`.
+    - **Early-payment window (`earlyPaymentWindowDays`, loan default `15`, overridable per deposit via `deposit.earlyPaymentWindowDays`, #56):** A regular payment arriving within the window before the next due date with no unpaid prior interest or unpaid prior bills pays that upcoming bill's full monthly interest. Optional `creditUnusedDaysOnPayoff: true` (#56) credits back unused days when the loan is later paid off before that early-paid due date.
+    - **Payoff & near-payoff precedence (#49):** Before early-window/regular logic, every non-principal-only payment is compared against the day's payoff quote (`fees + unpaidInterest + stub + principal`): covering the quote closes the loan cleanly (including on due dates and before the last bill); covering principal but falling short of the quote collects fees + interest to date first and leaves the exact shortfall owed (never dropping interest or falsely closing the loan).
+    - Skipped bills add `$0` under `WAIVED`, defer to the final bill under `AT_END`, add to the next bill under `NEXT_BILL`, or add 1 month under `NEXT_PAYMENTS` (#51).
 - **Two-Date Filtering (`snapshotDate` & `asKnownOnDate`):**
   - If `asKnownOnDate` is set, any event (`deposit`, `refund`, `fee`, `change`, `balanceModification`, `rateOverride`) whose `enteredDate > asKnownOnDate` is excluded before replay.
   - Only events with `effectiveDate <= snapshotDate` are applied to the snapshot state. A deposit with `returnedDate <= snapshotDate` is treated as returned (not applied); for `snapshotDate < returnedDate`, the deposit remains active.
-- **Mid-Life Onboarding (`opening`) & Handoff (`closingSnapshot`):**
-  - When `opening` is supplied (`asOf`, `principalCents`, `unpaidInterestCents`, `unpaidFeesCents`, `unpaidBills`, `nextDueDate`, `paymentsLeft`), replay starts at `opening.asOf` with those opening balances and builds the remaining schedule from `opening.nextDueDate`.
-  - Every report emits `closingSnapshot` in the exact `ServicingOpeningState` format so a loan can be handed off across systems cleanly.
-- **Dated Fees (`fees`) & Delinquency Separation:**
+- **Mid-Life Onboarding (`opening`) & Handoff (`closingSnapshot`, #35, #52):**
+  - When `opening` is supplied (`asOf`, `principalCents`, optional signed `unpaidInterestCents`, `accruedSinceDueDateCents`, `interestChargedThrough`, `paidAheadCents`, `unpaidFeesCents`, `unpaidBills`, `nextDueDate`, `paymentsLeft`), replay starts at `opening.asOf` with those opening balances and builds the remaining schedule from `opening.nextDueDate` (honoring post-opening `dueDateOverrides`).
+  - Every report emits `closingSnapshot` in the exact `ServicingOpeningState` format: `unpaidInterestCents` carries billed unpaid interest (or negative interest credit), `accruedSinceDueDateCents` and `interestChargedThrough` separate unbilled mid-month stubs from billed interest, and `nextDueDate` / `paymentsLeft` / `paidAheadCents` reflect the first unpaid future bill so mid-month and paid-ahead handoffs match one-piece loans cleanly.
+- **Dated Fees (`fees`), Per-Term Fees (`perTermFees`) & Delinquency Separation (#32, #33, #47, #48):**
   - A dated fee is active on date `d` iff `effectiveDate <= d` and (`waivedDate` is absent or `d < waivedDate`).
-  - By default (`feesCountTowardDelinquency = false`, matching FTC `16 CFR § 444.4`), unpaid fees are tracked in `summary.unpaidFeesCents` and included in `summary.payoffQuoteCents`, but **do not** make an installment past due or trigger cascading delinquency.
-- **Dated Interest Adjustments (`interestAdjustments`, #41):**
+  - A `perTermFees` bill fee is never collected before its bill opens (`bill.openDate <= effectiveDate`) in `DAILY_SIMPLE_INTEREST` and `MONTHLY_ON_BALANCE`, and enforced by `certifyServicingLoan` (#47).
+  - By default (`feesCountTowardDelinquency = false`, matching FTC `16 CFR § 444.4`), unpaid fees are tracked in `summary.unpaidFeesCents` and `summary.payoffQuoteCents`, and dated fee cash paid in a deposit fills **only** a gap that the fee itself created on due bills (or the single next bill when the payment was large enough to cover it in full) — leftover fee cash is **never** carried forward onto a later bill (#48).
+- **Dated Interest Adjustments (`interestAdjustments`, #41, #50) & Forgiveness (`FORGIVE`, #50):**
   - Signed cents (`amountCents < 0` lowers unpaid interest; `amountCents > 0` increases unpaid interest) applied on `effectiveDate` without altering principal or borrower `totalPaidCents`.
-  - When a credit exceeds current unpaid interest, the remainder carries forward to offset subsequent accrued interest (or spills into principal if `interestAdjustmentCreditToPrincipal: true`). Positive adjustments never make an on-time borrower past due.
-- **Dated Changes (`changes`):**
-  - Applied chronologically by `effectiveDate` and never retroactively alter bills due before `effectiveDate`: `SKIP` (`NEXT_PAYMENTS`, `NEXT_BILL`, `AT_END`, `WAIVED`, optional `extendTerm`), `DUE_DATE` (preserves prior anchor day on the transition period, then switches to new due day), `PAYMENT`, `RATE` (`KEEP`, `RECALCULATE`, `REDUCE_BY_INTEREST_SAVED` with optional `until`), `TERM`, `ACCRUAL_SUSPEND`, `ACCRUAL_RESUME`, `FORGIVE` (partial or `forgiveRemaining`), `RE_AGE`, and `CANCEL`.
-- **Payment Application & Early Payoff:**
+  - Both `FORGIVE` interest and negative `interestAdjustments` carry full unused credit forward across subsequent bills in all three billing models (`AMORTIZED` reduces the next bill's interest and directs freed cash to principal). Principal forgiveness and `forgiveRemaining` charge-offs accrue interest up to the forgiveness date first, and a completed charge-off's `totalForgivenCents` never drifts on later snapshots.
+- **Dated Changes (`changes`, #34, #40, #51):**
+  - Applied chronologically by `effectiveDate` and never retroactively alter bills due before `effectiveDate`: `SKIP` (`NEXT_PAYMENTS`, `NEXT_BILL`, `AT_END`, `WAIVED`, optional `extendTerm`), `DUE_DATE` (preserves prior anchor day on the transition period, then switches to new due day), `PAYMENT`, `RATE` (`KEEP`, `RECALCULATE` even when `contractPaymentCents` is set, `REDUCE_BY_INTEREST_SAVED` with optional `until`), `TERM`, `ACCRUAL_SUSPEND`, `ACCRUAL_RESUME`, `FORGIVE`, `RE_AGE` (applied chronologically before later payments; `moveMissedToEnd: true` transfers unpaid scheduled amounts to appended end bills), and `CANCEL`.
+- **Payment Application, Early Payoff, Held Early Payments & Projections (#29, #30, #31, #36, #49, #60):**
   - **Waterfall scope:** `PER_BILL` (horizontal across bills, default) or `ALL_DUE_BILLS` (vertical: fees across all due bills, then interest across all due bills, then principal).
-  - **Early installments:** `ON_RECEIPT` (default) or `ON_DUE_DATE` (holds early regular installments until the next unpaid due date when `nextDue <= snapshotDate`).
+  - **Early installments:** `ON_RECEIPT` (default) or `ON_DUE_DATE` (when `nextDue <= snapshotDate`, posts on `nextDue`; when `nextDue > snapshotDate`, holds the payment with `heldUntilDueDate: nextDue` and `$0` allocated until `nextDue` arrives, #60).
   - **Excess-to-principal (`convertExcessToPrincipal` / per-deposit `excessTo`):** Limits bill coverage to bills due on or before the payment date (or the single next open bill if paying early); excess cash curtails principal directly without satisfying future installments.
   - **Payment-date invariance:** `LIFO`, `EQUAL_DISTRIBUTION`, `convertExcessToPrincipal`, and `loanPrincipalBeforeCents` always evaluate against the payment's `effectiveDate`, never `snapshotDate`.
-  - **Amortized early payoff settlement:** If a non-principal-only payment on date `d` is `>= payoffQuote(d)`, the loan settles cleanly on `d` (`paidOffDate = d`, remaining principal/interest/payoff = `0`, excess = `payment - payoffQuote(d)`), and never re-accrues on later snapshot dates.
+  - **Payoff & near-payoff settlement across all 3 models (#30, #49):** Paying `>= payoffQuote(d)` closes the loan cleanly on `d`; paying `>= remainingPrincipal(d)` but `< payoffQuote(d)` collects fees and accrued interest through `d` first and leaves the exact shortfall owed (never falsely closing or re-accruing old bills).
+  - **Projected Payoff (#60):** Every servicing summary emits `projectedPayoffDate`, `projectedFinalPaymentCents`, and `projectedRemainingPayments` projecting when the loan will finish given current principal and remaining scheduled payments.
   - **Small-balance write-off:** At or past final maturity, if `0 < payoffQuote <= smallBalanceCents`, the residual balance is written off (`writtenOffSmallBalanceCents`) and the loan closes cleanly.
 
 ---
@@ -120,6 +138,7 @@ Interest for a stretch `[a, b)` at rate millionths `R` (`R / 1_000_000`) on prin
 
 ## 7. Verification, Forensics & Runtime Self-Consistency
 
-- **`verifyLoan` / `verifyPortfolio`:** Reconstructs expected splits for `AMORTIZED`, `DAILY_SIMPLE_INTEREST`, and `MONTHLY_ON_BALANCE` loans, supports 0-payment loans, applies `toleranceCents`, and isolates per-loan errors in `portfolioReport.errors`.
+- **`verifyLoan` / `verifyPortfolio`:** Reconstructs expected splits for `AMORTIZED`, `DAILY_SIMPLE_INTEREST`, and `MONTHLY_ON_BALANCE` loans (matching `evaluateServicingLoan`'s bill-level unpaid check in the early-payment window, #55), accepts either fraction `annualInterestRate` or percent `annualRatePct` (#57), supports `firstDueDate` / `dueDates` / `dueDateOverrides` for `WITHIN_BILLING_PERIOD` (#62), supports `LoanPayment.principalOnly` across all 3 billing models (#63), reports closing-payoff overpayments through field comparisons + `toleranceCents` rather than throwing (#63), supports 0-payment loans, and isolates per-loan errors in `portfolioReport.errors`.
+- **`compareInterestMethods({ loan, deposits?, a, b, closeOn? })` (#58):** Runs two interest-calculation rule sets (`a` vs `b`: billing model, day count, rounding, early-payment window, partial-month rule, unused-day payoff credit) side-by-side over the same payment history (with optional closing payoff on `closeOn`), returning per-payment interest/principal/balance diffs, total interest diff, payoff diff, and per-row cause classification.
 - **`explainLoanDifferences` / `explainPortfolioDifferences`:** For each differing payment (continuing from reported balance afterward to separate new errors from carry-over), tests exact-to-the-cent hypotheses (`DAY_COUNT`, `PAYMENT_DATE` `±5` days, `RATE_CHANGE_DATE` `±5` days, `SPLIT_REVERSED`, `FEE_SKIPPED`, `ROUNDING_MODE`, plus `INPUT_LIMITATION`), ranks matching causes by how many later payments they also explain, and groups portfolio loans by primary cause.
-- **`certifyServicingLoan` (`proof-certificate.v1`):** Runs 7 runtime **self-consistency & conservation** checks (`consistencyScope: "SELF_CONSISTENT_RUNTIME_INVARIANTS"`). `status: "CERTIFIED"` certifies that the library's outputs are internally self-consistent and satisfy conservation laws — it is **not** an external legal/regulatory audit.
+- **`certifyServicingLoan` (`proof-certificate.v1`):** Runs 7 runtime **self-consistency & conservation** checks (`consistencyScope: "SELF_CONSISTENT_RUNTIME_INVARIANTS"`), including `#47` early-fee collection rejection and per-period ICMA anchor reconciliation (#53). `status: "CERTIFIED"` certifies that the library's outputs are internally self-consistent and satisfy conservation laws — it is **not** an external legal/regulatory audit.

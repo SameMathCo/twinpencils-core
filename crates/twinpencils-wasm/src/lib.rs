@@ -16,8 +16,8 @@ use twinpencils_core::rounding::{
     RoundingSimulationInput,
 };
 use twinpencils_core::servicing::{
-    evaluate_servicing_loan, evaluate_servicing_portfolio, generate_payoff_schedule,
-    ServicingLoanInput,
+    compare_interest_methods_from_json, evaluate_servicing_loan, evaluate_servicing_portfolio,
+    generate_payoff_schedule, ServicingLoanInput,
 };
 use twinpencils_core::timing::{
     evaluate_payment_timing, infer_payment_timing_rule, TimingEvaluationInput,
@@ -279,6 +279,12 @@ pub fn calculate_payoff_quote_json(
     let fees = f64_to_safe_i64(unpaid_fees_cents, "unpaidFeesCents")?;
     let out = calculate_payoff_quote(p, bps, last_payment_date, payoff_date, conv, mode, fees)
         .map_err(to_js_err)?;
+    serde_json::to_string(&out).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn compare_interest_methods_json(input_json: &str) -> Result<String, JsValue> {
+    let out = compare_interest_methods_from_json(input_json).map_err(to_js_err)?;
     serde_json::to_string(&out).map_err(to_js_err)
 }
 

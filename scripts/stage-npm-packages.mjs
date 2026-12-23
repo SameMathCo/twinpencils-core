@@ -16,6 +16,8 @@ const pkgSpecs = path.join(repoRoot, 'packages/specs');
 
 if (cleanOnly) {
   fs.rmSync(path.join(pkgCore, 'wasm'), { recursive: true, force: true });
+  fs.rmSync(path.join(pkgCore, 'CALCULATION_SPEC.md'), { force: true });
+  fs.rmSync(path.join(pkgCore, 'CHANGELOG.md'), { force: true });
   for (const rel of ['contracts', 'products', 'reference-data', 'conformance']) {
     fs.rmSync(path.join(pkgSpecs, rel), { recursive: true, force: true });
   }
@@ -43,6 +45,9 @@ for (const file of ['LICENSE', 'NOTICE', 'CONTRIBUTING.md']) {
   fs.copyFileSync(path.join(repoRoot, file), path.join(pkgSpecs, file));
 }
 fs.copyFileSync(path.join(repoRoot, 'THIRD_PARTY_NOTICES.md'), path.join(pkgCore, 'THIRD_PARTY_NOTICES.md'));
+// Issue #60: Bundle CALCULATION_SPEC.md and CHANGELOG.md in @samemathco/twinpencils-core
+fs.copyFileSync(path.join(repoRoot, 'docs/CALCULATION_SPEC.md'), path.join(pkgCore, 'CALCULATION_SPEC.md'));
+fs.copyFileSync(path.join(repoRoot, 'CHANGELOG.md'), path.join(pkgCore, 'CHANGELOG.md'));
 
 // 2. Stage WASM artifacts into packages/twinpencils-core/wasm/ if --wasm-dir is provided
 if (wasmDir) {

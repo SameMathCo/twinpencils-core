@@ -11,7 +11,7 @@ All TwinPencils Core distributions compile from a single deterministic Rust crat
 ```
 crates/twinpencils-core (Rust, exact i128 + BigUint, deps: serde + serde_json)
   ├── crates.io:   twinpencils-core (native Rust library)
-  ├── npm:         @samemathco/twinpencils-core (via crates/twinpencils-wasm, ~1.7 MiB raw / ~405 kB gzipped tarball)
+  ├── npm:         @samemathco/twinpencils-core (via crates/twinpencils-wasm, ~1.9 MiB raw / ~480 kB gzipped tarball)
   ├── npm:         @samemathco/specs (draft-07 JSON Schemas, 51 conformance vectors, 18 golden servicing loans, comparator)
   ├── crates.io:   twinpencils-cli (native binary for conformance, eval-log, calculate, benchmark)
   └── Planned:     C ABI (twinpencils-ffi), PyPI (Python), WASI Component (WIT), Go, Java, .NET, PHP, Perl, Ruby, MCP
@@ -142,13 +142,13 @@ const schedule = calculateLoanSchedule('2025-01-01', 1_200_000, 1200, 12);
 
 ---
 
-## Feature Recipes (`v0.2.0`)
+## Feature Recipes (`v0.2.2`)
 
-### 1. Flexible Amortization (`MONTHLY_ON_BALANCE`) & Early-Payment Window
-Charge exact `1/12` of the annual rate on the real unpaid balance on each due date (day-of-payment invariant between due dates), with configurable `earlyPaymentWindowDays` (default `15`; set `0` to disable early billing) and partial-month payoffs using the contract `convention`:
+### 1. Flexible Amortization (`MONTHLY_ON_BALANCE`), Early-Payment Windows & Partial-Month Payoffs
+Charge exact `1/12` of the annual rate on the real unpaid balance on each due date (day-of-payment invariant between due dates), with loan-wide or per-deposit `earlyPaymentWindowDays` (default `15`; set `0` to disable early billing), `partialMonths: 'WHOLE' | 'BY_DAYS'` (default `'WHOLE'`; set `'BY_DAYS'` to prorate uneven first/last periods and mid-month rate/principal changes using the contract `convention`), and optional `creditUnusedDaysOnPayoff`:
 
 ```ts
-import { init, evaluateServicingLoan } from '@samemathco/twinpencils-core';
+import { init, evaluateServicingLoan, compareInterestMethods } from '@samemathco/twinpencils-core';
 await init();
 
 const report = evaluateServicingLoan({
@@ -162,8 +162,10 @@ const report = evaluateServicingLoan({
   contractPaymentCents: 47_073,
   billingModel: 'MONTHLY_ON_BALANCE',
   earlyPaymentWindowDays: 15,
+  partialMonths: 'BY_DAYS',            // or 'WHOLE' (default) for uneven periods & mid-month changes
+  creditUnusedDaysOnPayoff: false,     // set true to rebate unused days after paying a monthly bill early
   allocationStrategy: 'FIFO',
-  convention: 'ACTUAL_ACTUAL_ICMA', // used for partial-month payoffs
+  convention: 'ACTUAL_ACTUAL_ICMA',
   roundingMode: 'ROUND_HALF_UP',
   deposits: [
     { id: 'P1', effectiveDate: '2026-02-15', amountCents: 47_073 },
@@ -171,6 +173,27 @@ const report = evaluateServicingLoan({
     { id: 'P3', effectiveDate: '2026-05-15', amountCents: 47_073 }, // 1% of remaining $8,880.39 -> $88.80 interest
   ],
 });
+// Projected payoff under scheduled future payments:
+// report.summary.projectedPayoffDate, report.summary.projectedFinalPaymentCents, report.summary.projectedRemainingPayments
+
+// Side-by-side comparison of any two interest methods on the same loan & payment stream:
+const cmp = compareInterestMethods({
+  loan: {
+    startDate: '2026-01-15',
+    principalCents: 1_000_000,
+    annualRateBps: 1200,
+    termMonths: 24,
+    contractPaymentCents: 47_073,
+  },
+  deposits: [
+    { id: 'P1', effectiveDate: '2026-02-10', amountCents: 47_073 },
+    { id: 'P2', effectiveDate: '2026-03-20', amountCents: 47_073 },
+  ],
+  a: { billingModel: 'MONTHLY_ON_BALANCE', convention: 'ACTUAL_365' },
+  b: { billingModel: 'DAILY_SIMPLE_INTEREST', convention: 'ACTUAL_365' },
+  closeOn: '2026-06-25',
+});
+console.log(cmp.aTotalInterestCents, cmp.bTotalInterestCents, cmp.totalInterestDiffCents, cmp.payments);
 ```
 
 ### 2. Dated Fees, Interest Adjustments, Loan Changes, Mid-Life Onboarding & Two-Date Views
@@ -343,4 +366,4 @@ The following bindings are not yet released on public package registries and wil
 1. **C ABI (`crates/twinpencils-ffi` + `twinpencils.h`):** Shared native library (`libtwinpencils.{so,dylib,dll}`) with JSON-in/JSON-out + `twinpencils_free_string`, powering Python, C#/.NET (P/Invoke), Java (JNI/FFM), Go (CGo), PHP (FFI), Perl (FFI::Platypus), and Ruby (FFI).
 2. **Python (`PyPI` — e.g. `samemath-twinpencils`):** Prebuilt `abi3` wheels (`manylinux`, macOS arm64/universal2, Windows x64) + typed `.pyi` stubs.
 3. **WebAssembly Component Model (`WASI` / WIT):** Zero-CGo / zero-JNI consumption across Go (`wazero`), Java (`Chicory`), .NET (`Wasmtime`), and Python (`wasmtime-py`).
-4. **Model Context Protocol (`@samemathco/twinpencils-mcp`):** Thin stdio MCP server exposing all 24 core functions as strict JSON-Schema tools for AI assistants.
+4. **Model Context Protocol (`@samemathco/twinpencils-mcp`):** Thin stdio MCP server exposing all 25 core functions as strict JSON-Schema tools for AI assistants.
