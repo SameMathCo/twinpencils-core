@@ -2411,6 +2411,163 @@ for (const [label, amt, rate, term] of [
     assert.equal(lastOpen.remainingDueCents, expCents, `#108 ${label} cents`);
   }
   passed += 1;
+
+  // === v0.5.0 Issues #110, #111, #112, #113, #114, #115, #117, #118 live WASM regressions ===
+  {
+    const allModels = ['DAILY_SIMPLE_INTEREST', 'MONTHLY_ON_BALANCE', 'AMORTIZED'];
+    const base11x = (bm, snap) => ({
+      id: 'V05',
+      name: 'V05',
+      startDate: '2026-01-01',
+      snapshotDate: snap,
+      principalCents: 1_000_000,
+      annualRateBps: 1200,
+      annualRatePct: 12,
+      termMonths: 12,
+      billingModel: bm,
+      allocationStrategy: 'FIFO',
+      convention: 'THIRTY_360',
+      roundingMode: 'ROUND_HALF_UP',
+    });
+    const pay11x = (id, effectiveDate, amountCents, applyTo) => ({
+      id,
+      effectiveDate,
+      amountCents,
+      active: true,
+      ...(applyTo ? { applyTo } : {}),
+    });
+
+    // #110: raised payment does not falsely trigger SKIP_ALREADY_PAID
+    for (const bm of allModels) {
+      const r110 = core.evaluateServicingLoan({
+        ...base11x(bm, '2026-06-15'),
+        changes: [
+          { type: 'PAYMENT', id: 'P', effectiveDate: '2026-02-01', firstDueDate: '2026-03-01', paymentCents: 150_000 },
+          { type: 'SKIP', id: 'S', effectiveDate: '2026-06-01', dueDate: '2026-06-01', interest: 'NEXT_PAYMENTS' },
+        ],
+        deposits: [
+          pay11x('p0', '2026-02-01', 88_849),
+          pay11x('p1', '2026-03-01', 150_000),
+          pay11x('p2', '2026-04-01', 150_000),
+          pay11x('p3', '2026-05-01', 150_000),
+        ],
+      });
+      const june = r110.bills.find((b) => b.dueDate === '2026-06-01');
+      assert.equal(june.totalDueCents, 0, `#110 ${bm}`);
+      assert.equal(r110.warnings.some((w) => w.code === 'SKIP_ALREADY_PAID'), false, `#110 warn ${bm}`);
+    }
+    passed += 1;
+
+    // #112 & #117: MODIFY with missed bills clears cleanly & declares skippedChecks honestly
+    const modifyInput = {
+      ...base11x('AMORTIZED', '2026-07-01'),
+      contractPaymentCents: 88_849,
+      deposits: [1, 2, 3, 4].map((m) => pay11x(`p${m}`, `2026-0${m + 1}-01`, 88_849)),
+      changes: [{
+        type: 'MODIFY',
+        id: 'M',
+        effectiveDate: '2026-07-01',
+        firstDueDate: '2026-08-01',
+        payments: 12,
+        annualRatePct: 6,
+        unpaidInterest: 'ADD_TO_PRINCIPAL',
+        pastDueBills: 'CLEAR',
+      }],
+    };
+    const r112 = core.evaluateServicingLoan(modifyInput);
+    assert.equal(r112.modifications[0].newPrincipalCents, 692_618);
+    assert.equal(r112.modifications[0].paymentCents, 59_611);
+    const cert112 = core.certifyServicingLoan(modifyInput);
+    assert.equal(cert112.status, 'CERTIFIED');
+    assert.ok(Array.isArray(cert112.skippedChecks) && cert112.skippedChecks.length > 0, '#117 skippedChecks MODIFY');
+    passed += 1;
+
+    // #115: MOB BY_DAYS on-date extra principal & AMORTIZED continuous payoff stub
+    const r115Mob = core.evaluateServicingLoan({
+      ...base11x('MONTHLY_ON_BALANCE', '2026-04-16'),
+      partialMonths: { periodLength: 'WHOLE', extraPrincipal: 'BY_DAYS' },
+      deposits: [
+        pay11x('p1', '2026-02-01', 88_849),
+        pay11x('p2', '2026-03-01', 88_849),
+        pay11x('p3', '2026-04-01', 88_849),
+        pay11x('x', '2026-04-16', 200_000, ['PRINCIPAL']),
+      ],
+    });
+    assert.equal(r115Mob.summary.payoffQuoteCents, 564_885, '#115 MOB 04-16');
+    const r115Am = core.evaluateServicingLoan({
+      ...base11x('AMORTIZED', '2026-04-30'),
+      deposits: [
+        pay11x('p1', '2026-02-01', 88_849),
+        pay11x('p2', '2026-03-01', 88_849),
+        pay11x('p3', '2026-04-01', 88_849),
+        pay11x('x', '2026-04-16', 200_000, ['PRINCIPAL']),
+      ],
+    });
+    assert.equal(r115Am.summary.payoffQuoteCents, 568_437, '#115 AMORTIZED 04-30');
+    passed += 1;
+
+    // #117: AT_END & NEXT_BILL skip waiting interest handoff + empty skippedChecks on AT_END
+    for (const [rule, field] of [
+      ['AT_END', 'atEndDeferredInterestCents'],
+      ['NEXT_BILL', 'nextBillDeferredInterestCents'],
+    ]) {
+      for (const bm of allModels) {
+        const inp = {
+          ...base11x(bm, '2026-04-01'),
+          changes: [{ type: 'SKIP', id: 'S', effectiveDate: '2026-04-01', dueDate: '2026-04-01', interest: rule }],
+          deposits: [pay11x('p1', '2026-02-01', 88_849), pay11x('p2', '2026-03-01', 88_849)],
+        };
+        const r = core.evaluateServicingLoan(inp);
+        assert.equal(r.summary.payoffQuoteCents, 849_929, `#117 ${rule} ${bm}`);
+        assert.equal(r.closingSnapshot[field], 8_415, `#117 ${rule} ${bm} closingSnapshot.${field}`);
+        const cert = core.certifyServicingLoan(inp);
+        assert.equal(cert.status, 'CERTIFIED', `#117 cert ${rule} ${bm}`);
+        assert.deepEqual(cert.skippedChecks, [], `#117 empty skippedChecks ${rule} ${bm}`);
+      }
+    }
+    passed += 1;
+
+    // #118: MOB RECALCULATE freezes contract rate at agreed_cutoff
+    const r118 = core.evaluateServicingLoan({
+      ...base11x('MONTHLY_ON_BALANCE', '2026-03-01'),
+      deposits: [pay11x('p1', '2026-02-01', 88_849), pay11x('p2', '2026-03-01', 88_849)],
+      changes: [
+        { type: 'RATE', id: 'R1', effectiveDate: '2026-03-01', annualRatePct: 9, payment: 'RECALCULATE' },
+        { type: 'RATE', id: 'R2', effectiveDate: '2026-05-01', annualRatePct: 6, payment: 'KEEP' },
+      ],
+    });
+    assert.equal(r118.bills[3].totalDueCents, 87_662, '#118 MOB RECALCULATE');
+    passed += 1;
+
+    // #113: generatePayoffSchedule, lateFeeRule single pass, monthEndTotals smoke in WASM
+    const psFast = core.generatePayoffSchedule(
+      { ...base11x('DAILY_SIMPLE_INTEREST', '2026-03-15'), deposits: [pay11x('p1', '2026-02-01', 88_849)] },
+      '2026-03-15',
+      '2026-04-15',
+    );
+    assert.equal(psFast.days.length, 32, '#113 payoffSchedule days');
+    const lfFast = core.evaluateServicingLoan({
+      ...base11x('DAILY_SIMPLE_INTEREST', '2026-08-15'),
+      deposits: [pay11x('p1', '2026-02-01', 88_849)],
+      lateFeeRule: {
+        graceDays: 10,
+        extendGraceToBusinessDay: false,
+        calculation: { mode: 'FLAT_CENTS', flatCents: 2500 },
+        maxOccurrencesPerPeriod: 1,
+        antiPyramiding: true,
+        applyToLoan: false,
+      },
+    });
+    assert.ok(lfFast.lateFees.length >= 5, '#113 lateFeeRule checks');
+    const meFast = core.monthEndTotals({
+      loan: { ...base11x('DAILY_SIMPLE_INTEREST', '2026-04-30'), deposits: [pay11x('p1', '2026-02-01', 88_849)] },
+      from: '2026-04-01',
+      through: '2026-04-30',
+      enteredThrough: '2026-05-05',
+    });
+    assert.equal(meFast.principal.corrections.netChangeCents, 0, '#113 monthEndTotals short-circuit');
+    passed += 1;
+  }
 }
 
 // 4. Native release CLI boundary checks (if --cli-bin provided)

@@ -847,6 +847,7 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
 
     #[derive(Clone)]
     struct BillState {
+        opening_balance: i64,
         interest_rem: i64,
         fees_rem: i64,
         principal_rem: i64,
@@ -897,6 +898,7 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
             (ib, (pmt - ib).max(0).min(bal_sched))
         };
         bills.push(BillState {
+            opening_balance: bal_sched,
             interest_rem: int_c,
             fees_rem: 0,
             principal_rem: prin_c,
@@ -957,12 +959,14 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
             }
             let mut due_int_now = 0i64;
             let mut last_due_le_eff: Option<Ymd> = None;
+            let mut last_billed_idx: Option<usize> = None;
             let mut future_prepaid_int = 0i64;
             for (idx, bill) in bills.iter().enumerate() {
                 if due_dates[idx] <= eff {
                     fees_due_now = checked_add_i64(fees_due_now, bill.fees_rem, "verifyAmortBillFeesDue")?;
                     due_int_now = checked_add_i64(due_int_now, bill.interest_rem, "verifyAmortBillIntDue")?;
                     last_due_le_eff = Some(due_dates[idx]);
+                    last_billed_idx = Some(idx);
                 } else {
                     // Track any future bill interest already paid early
                     future_prepaid_int = checked_add_i64(future_prepaid_int, bill.paid_interest, "verifyAmortPrepaidInt")?;
@@ -975,7 +979,15 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
                     future_prepaid_prin = checked_add_i64(future_prepaid_prin, bill.paid_principal, "verifyAmortPrepaidPrin")?;
                 }
             }
-            let stub_basis = checked_add_i64(balance_cents, future_prepaid_prin, "verifyAmortStubBasis")?;
+            let next_bill_idx = last_billed_idx.map_or(0, |i| i + 1);
+            let stub_basis = bills
+                .get(next_bill_idx)
+                .filter(|b| b.opening_balance > 0)
+                .map(Ok)
+                .map_or_else(
+                    || checked_add_i64(balance_cents, future_prepaid_prin, "verifyAmortStubBasis"),
+                    |r| r.map(|b| b.opening_balance),
+                )?;
             let (stub_net, excess_prepaid_int) = if eff > anchor_from && stub_basis > 0 {
                 let sg = try_interest_cents_exact(
                     stub_basis,

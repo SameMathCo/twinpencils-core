@@ -398,6 +398,7 @@ testedFunctions.add('generatePayoffSchedule');
 
 const certOut = core.certifyServicingLoan(servIn);
 assertObjectMatchesFields(certOut, ifaces.ProofCertificateV1.fields, 'certifyServicingLoan');
+assert.ok(Array.isArray(certOut.skippedChecks), 'ProofCertificateV1.skippedChecks must be an array');
 assertObjectMatchesFields(certOut.invariants[0], ifaces.FormalInvariantCheck.fields, 'certifyServicingLoan.invariants[0]');
 assertObjectMatchesFields(certOut.engines[0], ifaces.ProofEngineCapability.fields, 'certifyServicingLoan.engines[0]');
 testedFunctions.add('certifyServicingLoan');
@@ -528,6 +529,8 @@ const openingMin = core.evaluateServicingLoan({
   opening: { asOf: '2025-02-01', principalCents: 900_000, nextDueDate: '2025-03-01', paymentsLeft: 11 },
 });
 assertObjectMatchesFields(openingMin.closingSnapshot, ifaces.ServicingOpeningState.fields, 'evaluateServicingLoan.closingSnapshot');
+assert.equal(typeof openingMin.closingSnapshot.nextBillDeferredInterestCents, 'number');
+assert.equal(typeof openingMin.closingSnapshot.atEndDeferredInterestCents, 'number');
 if (openingMin.closingSnapshot.unpaidBills && openingMin.closingSnapshot.unpaidBills.length > 0) {
   assertObjectMatchesFields(
     openingMin.closingSnapshot.unpaidBills[0],
