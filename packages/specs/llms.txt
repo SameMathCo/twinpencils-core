@@ -1,11 +1,12 @@
 # @samemathco/specs
 
-> Versioned JSON wire contracts, golden conformance fixtures (30 installment cases + 21 fixed-monthly vectors), and zero-dependency comparator for verifying any lending engine implementation against TwinPencils Core.
+> Versioned JSON wire contracts, golden conformance fixtures (30 installment cases + 21 fixed-monthly vectors + 18 golden consumer servicing loans), and zero-dependency comparator for verifying any lending engine implementation against TwinPencils Core.
 
 ## Included Specifications
 - `contracts/fixed-monthly/v1/`: request/response JSON Schemas + 8 success vectors + 13 error vectors
 - `contracts/transaction-log/v1/`: request JSON Schema + normative failure order
 - `contracts/validation-result/v1/`: result JSON Schema
+- `contracts/golden-servicing-17/v1/loans.json`: 18 golden servicing scenarios (`A1`–`A13`, `B1`–`B4`, `C1`) with exact-cent expected outputs
 - `products/fixed-installment/v1/rules.json`: `synthetic-relief.v1` (`PERMIT_ONCE`) and `synthetic-locked.v1` (`PROHIBIT`)
 - `reference-data/installments/v1/`: 30 golden input/expected JSON pairs + 3 negative test reports
 - `conformance/comparator.mjs`: exact JSON comparison with signed cent deltas (`reported - expected`)

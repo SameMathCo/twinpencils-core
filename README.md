@@ -1,16 +1,39 @@
 # TwinPencils Core
 
-Deterministic Rust financial calculation engine compiling from a single core crate (`crates/twinpencils-core`) to native Rust libraries, WebAssembly (`crates/twinpencils-wasm`), and a native CLI (`crates/twinpencils-cli`), paired with versioned JSON wire contracts, golden conformance fixtures, and Tier-1 formal verification specifications.
+Deterministic Rust financial calculation engine compiling from a single core crate (`crates/twinpencils-core`) to native Rust libraries, WebAssembly (`crates/twinpencils-wasm`), and a native CLI (`crates/twinpencils-cli`), paired with versioned JSON wire contracts, golden conformance fixtures, and runtime self-consistency invariant verification.
+
+## Quick Documentation Map
+
+- **[Plain-Text Calculation Specification](./docs/CALCULATION_SPEC.md)** — Exact mathematical rules behind every formula (7 day-count conventions, level-payment solvers, DSI rounding, all 3 servicing billing models, Reg Z Appendix J APR, verification, and forensics).
+- **[Cross-Language Integration Guide](./docs/INTEGRATION_GUIDE.md)** — Copy-pasteable recipes for Rust, JS/TS (Node 20/22/24, Browser, Web Workers), `@samemathco/specs`, and `twinpencils-cli` covering all `v0.2.0` features.
+- **[AI / LLM Index (`docs/llms.txt`)](./docs/llms.txt)** & **[Full Single-File LLM Reference (`docs/llms-full.txt`)](./docs/llms-full.txt)** — Complete API map, wire contracts, exact enum literals, verified runnable examples, and agent guardrails.
+- **[Drop-In Agent Instructions (`docs/LLM_INSTRUCTIONS.md`)](./docs/LLM_INSTRUCTIONS.md)** — Ready for `AGENTS.md`, `CLAUDE.md`, or `.cursor/rules/`.
+- **[Changelog](./CHANGELOG.md)** & **[Roadmap](./ROADMAP.md)** — Release history with before/after numeric tables and scope boundaries.
+
+## Key Capabilities (`v0.2.0`)
+
+- **3 Servicing Billing Models (`evaluateServicingLoan`):**
+  - `AMORTIZED` (scheduled-interest with payment-date early payoff settlement & non-compounding excess-interest carry)
+  - `DAILY_SIMPLE_INTEREST` (continuous day-count accrual across receipts, rate changes, and balance modifications)
+  - `MONTHLY_ON_BALANCE` (flexible amortization: exact `1/12` monthly interest on real unpaid principal, configurable `earlyPaymentWindowDays`, payment-date invariance between due dates, partial-month payoffs using the contract day-count rule, and skipped-bill rules)
+- **7 Day-Count Conventions (`calendar`):** `ACTUAL_ACTUAL`, `ACTUAL_ACTUAL_ICMA` (period-anchored `k/12` whole months + period-length partial months), `ACTUAL_360`, `ACTUAL_365`, `THIRTY_360` (30E/360 with due-day-aware Feb-EOM rule), `THIRTY_360_US` (US/NASD Bond Basis), and `THIRTY_ACTUAL`.
+- **12 Rounding Modes & 4 Residue Policies (`rounding`):** Exact rational rounding, lifecycle simulation, and servicer rounding-policy forensics (`inferRoundingPolicy`).
+- **Full Servicing Lifecycle (`servicing`):** Exact real-due-date level-payment solver + `contractPaymentCents`, sub-basis-point rates (`annualRatePct`), dated `fees` with `feesCountTowardDelinquency: false` default (FTC `16 CFR § 444.4`), dated `interestAdjustments`, 10 dated `changes` (`SKIP`, `DUE_DATE`, `PAYMENT`, `RATE` incl. SCRA `REDUCE_BY_INTEREST_SAVED` + `until`, `TERM`, `ACCRUAL_SUSPEND`, `ACCRUAL_RESUME`, `FORGIVE`, `RE_AGE`, `CANCEL`), mid-life `opening` + `closingSnapshot`, `waterfallScope: 'PER_BILL' | 'ALL_DUE_BILLS'`, `earlyInstallments: 'ON_RECEIPT' | 'ON_DUE_DATE'`, per-deposit `applyTo` / `excessTo` / `returnedDate`, `smallBalanceCents` maturity write-off, two-date `enteredDate` / `asKnownOnDate`, hand-checkable `accrualLines`, daily payoff letters (`generatePayoffSchedule`), and error-isolated batch evaluation (`evaluateServicingPortfolio`).
+- **Daily Simple Interest (`dsi`):** `replayDsiLoan` with `interestRoundingRule: 'PER_PAYMENT' | 'WITHIN_BILLING_PERIOD'`, `dueDay`, `openingUnpaidInterestCents`, `principalOnly`, and `evaluateDsiThreeView`.
+- **Regulation Z Appendix J APR (`tila`):** Exact series-aware dated Appendix J unit-period APR passing all 18 published 12 CFR Part 1026 Appendix J `(c)` single-advance examples.
+- **Verification & Root-Cause Forensics (`verify`):** `verifyLoan` / `verifyPortfolio` across `AMORTIZED`, `DAILY_SIMPLE_INTEREST`, and `MONTHLY_ON_BALANCE` (with `toleranceCents`, 0-payment loans, per-loan `errors[]`), plus `explainLoanDifferences` / `explainPortfolioDifferences` diagnosing exact-to-the-cent causes (`DAY_COUNT`, `PAYMENT_DATE`, `RATE_CHANGE_DATE`, `SPLIT_REVERSED`, `FEE_SKIPPED`, `ROUNDING_MODE`, `INPUT_LIMITATION`).
+- **Fee Ledger & Payment Timing (`fee_ledger`, `timing`):** Policy-gated fee caps, anti-pyramiding, counterfactual phantom-interest audits (`fee-ledger.v1`), Federal Reserve Bank vs OPM holiday calendars, custom holidays, and cutoff-time forensics.
+- **Runtime 7-Invariant Self-Consistency (`formal_proofs`):** `certifyServicingLoan` (`proof-certificate.v1`, `consistencyScope: 'SELF_CONSISTENT_RUNTIME_INVARIANTS'`) independently reconciling bills, cash conservation, non-negative amortization, payoff/accrual, schedule/TILA conservation, rounding bounds, and calendar laws.
 
 ## Repository Contents (Public Core Only)
 
-- `crates/twinpencils-core/` — 14-module Rust math engine (`serde` + `serde_json` only; exact `i128` + `BigUint` arithmetic for schedules/accruals/roundings, 7 day-count conventions including period-anchored `ACTUAL_ACTUAL_ICMA`, 12 rounding modes, payment timing, DSI with billing-period rounding & 3-view re-amortization, fee ledger + phantom-interest audit, full loan servicing with dated fees/changes/onboarding/payoff letters/batch, Regulation Z Appendix J dated TILA APR, daily-interest verification & root-cause forensics, runtime 7-invariant self-consistency checks, offline `#[cfg(kani)]` harnesses)
+- `crates/twinpencils-core/` — 14-module Rust math engine (`serde` + `serde_json` only; exact `i128` + `BigUint` arithmetic; 47 unit/integration/property tests including 18 golden servicing loans, 18 published Reg Z Appendix J examples, and 8 scaled property families)
 - `crates/twinpencils-wasm/` — `wasm-bindgen` bindings exporting 24 deterministic JSON-boundary functions
 - `crates/twinpencils-cli/` — native CLI (`conformance`, `eval-log`, `calculate`, `benchmark`)
-- `packages/twinpencils-core/` — zero-dependency ESM + TypeScript npm package wrapper (`index.mjs`, `index.d.ts`, `package.json`) around compiled `twinpencils-wasm` artifacts
+- `packages/twinpencils-core/` — zero-dependency ESM + TypeScript npm package wrapper (`index.mjs`, `index.d.ts`, `package.json`, `llms.txt`) around compiled `twinpencils-wasm` artifacts
 - `packages/specs/` — zero-dependency npm specifications & conformance package manifest (`package.json`, `README.md`, `llms.txt`) staged from root `contracts/`, `products/`, `reference-data/`, and `conformance/` via `scripts/stage-npm-packages.mjs`
-- `scripts/ci/` & `ci/` — zero-dependency Node 20+ packaging/conformance/link/binary-path verification scripts and isolated CI-only schema/TypeScript check manifests (excluded from published `.crate` and `.tgz` archives)
-- `contracts/`, `products/fixed-installment/v1/`, `reference-data/installments/v1/`, `conformance/` — versioned JSON contracts, 51 golden vectors, and zero-dependency Node.js conformance comparator
+- `scripts/ci/`, `scripts/release/` & `ci/` — zero-dependency Node 20+ verification scripts, unified single-command release orchestrator (`scripts/release/release-all.mjs`), and isolated CI-only schema/TypeScript check manifests (excluded from published `.crate` and `.tgz` archives)
+- `contracts/`, `products/fixed-installment/v1/`, `reference-data/installments/v1/`, `conformance/` — versioned JSON contracts, 51 contract conformance vectors, 18 golden servicing loans (`contracts/golden-servicing-17/v1/loans.json`), and zero-dependency Node.js conformance comparator
 - `proofs/verus/` — Standalone Verus Z3 reference specification (`loan_invariants.rs`, manual/offline, not compiled against `crates/twinpencils-core` and not run in CI)
 - `docs/` — Plain-text mathematical specification (`CALCULATION_SPEC.md`) and AI-readable guidance (`llms.txt`, `llms-full.txt`, `LLM_INSTRUCTIONS.md`, `INTEGRATION_GUIDE.md`)
 

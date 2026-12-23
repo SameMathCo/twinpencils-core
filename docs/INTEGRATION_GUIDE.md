@@ -11,27 +11,29 @@ All TwinPencils Core distributions compile from a single deterministic Rust crat
 ```
 crates/twinpencils-core (Rust, exact i128 + BigUint, deps: serde + serde_json)
   ├── crates.io:   twinpencils-core (native Rust library)
-  ├── npm / JSR:   @samemathco/twinpencils-core (via crates/twinpencils-wasm, ~206 KiB gzipped)
-  ├── CLI release: twinpencils-cli (native binary for conformance, eval-log, calculate, benchmark)
-  └── Planned:     PyPI (PyO3/maturin), WASI Component (WIT), Go (wazero), Java (Chicory), .NET, MCP
+  ├── npm:         @samemathco/twinpencils-core (via crates/twinpencils-wasm, ~1.7 MiB raw / ~405 kB gzipped tarball)
+  ├── npm:         @samemathco/specs (draft-07 JSON Schemas, 51 conformance vectors, 18 golden servicing loans, comparator)
+  ├── crates.io:   twinpencils-cli (native binary for conformance, eval-log, calculate, benchmark)
+  └── Planned:     C ABI (twinpencils-ffi), PyPI (Python), WASI Component (WIT), Go, Java, .NET, PHP, Perl, Ruby, MCP
 ```
 
 ---
 
 ## Rust (`twinpencils-core`)
 
-Add `twinpencils-core` as a Cargo dependency (or path dependency within a workspace):
+Add `twinpencils-core` as a Cargo dependency:
 
 ```toml
 [dependencies]
-twinpencils-core = "0.1"
+twinpencils-core = "0.2"
 ```
 
 ```rust
 use twinpencils_core::calendar::{calculate_payoff_quote, DayCountConvention};
+use twinpencils_core::formal_proofs::certify_servicing_loan;
 use twinpencils_core::rounding::RoundingMode;
 use twinpencils_core::servicing::{
-    evaluate_servicing_loan, AllocationStrategy, BillingModel, PaymentFrequency, ServicingLoanInput,
+    evaluate_servicing_loan, AllocationStrategy, BillingModel, ServicingDeposit, ServicingLoanInput,
 };
 
 fn main() -> Result<(), String> {
@@ -46,6 +48,32 @@ fn main() -> Result<(), String> {
     )?;
     assert_eq!(quote.accrued_interest_cents, 31_000);
     assert_eq!(quote.total_payoff_cents, 3_693_500);
+
+    // Flexible amortization (MONTHLY_ON_BALANCE, #44) with independent 7-invariant verification
+    let loan = ServicingLoanInput {
+        id: "FLEX-001".into(),
+        name: "Flexible Amortization Loan".into(),
+        start_date: "2026-01-15".into(),
+        snapshot_date: "2026-05-15".into(),
+        principal_cents: 1_000_000,
+        annual_rate_bps: 1200,
+        term_months: 24,
+        contract_payment_cents: Some(47_073),
+        billing_model: BillingModel::MonthlyOnBalance,
+        allocation_strategy: AllocationStrategy::Fifo,
+        convention: DayCountConvention::ActualActualIcma,
+        rounding_mode: RoundingMode::RoundHalfUp,
+        early_payment_window_days: Some(15),
+        deposits: vec![
+            ServicingDeposit { id: "P1".into(), effective_date: "2026-02-15".into(), amount_cents: 47_073, ..Default::default() },
+            ServicingDeposit { id: "P2".into(), effective_date: "2026-03-28".into(), amount_cents: 47_073, ..Default::default() },
+        ],
+        ..Default::default()
+    };
+    let report = evaluate_servicing_loan(&loan)?;
+    let cert = certify_servicing_loan(&loan)?;
+    assert_eq!(cert.status, "CERTIFIED");
+    println!("Remaining principal: {}¢", report.summary.remaining_principal_cents);
     Ok(())
 }
 ```
@@ -54,7 +82,7 @@ fn main() -> Result<(), String> {
 
 ## JavaScript / TypeScript + WASM (`@samemathco/twinpencils-core`)
 
-Zero runtime dependencies. Verified in **Node.js 24** (main thread and worker threads) and **Chrome** (main thread and module Web Workers). Targets **Node.js 20+** (`engines.node: ">=20.0.0"`) and standard WebAssembly/ESM hosts; **Node.js 20/22, Deno, Bun, and Cloudflare Workers are currently unverified** pending CI matrix runs.
+Zero runtime dependencies. Verified in **Node.js 20, 22, and 24** (ESM + CommonJS `require()` on Node 22.12+/24+, main thread and worker threads, Linux & Windows CI + macOS ARM64) and **Chrome** (main thread and module Web Workers). Targets **Node.js 20+** (`engines.node: ">=20.0.0"`) and standard WebAssembly/ESM hosts; **Deno, Bun, and Cloudflare Workers are currently unverified**.
 
 ### Browser / Web Worker / Bundler (Vite, Webpack, Rollup, esbuild)
 ```ts
@@ -63,7 +91,7 @@ import { init, evaluateServicingLoan, certifyServicingLoan } from '@samemathco/t
 // Initialize once at startup (loads bundled twinpencils_wasm_bg.wasm)
 await init();
 
-const report = evaluateServicingLoan({
+const loan = {
   id: 'LOAN-001',
   name: '12-Month Fixed Installment',
   startDate: '2025-01-01',
@@ -71,35 +99,23 @@ const report = evaluateServicingLoan({
   principalCents: 1_000_000,
   annualRateBps: 1200,
   termMonths: 12,
-  billingModel: 'AMORTIZED',
-  allocationStrategy: 'FIFO',
-  convention: 'THIRTY_360',
-  roundingMode: 'ROUND_HALF_EVEN',
+  billingModel: 'AMORTIZED' as const,
+  allocationStrategy: 'FIFO' as const,
+  convention: 'THIRTY_360' as const,
+  roundingMode: 'ROUND_HALF_EVEN' as const,
   deposits: [{ id: 'D1', effectiveDate: '2025-02-01', amountCents: 88_849 }],
-});
+};
 
-const cert = certifyServicingLoan({
-  id: 'LOAN-001',
-  name: '12-Month Fixed Installment',
-  startDate: '2025-01-01',
-  snapshotDate: '2025-03-01',
-  principalCents: 1_000_000,
-  annualRateBps: 1200,
-  termMonths: 12,
-  billingModel: 'AMORTIZED',
-  allocationStrategy: 'FIFO',
-  convention: 'THIRTY_360',
-  roundingMode: 'ROUND_HALF_EVEN',
-  deposits: [{ id: 'D1', effectiveDate: '2025-02-01', amountCents: 88_849 }],
-});
+const report = evaluateServicingLoan(loan);
+const cert = certifyServicingLoan(loan);
 console.log(report.summary.remainingPrincipalCents, cert.status);
 ```
 
-### Node.js (ESM)
+### Node.js (ESM & CommonJS)
 ```js
 import { init, calculateFixedMonthly } from '@samemathco/twinpencils-core';
 
-await init(); // Auto-reads bundled .wasm from disk in Node.js
+await init(); // Auto-reads bundled .wasm from disk in Node.js (Node 20.16+ also auto-bootstraps synchronously)
 
 const out = calculateFixedMonthly({
   version: 'fixed-monthly.v1',
@@ -126,9 +142,166 @@ const schedule = calculateLoanSchedule('2025-01-01', 1_200_000, 1200, 12);
 
 ---
 
+## Feature Recipes (`v0.2.0`)
+
+### 1. Flexible Amortization (`MONTHLY_ON_BALANCE`) & Early-Payment Window
+Charge exact `1/12` of the annual rate on the real unpaid balance on each due date (day-of-payment invariant between due dates), with configurable `earlyPaymentWindowDays` (default `15`; set `0` to disable early billing) and partial-month payoffs using the contract `convention`:
+
+```ts
+import { init, evaluateServicingLoan } from '@samemathco/twinpencils-core';
+await init();
+
+const report = evaluateServicingLoan({
+  id: 'FLEX-1',
+  name: 'Flexible Monthly-on-Balance',
+  startDate: '2026-01-15',
+  snapshotDate: '2026-05-15',
+  principalCents: 1_000_000,
+  annualRateBps: 1200,
+  termMonths: 24,
+  contractPaymentCents: 47_073,
+  billingModel: 'MONTHLY_ON_BALANCE',
+  earlyPaymentWindowDays: 15,
+  allocationStrategy: 'FIFO',
+  convention: 'ACTUAL_ACTUAL_ICMA', // used for partial-month payoffs
+  roundingMode: 'ROUND_HALF_UP',
+  deposits: [
+    { id: 'P1', effectiveDate: '2026-02-15', amountCents: 47_073 },
+    { id: 'P2', effectiveDate: '2026-04-20', amountCents: 94_146 }, // missed March + April together -> $192.58 interest
+    { id: 'P3', effectiveDate: '2026-05-15', amountCents: 47_073 }, // 1% of remaining $8,880.39 -> $88.80 interest
+  ],
+});
+```
+
+### 2. Dated Fees, Interest Adjustments, Loan Changes, Mid-Life Onboarding & Two-Date Views
+```ts
+import { init, evaluateServicingLoan } from '@samemathco/twinpencils-core';
+await init();
+
+const report = evaluateServicingLoan({
+  id: 'LIFE-1',
+  name: 'Full Servicing Lifecycle',
+  startDate: '2025-01-15',
+  snapshotDate: '2026-04-15',
+  asKnownOnDate: '2026-04-16', // exclude any event with enteredDate > 2026-04-16
+  principalCents: 1_000_000,
+  annualRatePct: 11.375,       // sub-basis-point precision (11.375% exact)
+  termMonths: 24,
+  billingModel: 'DAILY_SIMPLE_INTEREST',
+  allocationStrategy: 'FIFO',
+  convention: 'ACTUAL_ACTUAL_ICMA',
+  roundingMode: 'ROUND_HALF_UP',
+  waterfallScope: 'PER_BILL',           // or 'ALL_DUE_BILLS'
+  earlyInstallments: 'ON_RECEIPT',      // or 'ON_DUE_DATE'
+  feesCountTowardDelinquency: false,    // default per FTC 16 CFR § 444.4
+  smallBalanceCents: 500,               // write off <= $5.00 residual at maturity
+  opening: {
+    asOf: '2026-01-15',
+    principalCents: 600_000,
+    unpaidInterestCents: 1_500,
+    unpaidFeesCents: 0,
+    unpaidBills: [],
+    nextDueDate: '2026-02-15',
+    paymentsLeft: 12,
+  },
+  fees: [
+    { id: 'F1', effectiveDate: '2026-02-26', amountCents: 1_500, kind: 'LATE', waivedDate: null },
+  ],
+  interestAdjustments: [
+    { id: 'ADJ1', effectiveDate: '2026-03-01', amountCents: -500, reason: 'Servicer interest credit' },
+  ],
+  changes: [
+    { type: 'SKIP', id: 'C1', effectiveDate: '2026-02-10', dueDate: '2026-02-15', interest: 'NEXT_PAYMENTS', extendTerm: true },
+    { type: 'RATE', id: 'C2', effectiveDate: '2026-03-15', annualRateBps: 600, until: '2026-09-15', payment: 'REDUCE_BY_INTEREST_SAVED' },
+  ],
+  deposits: [
+    { id: 'P1', effectiveDate: '2026-03-15', enteredDate: '2026-03-15', amountCents: 55_000, excessTo: 'PRINCIPAL' },
+    { id: 'P2', effectiveDate: '2026-03-20', amountCents: 20_000, applyTo: ['PRINCIPAL'] },
+  ],
+});
+// Hand-checkable stretches: report.accrualLines
+// Clean handoff snapshot:   report.closingSnapshot
+// Dated fee/adj ledgers:    report.feeLedger, report.interestAdjustments
+```
+
+### 3. Daily Payoff Letters & Batch Servicing Portfolios
+```ts
+import { init, generatePayoffSchedule, evaluateServicingPortfolio } from '@samemathco/twinpencils-core';
+await init();
+
+// Exact daily payoff quotes from 2026-04-01 through 2026-04-10 (no rounded per-diem drift)
+const letter = generatePayoffSchedule(loanInput, '2026-04-01', '2026-04-10');
+
+// Batch evaluation with per-loan error isolation (one bad loan never aborts the batch)
+const batch = evaluateServicingPortfolio([loanInputA, loanInputB]);
+console.log(batch.succeeded, batch.failed, batch.errors);
+```
+
+### 4. Daily Simple Interest (`replayDsiLoan`) with Billing-Period Rounding & Principal-Only Receipts
+```ts
+import { init, replayDsiLoan } from '@samemathco/twinpencils-core';
+await init();
+
+const dsi = replayDsiLoan({
+  startDate: '2026-01-15',
+  principalCents: 1_000_000,
+  annualRatePct: 12.0,
+  convention: 'ACTUAL_365',
+  roundingMode: 'ROUND_HALF_UP',
+  interestRoundingRule: 'WITHIN_BILLING_PERIOD', // exact rational accumulator reset on dueDay
+  dueDay: 15,
+  openingUnpaidInterestCents: 0,
+  payments: [
+    { id: 'P1', date: '2026-02-01', amountCents: 10_000, principalOnly: true },
+    { id: 'P2', date: '2026-02-15', amountCents: 47_073 },
+  ],
+  asOf: '2026-02-15',
+});
+```
+
+### 5. Daily-Interest / Flexible-Amortization Verification & Root-Cause Discrepancy Forensics
+```ts
+import {
+  init,
+  verifyLoan,
+  verifyPortfolio,
+  explainLoanDifferences,
+  explainPortfolioDifferences,
+} from '@samemathco/twinpencils-core';
+await init();
+
+const loanCase = {
+  loan: {
+    id: 'AUD-1',
+    loanAmount: 9265.71,
+    annualInterestRate: 0.12,
+    term: 24,
+    startDate: '2026-03-15',
+    billingModel: 'DAILY_SIMPLE_INTEREST' as const, // or 'AMORTIZED' | 'MONTHLY_ON_BALANCE'
+    convention: 'ACTUAL_365' as const,
+    roundingMode: 'ROUND_HALF_UP' as const,
+    toleranceCents: 0,
+    payments: [{ id: 'P1', date: '2026-04-15', amount: 470.73 }],
+  },
+  reported: {
+    P1: { fees: 0, interest: 100.53, principal: 370.20, balance: 8895.51 },
+  },
+};
+
+const verified = verifyLoan(loanCase, '2026-04-20');
+const explanation = explainLoanDifferences(loanCase, '2026-04-20');
+// explanation.primaryCause === 'PAYMENT_DATE' (exact 2-day shift explained to the cent!)
+
+const portfolioAudit = verifyPortfolio([loanCase], '2026-04-20');
+const portfolioCauses = explainPortfolioDifferences([loanCase], '2026-04-20');
+// portfolioCauses.causeGroups groups all flagged loans by primary cause
+```
+
+---
+
 ## Specifications & Conformance (`@samemathco/specs`)
 
-Verify any external lending engine (or your own wrapper) against all 30 golden `transaction-log.v1` fixtures and 21 `fixed-monthly.v1` vectors:
+Verify any external lending engine (or your own wrapper) against all 30 golden `transaction-log.v1` fixtures, 21 `fixed-monthly.v1` vectors, and 18 golden servicing loans (`contracts/golden-servicing-17/v1/loans.json`):
 
 ```js
 import { compare } from '@samemathco/specs/comparator';
@@ -163,11 +336,11 @@ twinpencils-cli benchmark 10000
 
 ---
 
-## Planned Language Bindings (Not Yet Implemented in Source)
+## Planned Language Bindings (Not Yet Released)
 
-The following bindings do **not** exist in the repository yet and require thin FFI/WASI wrapper crates around `crates/twinpencils-core` (zero math duplication):
+The following bindings are not yet released on public package registries and will wrap `crates/twinpencils-core` with zero math duplication:
 
-1. **Python (`PyPI` — e.g. `samemath-twinpencils`):** Build `crates/twinpencils-py` using `PyO3` + `maturin` shipping prebuilt `abi3` wheels (`manylinux`, macOS universal2/arm64, Windows x64) + typed `.pyi` stubs. Highest priority for Python AI agent frameworks and capital-markets tape audits.
-2. **WebAssembly Component Model (`WASI` / WIT):** Build `crates/twinpencils-wasi` exposing a WIT interface; enables zero-CGo / zero-JNI consumption across Go (`wazero`), Java (`Chicory`), .NET (`Wasmtime`), and Python (`wasmtime-py`).
-3. **C ABI (`crates/twinpencils-ffi` + `cbindgen`):** `libtwinpencils.{so,dylib,dll}` + `twinpencils.h` with JSON-in/JSON-out + `twinpencils_free_string`, enabling native FFI for C/C++, C#/.NET (P/Invoke), Java (JNI/FFM), Ruby, PHP, and Swift.
-4. **Model Context Protocol (`@samemathco/twinpencils-mcp`):** Thin stdio MCP server exposing the 20 core functions as strict JSON-Schema tools for AI assistants.
+1. **C ABI (`crates/twinpencils-ffi` + `twinpencils.h`):** Shared native library (`libtwinpencils.{so,dylib,dll}`) with JSON-in/JSON-out + `twinpencils_free_string`, powering Python, C#/.NET (P/Invoke), Java (JNI/FFM), Go (CGo), PHP (FFI), Perl (FFI::Platypus), and Ruby (FFI).
+2. **Python (`PyPI` — e.g. `samemath-twinpencils`):** Prebuilt `abi3` wheels (`manylinux`, macOS arm64/universal2, Windows x64) + typed `.pyi` stubs.
+3. **WebAssembly Component Model (`WASI` / WIT):** Zero-CGo / zero-JNI consumption across Go (`wazero`), Java (`Chicory`), .NET (`Wasmtime`), and Python (`wasmtime-py`).
+4. **Model Context Protocol (`@samemathco/twinpencils-mcp`):** Thin stdio MCP server exposing all 24 core functions as strict JSON-Schema tools for AI assistants.

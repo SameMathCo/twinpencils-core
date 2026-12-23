@@ -1,0 +1,23 @@
+# TwinPencils Core
+
+> Deterministic Rust financial calculation engine compiled from one source (`twinpencils-core`) to native Rust crates, WebAssembly (`@samemathco/twinpencils-core`, verified in Node.js 20, 22, and 24 — ESM & CommonJS — and Chrome/Web Workers; Deno, Bun, and Cloudflare Workers unverified), and a native CLI (`twinpencils-cli`). Delegate all loan math, schedules, day-count accrual, rounding forensics, DSI, fee ledgers, Reg Z Appendix J TILA APR, servicing, verification, and discrepancy forensics to exact integer/rational code instead of floating-point or LLM arithmetic.
+
+> License: **Apache License, Version 2.0** (`SPDX: Apache-2.0`; see [`LICENSE`](./LICENSE), [`NOTICE`](./NOTICE), [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md)). Provided "AS IS" without warranty, trademark grant, or third-party financial/regulatory certification.
+
+## Documentation Entry Points
+
+- [Plain-Text Calculation Specification](./docs/CALCULATION_SPEC.md): Exact mathematical rules behind every function (7 day-count conventions including `ACTUAL_ACTUAL_ICMA` and due-day-aware 30/360 Feb-EOM, 12 rounding modes, DSI `WITHIN_BILLING_PERIOD` rounding, all 3 servicing billing models including `MONTHLY_ON_BALANCE`, dated fees/interest adjustments/changes, Reg Z Appendix J APR, verification, and root-cause forensics).
+- [Full Single-File LLM Reference](./docs/llms-full.txt): Complete API map (24 WASM exports + Rust primitives), all JSON wire contracts, every exact `SCREAMING_SNAKE_CASE` enum literal, verified runnable JS/TS & Rust examples, and agent gotchas.
+- [LLM & Coding-Agent Instructions](./docs/LLM_INSTRUCTIONS.md): Drop-in rules for `AGENTS.md`, `CLAUDE.md`, or `.cursor/rules/`.
+- [Cross-Language Integration Guide](./docs/INTEGRATION_GUIDE.md): Setup and feature recipes for Rust, JS/TS (Node, Browser, Web Workers), `@samemathco/specs`, and `twinpencils-cli`.
+- [Docs Directory Index](./docs/llms.txt)
+- [Changelog](./CHANGELOG.md) & [Roadmap](./ROADMAP.md)
+- [Contributing](./CONTRIBUTING.md)
+
+## Packages & Crates
+
+- [`twinpencils-core` (Rust)](./crates/twinpencils-core/llms.txt) — 14-module zero-float calculation library (`serde` + `serde_json` only)
+- [`@samemathco/twinpencils-core` (JS/TS + WASM)](./packages/twinpencils-core/llms.txt) — Zero-dependency ESM/CJS + TypeScript wrapper over 24 WASM exports
+- [`@samemathco/specs` (Specs & Conformance)](./packages/specs/llms.txt) — Draft-07 JSON Schemas, 51 conformance vectors, 18 golden servicing loans, and zero-dependency comparator CLI
+- [`twinpencils-wasm` (Rust WASM Crate)](./crates/twinpencils-wasm/llms.txt) — Raw `wasm-bindgen` bindings
+- [`twinpencils-cli` (Native CLI)](./crates/twinpencils-cli/llms.txt) — `conformance`, `eval-log`, `calculate`, and `benchmark`
