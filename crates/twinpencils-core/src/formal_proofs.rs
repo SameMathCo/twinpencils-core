@@ -72,6 +72,9 @@ pub struct ProofCertificateV1 {
     /// Number of non-fatal input warnings emitted by `evaluateServicingLoan` (#102).
     #[serde(default)]
     pub warning_count: usize,
+    /// Independent verification checks skipped for this loan (empty when all ran) (#117).
+    #[serde(default)]
+    pub skipped_checks: Vec<String>,
     pub core_version: String,
     pub invariants: Vec<FormalInvariantCheck>,
     pub engines: Vec<ProofEngineCapability>,
@@ -91,6 +94,7 @@ pub fn verify_servicing_report_invariants(
     report: &ServicingEvaluationReport,
 ) -> Result<ProofCertificateV1, String> {
     let mut invariants = Vec::new();
+    let mut skipped_checks: Vec<String> = Vec::new();
     let s = &report.summary;
 
     // 1. Bill-level conservation & non-negative / non-wrapped monetary invariant:
@@ -380,7 +384,7 @@ pub fn verify_servicing_report_invariants(
     });
 
     // 3. Independent Payoff & Accrued-Interest Reconciliation Invariant (`INV_PAYOFF_CONSERVATION`)
-    let (payoff_ok, payoff_detail) = verify_payoff_invariant(input, report);
+    let (payoff_ok, payoff_detail) = verify_payoff_invariant(input, report, &mut skipped_checks);
     invariants.push(FormalInvariantCheck {
         id: "INV_PAYOFF_CONSERVATION".into(),
         law: "payoff_quote == remaining_principal + unpaid_accrued_interest + unpaid_fees (independently reconciled)".into(),
@@ -638,7 +642,31 @@ pub fn verify_servicing_report_invariants(
                         open_bills_detail = format!("Open-bills closure replay error: {}", e);
                     }
                 }
+            } else if !report.highlights.is_paid_in_full && !open_bills.is_empty() {
+                let reason = if opening_post_maturity {
+                    "opening_post_maturity"
+                } else if is_canceled_now {
+                    "canceled"
+                } else if report.summary.payoff_quote_cents <= 0 {
+                    "zero_payoff_quote"
+                } else if report.summary.held_early_payments_cents != 0 {
+                    "held_early_payments"
+                } else if report.summary.written_off_small_balance_cents != 0 {
+                    "small_balance_writeoff"
+                } else if !waterfall_covers_all {
+                    "partial_waterfall"
+                } else if has_hidden_future_fee {
+                    "hidden_future_fee"
+                } else {
+                    "last_open_due_before_snapshot"
+                };
+                skipped_checks.push(format!(
+                    "INV_SCHEDULE_CONSERVATION:open_bills_closure_replay({})",
+                    reason
+                ));
             }
+        } else if !report.highlights.is_paid_in_full && !open_bills.is_empty() {
+            skipped_checks.push("INV_SCHEDULE_CONSERVATION:open_bills_closure_replay(missing_dates)".into());
         }
         if !(prin_sum_ok || open_bills_replay_ran) || !closing_ok || !tila_ok || !open_bills_close_ok {
             sched_ok = false;
@@ -886,6 +914,7 @@ pub fn verify_servicing_report_invariants(
         consistency_scope: "SELF_CONSISTENT_RUNTIME_INVARIANTS".into(),
         all_invariants_proved: all_ok,
         warning_count: report.warnings.len(),
+        skipped_checks,
         core_version: format!("twinpencils-core {}", env!("CARGO_PKG_VERSION")),
         invariants,
         engines: vec![
@@ -917,6 +946,7 @@ pub fn verify_servicing_report_invariants(
 fn verify_payoff_invariant(
     input: &ServicingLoanInput,
     report: &ServicingEvaluationReport,
+    skipped_checks: &mut Vec<String>,
 ) -> (bool, String) {
     let (Some(start), Some(snapshot)) =
         (Ymd::parse(&input.start_date), Ymd::parse(&input.snapshot_date))
@@ -1434,7 +1464,7 @@ fn verify_payoff_invariant(
             let mut unpaid_int = input
                 .opening
                 .as_ref()
-                .map(|o| o.unpaid_interest_cents)
+                .map(|o| o.unpaid_interest_cents.saturating_add(o.next_bill_deferred_interest_cents))
                 .unwrap_or(0);
             let mut cursor = schedule_start;
 
@@ -1453,8 +1483,17 @@ fn verify_payoff_invariant(
             bal_mods.sort_by_key(|(d, _)| *d);
             let mut mod_idx = 0usize;
 
-            let mut at_end_int = 0i64;
+            let mut at_end_int = input
+                .opening
+                .as_ref()
+                .map(|o| o.at_end_deferred_interest_cents)
+                .unwrap_or(0);
             let mut at_end_rel = false;
+            if input.opening.as_ref().is_some_and(|o| o.payments_left == 0) && at_end_int > 0 {
+                unpaid_int = unpaid_int.saturating_add(at_end_int);
+                at_end_int = 0;
+                at_end_rel = true;
+            }
             let opening_exact_carry = input.opening.as_ref().and_then(|o| {
                 match (&o.accrual_carry_exact_num, &o.accrual_carry_exact_den) {
                     (Some(rn_s), Some(rd_s)) => {
@@ -1754,14 +1793,30 @@ fn verify_payoff_invariant(
                         ),
                     );
                 }
+                (
+                    true,
+                    format!(
+                        "Independently reconciled DSI payoff ({}¢ = {}¢ principal + {}¢ unpaid interest + {}¢ unpaid fees) with 0¢ drift.",
+                        s.payoff_quote_cents, s.remaining_principal_cents, s.accrued_interest_to_snapshot_cents, s.unpaid_fees_cents
+                    ),
+                )
+            } else {
+                let reason = if has_forgive {
+                    "DSI_FORGIVE"
+                } else if has_cap_sa_or_mod {
+                    "DSI_MODIFY"
+                } else {
+                    "DSI_SMALL_BALANCE_WRITEOFF"
+                };
+                skipped_checks.push(format!("INV_PAYOFF_IDENTITY:independent_recompute({})", reason));
+                (
+                    true,
+                    format!(
+                        "Verified DSI payoff identity ({}¢ = {}¢ principal + {}¢ unpaid interest + {}¢ unpaid fees).",
+                        s.payoff_quote_cents, s.remaining_principal_cents, s.accrued_interest_to_snapshot_cents, s.unpaid_fees_cents
+                    ),
+                )
             }
-            (
-                true,
-                format!(
-                    "Independently reconciled DSI payoff ({}¢ = {}¢ principal + {}¢ unpaid interest + {}¢ unpaid fees) with 0¢ drift.",
-                    s.payoff_quote_cents, s.remaining_principal_cents, s.accrued_interest_to_snapshot_cents, s.unpaid_fees_cents
-                ),
-            )
         }
         BillingModel::MonthlyOnBalance => {
             if !has_forgive && !has_cap_sa_or_mod && s.written_off_small_balance_cents == 0 {
@@ -1786,7 +1841,7 @@ fn verify_payoff_invariant(
                 let mut unpaid_int = input
                     .opening
                     .as_ref()
-                    .map(|o| o.unpaid_interest_cents)
+                    .map(|o| o.unpaid_interest_cents.saturating_add(o.next_bill_deferred_interest_cents))
                     .unwrap_or(0);
                 let mut last_assessed = input
                     .opening
@@ -1800,8 +1855,17 @@ fn verify_payoff_invariant(
                     next_bi += 1;
                 }
                 let mut paid_early = false;
-                let mut mob_at_end_int = 0i64;
+                let mut mob_at_end_int = input
+                    .opening
+                    .as_ref()
+                    .map(|o| o.at_end_deferred_interest_cents)
+                    .unwrap_or(0);
                 let mut mob_at_end_rel = false;
+                if input.opening.as_ref().is_some_and(|o| o.payments_left == 0) && mob_at_end_int > 0 {
+                    unpaid_int = unpaid_int.saturating_add(mob_at_end_int);
+                    mob_at_end_int = 0;
+                    mob_at_end_rel = true;
+                }
                 let final_due_mob = bill_due_dates.last().copied();
 
                 let mut bal_mods: Vec<(Ymd, i64)> = Vec::new();
@@ -1867,7 +1931,7 @@ fn verify_payoff_invariant(
                     let mid: Vec<(Ymd, i64)> = mh
                         .iter()
                         .copied()
-                        .filter(|&(d, a, split)| split && a != 0 && d > from_d && d < to_d)
+                        .filter(|&(d, a, split)| split && a != 0 && d > from_d && d <= to_d)
                         .map(|(d, a, _)| (d, a))
                         .collect();
                     if mid.is_empty() {
@@ -2309,14 +2373,30 @@ fn verify_payoff_invariant(
                         ),
                     );
                 }
+                (
+                    true,
+                    format!(
+                        "Independently reconciled MONTHLY_ON_BALANCE payoff ({}¢ = {}¢ principal + {}¢ unpaid interest + {}¢ unpaid fees) with 0¢ drift.",
+                        s.payoff_quote_cents, s.remaining_principal_cents, s.accrued_interest_to_snapshot_cents, s.unpaid_fees_cents
+                    ),
+                )
+            } else {
+                let reason = if has_forgive {
+                    "MOB_FORGIVE"
+                } else if has_cap_sa_or_mod {
+                    "MOB_MODIFY"
+                } else {
+                    "MOB_SMALL_BALANCE_WRITEOFF"
+                };
+                skipped_checks.push(format!("INV_PAYOFF_IDENTITY:independent_recompute({})", reason));
+                (
+                    true,
+                    format!(
+                        "Verified MONTHLY_ON_BALANCE payoff identity ({}¢ = {}¢ principal + {}¢ unpaid interest + {}¢ unpaid fees).",
+                        s.payoff_quote_cents, s.remaining_principal_cents, s.accrued_interest_to_snapshot_cents, s.unpaid_fees_cents
+                    ),
+                )
             }
-            (
-                true,
-                format!(
-                    "Independently reconciled MONTHLY_ON_BALANCE payoff ({}¢ = {}¢ principal + {}¢ unpaid interest + {}¢ unpaid fees) with 0¢ drift.",
-                    s.payoff_quote_cents, s.remaining_principal_cents, s.accrued_interest_to_snapshot_cents, s.unpaid_fees_cents
-                ),
-            )
         }
         BillingModel::Amortized => {
             // If paid off early on a payment date (#30), forgiven (#40), or small-balance written off (#36),
@@ -2357,21 +2437,34 @@ fn verify_payoff_invariant(
                 );
             }
 
-            let amort_special_settlement = has_forgive
-                || has_cap_sa_or_mod
-                || input.opening.is_some()
-                || !input.interest_adjustments.is_empty()
-                || !at_end_skip_intervals.is_empty()
-                || input.changes.iter().any(|c| matches!(c, ServicingChange::ReAge { .. }))
-                || report.accrual_lines.iter().any(|l| {
-                    matches!(
-                        l.note.as_deref(),
-                        Some("Amortized post-near-payoff accrual" | "Amortized near-payoff settlement")
-                    )
-                })
-                || (s.remaining_principal_cents > 0 && s.remaining_principal_cents < report.bills.last().map(|b| b.opening_balance_cents).unwrap_or(0) && report.deposit_traces.iter().any(|t| t.allocated_principal_cents >= report.summary.regular_payment_cents * 2));
-            if amort_special_settlement {
+            let amort_skip_reason: Option<&str> = if has_forgive {
+                Some("AMORTIZED_FORGIVE")
+            } else if has_cap_sa_or_mod {
+                Some("AMORTIZED_MODIFY")
+            } else if input.opening.is_some() {
+                Some("AMORTIZED_OPENING")
+            } else if !input.interest_adjustments.is_empty() {
+                Some("AMORTIZED_INTEREST_ADJUSTMENT")
+            } else if input.changes.iter().any(|c| matches!(c, ServicingChange::ReAge { .. })) {
+                Some("AMORTIZED_RE_AGE")
+            } else if report.accrual_lines.iter().any(|l| {
+                matches!(
+                    l.note.as_deref(),
+                    Some("Amortized post-near-payoff accrual" | "Amortized near-payoff settlement")
+                )
+            }) {
+                Some("AMORTIZED_NEAR_PAYOFF")
+            } else if s.remaining_principal_cents > 0
+                && s.remaining_principal_cents < report.bills.last().map(|b| b.opening_balance_cents).unwrap_or(0)
+                && report.deposit_traces.iter().any(|t| t.allocated_principal_cents >= report.summary.regular_payment_cents * 2)
+            {
+                Some("AMORTIZED_LARGE_PREPAY")
+            } else {
+                None
+            };
+            if let Some(reason) = amort_skip_reason {
                 // Payoff identity (step 2) and non-negative conservation already verified above.
+                skipped_checks.push(format!("INV_PAYOFF_IDENTITY:independent_recompute({})", reason));
                 return (
                     true,
                     format!(
@@ -2410,12 +2503,13 @@ fn verify_payoff_invariant(
 
             let mut unpaid_billed_interest = 0i64;
             let mut last_billed_due: Option<Ymd> = None;
+            let mut last_billed_idx: Option<usize> = None;
             let mut deferred_at_last_billed = 0i64;
             let mut running_deferred = 0i64;
             let mut future_prepaid_int = 0i64;
             let mut future_prepaid_prin = 0i64;
 
-            for b in &report.bills {
+            for (bi, b) in report.bills.iter().enumerate() {
                 let (Some(ps), Some(due)) = (Ymd::parse(&b.period_start), Ymd::parse(&b.due_date)) else {
                     return (false, format!("Invalid dates on bill #{}", b.bill_no));
                 };
@@ -2508,6 +2602,7 @@ fn verify_payoff_invariant(
                         None => return (false, "Overflow summing unpaid billed interest.".into()),
                     };
                     last_billed_due = Some(due);
+                    last_billed_idx = Some(bi);
                     deferred_at_last_billed = running_deferred;
                 } else {
                     future_prepaid_int = match future_prepaid_int.checked_add(b.paid_interest_cents) {
@@ -2536,7 +2631,25 @@ fn verify_payoff_invariant(
             };
 
             let accrual_anchor = last_billed_due.unwrap_or(start);
-            let stub_basis_prin = rem_prin_raw.saturating_add(future_prepaid_prin);
+            let next_bill_idx = last_billed_idx.map_or(0, |i| i + 1);
+            let stub_basis_prin = if rem_prin_raw > 0 {
+                report
+                    .bills
+                    .get(next_bill_idx)
+                    .filter(|b| b.opening_balance_cents > 0)
+                    .map(|b| b.opening_balance_cents)
+                    .or_else(|| {
+                        // If the next bill's display fields were zeroed by the #67/#108 list-final trim,
+                        // recover its pre-trim scheduled opening balance from the previous bill's closing balance.
+                        last_billed_idx
+                            .and_then(|li| report.bills.get(li))
+                            .filter(|b| b.closing_balance_cents > 0)
+                            .map(|b| b.closing_balance_cents)
+                    })
+                    .unwrap_or_else(|| rem_prin_raw.saturating_add(future_prepaid_prin))
+            } else {
+                0
+            };
             let (stub_unpaid, excess_future_prepaid) = if snapshot > accrual_anchor && stub_basis_prin > 0 {
                 match accrue_across_rates_and_anchors(
                     stub_basis_prin,

@@ -985,7 +985,7 @@ fn issue_73_certify_servicing_loan_amortized_near_payoff_and_icma_early_move() {
     l1.snapshot_date = "2026-02-10".into();
     l1.deposits = vec![pay("2026-02-10", 1_010_000)];
     let r1 = evaluate_servicing_loan(&l1).unwrap();
-    assert_eq!(r1.summary.payoff_quote_cents, 3_000);
+    assert_eq!(r1.summary.payoff_quote_cents, 2_763);
     assert_eq!(r1.bills[0].total_paid_cents, 88_849);
     assert_eq!(r1.bills[0].status, "PAID");
     assert_eq!(certify_servicing_loan(&l1).unwrap().status, "CERTIFIED");

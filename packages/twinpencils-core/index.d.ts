@@ -1015,6 +1015,10 @@ export interface ServicingOpeningState {
   interestOnlyPeriodsLeft?: number;
   dueDays?: [number, number];
   setAsideCents?: number;
+  /** Interest from a `SKIP` with `interest: 'NEXT_BILL'` waiting to be added to the next scheduled bill (#117). */
+  nextBillDeferredInterestCents?: number;
+  /** Interest from a `SKIP` with `interest: 'AT_END'` waiting to be added to the final scheduled bill (#117). */
+  atEndDeferredInterestCents?: number;
 }
 
 export type ServicingChange =
@@ -1549,6 +1553,8 @@ export interface ProofCertificateV1 {
   allInvariantsProved: boolean;
   /** Count of non-fatal input warnings emitted during evaluation (#102). */
   warningCount: number;
+  /** Sub-checks that were skipped or fell back to identity checks (empty `[]` when all independent checks ran, #117). */
+  skippedChecks: string[];
   coreVersion: string;
   invariants: FormalInvariantCheck[];
   engines: ProofEngineCapability[];

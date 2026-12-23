@@ -4,7 +4,47 @@ All notable changes to `twinpencils-core`, `twinpencils-wasm`, `twinpencils-cli`
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.4.0] - 2026-12-23
+## [0.5.0] - 2026-12-23
+
+### Behavioral & Numeric Changes (Before vs. After per #95)
+
+| Area | Example Input | v0.4.0 Behavior | v0.5.0 Behavior | Issue |
+| --- | --- | --- | --- | --- |
+| `SKIP_ALREADY_PAID` bill-level probe | `$10,000 @ 12%`, 12m, payment raised to `$1,500` or two `$450` late fees paid before `SKIP` June | Dropped unpaid June skip (`$1,500.00` / `$888.49` past due, 12 bills, false `SKIP_ALREADY_PAID`); or skipped early-paid `$500` June bill | Probes bill balance prior to skip: unpaid June is `$0.00` (13 bills, `$0` past due); early-paid `$500` June stays `PAID` (12 bills, `SKIP_ALREADY_PAID`) across all 3 models | #110 |
+| `RECALCULATE` with IO, `SKIP`, open `PAYMENT`, SCRA | `$10,000 @ 12%`, 12m, 30/360: 6 IO + 6% / +12; `AT_END` skip + rate / rate + skip; open `$1,000` `PAYMENT` + rate | IO/skip/open `PAYMENT` lost or applied twice (`$4,522.41` / `$2,089.91` last bill; `AMORTIZED` dropped `$84.15`; open `PAYMENT` ignored `RECALCULATE`) | All 5 exact cases match hand model across all 3 models (`$625.73`, `$1,576.77`, `$590.39`, `$501.69`, `$530.36` interest); open `PAYMENT` ends at later `RECALCULATE`; SCRA reduction persists across later non-recalc changes | #111 |
+| `MODIFY` with missed bills (`CLEAR` / `KEEP` / `setAsideCents`) | `$10,000 @ 12%`, 12m, 4 paid, Jun & Jul missed, `MODIFY` `07-01` to 12 × 6% | `AMORTIZED` omitted `$127.76` missed-bill interest (`$128.40` owed at end); `CLEAR` failed cert; `KEEP` double-counted open bills; `setAsideCents` off by `$0.25` and uncollected on `AMORTIZED` | `ADD_TO_PRINCIPAL`/`CLEAR`: `$6,934.39` / `$596.82` (DSI), `$6,934.38` / `$596.82` (MOB), `$6,926.18` / `$596.11` (`AMORTIZED`); `KEEP`: `$5,157.40` / `$443.88` (`AMORTIZED`: `$5,149.20` / `$443.17`); binary-search solver excludes `setAsideCents`; all 3 models deduct `setAsideCents`, certify, and close at `$0.00` | #112 |
+| `SET_ASIDE`, `ADD_TO_PRINCIPAL`, `FORGIVE(principal > 0)` | Mid-period `SET_ASIDE`, `ADD_TO_PRINCIPAL` after missed bill, `FORGIVE` principal | Future bills stayed stale; MOB mid-period moves ignored `BY_DAYS` split; `AMORTIZED` didn't lower missed-bill interest or deduct `setAsideCents` on all deposit paths | All 3 events update future bills and live schedules across all 3 models; MOB marks `ADD_TO_PRINCIPAL`/`SET_ASIDE` with `split = true`; `AMORTIZED` lowers missed-bill interest FIFO, splits stubs on exact `principal_moves` dates, and deducts `setAsideCents` across regular, near-payoff trigger, and post-near-payoff paths | #114 |
+| Daily payoff continuity (`MOB BY_DAYS` & `AMORTIZED`) | `$10k @ 12%`, 12m: `$2k` extra `04-16`; May & Jun missed | `MOB BY_DAYS` `04-16`: `$5,638.85` (jumped `+$11.87` next day); `AMORTIZED` `04-30`: `$5,665.04` (jumped `+$21.87`); missed `06-30`: `$7,828.46` (dropped `-$13.79`) | `MOB BY_DAYS` `04-16`: `$5,648.85` (`d <= to_d`); `AMORTIZED` `04-30`: `$5,684.37`, `06-30`: `$7,812.68` (next bill's `openingBalanceCents` stub basis; matched in `formal_proofs` & `verifyLoan`) | #115 |
+| Golden Loan B3 (`contracts/golden-servicing-17/v1/loans.json`) | Loan B3 on `2026-04-20` (`AMORTIZED`, missed Mar, paid Apr 20) | `unpaidInterestCents: 1558`, `payoffCents: 936296` | `unpaidInterestCents: 1479`, `payoffCents: 936217` (exact convergence to next scheduled bill) | #115 |
+| `issue_73` Case 1 (`issues_65_to_78_suite.rs`) | `AMORTIZED` near-payoff on `2026-02-10` while Bill 1 unpaid | `payoffQuoteCents: 3000` | `payoffQuoteCents: 2763` | #115 |
+| Waiting skip interest payoff, handoff & projection | `$10k @ 12%`, 12m, `SKIP` `04-01` (`$84.15` interest) with `AT_END` / `NEXT_BILL` / `NEXT_PAYMENTS` | `AMORTIZED` payoff dropped `$84.15` (`$8,415.14`); handoff lost/double-counted waiting interest; `AT_END` projected last payment `$979.59` (DSI) / `$888.47` (MOB); `AT_END` skipped independent cert check silently | Payoff `$8,499.29` (`04-01`) / `$7,694.95` (`05-01` `AT_END`) across all 3 models; projected last bill `$972.62`; exact `0¢`-drift handoff via `nextBillDeferredInterestCents` / `atEndDeferredInterestCents`; `AT_END` skips independently verified (`skippedChecks: []`) | #117 |
+| `MONTHLY_ON_BALANCE` `RECALCULATE` rate freeze | `$10k @ 12%`, 12m, `R1 9% RECALCULATE` `03-01` + `R2 6% KEEP` `05-01` | April bill leaked May rate (`$868.91` / `$553.87` / `$873.71`) | `mob_period_rate_plan` freezes contract rate at `agreed_cutoff`: `$876.62` / `$571.76` / `$864.83` (matches DSI & `AMORTIZED`) | #118 |
+
+### Performance Optimizations (#113 — Bit-Identical Outputs)
+
+Repeatable benchmarks (`crates/twinpencils-core/examples/bench_servicing.rs` and `scripts/bench/bench-servicing-wasm.mjs`) comparing unmodified `v0.4.0` vs. `v0.5.0`:
+
+| Workload | Native `v0.4.0` | Native `v0.5.0` | Native Speedup | WASM `v0.4.0` | WASM `v0.5.0` | WASM Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `latefee_360b_audit_antipyr` | `106.04 ms` | `2.73 ms` | **38.8×** | `161.04 ms` | `9.39 ms` | **17.2×** |
+| `latefee_360b_apply_noap` | `171.65 ms` | `3.48 ms` | **49.3×** | — | — | — |
+| `latefee_2080w_audit_antipyr` | `1285.86 ms` | `11.78 ms` | **109.2×** | — | — | — |
+| `payoff_366d_dsi_per_payment` | `54.85 ms` | `0.37 ms` | **148.2×** | `86.08 ms` | `1.36 ms` | **63.3×** |
+| `payoff_366d_dsi_wbp` | `56.15 ms` | `0.86 ms` | **65.3×** | `87.22 ms` | `2.10 ms` | **41.5×** |
+| `payoff_366d_mob_whole` | `54.15 ms` | `0.21 ms` | **257.9×** | `75.42 ms` | `1.06 ms` | **71.2×** |
+| `payoff_366d_mob_by_days` | `50.82 ms` | `0.18 ms` | **282.3×** | — | — | — |
+| `payoff_366d_amortized` *(stub #115)* | `53.58 ms` | `0.25 ms` | **214.3×** | `73.38 ms` | `0.73 ms` | **100.5×** |
+| `month_end_100_no_late_entries` | `24.45 ms` | `13.35 ms` | **1.8×** | `39.02 ms` | `20.67 ms` | **1.9×** |
+| `month_end_100_mixed_late` | `27.80 ms` | `14.09 ms` | **2.0×** | — | — | — |
+| `biguint_pmt_480m_200_calls` | `167.86 ms` | `12.63 ms` | **13.3×** | — | — | — |
+
+### Added (Backward-Compatible Optional Fields)
+- **`ServicingOpeningState.{nextBillDeferredInterestCents, atEndDeferredInterestCents}` (#117):** Preserves `NEXT_BILL` and `AT_END` waiting skip interest cleanly across `closingSnapshot -> opening` handoffs in all 3 billing models (default `0`, validated `0..=MAX_MONETARY_CENTS`).
+- **`ProofCertificateV1.skippedChecks: string[]` (#117):** Explicitly names any independent check skipped for a loan (empty `[]` when all independent checks ran, including `AT_END` skip loans; e.g. `INV_PAYOFF_IDENTITY:independent_recompute(AMORTIZED_MODIFY)` or `INV_SCHEDULE_CONSERVATION:open_bills_closure_replay(...)`), and updates DSI/MOB `detail` strings honestly when skipped.
+- **Native & WASM regression benchmarks (#113):** Added `crates/twinpencils-core/examples/bench_servicing.rs` and `scripts/bench/bench-servicing-wasm.mjs`.
+- **Regression suite expansion:** Added `crates/twinpencils-core/tests/issues_110_to_118_suite.rs` (13 tests: exact issue tables, cross-model sweeps, #113 differential bit-identicality tests, and randomized property sweeps) plus live WASM assertions in `scripts/ci/test-overflow-boundaries.mjs` and `BigUint::div_rem` Knuth Algorithm D differential test (2,000 randomized pairs).
+
+## [0.4.0] - 2026-12-23 *(Superseded by 0.5.0)*
 
 ### Behavioral & Numeric Changes (Before vs. After per #95)
 
