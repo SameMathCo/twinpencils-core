@@ -15,12 +15,18 @@ use twinpencils_core::rounding::{
     compare_all_rounding_modes, infer_rounding_policy, simulate_rounding_lifecycle, RoundingMode,
     RoundingSimulationInput,
 };
-use twinpencils_core::servicing::{evaluate_servicing_loan, ServicingLoanInput};
+use twinpencils_core::servicing::{
+    evaluate_servicing_loan, evaluate_servicing_portfolio, generate_payoff_schedule,
+    ServicingLoanInput,
+};
 use twinpencils_core::timing::{
     evaluate_payment_timing, infer_payment_timing_rule, TimingEvaluationInput,
 };
 use twinpencils_core::transaction_log::validate_transaction_log;
-use twinpencils_core::verify::{verify_loan, verify_portfolio, LoanCase};
+use twinpencils_core::verify::{
+    explain_loan_differences, explain_portfolio_differences, verify_loan, verify_portfolio,
+    LoanCase,
+};
 use serde_json::Value;
 use wasm_bindgen::prelude::*;
 
@@ -218,6 +224,41 @@ pub fn evaluate_servicing_loan_json(input_json: &str) -> Result<String, JsValue>
 pub fn certify_servicing_loan_json(input_json: &str) -> Result<String, JsValue> {
     let input: ServicingLoanInput = serde_json::from_str(input_json).map_err(to_js_err)?;
     let out = certify_servicing_loan(&input).map_err(to_js_err)?;
+    serde_json::to_string(&out).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn generate_payoff_schedule_json(
+    input_json: &str,
+    from_date: &str,
+    through_date: &str,
+) -> Result<String, JsValue> {
+    let input: ServicingLoanInput = serde_json::from_str(input_json).map_err(to_js_err)?;
+    let out = generate_payoff_schedule(&input, from_date, through_date).map_err(to_js_err)?;
+    serde_json::to_string(&out).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn evaluate_servicing_portfolio_json(inputs_json: &str) -> Result<String, JsValue> {
+    let inputs: Vec<ServicingLoanInput> = serde_json::from_str(inputs_json).map_err(to_js_err)?;
+    let out = evaluate_servicing_portfolio(&inputs);
+    serde_json::to_string(&out).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn explain_loan_differences_json(case_json: &str, as_of: &str) -> Result<String, JsValue> {
+    let case: LoanCase = serde_json::from_str(case_json).map_err(to_js_err)?;
+    let out = explain_loan_differences(&case, as_of).map_err(to_js_err)?;
+    serde_json::to_string(&out).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn explain_portfolio_differences_json(
+    cases_json: &str,
+    as_of: &str,
+) -> Result<String, JsValue> {
+    let cases: Vec<LoanCase> = serde_json::from_str(cases_json).map_err(to_js_err)?;
+    let out = explain_portfolio_differences(&cases, as_of).map_err(to_js_err)?;
     serde_json::to_string(&out).map_err(to_js_err)
 }
 

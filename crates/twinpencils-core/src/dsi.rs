@@ -3,25 +3,76 @@
 //! ACTUAL/ACTUAL ISDA splits), early/late receipts, unpaid interest carry without silent
 //! negative amortization, and zero-float i128 rational math.
 
-use crate::calendar::{days_between_convention, try_interest_cents_for_interval, DayCountConvention};
-use crate::date::Ymd;
-use crate::rounding::RoundingMode;
+use crate::calendar::{
+    days_between_convention, resolve_rate_millionths, try_interest_cents_exact,
+    year_fraction_with_anchor, DayCountConvention, RATE_MILLIONTHS_DENOM,
+};
+use crate::date::{days_in_month, Ymd};
+use crate::rounding::{round_rational, RoundingMode};
 use crate::{checked_add_i64, checked_sub_i64, i128_to_i64_checked, MAX_MONETARY_CENTS};
 use serde::{Deserialize, Serialize};
 
+fn gcd_i128(mut a: i128, mut b: i128) -> i128 {
+    a = a.abs();
+    b = b.abs();
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a.max(1)
+}
+
+/// Rule for rounding fractional cents of accrued interest in `replay_dsi_loan` (#26).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum DsiInterestRoundingRule {
+    /// Round accrued interest at each payment and on `asOf` (default).
+    #[default]
+    PerPayment,
+    /// Accumulate exact rational interest within each monthly billing period anchored to `dueDay`,
+    /// booking `round(exact_since_due_date) - booked_since_due_date` at each payment and due date,
+    /// resetting to zero on every billing due date.
+    WithinBillingPeriod,
+}
+
+/// One hand-checkable interest accrual stretch (dates, days, principal, rate, convention, amount).
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccrualStretchLine {
+    pub from_date: String,
+    pub to_date: String,
+    pub days: i64,
+    pub principal_cents: i64,
+    pub annual_rate_bps: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub annual_rate_pct: Option<f64>,
+    pub convention: DayCountConvention,
+    pub interest_cents: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DsiRateSegment {
     pub effective_date: String,
+    #[serde(default)]
     pub annual_rate_bps: i64,
+    /// Optional sub-basis-point percentage rate (e.g., `11.375` = `11.375%`). Overrides `annualRateBps` when set.
+    #[serde(default)]
+    pub annual_rate_pct: Option<f64>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DsiReceipt {
     pub id: String,
     pub date: String,
     pub amount_cents: i64,
+    /// When true, applies the payment directly to principal while accrued interest continues carrying (#26).
+    #[serde(default)]
+    pub principal_only: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -29,7 +80,11 @@ pub struct DsiReceipt {
 pub struct DsiInput {
     pub start_date: String,
     pub principal_cents: i64,
+    #[serde(default)]
     pub annual_rate_bps: i64,
+    /// Optional sub-basis-point percentage rate (e.g., `11.375` = `11.375%`). Overrides `annualRateBps` when set.
+    #[serde(default)]
+    pub annual_rate_pct: Option<f64>,
     pub convention: DayCountConvention,
     pub rounding_mode: RoundingMode,
     #[serde(default)]
@@ -37,6 +92,34 @@ pub struct DsiInput {
     pub payments: Vec<DsiReceipt>,
     #[serde(default)]
     pub as_of: Option<String>,
+    /// Named rule for fractional cents (`PER_PAYMENT` default, or `WITHIN_BILLING_PERIOD`, #26).
+    #[serde(default)]
+    pub interest_rounding_rule: DsiInterestRoundingRule,
+    /// Optional monthly due day (1..=31) used by `WITHIN_BILLING_PERIOD` and `ACTUAL_ACTUAL_ICMA` (defaults to `startDate` day).
+    #[serde(default)]
+    pub due_day: Option<u8>,
+    /// Optional opening unpaid interest already owed as of `startDate` (mid-life onboarding, #35).
+    #[serde(default)]
+    pub opening_unpaid_interest_cents: i64,
+}
+
+impl Default for DsiInput {
+    fn default() -> Self {
+        Self {
+            start_date: String::new(),
+            principal_cents: 0,
+            annual_rate_bps: 0,
+            annual_rate_pct: None,
+            convention: DayCountConvention::Actual365,
+            rounding_mode: RoundingMode::RoundHalfEven,
+            rate_changes: Vec::new(),
+            payments: Vec::new(),
+            as_of: None,
+            interest_rounding_rule: DsiInterestRoundingRule::PerPayment,
+            due_day: None,
+            opening_unpaid_interest_cents: 0,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -73,7 +156,105 @@ pub struct DsiReport {
     pub steps: Vec<DsiStep>,
 }
 
-/// Accrue exact interest over `[from, to)` honoring any mid-interval rate changes.
+/// Accrue exact interest over `[from, to)` honoring any mid-interval rate changes,
+/// exact rate millionths (sub-basis-point rates), optional ICMA anchor day & frequency,
+/// and optional accrual-stretch trace recording.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn accrue_across_rates_exact(
+    principal_cents: i64,
+    from: Ymd,
+    to: Ymd,
+    base_rate_millionths: i64,
+    rate_changes_millionths: &[(Ymd, i64)],
+    conv: DayCountConvention,
+    mode: RoundingMode,
+    anchor_day: Option<u8>,
+    periods_per_year: u32,
+    mut trace: Option<&mut Vec<AccrualStretchLine>>,
+    note: Option<&str>,
+) -> Result<(i64, i64), String> {
+    if to <= from || principal_cents <= 0 {
+        let rate_at_end = rate_changes_millionths
+            .iter()
+            .rev()
+            .find(|(d, _)| *d <= to)
+            .map(|(_, r)| *r)
+            .unwrap_or(base_rate_millionths);
+        return Ok((0, rate_at_end));
+    }
+    let mut cursor = from;
+    let mut total_interest = 0i64;
+    let mut active_rate = rate_changes_millionths
+        .iter()
+        .rev()
+        .find(|(d, _)| *d <= from)
+        .map(|(_, r)| *r)
+        .unwrap_or(base_rate_millionths);
+
+    let mut push_seg = |s: Ymd, e: Ymd, rate_m: i64, seg_int: i64| {
+        if let Some(ref mut lines) = trace {
+            let pct = if rate_m % 100 != 0 {
+                Some((rate_m as f64) / 10_000.0)
+            } else {
+                None
+            };
+            lines.push(AccrualStretchLine {
+                from_date: s.to_iso(),
+                to_date: e.to_iso(),
+                days: days_between_convention(s, e, conv),
+                principal_cents,
+                annual_rate_bps: (rate_m + 50) / 100,
+                annual_rate_pct: pct,
+                convention: conv,
+                interest_cents: seg_int,
+                note: note.map(|n| n.to_string()),
+            });
+        }
+    };
+
+    for &(rc_date, rc_rate) in rate_changes_millionths {
+        if rc_date > cursor && rc_date < to {
+            let seg = try_interest_cents_exact(
+                principal_cents,
+                active_rate,
+                cursor,
+                rc_date,
+                conv,
+                mode,
+                anchor_day,
+                periods_per_year,
+            )?;
+            push_seg(cursor, rc_date, active_rate, seg);
+            total_interest = checked_add_i64(total_interest, seg, "accruedInterestCents")?;
+            cursor = rc_date;
+            active_rate = rc_rate;
+        } else if rc_date <= cursor {
+            active_rate = rc_rate;
+        }
+    }
+    let tail = try_interest_cents_exact(
+        principal_cents,
+        active_rate,
+        cursor,
+        to,
+        conv,
+        mode,
+        anchor_day,
+        periods_per_year,
+    )?;
+    push_seg(cursor, to, active_rate, tail);
+    total_interest = checked_add_i64(total_interest, tail, "accruedInterestCents")?;
+
+    let end_rate = rate_changes_millionths
+        .iter()
+        .rev()
+        .find(|(d, _)| *d <= to)
+        .map(|(_, r)| *r)
+        .unwrap_or(active_rate);
+    Ok((total_interest, end_rate))
+}
+
+/// Accrue exact interest over `[from, to)` honoring any mid-interval rate changes (integer bps wrapper).
 pub(crate) fn accrue_across_rates(
     principal_cents: i64,
     from: Ymd,
@@ -83,53 +264,55 @@ pub(crate) fn accrue_across_rates(
     conv: DayCountConvention,
     mode: RoundingMode,
 ) -> Result<(i64, i64), String> {
-    if to <= from || principal_cents <= 0 {
-        let rate_at_end = rate_changes
-            .iter()
-            .rev()
-            .find(|(d, _)| *d <= to)
-            .map(|(_, r)| *r)
-            .unwrap_or(base_rate_bps);
-        return Ok((0, rate_at_end));
-    }
-    // Collect active boundary dates strictly inside (from, to)
-    let mut cursor = from;
-    let mut total_interest = 0i64;
-    let mut active_rate = rate_changes
-        .iter()
-        .rev()
-        .find(|(d, _)| *d <= from)
-        .map(|(_, r)| *r)
-        .unwrap_or(base_rate_bps);
+    let rc_m: Vec<(Ymd, i64)> = rate_changes.iter().map(|&(d, r)| (d, r * 100)).collect();
+    let (int_c, end_m) = accrue_across_rates_exact(
+        principal_cents,
+        from,
+        to,
+        base_rate_bps * 100,
+        &rc_m,
+        conv,
+        mode,
+        None,
+        12,
+        None,
+        None,
+    )?;
+    Ok((int_c, end_m / 100))
+}
 
-    for &(rc_date, rc_rate) in rate_changes {
-        if rc_date > cursor && rc_date < to {
-            let seg = try_interest_cents_for_interval(
-                principal_cents,
-                active_rate,
-                cursor,
-                rc_date,
-                conv,
-                mode,
-            )?;
-            total_interest = checked_add_i64(total_interest, seg, "accruedInterestCents")?;
-            cursor = rc_date;
-            active_rate = rc_rate;
-        } else if rc_date <= cursor {
-            active_rate = rc_rate;
-        }
+fn next_due_date_after(d: Ymd, due_day: u8) -> Option<Ymd> {
+    let this_month_due = Ymd::new(d.year, d.month, due_day.min(days_in_month(d.year, d.month)))?;
+    if this_month_due > d {
+        return Some(this_month_due);
     }
-    let tail = try_interest_cents_for_interval(principal_cents, active_rate, cursor, to, conv, mode)?;
-    total_interest = checked_add_i64(total_interest, tail, "accruedInterestCents")?;
+    let total = d.year.checked_mul(12)?.checked_add(d.month as i32)?;
+    let ny = total.div_euclid(12);
+    if !(1..=9999).contains(&ny) {
+        return None;
+    }
+    let nm = (total.rem_euclid(12) + 1) as u8;
+    Ymd::new(ny, nm, due_day.min(days_in_month(ny, nm)))
+}
 
-    // Rate active on `to` itself (if a rate change lands exactly on `to`)
-    let end_rate = rate_changes
-        .iter()
-        .rev()
-        .find(|(d, _)| *d <= to)
-        .map(|(_, r)| *r)
-        .unwrap_or(active_rate);
-    Ok((total_interest, end_rate))
+fn add_exact_fraction(num: &mut i128, den: &mut i128, add_n: i128, add_d: i128) -> Result<(), String> {
+    if add_n == 0 {
+        return Ok(());
+    }
+    let g1 = gcd_i128(*den, add_d);
+    let d1 = *den / g1;
+    let d2 = add_d / g1;
+    let new_n = num
+        .checked_mul(d2)
+        .and_then(|a| add_n.checked_mul(d1).and_then(|b| a.checked_add(b)))
+        .ok_or_else(|| "WithinBillingPeriod exact interest numerator overflow".to_string())?;
+    let new_d = (*den)
+        .checked_mul(d2)
+        .ok_or_else(|| "WithinBillingPeriod exact interest denominator overflow".to_string())?;
+    let g2 = gcd_i128(new_n, new_d);
+    *num = new_n / g2;
+    *den = new_d / g2;
+    Ok(())
 }
 
 /// Replay a Daily Simple Interest (DSI) loan chronologically.
@@ -141,18 +324,21 @@ pub fn replay_dsi_loan(input: &DsiInput) -> Result<DsiReport, String> {
     if !(1..=MAX_MONETARY_CENTS).contains(&input.principal_cents) {
         return Err(format!("principalCents must be 1..{}", MAX_MONETARY_CENTS));
     }
-    if !(0..=100_000).contains(&input.annual_rate_bps) {
-        return Err("annualRateBps must be 0..100000".into());
+    if !(0..=MAX_MONETARY_CENTS).contains(&input.opening_unpaid_interest_cents) {
+        return Err(format!("openingUnpaidInterestCents must be 0..{}", MAX_MONETARY_CENTS));
+    }
+    let base_rate_m = resolve_rate_millionths(input.annual_rate_bps, input.annual_rate_pct)?;
+    let due_day = input.due_day.unwrap_or(start.day);
+    if !(1..=31).contains(&due_day) {
+        return Err("dueDay must be 1..=31".into());
     }
 
     let mut rates: Vec<(Ymd, i64)> = Vec::with_capacity(input.rate_changes.len());
     for rc in &input.rate_changes {
         let d = Ymd::parse(&rc.effective_date)
             .ok_or_else(|| format!("Invalid rate change date: {}", rc.effective_date))?;
-        if !(0..=100_000).contains(&rc.annual_rate_bps) {
-            return Err("Rate change annualRateBps must be 0..100000".into());
-        }
-        rates.push((d, rc.annual_rate_bps));
+        let rm = resolve_rate_millionths(rc.annual_rate_bps, rc.annual_rate_pct)?;
+        rates.push((d, rm));
     }
     rates.sort_by_key(|(d, _)| *d);
 
@@ -185,8 +371,122 @@ pub fn replay_dsi_loan(input: &DsiInput) -> Result<DsiReport, String> {
     };
 
     let mut principal = input.principal_cents;
-    let mut unpaid_interest = 0i64;
+    let mut unpaid_interest = input.opening_unpaid_interest_cents;
     let mut last_date = start;
+    // State for WITHIN_BILLING_PERIOD exact accumulation
+    let mut period_exact_num: i128 = 0;
+    let mut period_exact_den: i128 = 1;
+    let mut period_booked_cents: i64 = 0;
+
+    let accrue_span = |prin: i64,
+                       from: Ymd,
+                       to: Ymd,
+                       exact_num: &mut i128,
+                       exact_den: &mut i128,
+                       booked: &mut i64|
+     -> Result<(i64, i64), String> {
+        if input.interest_rounding_rule == DsiInterestRoundingRule::PerPayment {
+            let (acc, end_m) = accrue_across_rates_exact(
+                prin,
+                from,
+                to,
+                base_rate_m,
+                &rates,
+                input.convention,
+                input.rounding_mode,
+                Some(due_day),
+                12,
+                None,
+                None,
+            )?;
+            return Ok((acc, (end_m + 50) / 100));
+        }
+
+        // WITHIN_BILLING_PERIOD: accumulate exact interest since last due date; book rounded delta
+        // at each due date (resetting to 0) and at `to`.
+        let end_rate_m = rates
+            .iter()
+            .rev()
+            .find(|(d, _)| *d <= to)
+            .map(|(_, r)| *r)
+            .unwrap_or(base_rate_m);
+        if to <= from {
+            return Ok((0, (end_rate_m + 50) / 100));
+        }
+
+        // Collect all split points in (from, to]: rate changes + monthly due dates + `to`
+        let mut splits: Vec<(Ymd, bool)> = Vec::new();
+        let mut cursor_due = from;
+        while let Some(nd) = next_due_date_after(cursor_due, due_day) {
+            if nd > to {
+                break;
+            }
+            splits.push((nd, true));
+            cursor_due = nd;
+        }
+        for &(rc_d, _) in &rates {
+            if rc_d > from && rc_d < to {
+                splits.push((rc_d, false));
+            }
+        }
+        splits.push((to, false));
+        splits.sort_by_key(|(d, is_due)| (*d, !*is_due));
+
+        // Deduplicate by date, preserving `is_due = true` if a due date coincides with rate change / `to`
+        let mut merged: Vec<(Ymd, bool)> = Vec::new();
+        for (d, is_due) in splits {
+            if let Some(last) = merged.last_mut() {
+                if last.0 == d {
+                    last.1 = last.1 || is_due;
+                    continue;
+                }
+            }
+            merged.push((d, is_due));
+        }
+
+        let mut step_accrued = 0i64;
+        let mut cur = from;
+        for (seg_end, is_due) in merged {
+            if seg_end > cur && prin > 0 {
+                let active_m = rates
+                    .iter()
+                    .rev()
+                    .find(|(d, _)| *d <= cur)
+                    .map(|(_, r)| *r)
+                    .unwrap_or(base_rate_m);
+                let (yf_n, yf_d) = year_fraction_with_anchor(cur, seg_end, input.convention, Some(due_day), 12);
+                let seg_n = (prin as i128)
+                    .checked_mul(active_m as i128)
+                    .and_then(|v| v.checked_mul(yf_n))
+                    .ok_or_else(|| "WithinBillingPeriod interest numerator overflow".to_string())?;
+                let seg_d = RATE_MILLIONTHS_DENOM
+                    .checked_mul(yf_d)
+                    .ok_or_else(|| "WithinBillingPeriod interest denominator overflow".to_string())?;
+                add_exact_fraction(exact_num, exact_den, seg_n, seg_d)?;
+            }
+            if is_due {
+                let target = i128_to_i64_checked(
+                    round_rational(*exact_num, *exact_den, input.rounding_mode),
+                    "withinBillingPeriodInterestCents",
+                )?;
+                let delta = checked_sub_i64(target, *booked, "withinBillingPeriodDeltaCents")?;
+                step_accrued = checked_add_i64(step_accrued, delta, "accruedInterestCents")?;
+                *exact_num = 0;
+                *exact_den = 1;
+                *booked = 0;
+            } else if seg_end == to {
+                let target = i128_to_i64_checked(
+                    round_rational(*exact_num, *exact_den, input.rounding_mode),
+                    "withinBillingPeriodInterestCents",
+                )?;
+                let delta = checked_sub_i64(target, *booked, "withinBillingPeriodDeltaCents")?;
+                step_accrued = checked_add_i64(step_accrued, delta, "accruedInterestCents")?;
+                *booked = target;
+            }
+            cur = seg_end;
+        }
+        Ok((step_accrued, (end_rate_m + 50) / 100))
+    };
 
     let mut total_accrued_interest = 0i64;
     let mut total_paid_interest = 0i64;
@@ -197,24 +497,30 @@ pub fn replay_dsi_loan(input: &DsiInput) -> Result<DsiReport, String> {
         let opening_principal = principal;
         let opening_unpaid = unpaid_interest;
         let days_elapsed = days_between_convention(last_date, pay_date, input.convention);
-        let (accrued, eff_rate) = accrue_across_rates(
+        let (accrued, eff_rate) = accrue_span(
             principal,
             last_date,
             pay_date,
-            input.annual_rate_bps,
-            &rates,
-            input.convention,
-            input.rounding_mode,
+            &mut period_exact_num,
+            &mut period_exact_den,
+            &mut period_booked_cents,
         )?;
         total_accrued_interest = checked_add_i64(total_accrued_interest, accrued, "totalAccruedInterestCents")?;
         let interest_due = checked_add_i64(unpaid_interest, accrued, "interestDueCents")?;
 
-        let applied_interest = p.amount_cents.min(interest_due);
-        let remaining_after_interest = p.amount_cents - applied_interest;
-        unpaid_interest = interest_due - applied_interest;
-
-        let applied_principal = remaining_after_interest.min(principal);
-        principal -= applied_principal;
+        let (applied_interest, applied_principal) = if p.principal_only {
+            unpaid_interest = interest_due;
+            let ap = p.amount_cents.min(principal);
+            principal -= ap;
+            (0i64, ap)
+        } else {
+            let ai = p.amount_cents.min(interest_due);
+            let rem = p.amount_cents - ai;
+            unpaid_interest = interest_due - ai;
+            let ap = rem.min(principal);
+            principal -= ap;
+            (ai, ap)
+        };
 
         total_paid_interest = checked_add_i64(total_paid_interest, applied_interest, "totalPaidInterestCents")?;
         total_paid_principal = checked_add_i64(total_paid_principal, applied_principal, "totalPaidPrincipalCents")?;
@@ -240,14 +546,13 @@ pub fn replay_dsi_loan(input: &DsiInput) -> Result<DsiReport, String> {
     // Accrue trailing interest from last payment to `as_of` if `as_of > last_date`
     let mut trailing_interest = 0i64;
     if as_of > last_date && principal > 0 {
-        let (accrued, _) = accrue_across_rates(
+        let (accrued, _) = accrue_span(
             principal,
             last_date,
             as_of,
-            input.annual_rate_bps,
-            &rates,
-            input.convention,
-            input.rounding_mode,
+            &mut period_exact_num,
+            &mut period_exact_den,
+            &mut period_booked_cents,
         )?;
         trailing_interest = accrued;
         total_accrued_interest = checked_add_i64(total_accrued_interest, accrued, "totalAccruedInterestCents")?;
@@ -726,6 +1031,9 @@ pub fn evaluate_dsi_three_view(input: &DsiReamortInput) -> Result<DsiReamortRepo
         let basis_days: i128 = match input.convention {
             DayCountConvention::ActualActual | DayCountConvention::ThirtyActual => {
                 crate::date::days_in_year(per_diem_date.year) as i128
+            }
+            DayCountConvention::ActualActualIcma => {
+                12 * (days_in_month(per_diem_date.year, per_diem_date.month) as i128)
             }
             DayCountConvention::Actual365 => 365,
             DayCountConvention::Actual360

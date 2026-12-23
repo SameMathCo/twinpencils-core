@@ -110,16 +110,18 @@ for (const sym of runtimeExports) {
   }
 }
 const wasmFns = [...wasmDtsText.matchAll(/^export function (\w+)\(/gm)].map((m) => m[1]).filter((n) => n !== 'initSync');
-assert.equal(wasmFns.length, 20);
+assert.equal(wasmFns.length, 24);
 for (const wfn of wasmFns) {
   assert.ok(fullLlms.includes(wfn), `WASM export ${wfn} missing from llms-full.txt`);
 }
 for (const fn of [
   'coreVersion', 'calculateFixedMonthly', 'calculateLoanSchedule', 'validateTransactionLog',
-  'verifyLoan', 'verifyPortfolio', 'replayFeeLedger', 'compareFeeLedger', 'compareCalendars',
+  'verifyLoan', 'verifyPortfolio', 'explainLoanDifferences', 'explainPortfolioDifferences',
+  'replayFeeLedger', 'compareFeeLedger', 'compareCalendars',
   'checkCalendarAdditivity', 'calculatePayoffQuote', 'compareRoundingModes', 'simulateRoundingLifecycle',
   'inferRoundingPolicy', 'evaluatePaymentTiming', 'inferPaymentTiming', 'replayDsiLoan',
-  'evaluateDsiThreeView', 'evaluateServicingLoan', 'certifyServicingLoan',
+  'evaluateDsiThreeView', 'evaluateServicingLoan', 'evaluateServicingPortfolio',
+  'generatePayoffSchedule', 'certifyServicingLoan',
 ]) {
   assert.equal(typeof core[fn], 'function');
   assert.ok(fullLlms.includes(`${fn}(`));

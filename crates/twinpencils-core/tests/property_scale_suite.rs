@@ -140,6 +140,7 @@ fn base_servicing_loan(
         due_date_overrides: vec![],
         convert_excess_to_principal: false,
         pre_bill_days: 0,
+        ..Default::default()
     }
 }
 
@@ -301,10 +302,12 @@ fn prop_family_2_servicing_dsi_differential_and_certificate_oracle() {
                 effective_date: eff.to_iso(),
                 annual_rate_bps: new_bps,
                 label: format!("R{}", r),
+                ..Default::default()
             });
             dsi_rates.push(DsiRateSegment {
                 effective_date: eff.to_iso(),
                 annual_rate_bps: new_bps,
+                ..Default::default()
             });
         }
 
@@ -327,11 +330,13 @@ fn prop_family_2_servicing_dsi_differential_and_certificate_oracle() {
                 is_adhoc_refund: false,
                 refunds: vec![],
                 note: String::new(),
+                ..Default::default()
             });
             dsi_payments.push(DsiReceipt {
                 id: format!("D{}", d),
                 date: dep_date.to_iso(),
                 amount_cents: amt,
+                ..Default::default()
             });
         }
 
@@ -346,6 +351,7 @@ fn prop_family_2_servicing_dsi_differential_and_certificate_oracle() {
             rate_changes: dsi_rates.clone(),
             payments: dsi_payments.clone(),
             as_of: Some(snapshot.to_iso()),
+            ..Default::default()
         })
         .unwrap_or_else(|e| panic!("F2 case {} replay_dsi failed: {}", i, e));
 
@@ -383,17 +389,20 @@ fn prop_family_2_servicing_dsi_differential_and_certificate_oracle() {
             is_adhoc_refund: false,
             refunds: vec![],
             note: String::new(),
+            ..Default::default()
         });
         with_future.rate_overrides.push(ServicingRateOverride {
             effective_date: fut_date.to_iso(),
             annual_rate_bps: 0,
             label: "FutureRate".into(),
+            ..Default::default()
         });
         with_future.balance_modifications.push(ServicingBalanceMod {
             id: "FUT_BM".into(),
             effective_date: fut_date.to_iso(),
             amount_cents: -(principal / 3),
             reason: "FutureWriteDown".into(),
+            ..Default::default()
         });
         let rep_fut = evaluate_servicing_loan(&with_future).unwrap();
         assert_eq!(rep.summary.remaining_principal_cents, rep_fut.summary.remaining_principal_cents);
@@ -413,6 +422,7 @@ fn prop_family_2_servicing_dsi_differential_and_certificate_oracle() {
             is_adhoc_refund: false,
             refunds: vec![],
             note: String::new(),
+            ..Default::default()
         });
         let rep_extra = evaluate_servicing_loan(&extra_dep).unwrap();
         let max_rate = loan
@@ -438,6 +448,7 @@ fn prop_family_2_servicing_dsi_differential_and_certificate_oracle() {
             effective_date: extra_date.to_iso(),
             amount_cents: extra_amt,
             reason: "NSF".into(),
+            ..Default::default()
         });
         let rep_ref = evaluate_servicing_loan(&refunded).unwrap();
         assert_eq!(rep_ref.summary.payoff_quote_cents, rep.summary.payoff_quote_cents);
@@ -523,6 +534,7 @@ fn prop_family_3_servicing_amortized_allocations_and_invariance_oracle() {
                 effective_date: mod_date.to_iso(),
                 amount_cents: delta,
                 reason: "Adjustment".into(),
+                ..Default::default()
             });
         }
         let n_deps = rng.range_u32(0, 4);
@@ -537,6 +549,7 @@ fn prop_family_3_servicing_amortized_allocations_and_invariance_oracle() {
                     effective_date: dep_date.add_days(rng.range_i64(0, 5)).to_iso(),
                     amount_cents: ref_amt,
                     reason: "PartialRefund".into(),
+                    ..Default::default()
                 });
             }
             loan.deposits.push(ServicingDeposit {
@@ -549,6 +562,7 @@ fn prop_family_3_servicing_amortized_allocations_and_invariance_oracle() {
                 is_adhoc_refund: false,
                 refunds,
                 note: String::new(),
+                ..Default::default()
             });
         }
 
@@ -557,13 +571,13 @@ fn prop_family_3_servicing_amortized_allocations_and_invariance_oracle() {
 
         for b in &rep.bills {
             assert_eq!(b.paid_fees_cents + b.paid_interest_cents + b.paid_principal_cents, b.total_paid_cents);
-            assert!(b.total_paid_cents <= b.total_due_cents);
+            assert!(b.total_paid_cents <= b.total_due_cents + b.scheduled_fees_cents);
             if rep.highlights.is_paid_in_full {
                 assert_eq!(b.remaining_due_cents, 0);
                 assert_eq!(b.days_past_due, 0);
                 assert_eq!(b.status, "PAID");
             } else {
-                assert_eq!(b.total_due_cents - b.total_paid_cents, b.remaining_due_cents);
+                assert_eq!((b.total_due_cents - b.total_paid_cents).max(0), b.remaining_due_cents);
             }
         }
 
@@ -597,6 +611,7 @@ fn prop_family_3_servicing_amortized_allocations_and_invariance_oracle() {
             effective_date: fut_date.to_iso(),
             amount_cents: -(principal / 4),
             reason: "Future".into(),
+            ..Default::default()
         });
         fut.deposits.push(ServicingDeposit {
             id: "FUT_D".into(),
@@ -608,6 +623,7 @@ fn prop_family_3_servicing_amortized_allocations_and_invariance_oracle() {
             is_adhoc_refund: false,
             refunds: vec![],
             note: String::new(),
+            ..Default::default()
         });
         let rep_fut = evaluate_servicing_loan(&fut).unwrap();
         assert_eq!(rep.summary.remaining_principal_cents, rep_fut.summary.remaining_principal_cents);
@@ -623,6 +639,7 @@ fn prop_family_3_servicing_amortized_allocations_and_invariance_oracle() {
             effective_date: start.add_days(45).to_iso(),
             annual_rate_bps: 0,
             label: "HardshipMod".into(),
+            ..Default::default()
         });
         let rep_mod_tila = evaluate_servicing_loan(&mod_tila).unwrap();
         assert_eq!(rep.tila.annual_percentage_rate_bps, rep_mod_tila.tila.annual_percentage_rate_bps);
@@ -665,6 +682,7 @@ fn prop_family_3_servicing_amortized_allocations_and_invariance_oracle() {
                     is_adhoc_refund: false,
                     refunds: vec![],
                     note: String::new(),
+                    ..Default::default()
                 }],
                 payment_frequency: PaymentFrequency::Monthly,
                 interest_only_periods: 0,
@@ -675,6 +693,7 @@ fn prop_family_3_servicing_amortized_allocations_and_invariance_oracle() {
                 due_date_overrides: vec![],
                 convert_excess_to_principal: false,
                 pre_bill_days: 0,
+                ..Default::default()
             };
             let ep_rep = evaluate_servicing_loan(&ep_loan).unwrap();
             let ep_cert = certify_servicing_loan(&ep_loan).unwrap();
@@ -922,9 +941,9 @@ fn prop_family_6_dsi_three_view_partial_payment_and_boundary_oracle() {
             rounding_mode: RoundingMode::RoundHalfEven,
             rate_changes: vec![],
             payments: vec![
-                DsiReceipt { id: "P1".into(), date: "2025-02-01".into(), amount_cents: 100 },
-                DsiReceipt { id: "P2".into(), date: "2025-03-01".into(), amount_cents: 100 },
-                DsiReceipt { id: "P3".into(), date: "2025-04-01".into(), amount_cents: 100 },
+                DsiReceipt { id: "P1".into(), date: "2025-02-01".into(), amount_cents: 100, ..Default::default() },
+                DsiReceipt { id: "P2".into(), date: "2025-03-01".into(), amount_cents: 100, ..Default::default() },
+                DsiReceipt { id: "P3".into(), date: "2025-04-01".into(), amount_cents: 100, ..Default::default() },
             ],
         })
         .unwrap();
@@ -937,8 +956,8 @@ fn prop_family_6_dsi_three_view_partial_payment_and_boundary_oracle() {
         let p_a = rng.range_i64(1_000, (principal / 5).max(2_000));
         let p_b = rng.range_i64(100, 1_000);
         let two_parts = vec![
-            DsiReceipt { id: "PA".into(), date: "2025-01-05".into(), amount_cents: p_a },
-            DsiReceipt { id: "PB".into(), date: "2025-01-28".into(), amount_cents: p_b },
+            DsiReceipt { id: "PA".into(), date: "2025-01-05".into(), amount_cents: p_a, ..Default::default() },
+            DsiReceipt { id: "PB".into(), date: "2025-01-28".into(), amount_cents: p_b, ..Default::default() },
         ];
         let tv_two = evaluate_dsi_three_view(&DsiReamortInput {
             start_date: start.to_iso(),
@@ -961,6 +980,7 @@ fn prop_family_6_dsi_three_view_partial_payment_and_boundary_oracle() {
             rate_changes: vec![],
             payments: two_parts,
             as_of: Some("2025-02-01".into()),
+            ..Default::default()
         })
         .unwrap();
         if tv_two.rows[0].term_status != "PAID" {
@@ -989,6 +1009,7 @@ fn prop_family_6_dsi_three_view_partial_payment_and_boundary_oracle() {
                     id: r.due_date.clone(),
                     date: r.due_date.clone(),
                     amount_cents: sched_m.regular_payment_cents,
+                    ..Default::default()
                 })
                 .collect();
             let as_of_resumed = start.add_months(10, Some(start.day)).add_days(10);
@@ -1069,8 +1090,10 @@ fn prop_family_7_payment_timing_dsi_parity_and_holiday_oracle() {
                 id: "P1".into(),
                 date: pay_day.to_iso(),
                 amount_cents: payment,
+                ..Default::default()
             }],
             as_of: Some(end_day.to_iso()),
+            ..Default::default()
         })
         .unwrap();
         assert_eq!(z0.total_interest_cents, dsi.total_accrued_interest_cents);
@@ -1078,5 +1101,144 @@ fn prop_family_7_payment_timing_dsi_parity_and_holiday_oracle() {
         let foren = infer_payment_timing_rule(&input, dsi.total_accrued_interest_cents).unwrap();
         assert!(!foren.exact_matches.is_empty());
         assert!(!foren.diagnosis.to_lowercase().contains("unlawful"));
+    }
+}
+
+#[test]
+fn prop_family_8_issues_23_29_30_31_32_37_servicing_invariants() {
+    let cases = 150 * prop_scale();
+    let mut rng = Rng::from_env(8);
+
+    for i in 0..cases {
+        let start = rand_date(&mut rng, 2024, 2026);
+        let principal = rng.range_i64(50_000, 3_000_000);
+        let rate_bps = rng.range_i64(600, 3_600);
+        let term = rng.range_u32(6, 36);
+        let model = if rng.chance(1, 2) {
+            BillingModel::DailySimpleInterest
+        } else {
+            BillingModel::Amortized
+        };
+        let conv = if rng.chance(1, 3) {
+            DayCountConvention::ActualActualIcma
+        } else {
+            *rng.pick(&ALL_CONVS)
+        };
+        let mode = *rng.pick(&RoundingMode::ALL);
+
+        // 1. #23 + #32: On-time borrower with random dated late fee & low agreed payment NEVER shows past due
+        let mut on_time = base_servicing_loan(
+            format!("F8-OT-{}", i),
+            start,
+            start.add_months(3, Some(start.day)).add_days(5),
+            principal,
+            rate_bps,
+            term,
+            model,
+            AllocationStrategy::Fifo,
+            conv,
+            mode,
+        );
+        let probe = evaluate_servicing_loan(&on_time).unwrap();
+        let low_pmt = (probe.summary.regular_payment_cents / 3).max(500);
+        if rng.chance(1, 2) {
+            on_time.contract_payment_cents = Some(low_pmt);
+        }
+        let sched_probe = evaluate_servicing_loan(&on_time).unwrap();
+        for b in sched_probe.bills.iter().take(3) {
+            on_time.deposits.push(ServicingDeposit {
+                id: format!("OT-{}", b.bill_no),
+                effective_date: b.due_date.clone(),
+                amount_cents: b.total_due_cents,
+                ..Default::default()
+            });
+        }
+        on_time.fees.push(twinpencils_core::servicing::ServicingDatedFee {
+            id: "F1".into(),
+            effective_date: start.add_days(20).to_iso(),
+            amount_cents: rng.range_i64(500, 3_500),
+            kind: twinpencils_core::servicing::DatedFeeKind::Late,
+            label: "Late".into(),
+            waived_date: None,
+            entered_date: None,
+        });
+        let ot_rep = evaluate_servicing_loan(&on_time).unwrap();
+        assert_eq!(ot_rep.summary.total_past_due_cents, 0, "F8 case {}: on-time borrower past due!", i);
+        assert_eq!(certify_servicing_loan(&on_time).unwrap().status, "CERTIFIED");
+
+        // 2. #29: convertExcessToPrincipal -> extra on Bill 1 + missed Bill 2 MUST show Bill 2 past due
+        let mut ex_loan = base_servicing_loan(
+            format!("F8-EX-{}", i),
+            start,
+            start.add_months(2, Some(start.day)).add_days(5),
+            principal,
+            rate_bps,
+            term,
+            model,
+            AllocationStrategy::Fifo,
+            conv,
+            mode,
+        );
+        ex_loan.convert_excess_to_principal = true;
+        let b1_due = probe.bills[0].due_date.clone();
+        let b1_amt = probe.bills[0].total_due_cents;
+        let extra = rng.range_i64(b1_amt + 1_000, (principal / 2).max(b1_amt + 2_000));
+        ex_loan.deposits.push(ServicingDeposit {
+            id: "EX1".into(),
+            effective_date: b1_due,
+            amount_cents: extra,
+            ..Default::default()
+        });
+        let ex_rep = evaluate_servicing_loan(&ex_loan).unwrap();
+        if !ex_rep.highlights.is_paid_in_full {
+            assert!(
+                ex_rep.summary.total_past_due_cents > 0,
+                "F8 case {} ({:?}): missed Bill 2 after excess-to-principal showed $0 past due!",
+                i, model
+            );
+        }
+        let ex_cert = certify_servicing_loan(&ex_loan).unwrap();
+        assert_eq!(
+            ex_cert.status, "CERTIFIED",
+            "F8 EX case {} ({:?}/{:?}) cert failed: {:?}",
+            i,
+            model,
+            conv,
+            ex_cert.invariants.iter().filter(|inv| !inv.passed).collect::<Vec<_>>()
+        );
+
+        // 3. #30: Amortized early payoff quote stays $0 & overpayment constant on later snapshot dates
+        if i % 3 == 0 {
+            let pay_d = start.add_days(rng.range_i64(10, 45));
+            let mut ep = base_servicing_loan(
+                format!("F8-EP-{}", i),
+                start,
+                pay_d,
+                principal,
+                rate_bps,
+                term,
+                BillingModel::Amortized,
+                AllocationStrategy::Fifo,
+                conv,
+                mode,
+            );
+            let q = evaluate_servicing_loan(&ep).unwrap().summary.payoff_quote_cents;
+            let over = rng.range_i64(0, 10_000);
+            ep.deposits.push(ServicingDeposit {
+                id: "PO".into(),
+                effective_date: pay_d.to_iso(),
+                amount_cents: q + over,
+                ..Default::default()
+            });
+            let r1 = evaluate_servicing_loan(&ep).unwrap();
+            let mut ep_later = ep.clone();
+            ep_later.snapshot_date = pay_d.add_days(rng.range_i64(30, 180)).to_iso();
+            let r2 = evaluate_servicing_loan(&ep_later).unwrap();
+            assert_eq!(r1.summary.payoff_quote_cents, 0);
+            assert_eq!(r2.summary.payoff_quote_cents, 0, "F8 case {}: early payoff re-accrued!", i);
+            assert_eq!(r1.summary.unallocated_overpayment_cents, over);
+            assert_eq!(r2.summary.unallocated_overpayment_cents, over);
+            assert_eq!(certify_servicing_loan(&ep_later).unwrap().status, "CERTIFIED");
+        }
     }
 }

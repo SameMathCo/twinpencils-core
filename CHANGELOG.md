@@ -4,7 +4,41 @@ All notable changes to `twinpencils-core`, `twinpencils-wasm`, `twinpencils-cli`
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.1.3] - 2026-12-22
+## [0.2.0] - 2026-12-22
+
+### Behavioral & Numeric Changes (Before vs. After per #28)
+
+| Area | Example Input | v0.1.3 Behavior | v0.2.0 Behavior | Issue |
+| --- | --- | --- | --- | --- |
+| Interest > payment capping | `$10,000 @ 36%`, `$200/mo` agreed payment, paid on time | Billed `$300.00` (above payment), marked borrower `$100.00` past due | Caps bill at `$200.00`, carries `$100.00` unpaid interest forward without compounding, `$0.00` past due | #23 |
+| Real-date level payment solver | `$10,000 @ 12%`, 12m, `ACTUAL_365` from `2026-01-15` | Used 30/360 `$888.49`, leaving balloon/shortfall jump on bill 12 | Solves exact level payment on real due dates (`$888.45`), plus optional `contractPaymentCents` | #24 |
+| Reg Z Appendix J month-end/Feb | `$10,000`, `2026-01-31`, 12x `$888.49` month-end series | Measured each date independently -> `11.88%` | Uses series measuring day per Appendix J `(b)(3)(iv)` -> exact `12.00%` (18/18 published CFR examples pass) | #27 |
+| Excess-to-principal curtailment | `$10,000 @ 12%`, `convertExcessToPrincipal: true`, extra payment on Bill 1 then Bill 2 missed | DSI ignored flag & Amortized advanced future bills -> `$0.00` past due | Both DSI & Amortized curtail principal without advancing future bills -> Bill 2 past due; `$0` trailing bills excluded from `billsPaid` | #29 |
+| Amortized early payoff settlement | `$10,000 @ 12%`, paid `$10,400` on `2026-02-01`, snapshot `2026-03-15` | Overpayment dropped from `$300.00` to `$206.66` as later snapshots re-accrued | Settles on payment date (`paidOffDate: "2026-02-01"`), overpayment stays `$300.00` & payoff stays `$0.00` on all later snapshots | #30 |
+| Payment-date invariance | `LIFO` / `EQUAL_DISTRIBUTION` / `AMORTIZED` with later balance mod | Allocations and `loanPrincipalBeforeCents` shifted with `snapshotDate` | Anchored strictly to payment `effectiveDate`; immutable across later snapshot dates | #31 |
+| Unpaid fee delinquency default | Loan with `$15.00` late fee, borrower pays full regular installment | Marked borrower `$15.00` past due (cascading delinquency) | Default `feesCountTowardDelinquency: false` (`16 CFR § 444.4`): `$0.00` past due, `$15.00` tracked in `summary.unpaidFeesCents` & payoff | #32 |
+| Due-day 29th–31st Feb/Mar 30/360 | `$10,000 @ 12%`, 12m, made `2025-12-30` (`THIRTY_360` / `THIRTY_360_US`) | Billed `$85.97` Feb & `$89.70` Mar (28d/32d) | Due-day-aware Feb-EOM rule: exact `$92.12` Feb & `$84.15` Mar (30d/30d across all due days 1..=31, normal & leap years) | #42 |
+
+### Added
+- **Billing Model `MONTHLY_ON_BALANCE` ("Flexible Amortization", #44):** Added third billing model (`billingModel: 'MONTHLY_ON_BALANCE'`) with configurable `earlyPaymentWindowDays` (default `15`). Bills exact `1/12` of the yearly rate on the real unpaid principal on each due date (payment-date invariant between due dates), handles early payments within the configurable window, lowers next-bill interest immediately on extra principal, accrues partial-month payoff interest using the contract day-count convention (#37), honors skipped-bill rules (`WAIVED` vs 1 month), and is supported across `evaluateServicingLoan`, `certifyServicingLoan`, `verifyLoan`, and `verifyPortfolio`.
+- **Day Count `ACTUAL_ACTUAL_ICMA` (#37):** Period-anchored Actual/Actual ICMA convention across `calendar`, `dsi`, `servicing`, `verify`, and `formal_proofs` (7 conventions total).
+- **DSI Billing-Period Rounding & Principal-Only Payments (#26):** Added `interestRoundingRule: 'PER_PAYMENT' | 'WITHIN_BILLING_PERIOD'`, `dueDay`, `openingUnpaidInterestCents`, and `DsiReceipt.principalOnly` in `replayDsiLoan`.
+- **Daily-Interest Portfolio Verification & Forensic Cause Explanation (#25, #38):**
+  - Extended `verifyLoan` / `verifyPortfolio` with `billingModel`, `convention`, `roundingMode`, `contractPaymentCents`, `toleranceCents`, `dueDay`, `interestRoundingRule`, `rateChanges`, `fees`, 0-payment loan support, per-loan error isolation (`errors[]`), `checked`, `matched`, `largestDifference`, and `coreVersion`.
+  - Added `explainLoanDifferences` and `explainPortfolioDifferences` identifying exact-to-the-cent root causes (`DAY_COUNT`, `PAYMENT_DATE`, `RATE_CHANGE_DATE`, `SPLIT_REVERSED`, `FEE_SKIPPED`, `ROUNDING_MODE`, `INPUT_LIMITATION`), continuing from reported balance after each divergence, ranking by `laterPaymentsExplained`, and grouping portfolio loans by cause.
+- **Dated Fees, Dated Interest Adjustments, Mid-Life Onboarding, Dated Changes, Payment Rules & Batch APIs (#33, #34, #35, #36, #40, #41):**
+  - Dated `fees` (`effectiveDate`, `waivedDate`, `kind`) and `feeLedger` output on servicing reports (#33).
+  - Dated `interestAdjustments` (`id`, `effectiveDate`, signed `amountCents`, `reason`, `enteredDate`) plus optional `interestAdjustmentCreditToPrincipal`, `summary.totalInterestAdjustmentsCents`, and `report.interestAdjustments` (#41).
+  - Dated `changes` (`SKIP`, `DUE_DATE`, `PAYMENT`, `RATE` including SCRA `REDUCE_BY_INTEREST_SAVED` + `until`, `TERM`, `ACCRUAL_SUSPEND`, `ACCRUAL_RESUME`, `FORGIVE`, `RE_AGE`, `CANCEL`) with `bill.changeIds` (#34, #40).
+  - Mid-life onboarding `opening` input and handoff `closingSnapshot` output (#35).
+  - `waterfallScope: 'PER_BILL' | 'ALL_DUE_BILLS'`, `earlyInstallments: 'ON_RECEIPT' | 'ON_DUE_DATE'`, per-deposit `applyTo`, `excessTo`, `returnedDate`, and `smallBalanceCents` write-off (#36, #40).
+  - Hand-checkable `accrualLines`, two-date `enteredDate` / `asKnownOnDate`, sub-basis-point `annualRatePct`, daily payoff letter `generatePayoffSchedule`, and batch `evaluateServicingPortfolio` (#40).
+- **Golden Test Vectors & Plain-Text Spec (#28, #39):**
+  - Added `docs/CALCULATION_SPEC.md` describing every formula in plain text, `coreVersion` on servicing/verify reports, and `consistencyScope: 'SELF_CONSISTENT_RUNTIME_INVARIANTS'` on `ProofCertificateV1` (#28).
+  - Fixed `THIRTY_360_US` documentation to accurately describe US / NASD Bond Basis with Feb EOM (#28).
+  - Added all 18 golden servicing loans (`contracts/golden-servicing-17/v1/loans.json` + `tests/golden_17_servicing_loans.rs`, 18/18 exact-cent match & certified including Loan C1, #39), all 18 printed Reg Z Appendix J examples (`tests/appendix_j_published.rs`, #27), comprehensive `#23`–`#44` integration tests (`tests/issues_23_to_40_suite.rs`), and expanded property-based suite to 8 families.
+
+## [0.1.3] - 2026-12-22 *(Superseded by 0.2.0)*
 
 ### Fixed
 - **Amortized early-payoff overpayment conservation (#20):** When unearned future interest credit exceeds remaining principal on an early payoff, the full borrower credit difference is now reported in `summary.unallocatedOverpaymentCents` and `highlights.overpaymentCents` (never dropped), and independently enforced by `INV_PAYOFF_CONSERVATION` in `certifyServicingLoan`. Updated `INV_BILL_CONSERVATION` law text to document the paid-in-full bill-closure clause accurately.

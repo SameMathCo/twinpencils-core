@@ -198,6 +198,14 @@ assertObjectMatchesFields(vPort, ifaces.PortfolioReport.fields, 'verifyPortfolio
 assertObjectMatchesFields(vPort.totals, ifaces.DashboardTotals.fields, 'verifyPortfolio.totals');
 testedFunctions.add('verifyPortfolio');
 
+const expLoan = core.explainLoanDifferences(sampleCase, '2024-02-01');
+assertObjectMatchesFields(expLoan, ifaces.LoanDifferenceExplanation.fields, 'explainLoanDifferences');
+testedFunctions.add('explainLoanDifferences');
+
+const expPort = core.explainPortfolioDifferences([sampleCase], '2024-02-01');
+assertObjectMatchesFields(expPort, ifaces.PortfolioExplanationReport.fields, 'explainPortfolioDifferences');
+testedFunctions.add('explainPortfolioDifferences');
+
 const feeInput = {
   version: 'fee-ledger.v1',
   loanId: 'FEE-1',
@@ -347,13 +355,22 @@ assertObjectMatchesFields(servOut.depositTraces[0], ifaces.DepositAllocationTrac
 assertObjectMatchesFields(servOut.depositTraces[0].billAllocations[0], ifaces.DepositBillAllocation.fields, 'evaluateServicingLoan.depositTraces[0].billAllocations[0]');
 testedFunctions.add('evaluateServicingLoan');
 
+const servPort = core.evaluateServicingPortfolio([servIn]);
+assertObjectMatchesFields(servPort, ifaces.ServicingPortfolioReport.fields, 'evaluateServicingPortfolio');
+testedFunctions.add('evaluateServicingPortfolio');
+
+const payoffSched = core.generatePayoffSchedule(servIn, '2025-03-01', '2025-03-03');
+assertObjectMatchesFields(payoffSched, ifaces.PayoffScheduleReport.fields, 'generatePayoffSchedule');
+assertObjectMatchesFields(payoffSched.days[0], ifaces.PayoffScheduleDay.fields, 'generatePayoffSchedule.days[0]');
+testedFunctions.add('generatePayoffSchedule');
+
 const certOut = core.certifyServicingLoan(servIn);
 assertObjectMatchesFields(certOut, ifaces.ProofCertificateV1.fields, 'certifyServicingLoan');
 assertObjectMatchesFields(certOut.invariants[0], ifaces.FormalInvariantCheck.fields, 'certifyServicingLoan.invariants[0]');
 assertObjectMatchesFields(certOut.engines[0], ifaces.ProofEngineCapability.fields, 'certifyServicingLoan.engines[0]');
 testedFunctions.add('certifyServicingLoan');
 
-assert.equal(testedFunctions.size, 20);
+assert.equal(testedFunctions.size, 24);
 
 console.log(
   JSON.stringify(

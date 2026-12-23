@@ -1,15 +1,50 @@
-//! Canonical day-count calendars (ACTUAL/ACTUAL ISDA cross-year, ACTUAL/360, ACTUAL/365,
-//! 30E/360, 30U/360 with ISDA Feb EOM, 30/ACTUAL additive) and exact rational interest accrual.
+//! Canonical day-count calendars (ACTUAL/ACTUAL ISDA cross-year, ACTUAL/ACTUAL ICMA,
+//! ACTUAL/360, ACTUAL/365, 30E/360, 30U/360 US/NASD with Feb EOM, 30/ACTUAL additive)
+//! and exact rational interest accrual.
 
-use crate::date::{days_in_year, is_leap_year, Ymd};
+use crate::date::{days_in_month, days_in_year, is_leap_year, Ymd};
 use crate::rounding::{round_rational, RoundingMode};
 use crate::{checked_add_i64, i128_to_i64_checked, MAX_MONETARY_CENTS};
 use serde::{Deserialize, Serialize};
+
+/// Exact rate in millionths (1% = 10_000, 1 bp = 100, e.g. 11.375% = 113_750).
+pub const RATE_MILLIONTHS_DENOM: i128 = 1_000_000;
+
+/// Convert optional `annualRatePct` (e.g. `11.375`) or `annualRateBps` (e.g. `1200`) into exact rate millionths.
+pub fn resolve_rate_millionths(annual_rate_bps: i64, annual_rate_pct: Option<f64>) -> Result<i64, String> {
+    if let Some(pct) = annual_rate_pct {
+        if !pct.is_finite() || !(0.0..=1000.0).contains(&pct) {
+            return Err("annualRatePct must be finite and within 0.0..=1000.0".into());
+        }
+        let m = (pct * 10_000.0).round() as i64;
+        if !(0..=10_000_000).contains(&m) {
+            return Err("annualRatePct out of supported bounds".into());
+        }
+        return Ok(m);
+    }
+    if !(0..=100_000).contains(&annual_rate_bps) {
+        return Err("annualRateBps must be 0..100000".into());
+    }
+    Ok(annual_rate_bps * 100)
+}
+
+fn gcd_i128(mut a: i128, mut b: i128) -> i128 {
+    a = a.abs();
+    b = b.abs();
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a.max(1)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum DayCountConvention {
     ActualActual,
+    #[serde(rename = "ACTUAL_ACTUAL_ICMA")]
+    ActualActualIcma,
     #[serde(rename = "ACTUAL_360")]
     Actual360,
     #[serde(rename = "ACTUAL_365")]
@@ -17,13 +52,14 @@ pub enum DayCountConvention {
     #[serde(rename = "THIRTY_360")]
     Thirty360,     // 30E/360 (Eurobond)
     #[serde(rename = "THIRTY_360_US")]
-    Thirty360Us,   // 30U/360 (US / ISDA with Feb EOM)
+    Thirty360Us,   // 30U/360 (US / NASD Bond Basis with Feb EOM)
     ThirtyActual,  // 30E/360 numerator / Actual year denominator
 }
 
 impl DayCountConvention {
-    pub const ALL: [DayCountConvention; 6] = [
+    pub const ALL: [DayCountConvention; 7] = [
         Self::ActualActual,
+        Self::ActualActualIcma,
         Self::Actual360,
         Self::Actual365,
         Self::Thirty360,
@@ -34,6 +70,7 @@ impl DayCountConvention {
     pub fn label(self) -> &'static str {
         match self {
             Self::ActualActual => "ACTUAL/ACTUAL (ISDA)",
+            Self::ActualActualIcma => "ACTUAL/ACTUAL (ICMA)",
             Self::Actual360 => "ACTUAL/360 (Money Market)",
             Self::Actual365 => "ACTUAL/365 (Fixed)",
             Self::Thirty360 => "30E/360 (Eurobond)",
@@ -52,7 +89,7 @@ pub fn days_30e_360(start: Ymd, end: Ymd) -> i64 {
         + (d2 - d1)
 }
 
-/// 30U/360 US / ISDA day count including the end-of-February rule.
+/// 30U/360 US / NASD (Bond Basis) day count including the end-of-February rule.
 pub fn days_30u_360(start: Ymd, end: Ymd) -> i64 {
     let mut d1 = start.day as i64;
     let mut d2 = end.day as i64;
@@ -80,11 +117,163 @@ pub fn days_between_convention(start: Ymd, end: Ymd, conv: DayCountConvention) -
     }
     match conv {
         DayCountConvention::ActualActual
+        | DayCountConvention::ActualActualIcma
         | DayCountConvention::Actual360
         | DayCountConvention::Actual365 => start.days_between(end),
         DayCountConvention::Thirty360 | DayCountConvention::ThirtyActual => days_30e_360(start, end),
         DayCountConvention::Thirty360Us => days_30u_360(start, end),
     }
+}
+
+fn shift_ym_anchored(year: i32, month: u8, delta_months: i32, anchor_day: u8) -> Option<Ymd> {
+    let total = year.checked_mul(12)?.checked_add(month as i32 - 1)?.checked_add(delta_months)?;
+    let y = total.div_euclid(12);
+    if !(1..=9999).contains(&y) {
+        return None;
+    }
+    let m = (total.rem_euclid(12) + 1) as u8;
+    let d = anchor_day.clamp(1, 31).min(days_in_month(y, m));
+    Ymd::new(y, m, d)
+}
+
+/// Exact Actual/Actual (ICMA) year fraction anchored to `anchor_day` (e.g. contract due day)
+/// and `periods_per_year` (12 for monthly, 4 quarterly, 2 semi-annual, 1 annual, 24/26/52 sub-monthly).
+/// Every whole payment period equals `1 / periods_per_year` regardless of month length or leap year;
+/// fractional stretches divide actual days by the exact length of the enclosing payment period.
+pub fn year_fraction_icma(
+    start: Ymd,
+    end: Ymd,
+    anchor_day: u8,
+    periods_per_year: u32,
+) -> (i128, i128) {
+    if start == end {
+        return (0, 1);
+    }
+    let sign: i128 = if end < start { -1 } else { 1 };
+    let (a, b) = if end < start { (end, start) } else { (start, end) };
+    let ppy = periods_per_year.max(1) as i128;
+
+    // Non-month-multiple frequencies (weekly=52, biweekly=26, semi-monthly=24)
+    if periods_per_year == 52 {
+        let g = gcd_i128(a.days_between(b) as i128, 52 * 7);
+        return (sign * (a.days_between(b) as i128) / g, (52 * 7) / g);
+    }
+    if periods_per_year == 26 {
+        let g = gcd_i128(a.days_between(b) as i128, 26 * 14);
+        return (sign * (a.days_between(b) as i128) / g, (26 * 14) / g);
+    }
+
+    let step_months: i32 = match periods_per_year {
+        12 => 1,
+        6 => 2,
+        4 => 3,
+        3 => 4,
+        2 => 6,
+        1 => 12,
+        _ => 1,
+    };
+    let anchor = anchor_day.clamp(1, 31);
+    let a_boundary = Ymd::new(a.year, a.month, anchor.min(days_in_month(a.year, a.month))).unwrap();
+
+    // Find enclosing anchor boundaries prev_b <= a < next_b when step_months == 1 (or step_months > 1)
+    let (d0, len0, after_lead) = if a == a_boundary {
+        (0i128, 1i128, a)
+    } else {
+        let (prev_b, next_b) = if a < a_boundary {
+            let pb = shift_ym_anchored(a.year, a.month, -step_months, anchor).unwrap_or(a);
+            (pb, a_boundary)
+        } else {
+            let nb = shift_ym_anchored(a.year, a.month, step_months, anchor);
+            match nb {
+                Some(n) => (a_boundary, n),
+                None => {
+                    let len = days_in_month(a.year, a.month) as i128;
+                    let rem = a.days_between(b) as i128;
+                    let den = ppy * len;
+                    let g = gcd_i128(rem, den);
+                    return (sign * rem / g, den / g);
+                }
+            }
+        };
+        let len = prev_b.days_between(next_b).max(1) as i128;
+        if b <= next_b {
+            let d = a.days_between(b) as i128;
+            let den = ppy * len;
+            let g = gcd_i128(d, den);
+            return (sign * d / g, den / g);
+        }
+        (a.days_between(next_b) as i128, len, next_b)
+    };
+
+    // Advance whole periods in O(1) from `after_lead` (which sits on an anchor boundary)
+    let month_diff = (b.year - after_lead.year) * 12 + (b.month as i32 - after_lead.month as i32);
+    let mut whole_periods = (month_diff / step_months).max(0);
+    while whole_periods > 0 {
+        if let Some(cand) = shift_ym_anchored(after_lead.year, after_lead.month, whole_periods * step_months, anchor) {
+            if cand <= b {
+                break;
+            }
+        }
+        whole_periods -= 1;
+    }
+    let cur = shift_ym_anchored(after_lead.year, after_lead.month, whole_periods * step_months, anchor)
+        .unwrap_or(after_lead);
+    let (d_tail, len_tail) = if cur == b {
+        (0i128, 1i128)
+    } else {
+        let len = match shift_ym_anchored(cur.year, cur.month, step_months, anchor) {
+            Some(next) => cur.days_between(next).max(1) as i128,
+            None => (days_in_month(cur.year, cur.month) as i128) * (step_months as i128),
+        };
+        (cur.days_between(b) as i128, len)
+    };
+
+    // Combine (d0/len0 + whole_periods + d_tail/len_tail) / ppy
+    let num = d0 * len_tail + (whole_periods as i128) * len0 * len_tail + d_tail * len0;
+    let den = ppy * len0 * len_tail;
+    let g = gcd_i128(num, den);
+    (sign * num / g, den / g)
+}
+
+/// Due-day-aware 30/360 count (#42): when a date is the last day of February and the loan's
+/// `anchor_day` is later (29, 30, or 31), count it as `anchor_day.min(30)`. Every monthly
+/// payment period (including Jan->Feb->Mar across normal & leap years) equals exactly 30 days,
+/// and splitting any month at any intermediate day is strictly additive.
+pub fn days_30_360_anchored(start: Ymd, end: Ymd, anchor_day: u8) -> i64 {
+    let eff_day = |d: Ymd| -> i64 {
+        let feb_last = d.month == 2 && d.day == days_in_month(d.year, 2);
+        if feb_last && anchor_day > d.day {
+            anchor_day.min(30) as i64
+        } else {
+            d.day.min(30) as i64
+        }
+    };
+    let d1 = eff_day(start);
+    let d2 = eff_day(end);
+    (end.year as i64 - start.year as i64) * 360
+        + (end.month as i64 - start.month as i64) * 30
+        + (d2 - d1)
+}
+
+/// Exact year-fraction as `(numerator, denominator)` with `denominator > 0`,
+/// using optional ICMA anchor day and frequency when `conv == ActualActualIcma`,
+/// and due-day-aware Feb-EOM 30/360 when `anchor_day` is supplied for 30/360 (#42).
+pub fn year_fraction_with_anchor(
+    start: Ymd,
+    end: Ymd,
+    conv: DayCountConvention,
+    anchor_day: Option<u8>,
+    periods_per_year: u32,
+) -> (i128, i128) {
+    if conv == DayCountConvention::ActualActualIcma {
+        return year_fraction_icma(start, end, anchor_day.unwrap_or(start.day), periods_per_year);
+    }
+    if let Some(ad) = anchor_day {
+        if matches!(conv, DayCountConvention::Thirty360 | DayCountConvention::Thirty360Us) {
+            return (days_30_360_anchored(start, end, ad) as i128, 360);
+        }
+    }
+    year_fraction(start, end, conv)
 }
 
 /// Exact year-fraction as `(numerator, denominator)` with `denominator > 0`.
@@ -97,6 +286,7 @@ pub fn year_fraction(start: Ymd, end: Ymd, conv: DayCountConvention) -> (i128, i
     let (a, b) = if end < start { (end, start) } else { (start, end) };
 
     match conv {
+        DayCountConvention::ActualActualIcma => year_fraction_icma(start, end, start.day, 12),
         DayCountConvention::Actual360 => (sign * (a.days_between(b) as i128), 360),
         DayCountConvention::Actual365 => (sign * (a.days_between(b) as i128), 365),
         DayCountConvention::Thirty360 => (sign * (days_30e_360(a, b) as i128), 360),
@@ -147,6 +337,33 @@ pub fn year_fraction(start: Ymd, end: Ymd, conv: DayCountConvention) -> (i128, i
             (sign * num, den)
         }
     }
+}
+
+/// Checked exact interest in cents for `(principal_cents, rate_millionths)` over `[start, end)`
+/// with optional ICMA anchor day and frequency (`rate_millionths`: `120_000` = `12.00%`, `113_750` = `11.375%`).
+#[allow(clippy::too_many_arguments)]
+pub fn try_interest_cents_exact(
+    principal_cents: i64,
+    rate_millionths: i64,
+    start: Ymd,
+    end: Ymd,
+    conv: DayCountConvention,
+    mode: RoundingMode,
+    anchor_day: Option<u8>,
+    periods_per_year: u32,
+) -> Result<i64, String> {
+    if principal_cents == 0 || rate_millionths == 0 || start == end {
+        return Ok(0);
+    }
+    let (yf_num, yf_den) = year_fraction_with_anchor(start, end, conv, anchor_day, periods_per_year);
+    let num = (principal_cents as i128)
+        .checked_mul(rate_millionths as i128)
+        .and_then(|v| v.checked_mul(yf_num))
+        .ok_or_else(|| "interestCents numerator overflowed i128".to_string())?;
+    let den = RATE_MILLIONTHS_DENOM
+        .checked_mul(yf_den)
+        .ok_or_else(|| "interestCents denominator overflowed i128".to_string())?;
+    i128_to_i64_checked(round_rational(num, den, mode), "interestCents")
 }
 
 /// Checked exact interest in cents for `(principal_cents, annual_rate_bps)` over `[start, end)`.
@@ -251,6 +468,9 @@ pub fn compare_calendars(
                 }
                 DayCountConvention::ActualActual | DayCountConvention::ThirtyActual => {
                     days_in_year(start.year).to_string()
+                }
+                DayCountConvention::ActualActualIcma => {
+                    format!("ICMA (12 x {}d)", days_in_month(start.year, start.month))
                 }
                 DayCountConvention::Actual365 => "365".into(),
                 DayCountConvention::Actual360
@@ -422,6 +642,7 @@ pub fn calculate_payoff_quote(
         try_interest_cents_for_interval(principal_cents, annual_rate_bps, start, end, conv, mode)?;
     let basis = match conv {
         DayCountConvention::ActualActual | DayCountConvention::ThirtyActual => days_in_year(end.year) as i128,
+        DayCountConvention::ActualActualIcma => 12 * (days_in_month(end.year, end.month) as i128),
         DayCountConvention::Actual365 => 365,
         _ => 360,
     };
