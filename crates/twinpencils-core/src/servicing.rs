@@ -1511,7 +1511,8 @@ pub fn diagnose_json_value_error<T: serde::de::DeserializeOwned>(
             let mut hint_path: Option<String> = None;
             if let Some(obj) = val.as_object() {
                 // Probe common ServicingLoanInput / LoanCase nested arrays & objects to pin down exact path
-                let probes: &[(&str, fn(&serde_json::Value) -> Result<(), String>)] = &[
+                type JsonProbe = (&'static str, fn(&serde_json::Value) -> Result<(), String>);
+                let probes: &[JsonProbe] = &[
                     ("deposits", |v| serde_json::from_value::<ServicingDeposit>(v.clone()).map(|_| ()).map_err(|e| e.to_string())),
                     ("fees", |v| serde_json::from_value::<ServicingDatedFee>(v.clone()).map(|_| ()).map_err(|e| e.to_string())),
                     ("changes", |v| serde_json::from_value::<ServicingChange>(v.clone()).map(|_| ()).map_err(|e| e.to_string())),
@@ -2763,18 +2764,18 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
                     rate_first_due_by_eff.insert(pc.eff, fd);
                 }
             }
-            ServicingChange::AccrualResume { id, .. } => {
-                if pc.eff <= snapshot && !rate_timeline.is_suspended_at(pc.eff.add_days(-1)) {
-                    warnings.push(ServicingWarning {
-                        code: "ACCRUAL_RESUME_NOT_SUSPENDED".into(),
-                        id: Some(id.clone()),
-                        date: Some(pc.eff.to_iso()),
-                        message: format!(
-                            "ACCRUAL_RESUME '{}' on {} had no active accrual suspension before it.",
-                            id, pc.eff
-                        ),
-                    });
-                }
+            ServicingChange::AccrualResume { id, .. }
+                if pc.eff <= snapshot && !rate_timeline.is_suspended_at(pc.eff.add_days(-1)) =>
+            {
+                warnings.push(ServicingWarning {
+                    code: "ACCRUAL_RESUME_NOT_SUSPENDED".into(),
+                    id: Some(id.clone()),
+                    date: Some(pc.eff.to_iso()),
+                    message: format!(
+                        "ACCRUAL_RESUME '{}' on {} had no active accrual suspension before it.",
+                        id, pc.eff
+                    ),
+                });
             }
             _ => {}
         }
@@ -4459,12 +4460,11 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
                 };
                 *cur_reg_pmt = new_pmt;
             }
-            let ui_ov = if is_dsi && clean_past_due && (recalc_unpaid_int > 0 || ev_date != prev_due_for_solver) {
-                Some((ev_date, recalc_unpaid_int))
-            } else if !batch.recalc_payment
-                && clean_past_due
-                && recalc_unpaid_int > 0
-                && input.billing_model != BillingModel::MonthlyOnBalance
+            let ui_ov = if clean_past_due
+                && ((is_dsi && (recalc_unpaid_int > 0 || ev_date != prev_due_for_solver))
+                    || (!batch.recalc_payment
+                        && recalc_unpaid_int > 0
+                        && input.billing_model != BillingModel::MonthlyOnBalance))
             {
                 Some((ev_date, recalc_unpaid_int))
             } else {
@@ -7788,15 +7788,15 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
         )?;
         // Issue #97: Update future unassessed MOB interest-only bills to reflect current principal
         if active_io_periods > 0 {
-            for bi in mob_next_bill_idx..bills.len() {
+            for (bi, b) in bills.iter_mut().enumerate().skip(mob_next_bill_idx) {
                 if !is_io_bill.get(bi).copied().unwrap_or(false) {
                     continue;
                 }
-                let period = bills[bi].bill_no;
+                let period = b.bill_no;
                 if skipped_set.contains(&period) {
                     continue;
                 }
-                let p_start = Ymd::parse(&bills[bi].period_start).unwrap_or(mob_last_assessed_date);
+                let p_start = Ymd::parse(&b.period_start).unwrap_or(mob_last_assessed_date);
                 let r_m = rate_overrides_m
                     .iter()
                     .rev()
@@ -7806,7 +7806,6 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
                 let num = (dsi_principal as i128) * (r_m as i128);
                 let den = (ppy_u32 as i128) * 1_000_000i128;
                 let mi = i128_to_i64_checked(round_rational(num, den, input.rounding_mode), "mobFutureIoInt")?;
-                let b = &mut bills[bi];
                 b.opening_balance_cents = dsi_principal;
                 b.closing_balance_cents = dsi_principal;
                 b.scheduled_interest_cents = mi;
@@ -11543,6 +11542,7 @@ fn eval_month_end_snapshot_state(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn diff_bucket_activity(
     bal_a: i64,
     paid_a: i64,

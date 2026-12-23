@@ -1985,8 +1985,7 @@ pub fn explain_loan_differences(
                         let nearest = ((raw_rate_m + grain / 2) / grain) * grain;
                         for delta in [-grain, 0, grain] {
                             let cand_r = nearest + delta;
-                            if cand_r >= 0
-                                && cand_r <= 10_000_000
+                            if (0..=10_000_000).contains(&cand_r)
                                 && cand_r != base_rate_m
                                 && !rate_probes.contains(&cand_r)
                             {
@@ -2644,7 +2643,7 @@ pub fn explain_servicing_loan_differences(
                 }
             }
         }
-        causes.sort_by(|a, b| b.later_payments_explained.cmp(&a.later_payments_explained));
+        causes.sort_by_key(|a| std::cmp::Reverse(a.later_payments_explained));
         differences.push(ExplainedDifference {
             payment_id: row.id.clone(),
             date: row.date.clone(),
