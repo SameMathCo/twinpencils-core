@@ -4781,8 +4781,13 @@ fn evaluate_servicing_loan_inner(
         let off = io_taken_off.borrow();
         let closed = io_closed.borrow();
         let (mut asked, mut waiting) = (0i64, opening_next_bill_int);
-        for i in onboarding_unpaid_count..=bi.min(b_list.len().saturating_sub(1)) {
-            let no = b_list[i].bill_no;
+        for (i, b) in b_list
+            .iter()
+            .enumerate()
+            .take(bi.saturating_add(1))
+            .skip(onboarding_unpaid_count)
+        {
+            let no = b.bill_no;
             asked = 0;
             if !io_flags.get(i).copied().unwrap_or(false) {
                 waiting = 0;
