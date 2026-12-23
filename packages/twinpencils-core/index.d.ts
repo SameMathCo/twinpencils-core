@@ -980,6 +980,8 @@ export interface ServicingDatedFee {
   waivedDate?: string;
   waiveEnteredDate?: string;
   enteredDate?: string;
+  /** Optional bill due date (`YYYY-MM-DD`) this fee belongs to, overriding date-window matching in `lateFeeRule` (#124). */
+  billDueDate?: string;
 }
 
 export interface ServicingOpeningUnpaidBill {
@@ -1742,6 +1744,8 @@ export interface OwnerSplitCashFlow {
   daysInPeriod?: number;
 }
 
+export type OwnerSplitFeesRecipient = 'OWNERS' | 'SERVICER';
+
 export interface SplitBetweenOwnersInput {
   report?: ServicingEvaluationReport;
   payments?: OwnerSplitCashFlow[];
@@ -1749,6 +1753,10 @@ export interface SplitBetweenOwnersInput {
   servicingFeeAnnualBps?: number;
   servicingFeeAnnualPct?: number;
   servicingFeeYearDays?: number;
+  /** Optional day-count convention for servicing fee strip accrual (e.g. `'THIRTY_360'` for 1/12 monthly strip, #121). */
+  servicingFeeConvention?: DayCountConvention;
+  /** Who receives payment fees (`'OWNERS'` default, or `'SERVICER'`, #121). */
+  lateFeesTo?: OwnerSplitFeesRecipient;
   roundingMode?: RoundingMode;
 }
 
@@ -1765,6 +1773,7 @@ export interface OwnerSplitPaymentRow {
   depositId: string;
   effectiveDate: string;
   feesCents: number;
+  servicerFeesCents: number;
   grossInterestCents: number;
   servicingFeeCents: number;
   netInterestCents: number;
@@ -1784,6 +1793,7 @@ export interface SplitBetweenOwnersReport {
   coreVersion: string;
   loanId: string;
   totalServicingFeeCents: number;
+  totalServicerFeesCents: number;
   payments: OwnerSplitPaymentRow[];
   ownerTotals: OwnerTotalSummary[];
 }

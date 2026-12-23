@@ -373,9 +373,14 @@ testedFunctions.add('monthEndPortfolioTotals');
 const splitOut = core.splitBetweenOwners({
   report: servOut,
   owners: [{ id: 'O1', shareBps: 6000 }, { id: 'O2', shareBps: 4000 }],
+  servicingFeeAnnualBps: 100,
+  servicingFeeConvention: 'THIRTY_360',
+  lateFeesTo: 'SERVICER',
 });
 assertObjectMatchesFields(splitOut, ifaces.SplitBetweenOwnersReport.fields, 'splitBetweenOwners');
 assertObjectMatchesFields(splitOut.payments[0], ifaces.OwnerSplitPaymentRow.fields, 'splitBetweenOwners.payments[0]');
+assert.equal(typeof splitOut.totalServicerFeesCents, 'number');
+assert.equal(typeof splitOut.payments[0].servicerFeesCents, 'number');
 assertObjectMatchesFields(splitOut.payments[0].shares[0], ifaces.OwnerPaymentShare.fields, 'splitBetweenOwners.payments[0].shares[0]');
 assertObjectMatchesFields(splitOut.ownerTotals[0], ifaces.OwnerTotalSummary.fields, 'splitBetweenOwners.ownerTotals[0]');
 testedFunctions.add('splitBetweenOwners');

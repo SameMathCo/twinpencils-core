@@ -203,6 +203,7 @@ fn main() {
             waived_date: None,
             waive_entered_date: None,
             label: "Late".into(),
+            bill_due_date: None,
         });
         base.late_fee_rule = Some(ServicingLateFeeRule {
             grace_days: 10,
