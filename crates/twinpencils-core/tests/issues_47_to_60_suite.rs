@@ -97,6 +97,7 @@ fn issue_48_dated_fee_never_double_counted_toward_next_bill() {
         waived_date: None,
         label: String::new(),
         waive_entered_date: None,
+        bill_due_date: None,
     }];
     for model in [
         BillingModel::DailySimpleInterest,

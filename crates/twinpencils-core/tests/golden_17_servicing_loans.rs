@@ -132,6 +132,7 @@ fn golden_17_servicing_loans_match_every_cent_and_certify() {
                         waived_date: None,
                         entered_date: None,
                         waive_entered_date: None,
+                        bill_due_date: None,
                     });
                 }
                 "skip" => {

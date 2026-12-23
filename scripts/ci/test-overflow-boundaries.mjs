@@ -2567,6 +2567,183 @@ for (const [label, amt, rate, term] of [
     });
     assert.equal(meFast.principal.corrections.netChangeCents, 0, '#113 monthEndTotals short-circuit');
     passed += 1;
+
+    // #119: IO paid-ahead carry-forward, late fee pushed interest retention, extra principal bill refresh
+    for (const bm of ['DAILY_SIMPLE_INTEREST', 'MONTHLY_ON_BALANCE', 'AMORTIZED']) {
+      const r119Fee = core.evaluateServicingLoan({
+        ...base11x(bm, '2026-02-01'),
+        interestOnlyPeriods: 6,
+        fees: [{ id: 'F', effectiveDate: '2026-02-01', amountCents: 2500, kind: 'LATE' }],
+        deposits: [pay11x('p1', '2026-02-01', 10_000)],
+      });
+      assert.equal(r119Fee.summary.payoffQuoteCents, 1_002_500, `#119.2 ${bm} payoff`);
+      const r119Extra = core.evaluateServicingLoan({
+        ...base11x(bm, '2026-02-01'),
+        interestOnlyPeriods: 6,
+        deposits: [
+          pay11x('p1', '2026-02-01', 10_000),
+          { id: 'p2', effectiveDate: '2026-02-01', amountCents: 200_000, applyTo: ['PRINCIPAL'] },
+        ],
+      });
+      assert.equal(r119Extra.bills[1].totalDueCents, 8_000, `#119.3 ${bm} bill 2`);
+      const r119Ahead = core.evaluateServicingLoan({
+        ...base11x(bm, '2026-02-01'),
+        interestOnlyPeriods: 6,
+        deposits: [pay11x('p1', '2026-02-01', 50_000)],
+      });
+      for (const b of r119Ahead.bills) {
+        assert.ok(b.totalPaidCents <= b.totalDueCents, `#119.1 ${bm} bill ${b.billNo} paid<=due`);
+      }
+      assert.equal(
+        core.certifyServicingLoan({
+          ...base11x(bm, '2026-02-01'),
+          interestOnlyPeriods: 6,
+          deposits: [pay11x('p1', '2026-02-01', 50_000)],
+        }).status,
+        'CERTIFIED',
+        `#119.1 ${bm} certified`,
+      );
+    }
+    passed += 1;
+
+    // #120: MODIFY setAsideCents & findModificationTerms exact-engine search
+    const r120 = core.evaluateServicingLoan({
+      ...base11x('DAILY_SIMPLE_INTEREST', '2026-06-01'),
+      deposits: [1, 2, 3, 4, 5].map((m) => pay11x(`p${m}`, `2026-0${m + 1}-01`, 88_849)),
+      changes: [{ type: 'MODIFY', id: 'M', effectiveDate: '2026-06-01', firstDueDate: '2026-07-01', payments: 7, setAsideCents: 100_000 }],
+    });
+    assert.equal(r120.modifications[0].paymentCents, 73_986, '#120.1 paymentCents');
+    assert.equal(r120.modifications[0].lastPaymentCents, 173_986, '#120.1 lastPaymentCents');
+    const fm120 = core.findModificationTerms({
+      loan: {
+        ...base11x('MONTHLY_ON_BALANCE', '2026-06-10'),
+        deposits: [1, 2, 3].map((m) => pay11x(`p${m}`, `2026-0${m + 1}-01`, 88_849)),
+      },
+      effectiveDate: '2026-06-10',
+      firstDueDate: '2026-07-01',
+      targetPaymentCents: 74_000,
+      maxAddedPayments: 12,
+      pastDueBills: 'CLEAR',
+    });
+    assert.equal(fm120.reachedTarget, fm120.achievedPaymentCents <= 74_000, '#120.3 reachedTarget');
+    assert.equal(fm120.payments, 12, '#120.3 payments');
+    assert.equal(fm120.achievedPaymentCents, 68_960, '#120.3 achievedPaymentCents');
+    assert.ok(
+      Math.abs(fm120.lastPaymentCents - fm120.achievedPaymentCents) <= 5,
+      `#120.3 spread ${fm120.lastPaymentCents} vs ${fm120.achievedPaymentCents}`,
+    );
+    passed += 1;
+
+    // #121: splitBetweenOwners balance-day carryover, servicingFeeConvention, lateFeesTo
+    const r121 = core.evaluateServicingLoan({
+      ...base11x('DAILY_SIMPLE_INTEREST', '2026-03-01'),
+      principalCents: 10_000_000,
+      termMonths: 36,
+      convention: 'ACTUAL_365',
+      deposits: [
+        pay11x('p1', '2026-02-01', 332_143),
+        { id: 'x', effectiveDate: '2026-02-16', amountCents: 500_000, applyTo: ['PRINCIPAL'] },
+        pay11x('p2', '2026-03-01', 332_143),
+      ],
+    });
+    const sp121 = core.splitBetweenOwners({
+      report: r121,
+      owners: [{ id: 'bank', shareBps: 9000 }, { id: 'lender', shareBps: 1000 }],
+      servicingFeeAnnualPct: 1,
+    });
+    assert.equal(sp121.totalServicingFeeCents, 15_810, '#121.1 fee carryover');
+    const r121Fee = core.evaluateServicingLoan({
+      ...base11x('DAILY_SIMPLE_INTEREST', '2026-02-16'),
+      principalCents: 10_000_000,
+      termMonths: 36,
+      convention: 'ACTUAL_365',
+      fees: [{ id: 'F', effectiveDate: '2026-02-12', amountCents: 2500, kind: 'LATE' }],
+      deposits: [
+        pay11x('p1', '2026-02-01', 332_143),
+        { id: 'f1', effectiveDate: '2026-02-16', amountCents: 2500, applyTo: ['FEES'] },
+      ],
+    });
+    const sp121Serv = core.splitBetweenOwners({
+      report: r121Fee,
+      owners: [{ id: 'bank', shareBps: 9000 }, { id: 'lender', shareBps: 1000 }],
+      servicingFeeAnnualPct: 1,
+      servicingFeeConvention: 'THIRTY_360',
+      lateFeesTo: 'SERVICER',
+    });
+    assert.equal(sp121Serv.totalServicerFeesCents, 2500, '#121 lateFeesTo SERVICER');
+    assert.equal(sp121Serv.totalServicingFeeCents, 8333, '#121 servicingFeeConvention THIRTY_360');
+    passed += 1;
+
+    // #122: applyTo: ['FEES'] never fills bill gaps
+    for (const bm of ['DAILY_SIMPLE_INTEREST', 'MONTHLY_ON_BALANCE', 'AMORTIZED']) {
+      const r122 = core.evaluateServicingLoan({
+        ...base11x(bm, '2026-02-20'),
+        contractPaymentCents: 88_849,
+        fees: [{ id: 'L1', effectiveDate: '2026-02-03', amountCents: 2500, kind: 'LATE' }],
+        deposits: [
+          { id: 'F1', effectiveDate: '2026-02-10', amountCents: 2500, applyTo: ['FEES'] },
+          pay11x('B1', '2026-02-20', 86_349),
+        ],
+      });
+      assert.equal(r122.summary.totalPastDueCents, 2500, `#122 ${bm} past due`);
+      assert.equal(r122.highlights.daysPastDue, 19, `#122 ${bm} dpd`);
+    }
+    passed += 1;
+
+    // #123: certificate passes on SKIP AT_END + late fee in MOB IO
+    const c123 = core.certifyServicingLoan({
+      ...base11x('DAILY_SIMPLE_INTEREST', '2026-03-20'),
+      deposits: [pay11x('p1', '2026-02-01', 88_849), pay11x('p2', '2026-03-01', 88_849)],
+      changes: [{ type: 'SKIP', id: 'S', effectiveDate: '2026-03-10', dueDate: '2026-04-01', interest: 'AT_END' }],
+    });
+    assert.equal(c123.status, 'CERTIFIED', '#123.3 cert');
+    passed += 1;
+
+    // #124: lateFeeRule handoff past grace, returned payment, billDueDate, maxOccurrencesPerPeriod > 1 error
+    const lfRule124 = { graceDays: 10, calculation: { mode: 'FLAT_CENTS', flatCents: 2500 }, applyToLoan: true };
+    const r124Ret = core.evaluateServicingLoan({
+      ...base11x('DAILY_SIMPLE_INTEREST', '2026-02-20'),
+      contractPaymentCents: 88_849,
+      lateFeeRule: lfRule124,
+      deposits: [{ id: 'p1', effectiveDate: '2026-02-01', amountCents: 88_849, returnedDate: '2026-02-16' }],
+    });
+    assert.equal(r124Ret.summary.unpaidFeesCents, 2500, '#124.2 returned fee');
+    assert.equal(r124Ret.lateFees[0].feeDate, '2026-02-16', '#124.2 feeDate');
+    const r124Bdd = core.evaluateServicingLoan({
+      ...base11x('DAILY_SIMPLE_INTEREST', '2026-03-20'),
+      contractPaymentCents: 88_849,
+      lateFeeRule: lfRule124,
+      deposits: [pay11x('p1', '2026-02-12', 88_849), pay11x('p2', '2026-03-01', 88_849)],
+      fees: [{ id: 'F', kind: 'LATE', effectiveDate: '2026-03-02', amountCents: 2500, billDueDate: '2026-02-01' }],
+    });
+    assert.equal(r124Bdd.lateFees[0].status, 'MATCHES', '#124.3 billDueDate');
+    assert.throws(
+      () => core.evaluateServicingLoan({
+        ...base11x('DAILY_SIMPLE_INTEREST', '2026-03-20'),
+        lateFeeRule: { ...lfRule124, maxOccurrencesPerPeriod: 2 },
+      }),
+      /maxOccurrencesPerPeriod/,
+      '#124 maxOccurrencesPerPeriod > 1 rejects',
+    );
+    passed += 1;
+
+    // #125: later firstDueDate on RATE/TERM + SCRA FIRST_DUE_DATE_IGNORED warning
+    const r125Rate = core.evaluateServicingLoan({
+      ...base11x('AMORTIZED', '2026-03-10'),
+      contractPaymentCents: 88_849,
+      deposits: [pay11x('p1', '2026-02-01', 88_849), pay11x('p2', '2026-03-01', 88_849)],
+      changes: [{ type: 'RATE', id: 'C', effectiveDate: '2026-03-10', firstDueDate: '2026-07-01', annualRatePct: 18, payment: 'RECALCULATE' }],
+    });
+    assert.equal(r125Rate.bills[4].totalDueCents, 88_849, '#125.2 June old payment');
+    assert.equal(r125Rate.bills[5].totalDueCents, 92_159, '#125.2 July new payment');
+    const r125Scra = core.evaluateServicingLoan({
+      ...base11x('DAILY_SIMPLE_INTEREST', '2026-03-10'),
+      contractPaymentCents: 88_849,
+      deposits: [pay11x('p1', '2026-02-01', 88_849), pay11x('p2', '2026-03-01', 88_849)],
+      changes: [{ type: 'RATE', id: 'S', effectiveDate: '2026-03-10', firstDueDate: '2026-07-01', annualRatePct: 6, payment: 'REDUCE_BY_INTEREST_SAVED' }],
+    });
+    assert.ok(r125Scra.warnings.some((w) => w.code === 'FIRST_DUE_DATE_IGNORED'), '#125 SCRA warning');
+    passed += 1;
   }
 }
 

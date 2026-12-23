@@ -142,7 +142,7 @@ const schedule = calculateLoanSchedule('2025-01-01', 1_200_000, 1200, 12);
 
 ---
 
-## Feature Recipes (`v0.5.0`)
+## Feature Recipes (`v0.6.0`)
 
 ### 1. Flexible Amortization (`MONTHLY_ON_BALANCE`), Early-Payment Windows & Partial-Month Payoffs
 Charge exact `1/12` of the annual rate on the real unpaid balance on each due date (day-of-payment invariant between due dates), with loan-wide or per-deposit `earlyPaymentWindowDays` (default `15`; set `0` to disable early billing), `partialMonths: 'WHOLE' | 'BY_DAYS'` (default `'WHOLE'`; set `'BY_DAYS'` to prorate uneven first/last periods and mid-month rate/principal changes using the contract `convention`), and optional `creditUnusedDaysOnPayoff`:
@@ -228,7 +228,7 @@ const report = evaluateServicingLoan({
     paymentsLeft: 12,
   },
   fees: [
-    { id: 'F1', effectiveDate: '2026-02-26', amountCents: 1_500, kind: 'LATE', waivedDate: null },
+    { id: 'F1', effectiveDate: '2026-02-26', amountCents: 1_500, kind: 'LATE', waivedDate: null, billDueDate: '2026-02-15' },
   ],
   interestAdjustments: [
     { id: 'ADJ1', effectiveDate: '2026-03-01', amountCents: -500, reason: 'Servicer interest credit' },
@@ -304,7 +304,7 @@ console.log(modified.modifications, modified.lateFees, modified.summary.setAside
 const roll = monthEndTotals({ loan: baseLoan, from: '2026-01-31', through: '2026-07-31' });
 // roll.principal.openingCents + roll.principal.corrections.netChangeCents + roll.principal.activity.netChangeCents === roll.principal.closingCents
 
-// 3. Multi-owner / investor participation split with servicing-fee strip (#94)
+// 3. Multi-owner / investor participation split with servicing-fee strip (#94, #121)
 const split = splitBetweenOwners({
   report: modified,
   owners: [
@@ -312,8 +312,10 @@ const split = splitBetweenOwners({
     { id: 'INVESTOR_B', shareBps: 3000 },
   ],
   servicingFeeAnnualBps: 25,
+  servicingFeeConvention: 'THIRTY_360', // optional: 1/12 monthly strip (default real-day ACTUAL_365)
+  lateFeesTo: 'SERVICER',               // optional: 'OWNERS' (default) or 'SERVICER'
 });
-console.log(split.totalServicingFeeCents, split.ownerTotals);
+console.log(split.totalServicingFeeCents, split.totalServicerFeesCents, split.ownerTotals);
 ```
 
 ### 4. Daily Simple Interest (`replayDsiLoan`) with Billing-Period Rounding & Principal-Only Receipts

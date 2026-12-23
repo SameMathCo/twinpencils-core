@@ -252,6 +252,7 @@ fn issue_66_early_paid_late_fee_never_carried_to_later_bill() {
                 label: "Late fee".into(),
                 waived_date: None,
                 waive_entered_date: None,
+                bill_due_date: None,
             }];
             l.deposits = vec![
                 pay("2026-02-12", 88_849),

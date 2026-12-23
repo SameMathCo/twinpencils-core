@@ -146,6 +146,7 @@ fn issue_110_skip_already_paid_three_exact_cases_all_models() {
         waived_date: None,
         waive_entered_date: None,
         label: "Late".into(),
+        bill_due_date: None,
     };
 
     for bm in ALL_MODELS {
@@ -249,6 +250,7 @@ fn issue_110_randomized_150_loans_skip_probe_exact() {
                         waived_date: None,
                         waive_entered_date: None,
                         label: "Late".into(),
+                        bill_due_date: None,
                     });
                     amt += 3_500;
                 }
@@ -1293,6 +1295,7 @@ fn issue_113_differential_bit_identical_payoff_latefee_and_month_end() {
             waived_date: None,
             waive_entered_date: None,
             label: "Late".into(),
+            bill_due_date: None,
         }];
         let fast = generate_payoff_schedule(&l, "2026-03-15", "2026-09-15").unwrap();
         for day in &fast.days {
@@ -1329,6 +1332,7 @@ fn issue_113_differential_bit_identical_payoff_latefee_and_month_end() {
             waived_date: None,
             waive_entered_date: None,
             label: "Late".into(),
+            bill_due_date: None,
         }];
         l_fast.late_fee_rule = Some(ServicingLateFeeRule {
             grace_days: 10,
@@ -1490,6 +1494,7 @@ fn issue_113_differential_bit_identical_payoff_latefee_and_month_end() {
         waived_date: Some("2026-03-10".into()),
         waive_entered_date: Some("2026-04-05".into()),
         label: "Late".into(),
+        bill_due_date: None,
     });
     let me_waive = month_end_totals(&MonthEndTotalsInput {
         loan: with_late_waive,

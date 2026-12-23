@@ -845,6 +845,8 @@ fn issue_94_split_between_owners_exact_running_total_and_reversal() {
         servicing_fee_annual_bps: None,
         servicing_fee_annual_pct: None,
         servicing_fee_year_days: None,
+        servicing_fee_convention: None,
+        late_fees_to: twinpencils_core::servicing::OwnerSplitFeesRecipient::Owners,
         rounding_mode: Some(RoundingMode::RoundHalfUp),
     })
     .unwrap();
@@ -880,6 +882,8 @@ fn issue_94_split_between_owners_exact_running_total_and_reversal() {
         servicing_fee_annual_bps: None,
         servicing_fee_annual_pct: None,
         servicing_fee_year_days: None,
+        servicing_fee_convention: None,
+        late_fees_to: twinpencils_core::servicing::OwnerSplitFeesRecipient::Owners,
         rounding_mode: Some(RoundingMode::RoundHalfUp),
     })
     .unwrap();

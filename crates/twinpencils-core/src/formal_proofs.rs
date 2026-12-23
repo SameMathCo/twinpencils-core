@@ -234,7 +234,8 @@ pub fn verify_servicing_report_invariants(
                 continue;
             }
             let p = &b.payments[0];
-            if p.effective_date != b.due_date || p.allocated_fees_cents != 0 {
+            // Money moved here from an earlier IO bill is not in this payment's trace (#119).
+            if p.effective_date != b.due_date || p.allocated_fees_cents != 0 || p.total_cents != b.total_paid_cents {
                 continue;
             }
             if let Some(t) = report.deposit_traces.iter().find(|t| {
@@ -249,8 +250,34 @@ pub fn verify_servicing_report_invariants(
                     && t.unallocated_excess_cents == 0
                     && t.loan_principal_before_cents == b.opening_balance_cents
             }) {
-                if b.paid_interest_cents != t.allocated_interest_cents
-                    || b.paid_principal_cents != t.allocated_principal_cents
+                // Interest pushed out of an earlier payment by a dated fee is collected here on top (#123, #122).
+                let pushed_out: i64 = if input.fees_count_toward_delinquency {
+                    0
+                } else {
+                    report
+                        .deposit_traces
+                        .iter()
+                        .filter(|e| e.active && e.effective_date < t.effective_date)
+                        .filter(|e| {
+                            !input
+                                .deposits
+                                .iter()
+                                .find(|d| d.id == e.deposit_id)
+                                .is_some_and(crate::servicing::fees_only)
+                        })
+                        .map(|e| {
+                            let per_term: i64 = e
+                                .bill_allocations
+                                .iter()
+                                .map(|ba| ba.allocated_fees_cents)
+                                .sum();
+                            (e.allocated_fees_cents - per_term).max(0)
+                        })
+                        .sum()
+                };
+                let older_int = t.allocated_interest_cents - b.paid_interest_cents;
+                if !(0..=pushed_out).contains(&older_int)
+                    || b.paid_principal_cents - t.allocated_principal_cents != older_int
                 {
                     bill_conservation_ok = false;
                     bill_fail_detail = format!(
@@ -1298,9 +1325,17 @@ fn verify_payoff_invariant(
         if *eff > snapshot {
             continue;
         }
-        let ServicingChange::Skip { due_date, interest, .. } = ch else {
+        let ServicingChange::Skip { id, due_date, interest, .. } = ch else {
             continue;
         };
+        // The engine leaves out a skip of a payment that was already made (#123).
+        if report
+            .warnings
+            .iter()
+            .any(|w| w.code == "SKIP_ALREADY_PAID" && w.id.as_ref() == Some(id))
+        {
+            continue;
+        }
         let Some(td) = Ymd::parse(due_date) else {
             continue;
         };
@@ -1601,7 +1636,11 @@ fn verify_payoff_invariant(
                         cur = seg_end;
                         continue;
                     }
-                    let in_at_end = at_end_skip_intervals.iter().any(|&(a, b)| cur >= a && seg_end <= b);
+                    let at_end_iv = at_end_skip_intervals
+                        .iter()
+                        .find(|&&(a, b)| cur >= a && seg_end <= b)
+                        .copied();
+                    let in_at_end = at_end_iv.is_some();
                     let acc = if !in_at_end
                         && input.interest_rounding_rule == DsiInterestRoundingRule::WithinBillingPeriod
                     {
@@ -1634,15 +1673,20 @@ fn verify_payoff_invariant(
                             effective_anchor_opt,
                             &anchor_schedule,
                             ppy,
-                            if in_at_end { None } else { sc.take() },
+                            if at_end_iv.is_some_and(|(a, _)| cur == a) {
+                                None
+                            } else {
+                                sc.take()
+                            },
                             None,
                             None,
                         )?;
-                        if !in_at_end {
-                            *sc = nc;
+                        // Inside an `AT_END` period the exact fraction runs on until the skipped due date (#123).
+                        *sc = if at_end_iv.is_some_and(|(_, b)| seg_end == b) {
+                            None
                         } else {
-                            *sc = None;
-                        }
+                            nc
+                        };
                         a
                     };
                     if in_at_end {
@@ -1732,16 +1776,31 @@ fn verify_payoff_invariant(
                         }
                         adj_idx += 1;
                     }
-                    if t.allocated_interest_cents > unpaid_int.max(0) || t.allocated_principal_cents > prin {
+                    let avail_int = unpaid_int.max(0);
+                    if t.allocated_principal_cents > prin
+                        || (t.allocated_interest_cents > avail_int
+                            && !(at_end_int > 0
+                                && t.allocated_principal_cents == prin
+                                && t.allocated_interest_cents <= avail_int.saturating_add(at_end_int)))
+                    {
                         return (
                             false,
                             format!(
                                 "DSI deposit {} over-allocated interest ({} > {}) or principal ({} > {}).",
-                                t.deposit_id, t.allocated_interest_cents, unpaid_int.max(0), t.allocated_principal_cents, prin
+                                t.deposit_id, t.allocated_interest_cents, avail_int, t.allocated_principal_cents, prin
                             ),
                         );
                     }
-                    unpaid_int -= t.allocated_interest_cents;
+                    if t.allocated_interest_cents > avail_int {
+                        let from_at_end = t.allocated_interest_cents - avail_int;
+                        at_end_int -= from_at_end;
+                        unpaid_int -= avail_int;
+                        if at_end_int == 0 {
+                            at_end_rel = true;
+                        }
+                    } else {
+                        unpaid_int -= t.allocated_interest_cents;
+                    }
                     prin -= t.allocated_principal_cents;
                 }
                 if snapshot >= cursor {
@@ -2264,7 +2323,22 @@ fn verify_payoff_invariant(
                     }
 
                     // Issue #74: When closing with an unused-day credit, trace.allocated_interest_cents is offset by -unused_credit_this_dep
-                    unpaid_int -= t.allocated_interest_cents + unused_credit_this_dep;
+                    let mob_int_pay = t.allocated_interest_cents + unused_credit_this_dep;
+                    let mob_avail_int = unpaid_int.max(0);
+                    if mob_int_pay > mob_avail_int
+                        && mob_at_end_int > 0
+                        && t.allocated_principal_cents == prin
+                        && mob_int_pay <= mob_avail_int.saturating_add(mob_at_end_int)
+                    {
+                        let from_at_end = mob_int_pay - mob_avail_int;
+                        mob_at_end_int -= from_at_end;
+                        unpaid_int -= mob_avail_int;
+                        if mob_at_end_int == 0 {
+                            mob_at_end_rel = true;
+                        }
+                    } else {
+                        unpaid_int -= mob_int_pay;
+                    }
                     prin -= t.allocated_principal_cents;
                     if t.allocated_principal_cents > 0 {
                         mod_hist.push((eff, -t.allocated_principal_cents, dep_split_by_days));
@@ -2282,9 +2356,48 @@ fn verify_payoff_invariant(
                             ),
                         );
                     }
+                    let rem_before = bill_rem.clone();
                     for ba in &t.bill_allocations {
                         if let Some(pos) = report.bills.iter().position(|b| b.bill_no == ba.bill_no) {
                             bill_rem[pos] = ba.bill_remaining_after_cents;
+                        }
+                    }
+                    // A late fee taken out of a payment does not leave the bill open (#66, #122, #123).
+                    let dep_is_fees_only = input
+                        .deposits
+                        .iter()
+                        .find(|d| d.id == t.deposit_id)
+                        .is_some_and(crate::servicing::fees_only);
+                    let per_term_fees: i64 = t
+                        .bill_allocations
+                        .iter()
+                        .map(|ba| ba.allocated_fees_cents)
+                        .sum();
+                    let mut fee_gap = if input.fees_count_toward_delinquency || dep_is_fees_only {
+                        0
+                    } else {
+                        (t.allocated_fees_cents - per_term_fees).max(0)
+                    };
+                    let past_before: i64 = rem_before
+                        .iter()
+                        .zip(bill_due_dates.iter())
+                        .filter(|&(_, &d)| d <= eff)
+                        .map(|(&r, _)| r.max(0))
+                        .sum();
+                    let cash_after_due = t.net_applied_cents + t.unallocated_excess_cents - past_before;
+                    for (i, &due) in bill_due_dates.iter().enumerate().take(bill_rem.len()) {
+                        if fee_gap <= 0 {
+                            break;
+                        }
+                        let take = fee_gap.min(bill_rem[i].max(0));
+                        if due <= eff {
+                            bill_rem[i] -= take;
+                            fee_gap -= take;
+                        } else if rem_before[i] > 0 {
+                            if cash_after_due >= rem_before[i] {
+                                bill_rem[i] -= take;
+                            }
+                            break;
                         }
                     }
                     if prin == 0 && unpaid_int <= 0 && mob_at_end_int == 0 {
@@ -2506,6 +2619,7 @@ fn verify_payoff_invariant(
             let mut last_billed_idx: Option<usize> = None;
             let mut deferred_at_last_billed = 0i64;
             let mut running_deferred = 0i64;
+            let mut running_at_end = 0i64;
             let mut future_prepaid_int = 0i64;
             let mut future_prepaid_prin = 0i64;
 
@@ -2579,19 +2693,41 @@ fn verify_payoff_invariant(
                     Some(v) => v,
                     None => return (false, "Overflow accumulating deferred interest.".into()),
                 };
-                // If bill was skipped with WAIVE rule, running_deferred stays unchanged; otherwise deduct billed interest
-                let skip_waived = b.total_due_cents == 0
-                    && input.changes.iter().any(|c| {
-                        matches!(
-                            c,
+                // If bill was skipped with WAIVED rule, deferred & AT_END stay unchanged; AT_END tracks separately from IO clearing (#123).
+                let is_skip_rule = |rule: crate::servicing::SkipInterestRule| {
+                    b.total_due_cents == 0
+                        && input.changes.iter().any(|c| match c {
                             ServicingChange::Skip {
+                                id,
                                 due_date,
-                                interest: crate::servicing::SkipInterestRule::Waived,
+                                interest,
                                 ..
-                            } if due_date == &b.due_date
-                        )
-                    });
-                if !skip_waived {
+                            } if due_date == &b.due_date && *interest == rule => !report
+                                .warnings
+                                .iter()
+                                .any(|w| w.code == "SKIP_ALREADY_PAID" && w.id.as_ref() == Some(id)),
+                            _ => false,
+                        })
+                };
+                let skip_waived = is_skip_rule(crate::servicing::SkipInterestRule::Waived);
+                let skip_at_end = is_skip_rule(crate::servicing::SkipInterestRule::AtEnd);
+                let is_io_here = bi >= onboarding_unpaid_count
+                    && (bi - onboarding_unpaid_count) < input.interest_only_periods as usize
+                    && bi + 1 < report.bills.len()
+                    && b.total_due_cents > 0;
+                if skip_waived {
+                    // WAIVED: neither running_deferred nor running_at_end changes.
+                } else if skip_at_end {
+                    running_at_end = match running_at_end.checked_add(acc) {
+                        Some(v) => v,
+                        None => return (false, "Overflow accumulating AT_END skip interest.".into()),
+                    };
+                } else if bi + 1 == report.bills.len() {
+                    running_deferred = 0;
+                    running_at_end = 0;
+                } else if is_io_here {
+                    running_deferred = 0;
+                } else {
                     running_deferred = (total_available - b.scheduled_interest_cents).max(0);
                 }
 
@@ -2603,7 +2739,10 @@ fn verify_payoff_invariant(
                     };
                     last_billed_due = Some(due);
                     last_billed_idx = Some(bi);
-                    deferred_at_last_billed = running_deferred;
+                    deferred_at_last_billed = match running_deferred.checked_add(running_at_end) {
+                        Some(v) => v,
+                        None => return (false, "Overflow summing deferred and AT_END interest.".into()),
+                    };
                 } else {
                     future_prepaid_int = match future_prepaid_int.checked_add(b.paid_interest_cents) {
                         Some(v) => v,
@@ -2620,6 +2759,17 @@ fn verify_payoff_invariant(
 
             let mut deferred_unpaid = deferred_at_last_billed;
             let mut remaining_future_prepaid = future_prepaid_int;
+            // Reconcile AMORTIZED fee-pushed-out interest and IO-overpaid-reclassified credit (#119.2, #119.3).
+            let total_bill_paid_int: i64 = report.bills.iter().map(|b| b.paid_interest_cents).sum();
+            let net_bill_int_gap = total_bill_paid_int.saturating_sub(s.total_paid_interest_cents);
+            if net_bill_int_gap > 0 {
+                unpaid_billed_interest = match unpaid_billed_interest.checked_add(net_bill_int_gap) {
+                    Some(v) => v,
+                    None => return (false, "Overflow adding fee-pushed-out interest.".into()),
+                };
+            } else if net_bill_int_gap < 0 {
+                remaining_future_prepaid = remaining_future_prepaid.saturating_add(-net_bill_int_gap);
+            }
             if deferred_unpaid > 0 && remaining_future_prepaid > 0 {
                 let offset = deferred_unpaid.min(remaining_future_prepaid);
                 deferred_unpaid -= offset;

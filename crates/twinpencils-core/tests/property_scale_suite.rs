@@ -1171,6 +1171,7 @@ fn prop_family_8_issues_23_29_30_31_32_37_servicing_invariants() {
             waived_date: None,
             entered_date: None,
             waive_entered_date: None,
+            bill_due_date: None,
         });
         let ot_rep = evaluate_servicing_loan(&on_time).unwrap();
         assert_eq!(ot_rep.summary.total_past_due_cents, 0, "F8 case {}: on-time borrower past due!", i);

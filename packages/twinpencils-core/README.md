@@ -1,8 +1,8 @@
 # @samemathco/twinpencils-core
 
-Deterministic financial calculation kernel compiled from `twinpencils-core` (Rust) into a zero-dependency WebAssembly module (~2.6 MiB raw WASM / ~697 kB gzipped tarball) with TypeScript declarations. Verified in **Node.js 20, 22, and 24** (ESM + CommonJS `require()` on Node 22.12+/24+, main thread and worker threads, Linux & Windows CI + macOS ARM64) and **Chrome** (main thread and module Web Workers). Targets standard ESM + WebAssembly hosts (**Node.js 20+**, modern browsers, Web Workers, and custom `initSync(WebAssembly.Module)` loaders); **Deno, Bun, and Cloudflare Workers are currently unverified**.
+Deterministic financial calculation kernel compiled from `twinpencils-core` (Rust) into a zero-dependency WebAssembly module (~2.7 MiB raw WASM / ~714 kB gzipped tarball) with TypeScript declarations. Verified in **Node.js 20, 22, and 24** (ESM + CommonJS `require()` on Node 22.12+/24+, main thread and worker threads, Linux & Windows CI + macOS ARM64) and **Chrome** (main thread and module Web Workers). Targets standard ESM + WebAssembly hosts (**Node.js 20+**, modern browsers, Web Workers, and custom `initSync(WebAssembly.Module)` loaders); **Deno, Bun, and Cloudflare Workers are currently unverified**.
 
-## Capabilities (`v0.5.0`)
+## Capabilities (`v0.6.0`)
 
 - **Exact integer/rational schedules (`fixed-monthly.v1`)**: `calculateFixedMonthly`, `calculateLoanSchedule` (with optional sub-bp `annualRatePct`)
 - **Fail-closed transaction-log validation (`transaction-log.v1` -> `validation-result.v1`)**: `validateTransactionLog`
@@ -18,8 +18,8 @@ Deterministic financial calculation kernel compiled from `twinpencils-core` (Rus
   - `generatePayoffSchedule(input, fromDate, throughDate)`: exact day-by-day payoff letter schedule
   - `evaluateServicingPortfolio(inputs, options?)`: per-loan JSON error-isolated batch servicing evaluation with `include` projection and aggregate `totals`
   - `monthEndTotals(input)` / `monthEndPortfolioTotals(input)`: telescoping monthly principal/interest/fee rollforwards (`opening + corrections + activity == closing`)
-  - `splitBetweenOwners(input)`: multi-investor cash-flow splits with date-ranged transfers, servicing-fee strip, and exact reversal symmetry
-  - `findModificationTerms(input)`: hardship term solver finding rate cut / term extension / set-aside to hit `targetPaymentCents`
+  - `splitBetweenOwners(input)`: multi-investor cash-flow splits with date-ranged transfers, balance-day servicing-fee carryover, `servicingFeeConvention`, `lateFeesTo: 'OWNERS' | 'SERVICER'` (`servicerFeesCents`, `totalServicerFeesCents`), and exact reversal symmetry
+  - `findModificationTerms(input)`: exact-engine hardship term solver finding rate cut / term extension / set-aside to hit `targetPaymentCents` (`reachedTarget === (achievedPaymentCents <= targetPaymentCents)`)
   - `certifyServicingLoan(input)`: 7 live runtime self-consistency invariants (`consistencyScope: 'SELF_CONSISTENT_RUNTIME_INVARIANTS'`, `warningCount`, `skippedChecks`)
 
 ## Quick Start (ESM)

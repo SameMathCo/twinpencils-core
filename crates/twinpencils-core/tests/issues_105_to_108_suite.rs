@@ -1227,6 +1227,7 @@ fn issue_108_amortized_edge_regressions_f3_540_f8_dated_fee_and_f3_1184_maturity
         waived_date: None,
         entered_date: None,
         waive_entered_date: None,
+        bill_due_date: None,
     });
     let f8_rep = evaluate_servicing_loan(&f8).unwrap();
     assert_eq!(f8_rep.summary.total_past_due_cents, 0);
