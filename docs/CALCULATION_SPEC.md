@@ -36,7 +36,9 @@ Given civil dates `start` and `end` (proleptic Gregorian `YYYY-MM-DD`, half-open
    - Count whole payment periods `k` plus exact partial-period day ratios `d_lead / len(lead_period)` and `d_tail / len(tail_period)`.
    - `yearFraction = (k + d_lead / len_lead + d_tail / len_tail) / periodsPerYear`.
    - Any exact whole number `k` of monthly periods equals `k / 12` (including February and leap years), and splitting at any due date preserves the exact rational sum.
-5. **`THIRTY_360` (30E/360 Eurobond):** `d1 = min(start.day, 30)`, `d2 = min(end.day, 30)`; `days = 360*(y2-y1) + 30*(m2-m1) + (d2-d1)`; `yearFraction = days / 360`.
+5. **`THIRTY_360` (30E/360 Eurobond) & Due-Day Feb-EOM Rule (#42):**
+   - Pure two-date 30E/360: `d1 = min(start.day, 30)`, `d2 = min(end.day, 30)`; `days = 360*(y2-y1) + 30*(m2-m1) + (d2-d1)`; `yearFraction = days / 360`.
+   - Scheduled loan servicing / DSI with loan `anchorDay` (`1..=31`): when a date is the last day of February (Feb 28 common / Feb 29 leap) and `anchorDay > date.day`, treat that date's day as `min(anchorDay, 30)`. Every monthly period across due days `1..=31` equals exactly `30` days (`1/12` year) and mid-month splits are strictly additive.
 6. **`THIRTY_360_US` (US / NASD Bond Basis with Feb EOM):**
    - If `start` is the last day of February (Feb 28 common / Feb 29 leap), set `d1 = 30`; if `end` is also the last day of February, set `d2 = 30`.
    - If `d1 == 31`, set `d1 = 30`; if `d2 == 31` and `d1 == 30`, set `d2 = 30`.
@@ -89,6 +91,9 @@ Interest for a stretch `[a, b)` at rate millionths `R` (`R / 1_000_000`) on prin
 - **Dated Fees (`fees`) & Delinquency Separation:**
   - A dated fee is active on date `d` iff `effectiveDate <= d` and (`waivedDate` is absent or `d < waivedDate`).
   - By default (`feesCountTowardDelinquency = false`, matching FTC `16 CFR § 444.4`), unpaid fees are tracked in `summary.unpaidFeesCents` and included in `summary.payoffQuoteCents`, but **do not** make an installment past due or trigger cascading delinquency.
+- **Dated Interest Adjustments (`interestAdjustments`, #41):**
+  - Signed cents (`amountCents < 0` lowers unpaid interest; `amountCents > 0` increases unpaid interest) applied on `effectiveDate` without altering principal or borrower `totalPaidCents`.
+  - When a credit exceeds current unpaid interest, the remainder carries forward to offset subsequent accrued interest (or spills into principal if `interestAdjustmentCreditToPrincipal: true`). Positive adjustments never make an on-time borrower past due.
 - **Dated Changes (`changes`):**
   - Applied chronologically by `effectiveDate` and never retroactively alter bills due before `effectiveDate`: `SKIP` (`NEXT_PAYMENTS`, `NEXT_BILL`, `AT_END`, `WAIVED`, optional `extendTerm`), `DUE_DATE` (preserves prior anchor day on the transition period, then switches to new due day), `PAYMENT`, `RATE` (`KEEP`, `RECALCULATE`, `REDUCE_BY_INTEREST_SAVED` with optional `until`), `TERM`, `ACCRUAL_SUSPEND`, `ACCRUAL_RESUME`, `FORGIVE` (partial or `forgiveRemaining`), `RE_AGE`, and `CANCEL`.
 - **Payment Application & Early Payoff:**

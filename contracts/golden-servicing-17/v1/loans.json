@@ -35,6 +35,24 @@
     "A missed payment changes no later bill's interest until the loan is paid off.",
     "The last payment is whatever is left."
    ]
+  },
+  "C": {
+   "name": "Monthly interest, due on the 30th",
+   "principalCents": 1000000,
+   "annualRatePct": "12",
+   "made": "2025-12-30",
+   "firstDue": "2026-01-30",
+   "payments": 24,
+   "paymentCents": 47073,
+   "terms": [
+    "Payments are due on the 30th, or on the last day of a shorter month. From one due date to the next is always one payment month, so January 30 to February 28 and February 28 to March 30 each cost 1/12 of a year.",
+    "Each monthly payment covers 1/12 of a year of interest on the unpaid principal, whatever the number of days in the month and whatever day the payment arrives.",
+    "For part of a month, interest is the month's interest x days / days in that payment month.",
+    "A longer or shorter payment period is counted in whole payment months first, then days.",
+    "Payments go to fees, then interest on every bill that is due, then principal.",
+    "A missed payment changes no later bill's interest until the loan is paid off.",
+    "The last payment is whatever is left."
+   ]
   }
  },
  "scenarios": [
@@ -483,6 +501,36 @@
       {"id": "P4", "feesCents": 0, "interestCents": 13744, "principalCents": 33329, "overpaidCents": 0}
      ],
      "principalCents": 854336, "unpaidInterestCents": 0, "unpaidFeesCents": 0, "payoffCents": 854336, "pastDueCents": 0, "daysPastDue": 0, "overpaidCents": 0
+    }
+   ]
+  },
+  {
+   "id": "C1",
+   "contract": "C",
+   "title": "Due on the 30th, every payment on time",
+   "note": "February 28 stands in for the 30th.",
+   "events": [
+    {"type": "payment", "id": "P1", "date": "2026-01-30", "cents": 47073},
+    {"type": "payment", "id": "P2", "date": "2026-02-28", "cents": 47073},
+    {"type": "payment", "id": "P3", "date": "2026-03-30", "cents": 47073},
+    {"type": "payment", "id": "P4", "date": "2026-04-30", "cents": 47073},
+    {"type": "payment", "id": "P5", "date": "2026-05-30", "cents": 47073}
+   ],
+   "expected": [
+    {"reportDate": "2026-02-28", "payments": [
+      {"id": "P1", "feesCents": 0, "interestCents": 10000, "principalCents": 37073, "overpaidCents": 0},
+      {"id": "P2", "feesCents": 0, "interestCents": 9629, "principalCents": 37444, "overpaidCents": 0}
+     ],
+     "principalCents": 925483, "unpaidInterestCents": 0, "unpaidFeesCents": 0, "payoffCents": 925483, "pastDueCents": 0, "daysPastDue": 0, "overpaidCents": 0
+    },
+    {"reportDate": "2026-05-30", "payments": [
+      {"id": "P1", "feesCents": 0, "interestCents": 10000, "principalCents": 37073, "overpaidCents": 0},
+      {"id": "P2", "feesCents": 0, "interestCents": 9629, "principalCents": 37444, "overpaidCents": 0},
+      {"id": "P3", "feesCents": 0, "interestCents": 9255, "principalCents": 37818, "overpaidCents": 0},
+      {"id": "P4", "feesCents": 0, "interestCents": 8877, "principalCents": 38196, "overpaidCents": 0},
+      {"id": "P5", "feesCents": 0, "interestCents": 8495, "principalCents": 38578, "overpaidCents": 0}
+     ],
+     "principalCents": 810891, "unpaidInterestCents": 0, "unpaidFeesCents": 0, "payoffCents": 810891, "pastDueCents": 0, "daysPastDue": 0, "overpaidCents": 0
     }
    ]
   }

@@ -205,6 +205,20 @@ pub struct ServicingFeeItem {
     pub label: String,
 }
 
+/// Dated adjustment to accrued/unpaid interest (negative = credit, positive = debit, #41).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ServicingInterestAdjustment {
+    pub id: String,
+    pub effective_date: String,
+    #[serde(default)]
+    pub entered_date: Option<String>,
+    /// Signed adjustment in cents (negative lowers interest owed; positive raises interest owed).
+    pub amount_cents: i64,
+    #[serde(default)]
+    pub reason: String,
+}
+
 /// Dated fee owed from `effectiveDate` until paid or `waivedDate` (#33).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -491,6 +505,12 @@ pub struct ServicingLoanInput {
     /// Dated fees owed starting on their `effectiveDate` (#33).
     #[serde(default)]
     pub fees: Vec<ServicingDatedFee>,
+    /// Dated corrections to interest owed (negative = credit, positive = debit, #41).
+    #[serde(default)]
+    pub interest_adjustments: Vec<ServicingInterestAdjustment>,
+    /// When true, a negative interest adjustment larger than unpaid interest reduces principal instead of carrying forward as interest credit (#41).
+    #[serde(default)]
+    pub interest_adjustment_credit_to_principal: bool,
     /// Dated loan modifications / lifecycle events (#34 & #40).
     #[serde(default)]
     pub changes: Vec<ServicingChange>,
@@ -557,6 +577,8 @@ impl Default for ServicingLoanInput {
             balance_modifications: Vec::new(),
             per_term_fees: Vec::new(),
             fees: Vec::new(),
+            interest_adjustments: Vec::new(),
+            interest_adjustment_credit_to_principal: false,
             changes: Vec::new(),
             opening: None,
             deposits: Vec::new(),
@@ -612,6 +634,16 @@ pub struct ServicingBill {
     /// IDs of any dated `changes` that modified this bill's due date or scheduled payment (#34).
     #[serde(default)]
     pub change_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServicingInterestAdjustmentRecord {
+    pub id: String,
+    pub effective_date: String,
+    pub amount_cents: i64,
+    pub reason: String,
+    pub applied_as_of_snapshot: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -706,6 +738,7 @@ pub struct ServicingSummary {
     pub total_paid_interest_cents: i64,
     pub total_paid_fees_cents: i64,
     pub unpaid_fees_cents: i64,
+    pub total_interest_adjustments_cents: i64,
     pub total_refunded_cents: i64,
     pub total_forgiven_cents: i64,
     pub written_off_small_balance_cents: i64,
@@ -733,6 +766,7 @@ pub struct ServicingEvaluationReport {
     pub bills: Vec<ServicingBill>,
     pub deposit_traces: Vec<DepositAllocationTrace>,
     pub fee_ledger: Vec<ServicingFeeRecord>,
+    pub interest_adjustments: Vec<ServicingInterestAdjustmentRecord>,
     pub accrual_lines: Vec<AccrualStretchLine>,
     pub closing_snapshot: ServicingOpeningState,
     pub markdown_explanation: String,
@@ -835,6 +869,7 @@ fn periodic_level_payment_cents_exact(
 
 /// Solve exact level payment in cents over real due dates using the single-pass annuity recurrence (#24):
 /// `g = prod_k (1 + r * f_k)`, `a = sum_k prod_{j>k} (1 + r * f_j)`, `pmt = round((P * g - B) / a)`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_level_payment_on_dates(
     principal_cents: i64,
     rate_millionths: i64,
@@ -973,7 +1008,7 @@ fn compute_amortized_payoff_as_of(
     mode: RoundingMode,
     anchor_day: u8,
     periods_per_year: u32,
-    mut trace: Option<&mut Vec<AccrualStretchLine>>,
+    trace: Option<&mut Vec<AccrualStretchLine>>,
 ) -> Result<AmortizedPayoffQuote, String> {
     let mut mod_as_of = 0i64;
     for &(md, amt) in bal_mods {
@@ -1049,7 +1084,7 @@ fn compute_amortized_payoff_as_of(
             mode,
             Some(stub_anchor_day),
             periods_per_year,
-            trace.as_deref_mut(),
+            trace,
             Some("Amortized stub accrual"),
         )?;
         let offset = stub_gross.min(remaining_future_prepaid);
@@ -1296,10 +1331,8 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
                     re_age_events.push((pc.eff, *move_missed_to_end));
                 }
             }
-            ServicingChange::Cancel { .. } => {
-                if pc.eff <= snapshot && cancel_date_as_of.is_none() {
-                    cancel_date_as_of = Some(pc.eff);
-                }
+            ServicingChange::Cancel { .. } if pc.eff <= snapshot && cancel_date_as_of.is_none() => {
+                cancel_date_as_of = Some(pc.eff);
             }
             _ => {}
         }
@@ -1671,6 +1704,41 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
         });
     }
     dated_fees.sort_by_key(|f| f.effective_date);
+
+    // Parse dated interest adjustments (#41, filtered by as_known_on)
+    let mut parsed_int_adjs: Vec<(Ymd, usize, &ServicingInterestAdjustment)> = Vec::new();
+    for (idx, adj) in input.interest_adjustments.iter().enumerate() {
+        if !event_known_on(&adj.entered_date, as_known_on)? {
+            continue;
+        }
+        let eff = Ymd::parse(&adj.effective_date)
+            .ok_or_else(|| format!("Invalid interestAdjustment effectiveDate for {}: {}", adj.id, adj.effective_date))?;
+        if !adj.amount_cents.checked_abs().is_some_and(|v| v <= MAX_MONETARY_CENTS) {
+            return Err(format!("Interest adjustment {} amountCents out of range", adj.id));
+        }
+        parsed_int_adjs.push((eff, idx, adj));
+    }
+    parsed_int_adjs.sort_by_key(|(d, idx, _)| (*d, *idx));
+    let mut total_interest_adjustments_cents = 0i64;
+    let mut interest_adjustment_records: Vec<ServicingInterestAdjustmentRecord> =
+        Vec::with_capacity(parsed_int_adjs.len());
+    for &(eff, _, adj) in &parsed_int_adjs {
+        let applied = eff <= snapshot;
+        if applied {
+            total_interest_adjustments_cents = checked_add_i64(
+                total_interest_adjustments_cents,
+                adj.amount_cents,
+                "totalInterestAdjustmentsCents",
+            )?;
+        }
+        interest_adjustment_records.push(ServicingInterestAdjustmentRecord {
+            id: adj.id.clone(),
+            effective_date: eff.to_iso(),
+            amount_cents: adj.amount_cents,
+            reason: adj.reason.clone(),
+            applied_as_of_snapshot: applied,
+        });
+    }
 
     // Parse balance modifications (filtered by as_known_on)
     let mut bal_mods: Vec<(Ymd, i64)> = Vec::new();
@@ -2113,6 +2181,24 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
         amort_paid_off = true;
     } else if input.billing_model == BillingModel::DailySimpleInterest {
         let mut forgive_idx = 0usize;
+        let mut int_adj_idx = 0usize;
+        let apply_int_adjs_up_to = |up_to: Ymd,
+                                    a_idx: &mut usize,
+                                    prin: &mut i64,
+                                    unpaid_int: &mut i64|
+         -> Result<(), String> {
+            while *a_idx < parsed_int_adjs.len() && parsed_int_adjs[*a_idx].0 <= up_to {
+                let (_, _, adj) = parsed_int_adjs[*a_idx];
+                *a_idx += 1;
+                *unpaid_int = checked_add_i64(*unpaid_int, adj.amount_cents, "dsiInterestAdjCents")?;
+                if input.interest_adjustment_credit_to_principal && *unpaid_int < 0 {
+                    let spill = (-*unpaid_int).min(*prin);
+                    *prin -= spill;
+                    *unpaid_int += spill;
+                }
+            }
+            Ok(())
+        };
         let advance_dsi_to = |target: Ymd,
                               prin: &mut i64,
                               unpaid_int: &mut i64,
@@ -2314,6 +2400,12 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
                     &mut accrual_lines,
                 )?;
             }
+            apply_int_adjs_up_to(
+                effective_accrual_date,
+                &mut int_adj_idx,
+                &mut dsi_principal,
+                &mut dsi_unpaid_interest,
+            )?;
 
             let loan_prin_before = dsi_principal;
             let mut remaining = net_cash;
@@ -2395,7 +2487,8 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
                         }
                     }
                     "INTEREST" => {
-                        let pi = remaining.min(dsi_unpaid_interest);
+                        let int_owed = dsi_unpaid_interest.max(0);
+                        let pi = remaining.min(int_owed);
                         dsi_unpaid_interest -= pi;
                         remaining -= pi;
                         dep_int = checked_add_i64(dep_int, pi, "depositInterestCents")?;
@@ -2644,6 +2737,12 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
                 &mut accrual_lines,
             )?;
         }
+        apply_int_adjs_up_to(
+            snapshot,
+            &mut int_adj_idx,
+            &mut dsi_principal,
+            &mut dsi_unpaid_interest,
+        )?;
         if dsi_principal > 0 {
             paid_off_date = None;
         }
@@ -3642,12 +3741,13 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
         (0, 0, 0, 0, 0)
     } else if input.billing_model == BillingModel::DailySimpleInterest {
         let pd = calc_per_diem(dsi_principal)?;
+        let eff_dsi_unpaid_int = dsi_unpaid_interest.max(0);
         let payoff_total = checked_add_i64(
-            checked_add_i64(dsi_principal, dsi_unpaid_interest, "payoffQuoteCents")?,
+            checked_add_i64(dsi_principal, eff_dsi_unpaid_int, "payoffQuoteCents")?,
             unpaid_fees_now,
             "payoffQuoteCents",
         )?;
-        (dsi_principal, dsi_unpaid_interest, payoff_total, pd, 0i64)
+        (dsi_principal, eff_dsi_unpaid_int, payoff_total, pd, 0i64)
     } else if amort_paid_off {
         unpaid_fees_now = 0;
         (0, 0, 0, 0, 0)
@@ -3674,10 +3774,21 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
             Some(&mut accrual_lines),
         )?;
         let pd = calc_per_diem(q.effective_rem_prin)?;
+        let adj_unpaid_int = checked_add_i64(
+            q.total_unpaid_interest,
+            total_interest_adjustments_cents,
+            "amortAdjustedInterestCents",
+        )?
+        .max(0);
+        let adj_payoff_total = checked_add_i64(
+            checked_add_i64(q.effective_rem_prin, adj_unpaid_int, "payoffQuoteCents")?,
+            unpaid_fees_now,
+            "payoffQuoteCents",
+        )?;
         (
             q.effective_rem_prin,
-            q.total_unpaid_interest,
-            q.payoff_total,
+            adj_unpaid_int,
+            adj_payoff_total,
             pd,
             q.prepaid_overpayment,
         )
@@ -3897,6 +4008,7 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
         total_paid_interest_cents: total_paid_interest,
         total_paid_fees_cents: total_paid_fees,
         unpaid_fees_cents: unpaid_fees_now,
+        total_interest_adjustments_cents,
         total_refunded_cents,
         total_forgiven_cents,
         written_off_small_balance_cents,
@@ -3954,6 +4066,7 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
         bills,
         deposit_traces,
         fee_ledger,
+        interest_adjustments: interest_adjustment_records,
         accrual_lines,
         closing_snapshot,
         markdown_explanation,

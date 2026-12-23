@@ -358,7 +358,7 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
         }
     }
     if let Some(tol) = loan.tolerance_cents {
-        if tol < 0 || tol > crate::MAX_MONETARY_CENTS {
+        if !(0..=crate::MAX_MONETARY_CENTS).contains(&tol) {
             return Err(format!("{} toleranceCents out of range", loan.id));
         }
     }
@@ -692,7 +692,7 @@ pub fn verify_loan(case: &LoanCase, as_of: &str) -> Result<VerifiedLoan, String>
     }
 
     let tol_c = case.loan.tolerance_cents.unwrap_or(0);
-    if tol_c < 0 || tol_c > crate::MAX_MONETARY_CENTS {
+    if !(0..=crate::MAX_MONETARY_CENTS).contains(&tol_c) {
         return Err(format!("{} toleranceCents out of range", case.loan.id));
     }
 
@@ -1040,7 +1040,7 @@ pub fn explain_loan_differences(
     }
     let base_rate_m = loan_rate_millionths(&case.loan)?;
     let tol_c = case.loan.tolerance_cents.unwrap_or(0);
-    if tol_c < 0 || tol_c > crate::MAX_MONETARY_CENTS {
+    if !(0..=crate::MAX_MONETARY_CENTS).contains(&tol_c) {
         return Err(format!("{} toleranceCents out of range", case.loan.id));
     }
     let rate_changes = parse_rate_changes(&case.loan.rate_changes)?;

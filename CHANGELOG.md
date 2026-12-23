@@ -17,6 +17,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 | Amortized early payoff settlement | `$10,000 @ 12%`, paid `$10,400` on `2026-02-01`, snapshot `2026-03-15` | Overpayment dropped from `$300.00` to `$206.66` as later snapshots re-accrued | Settles on payment date (`paidOffDate: "2026-02-01"`), overpayment stays `$300.00` & payoff stays `$0.00` on all later snapshots | #30 |
 | Payment-date invariance | `LIFO` / `EQUAL_DISTRIBUTION` / `AMORTIZED` with later balance mod | Allocations and `loanPrincipalBeforeCents` shifted with `snapshotDate` | Anchored strictly to payment `effectiveDate`; immutable across later snapshot dates | #31 |
 | Unpaid fee delinquency default | Loan with `$15.00` late fee, borrower pays full regular installment | Marked borrower `$15.00` past due (cascading delinquency) | Default `feesCountTowardDelinquency: false` (`16 CFR § 444.4`): `$0.00` past due, `$15.00` tracked in `summary.unpaidFeesCents` & payoff | #32 |
+| Due-day 29th–31st Feb/Mar 30/360 | `$10,000 @ 12%`, 12m, made `2025-12-30` (`THIRTY_360` / `THIRTY_360_US`) | Billed `$85.97` Feb & `$89.70` Mar (28d/32d) | Due-day-aware Feb-EOM rule: exact `$92.12` Feb & `$84.15` Mar (30d/30d across all due days 1..=31, normal & leap years) | #42 |
 
 ### Added
 - **Day Count `ACTUAL_ACTUAL_ICMA` (#37):** Period-anchored Actual/Actual ICMA convention across `calendar`, `dsi`, `servicing`, `verify`, and `formal_proofs` (7 conventions total).
@@ -24,8 +25,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Daily-Interest Portfolio Verification & Forensic Cause Explanation (#25, #38):**
   - Extended `verifyLoan` / `verifyPortfolio` with `billingModel`, `convention`, `roundingMode`, `contractPaymentCents`, `toleranceCents`, `dueDay`, `interestRoundingRule`, `rateChanges`, `fees`, 0-payment loan support, per-loan error isolation (`errors[]`), `checked`, `matched`, `largestDifference`, and `coreVersion`.
   - Added `explainLoanDifferences` and `explainPortfolioDifferences` identifying exact-to-the-cent root causes (`DAY_COUNT`, `PAYMENT_DATE`, `RATE_CHANGE_DATE`, `SPLIT_REVERSED`, `FEE_SKIPPED`, `ROUNDING_MODE`, `INPUT_LIMITATION`), continuing from reported balance after each divergence, ranking by `laterPaymentsExplained`, and grouping portfolio loans by cause.
-- **Dated Fees, Mid-Life Onboarding, Dated Changes, Payment Rules & Batch APIs (#33, #34, #35, #36, #40):**
+- **Dated Fees, Dated Interest Adjustments, Mid-Life Onboarding, Dated Changes, Payment Rules & Batch APIs (#33, #34, #35, #36, #40, #41):**
   - Dated `fees` (`effectiveDate`, `waivedDate`, `kind`) and `feeLedger` output on servicing reports (#33).
+  - Dated `interestAdjustments` (`id`, `effectiveDate`, signed `amountCents`, `reason`, `enteredDate`) plus optional `interestAdjustmentCreditToPrincipal`, `summary.totalInterestAdjustmentsCents`, and `report.interestAdjustments` (#41).
   - Dated `changes` (`SKIP`, `DUE_DATE`, `PAYMENT`, `RATE` including SCRA `REDUCE_BY_INTEREST_SAVED` + `until`, `TERM`, `ACCRUAL_SUSPEND`, `ACCRUAL_RESUME`, `FORGIVE`, `RE_AGE`, `CANCEL`) with `bill.changeIds` (#34, #40).
   - Mid-life onboarding `opening` input and handoff `closingSnapshot` output (#35).
   - `waterfallScope: 'PER_BILL' | 'ALL_DUE_BILLS'`, `earlyInstallments: 'ON_RECEIPT' | 'ON_DUE_DATE'`, per-deposit `applyTo`, `excessTo`, `returnedDate`, and `smallBalanceCents` write-off (#36, #40).
@@ -33,7 +35,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Golden Test Vectors & Plain-Text Spec (#28, #39):**
   - Added `docs/CALCULATION_SPEC.md` describing every formula in plain text, `coreVersion` on servicing/verify reports, and `consistencyScope: 'SELF_CONSISTENT_RUNTIME_INVARIANTS'` on `ProofCertificateV1` (#28).
   - Fixed `THIRTY_360_US` documentation to accurately describe US / NASD Bond Basis with Feb EOM (#28).
-  - Added all 17 golden servicing loans (`contracts/golden-servicing-17/v1/loans.json` + `tests/golden_17_servicing_loans.rs`, 17/17 exact-cent match & certified, #39), all 18 printed Reg Z Appendix J examples (`tests/appendix_j_published.rs`, #27), comprehensive `#23`–`#40` integration tests (`tests/issues_23_to_40_suite.rs`), and expanded property-based suite to 8 families.
+  - Added all 18 golden servicing loans (`contracts/golden-servicing-17/v1/loans.json` + `tests/golden_17_servicing_loans.rs`, 18/18 exact-cent match & certified including Loan C1, #39), all 18 printed Reg Z Appendix J examples (`tests/appendix_j_published.rs`, #27), comprehensive `#23`–`#42` integration tests (`tests/issues_23_to_40_suite.rs`), and expanded property-based suite to 8 families.
 
 ## [0.1.3] - 2026-12-22 *(Superseded by 0.2.0)*
 

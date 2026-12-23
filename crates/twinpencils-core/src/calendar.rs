@@ -235,8 +235,29 @@ pub fn year_fraction_icma(
     (sign * num / g, den / g)
 }
 
+/// Due-day-aware 30/360 count (#42): when a date is the last day of February and the loan's
+/// `anchor_day` is later (29, 30, or 31), count it as `anchor_day.min(30)`. Every monthly
+/// payment period (including Jan->Feb->Mar across normal & leap years) equals exactly 30 days,
+/// and splitting any month at any intermediate day is strictly additive.
+pub fn days_30_360_anchored(start: Ymd, end: Ymd, anchor_day: u8) -> i64 {
+    let eff_day = |d: Ymd| -> i64 {
+        let feb_last = d.month == 2 && d.day == days_in_month(d.year, 2);
+        if feb_last && anchor_day > d.day {
+            anchor_day.min(30) as i64
+        } else {
+            d.day.min(30) as i64
+        }
+    };
+    let d1 = eff_day(start);
+    let d2 = eff_day(end);
+    (end.year as i64 - start.year as i64) * 360
+        + (end.month as i64 - start.month as i64) * 30
+        + (d2 - d1)
+}
+
 /// Exact year-fraction as `(numerator, denominator)` with `denominator > 0`,
-/// using optional ICMA anchor day and frequency when `conv == ActualActualIcma`.
+/// using optional ICMA anchor day and frequency when `conv == ActualActualIcma`,
+/// and due-day-aware Feb-EOM 30/360 when `anchor_day` is supplied for 30/360 (#42).
 pub fn year_fraction_with_anchor(
     start: Ymd,
     end: Ymd,
@@ -246,6 +267,11 @@ pub fn year_fraction_with_anchor(
 ) -> (i128, i128) {
     if conv == DayCountConvention::ActualActualIcma {
         return year_fraction_icma(start, end, anchor_day.unwrap_or(start.day), periods_per_year);
+    }
+    if let Some(ad) = anchor_day {
+        if matches!(conv, DayCountConvention::Thirty360 | DayCountConvention::Thirty360Us) {
+            return (days_30_360_anchored(start, end, ad) as i128, 360);
+        }
     }
     year_fraction(start, end, conv)
 }
@@ -315,6 +341,7 @@ pub fn year_fraction(start: Ymd, end: Ymd, conv: DayCountConvention) -> (i128, i
 
 /// Checked exact interest in cents for `(principal_cents, rate_millionths)` over `[start, end)`
 /// with optional ICMA anchor day and frequency (`rate_millionths`: `120_000` = `12.00%`, `113_750` = `11.375%`).
+#[allow(clippy::too_many_arguments)]
 pub fn try_interest_cents_exact(
     principal_cents: i64,
     rate_millionths: i64,

@@ -717,3 +717,119 @@ fn issue_40_accrual_lines_two_dates_sub_bp_payoff_schedule_and_batch_portfolio()
             if loan_id == "BAD-BATCH"
     ));
 }
+
+#[test]
+fn issue_41_dated_interest_adjustments_exact_table_and_credit_rules() {
+    use twinpencils_core::servicing::ServicingInterestAdjustment;
+
+    // Exact example from Issue #41: $8,000 @ 12% DSI ACTUAL_365 ROUND_HALF_UP, start 2026-03-01,
+    // credit -$30.00 on 2026-03-05, add +$12.40 on 2026-04-15, payments $376.59 on Apr 1 & May 1.
+    let loan = ServicingLoanInput {
+        id: "ISS41".into(),
+        start_date: "2026-03-01".into(),
+        snapshot_date: "2026-05-01".into(),
+        principal_cents: 800_000,
+        annual_rate_bps: 1200,
+        term_months: 24,
+        billing_model: BillingModel::DailySimpleInterest,
+        convention: DayCountConvention::Actual365,
+        rounding_mode: RoundingMode::RoundHalfUp,
+        interest_adjustments: vec![
+            ServicingInterestAdjustment {
+                id: "C1".into(),
+                effective_date: "2026-03-05".into(),
+                amount_cents: -3_000,
+                reason: "GOODWILL_CREDIT".into(),
+                ..Default::default()
+            },
+            ServicingInterestAdjustment {
+                id: "C2".into(),
+                effective_date: "2026-04-15".into(),
+                amount_cents: 1_240,
+                reason: "ACCRUAL_CORRECTION".into(),
+                ..Default::default()
+            },
+        ],
+        deposits: vec![
+            ServicingDeposit { id: "P1".into(), effective_date: "2026-04-01".into(), amount_cents: 37_659, ..Default::default() },
+            ServicingDeposit { id: "P2".into(), effective_date: "2026-05-01".into(), amount_cents: 37_659, ..Default::default() },
+        ],
+        ..Default::default()
+    };
+    let rep = evaluate_servicing_loan(&loan).unwrap();
+    // P1: $51.53 interest, $325.06 principal -> $7,674.94
+    assert_eq!(rep.deposit_traces[0].allocated_interest_cents, 5_153);
+    assert_eq!(rep.deposit_traces[0].allocated_principal_cents, 32_506);
+    assert_eq!(rep.deposit_traces[0].loan_principal_after_cents, 767_494);
+    // P2: $88.10 interest, $288.49 principal -> $7,386.45
+    assert_eq!(rep.deposit_traces[1].allocated_interest_cents, 8_810);
+    assert_eq!(rep.deposit_traces[1].allocated_principal_cents, 28_849);
+    assert_eq!(rep.summary.remaining_principal_cents, 738_645);
+    // Total paid by borrower stays $753.18; adjustments tracked separately (-$17.60 net)
+    assert_eq!(rep.summary.total_paid_cents, 75_318);
+    assert_eq!(rep.summary.total_interest_adjustments_cents, -1_760);
+    assert_eq!(rep.interest_adjustments.len(), 2);
+    assert_eq!(rep.summary.total_past_due_cents, 0);
+    assert_eq!(certify_servicing_loan(&loan).unwrap().status, "CERTIFIED");
+
+    // Credit larger than accrued interest with `interestAdjustmentCreditToPrincipal: true` reduces principal!
+    let mut spill = loan.clone();
+    spill.interest_adjustments = vec![ServicingInterestAdjustment {
+        id: "BIG-CR".into(),
+        effective_date: "2026-03-05".into(),
+        amount_cents: -20_000,
+        reason: "GOODWILL_CREDIT".into(),
+        ..Default::default()
+    }];
+    spill.interest_adjustment_credit_to_principal = true;
+    let rep_spill = evaluate_servicing_loan(&spill).unwrap();
+    assert!(rep_spill.summary.remaining_principal_cents < rep.summary.remaining_principal_cents);
+    assert_eq!(certify_servicing_loan(&spill).unwrap().status, "CERTIFIED");
+}
+
+#[test]
+fn issue_42_thirty_360_due_day_feb_eom_all_31_due_days_normal_and_leap() {
+    use twinpencils_core::calendar::days_30_360_anchored;
+
+    // 1. For every due day 1..=31 across normal 2026 AND leap 2024 February,
+    //    Jan->Feb->Mar->Apr bills on $10,000 @ 12% match exact 1/12 monthly interest ($100.00, $92.12, $84.15, $76.11)!
+    for conv in [DayCountConvention::Thirty360, DayCountConvention::Thirty360Us] {
+        for dec_year in [2023i32, 2025i32] {
+            for due_day in 1u8..=31u8 {
+                let start = Ymd::new(dec_year, 12, due_day).unwrap();
+                let loan = ServicingLoanInput {
+                    id: format!("ISS42-{:?}-{}-{}", conv, dec_year, due_day),
+                    start_date: start.to_iso(),
+                    snapshot_date: start.to_iso(),
+                    principal_cents: 1_000_000,
+                    annual_rate_bps: 1200,
+                    term_months: 12,
+                    billing_model: BillingModel::Amortized,
+                    convention: conv,
+                    rounding_mode: RoundingMode::RoundHalfUp,
+                    ..Default::default()
+                };
+                let rep = evaluate_servicing_loan(&loan).unwrap();
+                let first4: Vec<i64> = rep.bills.iter().take(4).map(|b| b.scheduled_interest_cents).collect();
+                assert_eq!(
+                    first4,
+                    vec![10_000, 9_212, 8_415, 7_611],
+                    "Issue #42 mismatch for {:?} start={}",
+                    conv,
+                    start
+                );
+            }
+        }
+    }
+
+    // 2. Mid-February split additivity: Jan 30 -> Feb 15 + Feb 15 -> Feb 28 == 30 days (normal & leap)!
+    for (year, feb_end) in [(2026i32, 28u8), (2024i32, 29u8)] {
+        let a = Ymd::new(year, 1, 30).unwrap();
+        let mid = Ymd::new(year, 2, 15).unwrap();
+        let b = Ymd::new(year, 2, feb_end).unwrap();
+        let d1 = days_30_360_anchored(a, mid, 30);
+        let d2 = days_30_360_anchored(mid, b, 30);
+        assert_eq!(d1 + d2, 30);
+        assert_eq!(days_30_360_anchored(a, b, 30), 30);
+    }
+}

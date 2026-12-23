@@ -882,6 +882,22 @@ export interface ServicingFeeItem {
   label?: string;
 }
 
+export interface ServicingInterestAdjustment {
+  id: string;
+  effectiveDate: string;
+  amountCents: number;
+  reason?: string;
+  enteredDate?: string;
+}
+
+export interface ServicingInterestAdjustmentRecord {
+  id: string;
+  effectiveDate: string;
+  amountCents: number;
+  reason: string;
+  appliedAsOfSnapshot: boolean;
+}
+
 export interface ServicingDatedFee {
   id: string;
   effectiveDate: string;
@@ -1047,6 +1063,8 @@ export interface ServicingLoanInput {
   balanceModifications?: ServicingBalanceMod[];
   perTermFees?: ServicingFeeItem[];
   fees?: ServicingDatedFee[];
+  interestAdjustments?: ServicingInterestAdjustment[];
+  interestAdjustmentCreditToPrincipal?: boolean;
   changes?: ServicingChange[];
   opening?: ServicingOpeningState;
   deposits?: ServicingDeposit[];
@@ -1197,6 +1215,7 @@ export interface ServicingSummary {
   totalPaidInterestCents: number;
   totalPaidFeesCents: number;
   unpaidFeesCents: number;
+  totalInterestAdjustmentsCents: number;
   totalRefundedCents: number;
   totalForgivenCents: number;
   writtenOffSmallBalanceCents: number;
@@ -1222,6 +1241,7 @@ export interface ServicingEvaluationReport {
   bills: ServicingBill[];
   depositTraces: DepositAllocationTrace[];
   feeLedger: ServicingFeeRecord[];
+  interestAdjustments: ServicingInterestAdjustmentRecord[];
   accrualLines: AccrualStretchLine[];
   closingSnapshot: ServicingOpeningState;
   markdownExplanation: string;

@@ -23,7 +23,7 @@ fn golden_17_servicing_loans_match_every_cent_and_certify() {
     let doc: Value = serde_json::from_str(raw).expect("valid golden 17 loans JSON");
     let contracts = doc["contracts"].as_object().expect("contracts object");
     let scenarios = doc["scenarios"].as_array().expect("scenarios array");
-    assert_eq!(scenarios.len(), 17);
+    assert_eq!(scenarios.len(), 18);
 
     for sc in scenarios {
         let id = sc["id"].as_str().unwrap();
@@ -359,6 +359,15 @@ fn golden_17_servicing_loans_match_every_cent_and_certify() {
                 report_date,
                 cert.invariants.iter().filter(|i| !i.passed).collect::<Vec<_>>()
             );
+            // Contract C (Loan C1) must ALSO match identically under THIRTY_360 (#42 due-day Feb EOM rule!)
+            if contract_key == "C" {
+                let mut c30 = input.clone();
+                c30.convention = DayCountConvention::Thirty360;
+                let rep30 = evaluate_servicing_loan(&c30).unwrap();
+                assert_eq!(rep30.summary.remaining_principal_cents, rep.summary.remaining_principal_cents);
+                assert_eq!(rep30.summary.payoff_quote_cents, rep.summary.payoff_quote_cents);
+                assert_eq!(certify_servicing_loan(&c30).unwrap().status, "CERTIFIED");
+            }
         }
     }
 }

@@ -792,10 +792,8 @@ fn verify_payoff_invariant(
             ServicingChange::AccrualResume { .. } => {
                 rate_overrides_m.push((*eff, active_rate_before_suspend));
             }
-            ServicingChange::Forgive { .. } => {
-                if *eff <= snapshot {
-                    has_forgive = true;
-                }
+            ServicingChange::Forgive { .. } if *eff <= snapshot => {
+                has_forgive = true;
             }
             _ => {}
         }
@@ -826,6 +824,7 @@ fn verify_payoff_invariant(
             });
             let pure_dsi_oracle = input.per_term_fees.is_empty()
                 && input.fees.is_empty()
+                && input.interest_adjustments.is_empty()
                 && input.balance_modifications.is_empty()
                 && input.opening.is_none()
                 && input.changes.is_empty()
@@ -999,6 +998,20 @@ fn verify_payoff_invariant(
                 Ok(())
             };
 
+            let mut int_adjs: Vec<(Ymd, i64)> = Vec::new();
+            for adj in &input.interest_adjustments {
+                if !is_known(&adj.entered_date) {
+                    continue;
+                }
+                if let Some(d) = Ymd::parse(&adj.effective_date) {
+                    if d <= snapshot {
+                        int_adjs.push((d, adj.amount_cents));
+                    }
+                }
+            }
+            int_adjs.sort_by_key(|(d, _)| *d);
+            let mut adj_idx = 0usize;
+
             if !has_forgive && s.written_off_small_balance_cents == 0 {
                 for t in report.deposit_traces.iter().filter(|t| t.active && t.applied_as_of_snapshot) {
                     let net_cash = (t.gross_amount_cents - t.refunded_cents).max(0);
@@ -1011,12 +1024,21 @@ fn verify_payoff_invariant(
                     if let Err(e) = advance(eff, &mut prin, &mut unpaid_int, &mut cursor, &mut mod_idx) {
                         return (false, format!("DSI independent replay error: {}", e));
                     }
-                    if t.allocated_interest_cents > unpaid_int || t.allocated_principal_cents > prin {
+                    while adj_idx < int_adjs.len() && int_adjs[adj_idx].0 <= eff {
+                        unpaid_int = unpaid_int.saturating_add(int_adjs[adj_idx].1);
+                        if input.interest_adjustment_credit_to_principal && unpaid_int < 0 {
+                            let spill = (-unpaid_int).min(prin);
+                            prin -= spill;
+                            unpaid_int += spill;
+                        }
+                        adj_idx += 1;
+                    }
+                    if t.allocated_interest_cents > unpaid_int.max(0) || t.allocated_principal_cents > prin {
                         return (
                             false,
                             format!(
                                 "DSI deposit {} over-allocated interest ({} > {}) or principal ({} > {}).",
-                                t.deposit_id, t.allocated_interest_cents, unpaid_int, t.allocated_principal_cents, prin
+                                t.deposit_id, t.allocated_interest_cents, unpaid_int.max(0), t.allocated_principal_cents, prin
                             ),
                         );
                     }
@@ -1028,8 +1050,18 @@ fn verify_payoff_invariant(
                         return (false, format!("DSI trailing accrual replay error: {}", e));
                     }
                 }
+                while adj_idx < int_adjs.len() && int_adjs[adj_idx].0 <= snapshot {
+                    unpaid_int = unpaid_int.saturating_add(int_adjs[adj_idx].1);
+                    if input.interest_adjustment_credit_to_principal && unpaid_int < 0 {
+                        let spill = (-unpaid_int).min(prin);
+                        prin -= spill;
+                        unpaid_int += spill;
+                    }
+                    adj_idx += 1;
+                }
+                let eff_unpaid_int = unpaid_int.max(0);
                 let expected_payoff = prin
-                    .checked_add(unpaid_int)
+                    .checked_add(eff_unpaid_int)
                     .and_then(|v| v.checked_add(s.unpaid_fees_cents));
                 let mut trace_overpayment = 0i64;
                 for t in report.deposit_traces.iter().filter(|t| t.active && t.applied_as_of_snapshot) {
@@ -1039,7 +1071,7 @@ fn verify_payoff_invariant(
                     }
                 }
                 if prin != s.remaining_principal_cents
-                    || unpaid_int != s.accrued_interest_to_snapshot_cents
+                    || eff_unpaid_int != s.accrued_interest_to_snapshot_cents
                     || expected_payoff != Some(s.payoff_quote_cents)
                     || trace_overpayment != s.unallocated_overpayment_cents
                     || report.highlights.overpayment_cents != s.unallocated_overpayment_cents
@@ -1049,7 +1081,7 @@ fn verify_payoff_invariant(
                         format!(
                             "DSI ledger mismatch: expected(prin={}, unpaidInt={}, payoff={:?}, overpay={}) != summary(prin={}, unpaidInt={}, payoff={}, overpay={}).",
                             prin,
-                            unpaid_int,
+                            eff_unpaid_int,
                             expected_payoff,
                             trace_overpayment,
                             s.remaining_principal_cents,
@@ -1308,7 +1340,19 @@ fn verify_payoff_invariant(
                 );
             }
 
-            let expected_accrued = unpaid_billed_interest.checked_add(stub_unpaid);
+            let mut amort_int_adj = 0i64;
+            for adj in &input.interest_adjustments {
+                if !is_known(&adj.entered_date) {
+                    continue;
+                }
+                if Ymd::parse(&adj.effective_date).is_some_and(|d| d <= snapshot) {
+                    amort_int_adj = amort_int_adj.saturating_add(adj.amount_cents);
+                }
+            }
+            let expected_accrued = unpaid_billed_interest
+                .checked_add(stub_unpaid)
+                .and_then(|v| v.checked_add(amort_int_adj))
+                .map(|v| v.max(0));
             let expected_payoff = expected_accrued
                 .and_then(|ai| expected_prin.checked_add(ai))
                 .and_then(|v| v.checked_add(s.unpaid_fees_cents));
