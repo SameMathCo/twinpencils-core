@@ -1174,7 +1174,15 @@ fn prop_family_8_issues_23_29_30_31_32_37_servicing_invariants() {
         });
         let ot_rep = evaluate_servicing_loan(&on_time).unwrap();
         assert_eq!(ot_rep.summary.total_past_due_cents, 0, "F8 case {}: on-time borrower past due!", i);
-        assert_eq!(certify_servicing_loan(&on_time).unwrap().status, "CERTIFIED");
+        let ot_cert = certify_servicing_loan(&on_time).unwrap();
+        assert_eq!(
+            ot_cert.status, "CERTIFIED",
+            "F8 OT case {} ({:?}/{:?}) cert failed: {:?}",
+            i,
+            model,
+            conv,
+            ot_cert.invariants.iter().filter(|inv| !inv.passed).collect::<Vec<_>>()
+        );
 
         // 2. #29: convertExcessToPrincipal -> extra on Bill 1 + missed Bill 2 MUST show Bill 2 past due
         let mut ex_loan = base_servicing_loan(

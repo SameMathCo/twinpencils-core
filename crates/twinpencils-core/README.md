@@ -2,7 +2,7 @@
 
 Deterministic Rust financial calculation library with only two direct dependencies (`serde`, `serde_json`), compiling cleanly to native targets and WebAssembly.
 
-## Modules (`v0.3.0`)
+## Modules (`v0.4.0`)
 
 - `bigint`, `date` — arbitrary-precision unsigned integer arithmetic (`BigUint`), proleptic Gregorian calendar dates (`Ymd`), and separate Federal Reserve Bank vs OPM federal office holiday calendars
 - `calendar` — 7 day-count conventions (`ACTUAL_ACTUAL`, `ACTUAL_ACTUAL_ICMA`, `ACTUAL_360`, `ACTUAL_365`, `THIRTY_360`, `THIRTY_360_US`, `THIRTY_ACTUAL`), sub-basis-point rate millionths (`resolve_rate_millionths`, `compare_calendars_with_rate_pct`, `calculate_payoff_quote_with_rate_pct`), additivity checks, and payoff quotes
@@ -15,7 +15,7 @@ Deterministic Rust financial calculation library with only two direct dependenci
 - `servicing` — full loan servicing across 3 billing models (`Amortized` with real principal + `unearned_interest_paid_cents`, `DailySimpleInterest`, `MonthlyOnBalance` with matching TILA & frequency-aware default `early_payment_window_days`), up to 40-year payment schedules (`480` monthly / `960` semi-monthly / `1,040` biweekly / `2,080` weekly), `first_due_date` / `due_day` / semi-monthly `due_days`, dynamic IO bills + `recalculate_after_interest_only`, `late_fee_rule` (`late_fees`), 13 same-day-combining `changes` (`AddToPrincipal`, `SetAside`, `Modify` + `modifications`, etc.), `0¢`-drift `opening` & `closing_snapshot` (`interest_only_periods_left`, `due_days`, `set_aside_cents`), `return_entered_date`/`waive_entered_date`, `warnings`, `include` projection + `ServicingPortfolioTotals`, `month_end_totals` / `month_end_portfolio_totals`, `split_between_owners`, `find_modification_terms`, `compare_interest_methods`, `generate_payoff_schedule`, and per-loan JSON error-isolated `evaluate_servicing_portfolio_values`
 - `tila` — Regulation Z Appendix J `(b)(3)(iv)` & `(b)(5)` series-aware dated disclosure and actuarial APR solver (`f64` bracketed bisection to `0.0001%`, verified against all 18 published CFR single-advance examples)
 - `verify` — single-loan and portfolio variance verification (`verify_loan`, `verify_portfolio`, `verify_servicing_loan_case`, `verify_loan_value`, `verify_portfolio_values`) accepting either simplified `Loan` or full `ServicingLoanInput` across all 3 billing models, plus expanded exact-to-the-cent root-cause forensics (`explain_loan_differences`, `explain_portfolio_differences`, collecting all `DAY_COUNT`/`ROUNDING_MODE` matches, `±31d` `PAYMENT_DATE`, `WRONG_RATE`, `RATE_CHANGE_MISSED`, `BOTH_ENDPOINTS_INCLUSIVE`, `DUPLICATE_PAYMENT`, `INTEREST_CAPITALIZED`)
-- `formal_proofs` — runtime 7-invariant self-consistency verifier (`certify_servicing_loan`, `proof-certificate.v1`, `consistency_scope: "SELF_CONSISTENT_RUNTIME_INVARIANTS"`, `warning_count`) independently reconciling all 3 billing models, plus offline `#[cfg(kani)]` bounded model-checking harnesses
+- `formal_proofs` — runtime 7-invariant self-consistency verifier (`certify_servicing_loan`, `proof-certificate.v1`, `consistency_scope: "SELF_CONSISTENT_RUNTIME_INVARIANTS"`, `warning_count`) independently reconciling all 3 billing models (incl. single-deposit MOB bill-vs-trace parity `#107` and unconditional open-bills-to-exact-payoff replay `#108`), plus offline `#[cfg(kani)]` bounded model-checking harnesses
 
 ## Numeric Bounds & Checked Arithmetic
 

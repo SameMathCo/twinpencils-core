@@ -4,7 +4,39 @@ All notable changes to `twinpencils-core`, `twinpencils-wasm`, `twinpencils-cli`
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.3.0] - 2026-12-23
+## [0.4.0] - 2026-12-23
+
+### Behavioral & Numeric Changes (Before vs. After per #95)
+
+| Area | Example Input | v0.3.0 Behavior | v0.4.0 Behavior | Issue |
+| --- | --- | --- | --- | --- |
+| `RECALCULATE` even final bill (Case 1) | `$10,000 @ 12%`, 12m, 30/360, DSI, `RATE 6%` on `2026-04-16` (`RECALCULATE`) | `$866.93 ×8, $886.68` | `$869.08 ×8, $869.10` | #105 |
+| `RECALCULATE` + early-paid future bill (Case 2) | Same, May bill paid early on `2026-04-05` | `$0, $766.88 ×7, $1,572.91` | `$0, $865.88 ×7, $865.91` | #105 |
+| `RECALCULATE` `TERM +12` + early-paid future bill (Case 3) | `TERM +12` on `2026-04-10`, May bill paid `2026-04-05` | `$0 ×2, $322.34, $357.03 ×17, $1,252.29` | `$0 ×2, $322.34, $402.67 ×17, $402.68` | #105 |
+| `RECALCULATE` `TERM +12` on due date (Case 4) | `TERM +12` on `2026-04-01` (April bill due same day) | `$0, $395.60, $403.61 ×18, $904.76` | `$403.61 ×20, $403.52` | #105 |
+| `RECALCULATE` temp rate future `until` | `6%` from `2026-04-01` until `2026-07-01`, viewed on `2026-04-01` | Final bill `$959.75` (missing return to `12%`) | Final bill `$882.01` | #105 |
+| `RECALCULATE` + `balanceModifications` | `6%` from `02-01`, `+$1,000` on `03-16` | Bill 4 opened `$1,000` low (`$7,574.06`); `AMORTIZED` failed cert; others landed `$1,911.27` on last bill | Bill 4 opens `> $8,300`; all 3 models certify & close at `$0.00`; auto-recalc final bill `$962.92` (DSI/`AMORTIZED`) | #105 |
+| `RECALCULATE` mid-period handoff | 4 paid, handoff `05-05`, `TERM +12` on `05-10` | June interest `$58.92` | June interest `$67.98` (matches single-piece loan across all 3 models) | #105 |
+| Temporary rate vs. permanent rate | `$10,000 @ 12%`, temp `6%` `04-01..07-01`, perm `9%` `05-01` (or `04-01`) | May & June `$75.00` (9% cut temp short) | April, May & June `$50.00` (6%), July `$75.00` (9%) in either order & same-day tie | #106 |
+| `MONTHLY_ON_BALANCE` mid-period rate change | `$10,000 @ 12%`, 12m, `RATE 6%` on `2026-03-16`, `WHOLE` | Bill & quote differed from trace/opening balance | Consistent `$84.15` (`WHOLE`) / `$63.12` (`BY_DAYS`) across bill, quote, trace, and May opening balance | #107 |
+| `MONTHLY_ON_BALANCE` mid-period suspension | `ACCRUAL_SUSPEND` `03-06`; `03-06..03-16`; `03-01..03-06` | Bill, quote, and trace diverged | Consistent `$14.03`, `$56.11`, and `$70.13` across bill, quote, trace, and May opening balance (`WHOLE` & `BY_DAYS`) | #107 |
+| Open bills sum to exact payoff (Cases 1–4) | `$10,000 @ 12%`, 12m, viewed `2026-07-15`: `$500` extra / `$3k` extra + missed Jun / 5d late / 5d early | Last open bill `$888.47` (`$552.31` / `$500.00` / `$914+` too much; `±$9.54`–`$9.61` drift) | Exact `$336.16` (DSI/MOB), `$388.47` (`AMORTIZED`), `$298.17` / `$293.87` / `$501.50` on `10-01`, `$898.01`, `$878.86` (closes at `$0.00` owed & `$0.00` overpaid) | #108 |
+| DSI `SKIP NEXT_BILL` closing accuracy (`issue_51`) | `SKIP NEXT_BILL` on `DAILY_SIMPLE_INTEREST` | Final bill `$888.47` (1¢ over exact unsplit 60-day stretch) | Final bill `$888.46` (matches unsplit 60-day interest `$184.23` and closes at `$0.00`) | #108 |
+| Prepaid future `MONTHLY_ON_BALANCE` projection (`issue_69`) | Overpayment prepays future MOB bill | Projection skipped prepaid due date and dropped 1 month of interest | Retains unassessed prepaid future MOB bill with `$0` cash flow so interest accrues cleanly | #108 |
+| `DAILY_SIMPLE_INTEREST` IO mid-period projection (`issue_81`) | IO bill viewed mid-period | Projected payment used `period_int` instead of `remainingDueCents` | Uses `remainingDueCents` on non-zero IO bills | #108 |
+| `THIRTY_360_US` `PER_PAYMENT` DSI projection (`case 68`) | Non-additive Feb/Aug span split at `snapshotDate` | Added 1 phantom day (`157¢` overpayment) | Preserves unsplit `dsi_closing_stretch_origin` when no event broke the stretch | #108 |
+
+### Fixed & Hardened
+- **Unified chronological `run_tail_bills` `RECALCULATE` solver (#105):** Replaced the dual-pass tail rebuilder with a ledger-aware trial solver using only events known on `ev_date` (`added_on`, `skip_agreed_on`, `rates_known`), preserving IO periods, skipped-payment rules (`AT_END`/`NEXT_BILL`/`NEXT_PAYMENTS`/`WAIVED`), `balanceModifications`, `opening_charged_through`, and unsplit `PER_PAYMENT` DSI for `$0`-remaining non-skipped bills.
+- **Temporary-rate precedence (#106):** `EffectiveRateTimeline::contract_rate_at` now gives active bounded temporary rates precedence over permanent rates until `until` (including same-day ties and deferred permanent `RECALCULATE` batches), while `MODIFY` explicitly truncates/drops overlapping temporary rates.
+- **Single `mob_period_rate_plan` across all `MONTHLY_ON_BALANCE` paths (#107):** Unified initial schedule, tail recalc, partial stub, bill assessment, future IO update, projected payoff, and `formal_proofs` MOB verifier so rate changes respect `WHOLE` vs. `BY_DAYS` and suspensions/resumptions always transition cleanly to/from `0%`.
+- **Behavioral open-bills-to-payoff alignment (#108):** Open bills now unconditionally align (up or down, including trimming excess past-due bills and marking `PAID` at `$0`) so paying every listed open bill closes the loan at exact `$0.00` owed and `$0.00` extra overpayment across all 3 models, skips, extra principal, late/early histories, and maturity day.
+- **Upgraded `ProofCertificate` (`formal_proofs.rs`):** Kept invariant count at **7** while adding:
+  - `INV_BILL_CONSERVATION`: single-deposit-on-due-date `MONTHLY_ON_BALANCE` bill-vs-trace split parity check.
+  - `INV_SCHEDULE_CONSERVATION`: unconditional behavioral open-bills-closure replay asserting `payoffQuoteCents === 0 && extraOverpayment === 0` (preserving `earlyInstallments`, future `rateOverrides`, and future `Rate`/`AccrualSuspend`/`AccrualResume` changes known as of `asKnownOnDate`).
+- **Regression suite expansion:** Added `crates/twinpencils-core/tests/issues_105_to_108_suite.rs` (10 tests covering exact repro tables, cross-model sweeps, randomized property checks, `ACTUAL_365`, every-day handoffs, and 2 certificate tamper killers) plus live WASM regressions in `scripts/ci/test-overflow-boundaries.mjs`.
+
+## [0.3.0] - 2026-12-23 *(Superseded by 0.4.0)*
 
 ### Behavioral & Numeric Changes (Before vs. After per #95)
 

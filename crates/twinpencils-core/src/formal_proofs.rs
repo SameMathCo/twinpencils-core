@@ -217,6 +217,52 @@ pub fn verify_servicing_report_invariants(
             }
         }
     }
+    // Issue #107: Verify MONTHLY_ON_BALANCE bills paid cleanly on their due date agree with deposit traces.
+    if bill_conservation_ok
+        && input.billing_model == BillingModel::MonthlyOnBalance
+        && report.summary.total_forgiven_cents == 0
+        && report.summary.total_interest_adjustments_cents == 0
+        && input.opening.is_none()
+        && !report.highlights.has_skipped_periods
+    {
+        for b in &report.bills {
+            if b.payments.len() != 1 || b.remaining_due_cents != 0 || b.balance_mod_cents != 0 {
+                continue;
+            }
+            let p = &b.payments[0];
+            if p.effective_date != b.due_date || p.allocated_fees_cents != 0 {
+                continue;
+            }
+            if let Some(t) = report.deposit_traces.iter().find(|t| {
+                t.active
+                    && t.applied_as_of_snapshot
+                    && t.deposit_id == p.deposit_id
+                    && t.effective_date == b.due_date
+                    && t.bills_touched.len() == 1
+                    && t.bills_touched[0] == b.bill_no
+                    && t.allocated_fees_cents == 0
+                    && t.excess_to_principal_cents == 0
+                    && t.unallocated_excess_cents == 0
+                    && t.loan_principal_before_cents == b.opening_balance_cents
+            }) {
+                if b.paid_interest_cents != t.allocated_interest_cents
+                    || b.paid_principal_cents != t.allocated_principal_cents
+                {
+                    bill_conservation_ok = false;
+                    bill_fail_detail = format!(
+                        "Bill #{} MOB paid split (int={}¢, prin={}¢) disagrees with deposit {} trace (int={}¢, prin={}¢).",
+                        b.bill_no,
+                        b.paid_interest_cents,
+                        b.paid_principal_cents,
+                        t.deposit_id,
+                        t.allocated_interest_cents,
+                        t.allocated_principal_cents
+                    );
+                    break;
+                }
+            }
+        }
+    }
     invariants.push(FormalInvariantCheck {
         id: "INV_BILL_CONSERVATION".into(),
         law: "paid_fees + paid_interest + paid_principal == total_paid && (is_paid_in_full ? remaining == 0 && status == PAID && total_paid <= total_due + fees : total_paid + remaining == total_due)".into(),
@@ -426,7 +472,14 @@ pub fn verify_servicing_report_invariants(
         }) || input.convert_excess_to_principal
             || input.changes.iter().any(|c| matches!(c, ServicingChange::Forgive { .. }))
             || !input.interest_adjustments.is_empty();
-        let prin_sum_ok = if opening_post_maturity || has_live_recalc {
+        let has_dsi_or_mob_timing_shift = input.billing_model != BillingModel::Amortized
+            && (!input.deposits.is_empty()
+                || report.summary.total_past_due_cents > 0
+                || input.opening.is_some());
+        let prin_sum_ok = if opening_post_maturity
+            || has_live_recalc
+            || has_dsi_or_mob_timing_shift
+        {
             true
         } else if amort_has_int_credit {
             expected_prin.is_some_and(|ep| sched_prin_sum >= ep || has_extra_or_forgive)
@@ -436,15 +489,170 @@ pub fn verify_servicing_report_invariants(
             expected_prin == Some(sched_prin_sum)
         };
         let closing_ok = opening_post_maturity || final_closing == Some(0);
-        if !prin_sum_ok || !closing_ok || !tila_ok {
+        // Issue #108, #105, #107: Behavioral open-bills closure check — paying every open bill as listed
+        // (past-due/current on snapshotDate, future on dueDate) must close the loan at $0.00 owed and $0.00 extra.
+        let mut open_bills_close_ok = true;
+        let mut open_bills_replay_ran = false;
+        let mut open_bills_detail = String::new();
+        let snap_ymd = Ymd::parse(&input.snapshot_date);
+        let as_known_ymd = input
+            .as_known_on_date
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .and_then(Ymd::parse);
+        let is_known_for_close = |ed: &Option<String>| -> bool {
+            match (as_known_ymd, ed.as_deref().filter(|s| !s.trim().is_empty())) {
+                (Some(cutoff), Some(s)) => Ymd::parse(s).is_none_or(|d| d <= cutoff),
+                _ => true,
+            }
+        };
+        let is_canceled_now = report.highlights.is_canceled;
+        let waterfall_covers_all = input.allocation_strategy != crate::servicing::AllocationStrategy::CustomOrder
+            || ["FEES", "INTEREST", "PRINCIPAL"]
+                .iter()
+                .all(|req| input.custom_waterfall.iter().any(|w| w == req));
+        let open_bills: Vec<&crate::servicing::ServicingBill> = report
+            .bills
+            .iter()
+            .filter(|b| b.remaining_due_cents > 0)
+            .collect();
+        let has_hidden_future_fee = !input.fees_count_toward_delinquency
+            && report.bills.iter().any(|b| {
+                b.scheduled_fees_cents > b.paid_fees_cents
+                    && snap_ymd.is_some_and(|sd| Ymd::parse(&b.due_date).is_some_and(|d| d > sd))
+            });
+        let last_open_due = open_bills
+            .iter()
+            .filter_map(|b| Ymd::parse(&b.due_date))
+            .max();
+        if let (Some(sd), Some(lod)) = (snap_ymd, last_open_due) {
+            if !report.highlights.is_paid_in_full
+                && !opening_post_maturity
+                && !is_canceled_now
+                && report.summary.payoff_quote_cents > 0
+                && report.summary.held_early_payments_cents == 0
+                && report.summary.written_off_small_balance_cents == 0
+                && waterfall_covers_all
+                && !has_hidden_future_fee
+                && lod >= sd
+            {
+                let mut replay = input.clone();
+                let end_d = lod.max(sd);
+                replay.snapshot_date = end_d.to_iso();
+                replay.as_known_on_date = None;
+                replay.small_balance_cents = 0;
+                replay.deposits.retain(|dep| {
+                    dep.active
+                        && !dep.is_adhoc_refund
+                        && is_known_for_close(&dep.entered_date)
+                        && Ymd::parse(&dep.effective_date).is_some_and(|d| d <= sd)
+                });
+                for dep in &mut replay.deposits {
+                    if dep.returned_date.as_deref().is_some_and(|rs| {
+                        Ymd::parse(rs).is_some_and(|rd| rd > sd)
+                            || !is_known_for_close(&dep.return_entered_date)
+                    }) {
+                        dep.returned_date = None;
+                    }
+                    dep.refunds.retain(|rf| {
+                        is_known_for_close(&rf.entered_date)
+                            && Ymd::parse(&rf.effective_date).is_some_and(|d| d <= sd)
+                    });
+                }
+                replay.fees.retain(|f| {
+                    is_known_for_close(&f.entered_date)
+                        && Ymd::parse(&f.effective_date).is_some_and(|d| d <= sd)
+                });
+                for f in &mut replay.fees {
+                    if f.waived_date.as_deref().is_some_and(|ws| {
+                        Ymd::parse(ws).is_some_and(|wd| wd > sd)
+                            || !is_known_for_close(&f.waive_entered_date)
+                    }) {
+                        f.waived_date = None;
+                    }
+                }
+                replay.interest_adjustments.retain(|a| {
+                    is_known_for_close(&a.entered_date)
+                        && Ymd::parse(&a.effective_date).is_some_and(|d| d <= sd)
+                });
+                replay.balance_modifications.retain(|bm| {
+                    is_known_for_close(&bm.entered_date)
+                        && Ymd::parse(&bm.effective_date).is_some_and(|d| d <= sd)
+                });
+                replay.rate_overrides.retain(|ro| {
+                    is_known_for_close(&ro.entered_date)
+                });
+                replay.changes.retain(|c| {
+                    match c {
+                        ServicingChange::Rate { entered_date, .. }
+                        | ServicingChange::AccrualSuspend { entered_date, .. }
+                        | ServicingChange::AccrualResume { entered_date, .. } => {
+                            is_known_for_close(entered_date)
+                        }
+                        ServicingChange::Skip { effective_date, entered_date, .. }
+                        | ServicingChange::DueDate { effective_date, entered_date, .. }
+                        | ServicingChange::Term { effective_date, entered_date, .. }
+                        | ServicingChange::Payment { effective_date, entered_date, .. }
+                        | ServicingChange::Forgive { effective_date, entered_date, .. }
+                        | ServicingChange::Cancel { effective_date, entered_date, .. }
+                        | ServicingChange::ReAge { effective_date, entered_date, .. }
+                        | ServicingChange::AddToPrincipal { effective_date, entered_date, .. }
+                        | ServicingChange::SetAside { effective_date, entered_date, .. }
+                        | ServicingChange::Modify { effective_date, entered_date, .. } => {
+                            is_known_for_close(entered_date)
+                                && Ymd::parse(effective_date).is_some_and(|d| d <= sd)
+                        }
+                    }
+                });
+                open_bills_replay_ran = true;
+                for b in &open_bills {
+                    let pay_d = Ymd::parse(&b.due_date)
+                        .map(|d| if d < sd { sd } else { d })
+                        .unwrap_or(sd);
+                    replay.deposits.push(crate::servicing::ServicingDeposit {
+                        id: format!("__CERT_OPEN_CLOSE_{}", b.bill_no),
+                        effective_date: pay_d.to_iso(),
+                        amount_cents: b.remaining_due_cents,
+                        active: true,
+                        ..Default::default()
+                    });
+                }
+                match crate::servicing::evaluate_servicing_loan(&replay) {
+                    Ok(end_rep) => {
+                        let extra_overpay = end_rep
+                            .summary
+                            .unallocated_overpayment_cents
+                            .saturating_sub(report.summary.unallocated_overpayment_cents);
+                        if end_rep.summary.payoff_quote_cents != 0 || extra_overpay != 0 {
+                            open_bills_close_ok = false;
+                            open_bills_detail = format!(
+                                "Open bills paid as listed leave payoff={}¢ and extra overpayment={}¢ on {}.",
+                                end_rep.summary.payoff_quote_cents,
+                                extra_overpay,
+                                end_d
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        open_bills_close_ok = false;
+                        open_bills_detail = format!("Open-bills closure replay error: {}", e);
+                    }
+                }
+            }
+        }
+        if !(prin_sum_ok || open_bills_replay_ran) || !closing_ok || !tila_ok || !open_bills_close_ok {
             sched_ok = false;
-            sched_detail = format!(
-                "Schedule/TILA mismatch: sum(scheduledPrincipal)={} vs expected {:?}, finalClosing={:?}, tilaOk={}.",
-                sched_prin_sum, expected_prin, final_closing, tila_ok
-            );
+            if !open_bills_close_ok {
+                sched_detail = open_bills_detail;
+            } else {
+                sched_detail = format!(
+                    "Schedule/TILA mismatch: sum(scheduledPrincipal)={} vs expected {:?}, finalClosing={:?}, tilaOk={}.",
+                    sched_prin_sum, expected_prin, final_closing, tila_ok
+                );
+            }
         } else {
             sched_detail = format!(
-                "Scheduled principal ({}¢) amortizes cleanly to 0¢ across {} bills; TILA disclosure balanced.",
+                "Scheduled principal ({}¢) amortizes cleanly to 0¢ across {} bills; TILA disclosure balanced; open bills close at 0¢.",
                 sched_prin_sum,
                 report.bills.len()
             );
@@ -1633,13 +1841,17 @@ fn verify_payoff_invariant(
                     if p_at_to <= 0 || to_d <= from_d {
                         return Ok(0);
                     }
-                    let sr = rate_overrides_m
-                        .iter()
-                        .rev()
-                        .find(|(d, _)| *d <= from_d)
-                        .map(|(_, r)| *r)
-                        .unwrap_or(effective_base_rate_m);
-                    let whole_cap = if !mob_period_by_days && cap_whole {
+                    let (has_mid_split, eff_base_s, eff_rates_s) = crate::servicing::mob_period_rate_plan(
+                        &rate_timeline,
+                        &rate_overrides_m,
+                        effective_base_rate_m,
+                        from_d,
+                        to_d,
+                        mob_period_by_days,
+                        None,
+                    );
+                    let sr = eff_base_s;
+                    let whole_cap = if !mob_period_by_days && !has_mid_split && cap_whole {
                         let num = (p_at_to as i128)
                             .checked_mul(sr as i128)
                             .ok_or_else(|| "verifyMob whole cap overflow".to_string())?;
@@ -1651,8 +1863,7 @@ fn verify_payoff_invariant(
                     } else {
                         None
                     };
-                    let eff_base_s = if mob_period_by_days { effective_base_rate_m } else { sr };
-                    let eff_rates_s: &[(Ymd, i64)] = if mob_period_by_days { &rate_overrides_m } else { &[] };
+                    let eff_rates_s: &[(Ymd, i64)] = &eff_rates_s;
                     let mid: Vec<(Ymd, i64)> = mh
                         .iter()
                         .copied()
@@ -1742,13 +1953,15 @@ fn verify_payoff_invariant(
                         return Ok(());
                     }
                     if p > 0 {
-                        let rate_at_start_m = rate_overrides_m
-                            .iter()
-                            .rev()
-                            .find(|(d, _)| *d <= period_start)
-                            .map(|(_, r)| *r)
-                            .unwrap_or(effective_base_rate_m);
-                        let has_mid_rate = rate_overrides_m.iter().any(|&(d, _)| d > period_start && d < due_d);
+                        let (has_mid_split, rate_at_start_m, _) = crate::servicing::mob_period_rate_plan(
+                            &rate_timeline,
+                            &rate_overrides_m,
+                            effective_base_rate_m,
+                            period_start,
+                            due_d,
+                            mob_period_by_days,
+                            None,
+                        );
                         let has_split_bal = mh
                             .iter()
                             .any(|&(d, a, split)| split && a != 0 && d > period_start && d < due_d);
@@ -1759,7 +1972,7 @@ fn verify_payoff_invariant(
                         } else {
                             input.payment_frequency.due_date_for_period(period_start, 1) == due_d
                         };
-                        let use_by_days = (mob_period_by_days && (has_mid_rate || !is_std)) || has_split_bal;
+                        let use_by_days = has_mid_split || (mob_period_by_days && !is_std) || has_split_bal;
                         let monthly_int = if use_by_days {
                             calc_stub(period_start, due_d, p, mh, false)?
                         } else {

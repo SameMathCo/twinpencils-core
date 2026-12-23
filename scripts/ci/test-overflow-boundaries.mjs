@@ -2221,6 +2221,196 @@ for (const [label, amt, rate, term] of [
   });
   assert.equal(opmTiming.outcomes.find((r) => r.rule === 'CUTOFF_TIME_ROLLOVER').effectiveDate, '2026-07-06');
   passed += 1;
+
+  // Issues #105–#108 (v0.4.0): live WASM regressions across all 3 billing models + ProofCertificate
+  const v04Day = (n) => `${2026 + Math.floor(n / 12)}-${String((n % 12) + 1).padStart(2, '0')}-01`;
+  const v04Pay = (id, effectiveDate, amountCents = 88_849, applyTo = undefined) => ({
+    id,
+    effectiveDate,
+    amountCents,
+    ...(applyTo ? { applyTo } : {}),
+  });
+  const v04Base = (billingModel) => ({
+    id: 'V04',
+    name: 'V04',
+    startDate: '2026-01-01',
+    snapshotDate: '2026-05-01',
+    principalCents: 1_000_000,
+    annualRatePct: 12,
+    termMonths: 12,
+    contractPaymentCents: 88_849,
+    billingModel,
+    allocationStrategy: 'FIFO',
+    convention: 'THIRTY_360',
+    roundingMode: 'ROUND_HALF_UP',
+    changes: [],
+    deposits: [],
+  });
+  const v04AssertClosesAtZero = (label, loan) => {
+    const rep = core.evaluateServicingLoan(loan);
+    const open = rep.bills.filter((b) => b.remainingDueCents > 0);
+    if (open.length === 0) {
+      assert.equal(rep.summary.payoffQuoteCents, 0, `${label}: no open bills but payoff > 0`);
+      return rep;
+    }
+    const lastDue = open.reduce((mx, b) => (b.dueDate > mx ? b.dueDate : mx), loan.snapshotDate);
+    const closeDeps = open.map((b, i) =>
+      v04Pay(`CLOSE-${i}-${b.billNo}`, b.dueDate < loan.snapshotDate ? loan.snapshotDate : b.dueDate, b.remainingDueCents),
+    );
+    const end = core.evaluateServicingLoan({
+      ...loan,
+      snapshotDate: lastDue,
+      deposits: [...loan.deposits, ...closeDeps],
+    });
+    assert.equal(end.summary.payoffQuoteCents, 0, `${label}: payoff after paying open bills`);
+    assert.equal(
+      end.summary.unallocatedOverpaymentCents,
+      rep.summary.unallocatedOverpaymentCents,
+      `${label}: extra overpayment after paying open bills`,
+    );
+    assert.equal(core.certifyServicingLoan(loan).status, 'CERTIFIED', `${label}: cert`);
+    return rep;
+  };
+
+  // #105: all 4 exact table cases
+  const i105Cases = [
+    ['1', { type: 'RATE', id: 'C', effectiveDate: '2026-04-16', annualRatePct: 6, payment: 'RECALCULATE' }, null, [86_908, 86_908, 86_908, 86_908, 86_908, 86_908, 86_908, 86_908, 86_910]],
+    ['2', { type: 'RATE', id: 'C', effectiveDate: '2026-04-16', annualRatePct: 6, payment: 'RECALCULATE' }, '2026-04-05', [0, 86_588, 86_588, 86_588, 86_588, 86_588, 86_588, 86_588, 86_591]],
+    ['3', { type: 'TERM', id: 'C', effectiveDate: '2026-04-10', addPayments: 12, payment: 'RECALCULATE' }, '2026-04-05', [0, 0, 32_234, ...Array(17).fill(40_267), 40_268]],
+    ['4', { type: 'TERM', id: 'C', effectiveDate: '2026-04-01', addPayments: 12, payment: 'RECALCULATE' }, null, [...Array(20).fill(40_361), 40_352]],
+  ];
+  for (const [cid, change, early, expected] of i105Cases) {
+    const deps = [1, 2, 3].map((m) => v04Pay(`p${m}`, v04Day(m)));
+    if (early) deps.push(v04Pay('pe', early));
+    const asked = [];
+    for (let n = 4; ; n += 1) {
+      const l = { ...v04Base('DAILY_SIMPLE_INTEREST'), snapshotDate: v04Day(n), changes: [change], deposits: deps };
+      const r = core.evaluateServicingLoan(l);
+      assert.equal(core.certifyServicingLoan(l).status, 'CERTIFIED', `#105 case ${cid} m${n}`);
+      const due = r.bills[n - 1].remainingDueCents;
+      asked.push(due);
+      if (due > 0) deps.push(v04Pay(`p${n}`, v04Day(n), due));
+      if (n === r.bills.length) break;
+    }
+    assert.deepEqual(asked, expected, `#105 case ${cid}`);
+  }
+  // #105: temporary rate future `until` viewed on 04-01 ($882.01)
+  const i105Temp = {
+    ...v04Base('DAILY_SIMPLE_INTEREST'),
+    snapshotDate: '2026-04-01',
+    deposits: [v04Pay('1', '2026-02-01'), v04Pay('2', '2026-03-01'), v04Pay('3', '2026-04-01')],
+    changes: [{ type: 'RATE', id: 'T', effectiveDate: '2026-04-01', until: '2026-07-01', annualRatePct: 6, payment: 'RECALCULATE' }],
+  };
+  assert.equal(v04AssertClosesAtZero('#105 temp until', i105Temp).bills.at(-1).totalDueCents, 88_201);
+  // #105: balanceModifications after change (AMORTIZED certifies & bill4 open > $8,300; fixed=null ends at $962.92)
+  const i105BmAm = {
+    ...v04Base('AMORTIZED'),
+    snapshotDate: '2026-05-01',
+    changes: [{ type: 'RATE', id: 'C', effectiveDate: '2026-02-01', annualRatePct: 6, payment: 'RECALCULATE' }],
+    balanceModifications: [{ id: 'M', effectiveDate: '2026-03-16', amountCents: 100_000, reason: 'Draw' }],
+    deposits: [v04Pay('1', '2026-02-01'), v04Pay('2', '2026-03-01', 86_274), v04Pay('3', '2026-04-01', 86_274)],
+  };
+  assert.ok(v04AssertClosesAtZero('#105 balMod AMORTIZED', i105BmAm).bills[3].openingBalanceCents > 830_000);
+  const i105BmAuto = {
+    ...v04Base('DAILY_SIMPLE_INTEREST'),
+    contractPaymentCents: undefined,
+    snapshotDate: '2026-05-01',
+    changes: [{ type: 'RATE', id: 'C', effectiveDate: '2026-02-01', annualRatePct: 6, payment: 'RECALCULATE' }],
+    balanceModifications: [{ id: 'M', effectiveDate: '2026-03-16', amountCents: 100_000, reason: 'Draw' }],
+    deposits: [v04Pay('1', '2026-02-01'), v04Pay('2', '2026-03-01', 86_274), v04Pay('3', '2026-04-01', 96_551)],
+  };
+  assert.equal(v04AssertClosesAtZero('#105 balMod auto', i105BmAuto).bills.at(-1).totalDueCents, 96_292);
+  // #105: mid-period handoff (05-05) + TERM +12 on 05-10 -> June interest 6798
+  const hoSnap = core.evaluateServicingLoan({
+    ...v04Base('DAILY_SIMPLE_INTEREST'),
+    snapshotDate: '2026-05-05',
+    deposits: [1, 2, 3, 4].map((m) => v04Pay(`p${m}`, v04Day(m))),
+  }).closingSnapshot;
+  const hoRep = v04AssertClosesAtZero('#105 handoff', {
+    ...v04Base('DAILY_SIMPLE_INTEREST'),
+    startDate: '2026-05-05',
+    snapshotDate: '2026-05-15',
+    opening: hoSnap,
+    changes: [{ type: 'TERM', id: 'T', effectiveDate: '2026-05-10', addPayments: 12, payment: 'RECALCULATE' }],
+  });
+  assert.equal(hoRep.bills.find((b) => b.dueDate === '2026-06-01').scheduledInterestCents, 6_798);
+
+  // #106: temporary rate overrides permanent rate until `until` (both orders + same-day tie)
+  const i106T = { type: 'RATE', id: 'T', effectiveDate: '2026-04-01', until: '2026-07-01', annualRatePct: 6, payment: 'KEEP' };
+  const i106P = { type: 'RATE', id: 'P', effectiveDate: '2026-05-01', annualRatePct: 9, payment: 'KEEP' };
+  for (const changes of [[i106T, i106P], [i106P, i106T]]) {
+    const intAt = (d) =>
+      core.evaluateServicingLoan({ ...v04Base('DAILY_SIMPLE_INTEREST'), snapshotDate: d, changes }).summary.accruedInterestToSnapshotCents;
+    assert.equal(intAt('2026-05-01') - intAt('2026-04-01'), 5_000);
+    assert.equal(intAt('2026-06-01') - intAt('2026-05-01'), 5_000);
+    assert.equal(intAt('2026-07-01') - intAt('2026-06-01'), 5_000);
+    assert.equal(intAt('2026-08-01') - intAt('2026-07-01'), 7_500);
+  }
+  const i106TieAt = (d) =>
+    core.evaluateServicingLoan({
+      ...v04Base('DAILY_SIMPLE_INTEREST'),
+      snapshotDate: d,
+      changes: [i106T, { ...i106P, effectiveDate: '2026-04-01' }],
+    }).summary.accruedInterestToSnapshotCents;
+  assert.equal(i106TieAt('2026-07-01') - i106TieAt('2026-04-01'), 15_000);
+  assert.equal(i106TieAt('2026-08-01') - i106TieAt('2026-07-01'), 7_500);
+
+  // #107: MONTHLY_ON_BALANCE mid-period rate drop (WHOLE=8415, BY_DAYS=6312) + 3 suspend/resume cases
+  for (const [partialMonths, expInt, expRem] of [['WHOLE', 8_415, 761_080], ['BY_DAYS', 6_312, 758_977]]) {
+    const mobBase = {
+      ...v04Base('MONTHLY_ON_BALANCE'),
+      partialMonths,
+      snapshotDate: '2026-04-01',
+      changes: [{ type: 'RATE', id: 'R', effectiveDate: '2026-03-16', annualRatePct: 6, payment: 'KEEP' }],
+      deposits: [v04Pay('1', '2026-02-01'), v04Pay('2', '2026-03-01')],
+    };
+    const b4 = core.evaluateServicingLoan(mobBase);
+    assert.equal(b4.bills[2].scheduledInterestCents, expInt, `#107 ${partialMonths} bill`);
+    assert.equal(b4.summary.accruedInterestToSnapshotCents, expInt, `#107 ${partialMonths} quote`);
+    const aft = v04AssertClosesAtZero(`#107 ${partialMonths}`, { ...mobBase, deposits: [...mobBase.deposits, v04Pay('3', '2026-04-01')] });
+    assert.equal(aft.depositTraces.at(-1).allocatedInterestCents, expInt);
+    assert.equal(aft.summary.remainingPrincipalCents, expRem);
+    assert.equal(aft.bills[3].openingBalanceCents, expRem);
+  }
+  for (const [changes, expInt] of [
+    [[{ type: 'ACCRUAL_SUSPEND', id: 'S', effectiveDate: '2026-03-06' }], 1_403],
+    [[{ type: 'ACCRUAL_SUSPEND', id: 'S', effectiveDate: '2026-03-06' }, { type: 'ACCRUAL_RESUME', id: 'G', effectiveDate: '2026-03-16' }], 5_611],
+    [[{ type: 'ACCRUAL_SUSPEND', id: 'S', effectiveDate: '2026-03-01' }, { type: 'ACCRUAL_RESUME', id: 'G', effectiveDate: '2026-03-06' }], 7_013],
+  ]) {
+    const sr = {
+      ...v04Base('MONTHLY_ON_BALANCE'),
+      partialMonths: 'WHOLE',
+      snapshotDate: '2026-04-01',
+      changes,
+      deposits: [v04Pay('1', '2026-02-01'), v04Pay('2', '2026-03-01'), v04Pay('3', '2026-04-01')],
+    };
+    const r = v04AssertClosesAtZero(`#107 suspend ${expInt}`, sr);
+    assert.equal(r.bills[2].scheduledInterestCents, expInt);
+    assert.equal(r.depositTraces.at(-1).allocatedInterestCents, expInt);
+  }
+
+  // #108: all 4 exact histories across models closing at exact $0.00
+  const i108Paid = (ms, dd) => ms.map((m) => v04Pay(`p${m}`, `2026-${String(m).padStart(2, '0')}-${dd}`));
+  const i108H1 = [...i108Paid([2, 3, 4, 5, 6, 7], '01'), v04Pay('ex', '2026-03-01', 50_000, ['PRINCIPAL'])];
+  const i108H2 = [...i108Paid([2, 3, 4, 5, 7], '01'), v04Pay('ex', '2026-03-01', 300_000, ['PRINCIPAL'])];
+  const i108H3 = i108Paid([2, 3, 4, 5, 6, 7], '06');
+  const i108H4 = i108Paid([1, 2, 3, 4, 5, 6], '26');
+  for (const [label, deps, model, expDue, expCents] of [
+    ['c1 DSI', i108H1, 'DAILY_SIMPLE_INTEREST', '2027-01-01', 33_616],
+    ['c1 MOB', i108H1, 'MONTHLY_ON_BALANCE', '2027-01-01', 33_616],
+    ['c1 AM', i108H1, 'AMORTIZED', '2027-01-01', 38_847],
+    ['c2 DSI', i108H2, 'DAILY_SIMPLE_INTEREST', '2026-10-01', 29_817],
+    ['c2 MOB', i108H2, 'MONTHLY_ON_BALANCE', '2026-10-01', 29_387],
+    ['c2 AM', i108H2, 'AMORTIZED', '2026-10-01', 50_150],
+    ['c3 DSI', i108H3, 'DAILY_SIMPLE_INTEREST', '2027-01-01', 89_801],
+    ['c4 DSI', i108H4, 'DAILY_SIMPLE_INTEREST', '2027-01-01', 87_886],
+  ]) {
+    const r = v04AssertClosesAtZero(`#108 ${label}`, { ...v04Base(model), snapshotDate: '2026-07-15', deposits: deps });
+    const lastOpen = r.bills.filter((b) => b.remainingDueCents > 0).at(-1);
+    assert.equal(lastOpen.dueDate, expDue, `#108 ${label} dueDate`);
+    assert.equal(lastOpen.remainingDueCents, expCents, `#108 ${label} cents`);
+  }
+  passed += 1;
 }
 
 // 4. Native release CLI boundary checks (if --cli-bin provided)

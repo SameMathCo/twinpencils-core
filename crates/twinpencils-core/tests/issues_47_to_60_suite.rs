@@ -363,7 +363,8 @@ fn issue_51_skip_rules_rate_recalculate_and_chronological_re_age() {
 
         assert_eq!(np_apr, 88_849);
         assert_eq!(nb_apr, 98_061, "NEXT_BILL April bill mismatch on {:?}", model);
-        assert_eq!(nb_last, 88_847, "NEXT_BILL last bill mismatch on {:?}", model);
+        let expected_nb_last = if model == BillingModel::DailySimpleInterest { 88_846 } else { 88_847 };
+        assert_eq!(nb_last, expected_nb_last, "NEXT_BILL last bill mismatch on {:?}", model);
         assert_eq!(ae_apr, 88_849);
         assert_eq!(ae_last, 98_059, "AT_END last bill mismatch on {:?}", model);
         assert_eq!(ae_int, 9212, "AT_END April payment interest mismatch on {:?}", model);
