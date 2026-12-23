@@ -339,7 +339,7 @@ function waitForCrateLive(crate, version, maxAttempts = 24, delayMs = 5000) {
   throw new Error(`Timed out waiting for ${crate}@${version} on static.crates.io`);
 }
 
-function waitForNpmTarballUrl(pkg, version, npmCache, maxAttempts = 30, delayMs = 5000) {
+function waitForNpmTarballUrl(pkg, version, npmCache, maxAttempts = 60, delayMs = 5000) {
   for (let i = 0; i < maxAttempts; i += 1) {
     const res = run(
       'npm',
