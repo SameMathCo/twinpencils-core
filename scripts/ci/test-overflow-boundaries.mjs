@@ -2744,6 +2744,168 @@ for (const [label, amt, rate, term] of [
     });
     assert.ok(r125Scra.warnings.some((w) => w.code === 'FIRST_DUE_DATE_IGNORED'), '#125 SCRA warning');
     passed += 1;
+
+    // #127: principal paid off early via applyTo: ['PRINCIPAL']
+    const base127 = (billingModel, snapshotDate, deposits) => ({
+      id: 'A',
+      name: 'A',
+      startDate: '2026-01-01',
+      snapshotDate,
+      principalCents: 1_000_000,
+      annualRatePct: 12,
+      termMonths: 12,
+      billingModel,
+      allocationStrategy: 'FIFO',
+      convention: 'THIRTY_360',
+      roundingMode: 'ROUND_HALF_UP',
+      deposits,
+    });
+    const askedDue127 = (rep, snap) =>
+      rep.bills.filter((b) => b.dueDate <= snap).reduce((s, b) => s + b.remainingDueCents, 0);
+    for (const bm of ['DAILY_SIMPLE_INTEREST', 'MONTHLY_ON_BALANCE', 'AMORTIZED']) {
+      const c1 = core.evaluateServicingLoan(
+        base127(bm, '2027-01-01', [
+          pay11x('p0', '2026-02-01', 88_849),
+          pay11x('p1', '2026-03-01', 88_849),
+          { id: 'p2', effectiveDate: '2026-03-01', amountCents: 841_514, applyTo: ['PRINCIPAL'] },
+        ]),
+      );
+      assert.equal(c1.summary.payoffQuoteCents, 0, `#127 case1 ${bm} payoff`);
+      assert.equal(askedDue127(c1, '2027-01-01'), 0, `#127 case1 ${bm} asked`);
+    }
+    for (const [bm, want] of [
+      ['DAILY_SIMPLE_INTEREST', 13_817],
+      ['MONTHLY_ON_BALANCE', 9_212],
+      ['AMORTIZED', 13_420],
+    ]) {
+      const c2 = core.evaluateServicingLoan(
+        base127(bm, '2027-01-01', [
+          pay11x('p0', '2026-02-01', 88_849),
+          { id: 'p1', effectiveDate: '2026-03-16', amountCents: 921_151, applyTo: ['PRINCIPAL'] },
+        ]),
+      );
+      assert.equal(c2.summary.payoffQuoteCents, want, `#127 case2 ${bm} payoff`);
+      assert.equal(askedDue127(c2, '2027-01-01'), want, `#127 case2 ${bm} asked`);
+    }
+    passed += 1;
+
+    // #128: SKIP with AT_END when the loan ends early
+    const day128 = (n) => `${2026 + Math.floor(n / 12)}-${String((n % 12) + 1).padStart(2, '0')}-01`;
+    const run128 = (bm, changes, more) => {
+      const deposits = [];
+      let lastAsked = 0;
+      for (let n = 1; n <= 25; n++) {
+        const snap = day128(n);
+        const rep = core.evaluateServicingLoan({
+          id: 'A',
+          name: 'A',
+          startDate: '2026-01-01',
+          snapshotDate: snap,
+          principalCents: 1_000_000,
+          annualRatePct: 12,
+          termMonths: 24,
+          billingModel: bm,
+          changes,
+          allocationStrategy: 'FIFO',
+          convention: 'THIRTY_360',
+          roundingMode: 'ROUND_HALF_UP',
+          deposits: [...deposits, ...more].filter((d) => d.effectiveDate <= snap),
+        });
+        const asked = askedDue127(rep, snap);
+        if (asked > 0) {
+          lastAsked = asked;
+          deposits.push({ id: `p${n}`, effectiveDate: snap, amountCents: asked });
+        }
+      }
+      const fin = core.evaluateServicingLoan({
+        id: 'A',
+        name: 'A',
+        startDate: '2026-01-01',
+        snapshotDate: day128(26),
+        principalCents: 1_000_000,
+        annualRatePct: 12,
+        termMonths: 24,
+        billingModel: bm,
+        changes,
+        allocationStrategy: 'FIFO',
+        convention: 'THIRTY_360',
+        roundingMode: 'ROUND_HALF_UP',
+        deposits: [...deposits, ...more],
+      });
+      const total = [...deposits, ...more].reduce((s, d) => s + d.amountCents, 0);
+      return { lastAsked, total, overpay: fin.summary.unallocatedOverpaymentCents, payoff: fin.summary.payoffQuoteCents };
+    };
+    const skip128 = { type: 'SKIP', id: 'S', effectiveDate: '2026-02-01', dueDate: '2026-03-01', interest: 'AT_END' };
+    const r128MobExtra = run128('MONTHLY_ON_BALANCE', [skip128], [{ id: 'x', effectiveDate: '2026-05-01', amountCents: 200_000, applyTo: ['PRINCIPAL'] }]);
+    assert.equal(r128MobExtra.lastAsked, 3_592, '#128 extra MOB last bill');
+    assert.equal(r128MobExtra.total, 1_097_979, '#128 extra MOB total');
+    assert.equal(r128MobExtra.overpay, 0, '#128 extra MOB overpay');
+    assert.equal(r128MobExtra.payoff, 0, '#128 extra MOB payoff');
+    const raise128 = { type: 'PAYMENT', id: 'P', effectiveDate: '2026-02-01', firstDueDate: '2026-02-01', paymentCents: 65_000 };
+    for (const bm of ['DAILY_SIMPLE_INTEREST', 'MONTHLY_ON_BALANCE', 'AMORTIZED']) {
+      const r128P = run128(bm, [skip128, raise128], []);
+      assert.equal(r128P.lastAsked, 60_776, `#128 raise ${bm} last bill`);
+      assert.equal(r128P.total, 1_100_776, `#128 raise ${bm} total`);
+      assert.equal(r128P.overpay, 0, `#128 raise ${bm} overpay`);
+      assert.equal(r128P.payoff, 0, `#128 raise ${bm} payoff`);
+    }
+    passed += 1;
+
+    // #130: SKIP on a loan taken over with past-due bills
+    const base130 = {
+      id: 'A',
+      name: 'A',
+      startDate: '2026-01-01',
+      principalCents: 1_000_000,
+      annualRatePct: 12,
+      termMonths: 12,
+      contractPaymentCents: 88_849,
+      allocationStrategy: 'FIFO',
+      convention: 'THIRTY_360',
+      roundingMode: 'ROUND_HALF_UP',
+    };
+    const day130 = (n) => (n < 12 ? `2026-${String(n + 1).padStart(2, '0')}-01` : `2027-${String(n - 11).padStart(2, '0')}-01`);
+    const run130 = (bm, interest) => {
+      const paid = [pay11x('p1', day130(1), 88_849)];
+      const opening = core.evaluateServicingLoan({ ...base130, billingModel: bm, snapshotDate: day130(3), deposits: paid }).closingSnapshot;
+      const out = [];
+      for (const takenOver of [false, true]) {
+        const deps = takenOver ? [] : [...paid];
+        let june = 0;
+        let july = 0;
+        let last = 0;
+        for (let n = 4; n <= 13; n++) {
+          const snap = day130(n);
+          const rep = core.evaluateServicingLoan({
+            ...base130,
+            billingModel: bm,
+            ...(takenOver && { opening }),
+            snapshotDate: snap,
+            deposits: deps,
+            changes: [{ type: 'SKIP', id: 'S', effectiveDate: '2026-04-10', dueDate: '2026-06-01', interest }],
+          });
+          const asked = askedDue127(rep, snap);
+          if (n === 5) june = rep.summary.payoffQuoteCents;
+          if (n === 6) july = asked;
+          if (n === 13) last = asked;
+          if (asked > 0) deps.push({ id: `q${n}`, effectiveDate: snap, amountCents: asked });
+        }
+        out.push({ june, july, last });
+      }
+      assert.deepEqual(out[1], out[0], `#130 ${bm} ${interest} taken_over vs one_piece`);
+      return out[0];
+    };
+    const r130W = run130('MONTHLY_ON_BALANCE', 'WAIVED');
+    assert.equal(r130W.june, 682_240);
+    assert.equal(r130W.last, 91_443);
+    const r130AE = run130('MONTHLY_ON_BALANCE', 'AT_END');
+    assert.equal(r130AE.last, 98_265);
+    for (const bm of ['MONTHLY_ON_BALANCE', 'DAILY_SIMPLE_INTEREST']) {
+      const r130NB = run130(bm, 'NEXT_BILL');
+      assert.equal(r130NB.july, 95_647, `#130 NEXT_BILL ${bm} july`);
+      assert.equal(r130NB.last, 91_468, `#130 NEXT_BILL ${bm} last`);
+    }
+    passed += 1;
   }
 }
 

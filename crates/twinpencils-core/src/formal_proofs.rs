@@ -429,7 +429,20 @@ pub fn verify_servicing_report_invariants(
     let base_sched_prin = input
         .opening
         .as_ref()
-        .map(|o| o.scheduled_principal_cents.unwrap_or(o.principal_cents))
+        .map(|o| {
+            o.scheduled_principal_cents.unwrap_or_else(|| {
+                let past_due_prin: i64 = o
+                    .unpaid_bills
+                    .iter()
+                    .map(|b| match (b.remaining_principal_cents, b.remaining_interest_cents) {
+                        (Some(rp), _) => rp,
+                        (None, Some(ri)) => (b.remaining_cents - ri).max(0),
+                        (None, None) => b.remaining_cents,
+                    })
+                    .fold(0i64, i64::saturating_add);
+                (o.principal_cents - past_due_prin).max(0)
+            })
+        })
         .unwrap_or(input.principal_cents);
     let opening_post_maturity = input
         .opening
@@ -1344,10 +1357,12 @@ fn verify_payoff_invariant(
         }
         if let Some(pos) = bill_due_dates_all
             .iter()
+            .enumerate()
             .skip(onboarding_unpaid_count)
-            .position(|&d| d == td)
+            .find(|&(_, &d)| d == td)
+            .map(|(i, _)| i)
         {
-            let pno = (pos + 1) as u32;
+            let pno = report.bills[pos].bill_no;
             skipped_set.insert(pno);
             skip_rules.insert(pno, *interest);
         }
@@ -1358,7 +1373,7 @@ fn verify_payoff_invariant(
         if idx < onboarding_unpaid_count {
             continue;
         }
-        let pno = (idx - onboarding_unpaid_count + 1) as u32;
+        let pno = b.bill_no;
         if skipped_set.contains(&pno) {
             if let (Some(ps), Some(due)) = (Ymd::parse(&b.period_start), Ymd::parse(&b.due_date)) {
                 match skip_rules.get(&pno).copied() {
@@ -1795,9 +1810,6 @@ fn verify_payoff_invariant(
                         let from_at_end = t.allocated_interest_cents - avail_int;
                         at_end_int -= from_at_end;
                         unpaid_int -= avail_int;
-                        if at_end_int == 0 {
-                            at_end_rel = true;
-                        }
                     } else {
                         unpaid_int -= t.allocated_interest_cents;
                     }
@@ -2068,7 +2080,7 @@ fn verify_payoff_invariant(
                  -> Result<(), String> {
                     let due_d = bill_due_dates[bi];
                     let period_start = *last_a;
-                    let sched_period = (bi.saturating_sub(onboarding_unpaid_count) + 1) as u32;
+                    let sched_period = report.bills[bi].bill_no;
                     let is_skip = skipped_set.contains(&sched_period);
                     let srule = skip_rules.get(&sched_period).copied();
                     if is_skip && srule == Some(SkipInterestRule::Waived) {
@@ -2333,9 +2345,6 @@ fn verify_payoff_invariant(
                         let from_at_end = mob_int_pay - mob_avail_int;
                         mob_at_end_int -= from_at_end;
                         unpaid_int -= mob_avail_int;
-                        if mob_at_end_int == 0 {
-                            mob_at_end_rel = true;
-                        }
                     } else {
                         unpaid_int -= mob_int_pay;
                     }
@@ -2727,8 +2736,12 @@ fn verify_payoff_invariant(
                     running_at_end = 0;
                 } else if is_io_here {
                     running_deferred = 0;
+                } else if b.scheduled_interest_cents > total_available {
+                    let from_end = (b.scheduled_interest_cents - total_available).min(running_at_end);
+                    running_at_end -= from_end;
+                    running_deferred = 0;
                 } else {
-                    running_deferred = (total_available - b.scheduled_interest_cents).max(0);
+                    running_deferred = total_available - b.scheduled_interest_cents;
                 }
 
                 if due <= snapshot {

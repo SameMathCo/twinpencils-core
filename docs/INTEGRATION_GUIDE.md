@@ -142,7 +142,7 @@ const schedule = calculateLoanSchedule('2025-01-01', 1_200_000, 1200, 12);
 
 ---
 
-## Feature Recipes (`v0.6.0`)
+## Feature Recipes (`v0.7.0`)
 
 ### 1. Flexible Amortization (`MONTHLY_ON_BALANCE`), Early-Payment Windows & Partial-Month Payoffs
 Charge exact `1/12` of the annual rate on the real unpaid balance on each due date (day-of-payment invariant between due dates), with loan-wide or per-deposit `earlyPaymentWindowDays` (default `15`; set `0` to disable early billing), `partialMonths: 'WHOLE' | 'BY_DAYS'` (default `'WHOLE'`; set `'BY_DAYS'` to prorate uneven first/last periods and mid-month rate/principal changes using the contract `convention`), and optional `creditUnusedDaysOnPayoff`:
@@ -244,7 +244,9 @@ const report = evaluateServicingLoan({
   ],
 });
 // Hand-checkable stretches: report.accrualLines
-// Clean 0¢-drift handoff:   report.closingSnapshot (includes nextBillDeferredInterestCents, atEndDeferredInterestCents, rate/suspension state, dueDay/ICMA anchor & exact DSI carry)
+// Clean 0¢-drift handoff:   report.closingSnapshot (includes nextBillDeferredInterestCents, atEndDeferredInterestCents, rate/suspension state, dueDay/ICMA anchor & exact DSI carry; past-due `opening.unpaidBills` principal is excluded from post-handoff schedule balance and `SKIP` matches `billNo`, #130)
+// Early principal payoff:   `applyTo: ['PRINCIPAL']` clearing principal freezes `AMORTIZED` scheduled interest (refunding unearned future interest) and trims open bills to the exact remaining payoff across all 3 models (#127)
+// Early finish with AT_END: `SKIP` (`interest: 'AT_END'`) is non-interest-bearing and paid strictly after `FEES`, interest due, `PRINCIPAL`, and `SET_ASIDE` across extra principal, `PAYMENT`, and `RATE` cuts (#128)
 // Held early cash & credit: report.summary.heldEarlyPaymentsCents, report.summary.unusedInterestCreditCents
 // Dated fee/adj ledgers:    report.feeLedger, report.interestAdjustments
 ```

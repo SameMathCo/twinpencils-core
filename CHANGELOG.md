@@ -4,7 +4,27 @@ All notable changes to `twinpencils-core`, `twinpencils-wasm`, `twinpencils-cli`
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.6.0] - 2026-12-23
+## [0.7.0] - 2026-12-23
+
+### Behavioral & Numeric Changes (Before vs. After per #95)
+
+| Area | Example Input | Prior (`v0.5.0`/`v0.6.0`) Behavior | `v0.7.0` Behavior | Issue |
+| --- | --- | --- | --- | --- |
+| Early principal payoff (`applyTo: ['PRINCIPAL']`), nothing missed | `$10,000 @ 12%`, 12m, 30/360: `02-01` & `03-01` `$888.49`, `03-01` `$8,415.14` principal-only | DSI/MOB stayed `$0.00`; `AMORTIZED` closed until `03-31`, then added interest to `$0.00` balance (`$84.15` `04-01`, `$160.26` `05-01`, `$469.74` `2027-01-01`, bills asking `$8,884.88`; `INV_SCHEDULE_CONSERVATION` failed) | All 3 models settle cleanly to `$0.00` payoff, `$0.00` asked, `isPaidInFull: true`, `paidOffDate: "2026-03-01"` on every later snapshot (`CERTIFIED`) | #127 |
+| Early principal payoff (`applyTo: ['PRINCIPAL']`), March missed | Same + `02-01` `$888.49`, `03-16` `$9,211.51` principal-only | DSI/MOB payoff right (`$138.17`/`$92.12`) but bills asked `$888.49` → `$1,776.98` → `$9,773.37`; `AMORTIZED` payoff grew `$92.12` → `$176.27` → `$252.38` → `$561.86` with bills asking `$9,773.37` | Payoff stays fixed at `$138.17` (DSI), `$92.12` (MOB), `$134.20` (`AMORTIZED`) on `03-16`, `04-01`, `05-01`, `2027-01-01`; open bills due ask exactly that payoff (`CERTIFIED`). Paid-ahead `AMORTIZED` loans refund unearned future interest cleanly | #127 |
+| `SKIP` with `interest: 'AT_END'` + `$2,000` extra principal | `$10,000 @ 12%`, 24m, 30/360, skip `03-01` (`$96.29`), `$2,000` principal-only `05-01`, pay bills due | Pre-`0.7.0`: DSI `$36.28` (`INVARIANT_FAILED`), MOB revived old bills (`$7,423.30` too much); `v0.6.0` leftover `AT_END` wasn't gated on `principal == 0 && setAside == 0` | DSI & MOB finish with `$35.92` (`$10,979.79` total, `$0.00` overpaid/owed); `AMORTIZED` finishes with `$403.91` (`$11,347.78` total, scheduled interest unchanged by design); all `CERTIFIED` | #128 |
+| `SKIP` with `interest: 'AT_END'` + payment raised to `$650` | Same + `PAYMENT` `$650.00` from `02-01` | Pre-`0.7.0`: DSI `$513.26` + `$101.12` 7m later (`$11,014.38`), MOB `$513.26` + `$94.50` 7m later, `AMORTIZED` `$513.26` + `$94.50` + `$0.96` (`$11,008.72`) | All 3 models bill `$607.76` on `2027-07-01` (`$11,007.76` total, `$0.00` overpaid/owed, `CERTIFIED`) | #128 |
+| `SKIP` on `opening` handoff with past-due bills (`WAIVED` MOB) | `$10,000 @ 12%`, 12m, `$888.49`, paid Feb, missed Mar & Apr, handoff `04-01`, skip `06-01` | Off-by-`onboarding_unpaid_count` waived Aug instead of Jun: payoff `06-01` `$6,890.62` (vs `$6,822.40`), last bill `2027-02-01` `$923.14` (vs `$914.43`) | Exact `0¢` match with single-piece loan: payoff `06-01` `$6,822.40`, last bill `$914.43`, `CERTIFIED` | #130 |
+| `SKIP` on `opening` handoff with past-due bills (`AT_END` MOB) | Same (`AT_END`) | Last bill `$983.84` (vs `$982.65`) | Exact `0¢` match: last bill `$982.65`, `CERTIFIED` | #130 |
+| `SKIP` on `opening` handoff with past-due bills (`NEXT_BILL` MOB & DSI) | Same (`NEXT_BILL`) | Post-handoff schedule started from full `op.principal_cents` incl. past-due principal: `07-01` asked `$972.64` (vs `$956.47`), last bill `$897.35` (vs `$914.68`) | Exact `0¢` match: `07-01` asks `$956.47`, last bill `$914.68`, `CERTIFIED` | #130 |
+
+### Fixed
+- **Early principal payoff (`#127`):** `project(due_paid)` now subtracts open bills already due when `remaining_principal == 0 && set_aside_cents == 0` so open bills are trimmed to the exact payoff owed. In `AMORTIZED`, `is_principal_only` paying the last of principal (when `set_aside_cents == 0`) now settles/freezes future scheduled interest via near-payoff settlement, zeroes `amort_opening_int_remaining`/`amort_fee_pushed_int`/`amort_io_overpaid_credit`/`amort_unapplied_int_credit`, refunds unearned future interest to `unallocatedOverpaymentCents`, and supports collecting remaining per-term fees in post-near-payoff mode.
+- **Unified `AT_END` payment priority (`#128`):** Enforces one order across schedules, `simulate_recalc`, deposits, near-payoff, projections, and `formal_proofs` across all 3 models: `FEES` → interest due → `PRINCIPAL` → `SET_ASIDE` → waiting `AT_END` interest (non-interest-bearing). Tracks `amort_np_waiting` across `AMORTIZED` near-payoff triggers, post-near-payoff deposits, closing snapshots, and both projection near-payoff branches. Removes premature `at_end_rel`/`mob_at_end_rel` flags in partial-consumption branches and gates DSI `paid_off_date` on `dsi_at_end_deferred_int == 0`.
+- **Takeover `opening` + `SKIP` alignment (`#130`):** Uses `bill_no` consistently in `assess_mob_bill` and `formal_proofs` (`skipped_set` & MOB replay), and subtracts unpaid `op.unpaid_bills` principal from `op.principal_cents` when `op.scheduled_principal_cents` is absent in both `servicing.rs` and `formal_proofs.rs`.
+- **Regression suite expansion:** Added `crates/twinpencils-core/tests/issues_127_128_130_suite.rs` (7 tests: exact `#127`/`#128`/`#130` tables, paid-ahead refund, unpaid per-term fee, combined `#127+#128`, rate cut with `KEEP`, 36×2 handover parity matrix, and 120×3 + 90×3 + 60 = 690 randomized loans all `CERTIFIED` with `0¢` drift) plus live WASM assertions in `scripts/ci/test-overflow-boundaries.mjs`.
+
+## [0.6.0] - 2026-12-23 *(Superseded by 0.7.0)*
 
 ### Behavioral & Numeric Changes (Before vs. After per #95)
 
