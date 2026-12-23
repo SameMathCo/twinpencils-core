@@ -302,6 +302,7 @@ pub fn explain_portfolio_differences_json(
 }
 
 #[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
 pub fn calculate_payoff_quote_json(
     principal_cents: f64,
     annual_rate_bps: f64,
