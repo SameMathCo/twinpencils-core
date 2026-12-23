@@ -237,8 +237,10 @@ fn issue_59_all_eight_universal_rules_100_pct_across_all_models() {
             let b = evaluate_servicing_loan(&resumed).unwrap().summary;
 
             assert!(
-                (a.remaining_principal_cents - b.remaining_principal_cents).abs() <= 2
-                    && a.total_past_due_cents == b.total_past_due_cents,
+                a.remaining_principal_cents == b.remaining_principal_cents
+                    && a.total_past_due_cents == b.total_past_due_cents
+                    && a.total_past_due_cents <= a.payoff_quote_cents
+                    && b.total_past_due_cents <= b.payoff_quote_cents,
                 "Rule 4 failed {:?} case {} (stop={}): whole=(prin={}, pd={}) vs resumed=(prin={}, pd={})",
                 model,
                 case_idx,

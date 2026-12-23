@@ -49,6 +49,7 @@ import {
   type CompareInterestMethodsInput,
   type CompareInterestMethodsReport,
   type DatedFeeKind,
+  type PartialMonthMode,
   type PartialMonthRule,
   type ProofCertificateV1,
 } from '@samemathco/twinpencils-core';
@@ -222,7 +223,8 @@ async function checkAllApiTypes(bytes: Uint8Array, wasmMod: WebAssembly.Module):
   void [dsiOut.payoffAsOfCents, dsi3Out.rows];
 
   const feeKind: DatedFeeKind = 'RETURNED_PAYMENT';
-  const partialRule: PartialMonthRule = 'WHOLE';
+  const partialMode: PartialMonthMode = 'BY_DAYS';
+  const partialRule: PartialMonthRule = { periodLength: partialMode, extraPrincipal: 'WHOLE' };
   const servIn: ServicingLoanInput = {
     id: 'SRV-1',
     name: 'TS Check',
@@ -239,14 +241,15 @@ async function checkAllApiTypes(bytes: Uint8Array, wasmMod: WebAssembly.Module):
     creditUnusedDaysOnPayoff: true,
     interestRoundingRule: 'WITHIN_BILLING_PERIOD',
     fees: [{ id: 'F1', effectiveDate: '2025-02-10', amountCents: 1500, kind: feeKind }],
-    deposits: [{ id: 'D1', effectiveDate: '2025-02-01', amountCents: 88_849, earlyPaymentWindowDays: 10 }],
+    changes: [{ type: 'DUE_DATE', id: 'DD1', effectiveDate: '2025-01-15', dueDate: '2025-02-01', newDueDate: '2025-02-28', dueDay: 31 }],
+    deposits: [{ id: 'D1', effectiveDate: '2025-02-01', amountCents: 88_849, earlyPaymentWindowDays: 10, extraPrincipalRule: 'BY_DAYS' }],
   };
   const servOut = evaluateServicingLoan(servIn);
   const servBatch = evaluateServicingPortfolio([servIn]);
   const poSched = generatePayoffSchedule(servIn, '2025-03-01', '2025-03-05');
   const cmpIn: CompareInterestMethodsInput = {
     loan: { startDate: '2025-01-01', principalCents: 1_000_000, annualRateBps: 1200, termMonths: 12 },
-    a: { billingModel: 'MONTHLY_ON_BALANCE', convention: 'ACTUAL_365' },
+    a: { billingModel: 'MONTHLY_ON_BALANCE', convention: 'ACTUAL_365', partialMonths: { periodLength: 'BY_DAYS', extraPrincipal: 'WHOLE' } },
     b: { billingModel: 'DAILY_SIMPLE_INTEREST', convention: 'ACTUAL_365' },
     closeOn: '2025-06-01',
   };
@@ -254,8 +257,12 @@ async function checkAllApiTypes(bytes: Uint8Array, wasmMod: WebAssembly.Module):
   const cert: ProofCertificateV1 = certifyServicingLoan(servIn);
   const held: string | null | undefined = servOut.depositTraces[0]?.heldUntilDueDate;
   const projDate: string | null | undefined = servOut.summary.projectedPayoffDate;
+  const unusedCredit: number = servOut.summary.unusedInterestCreditCents;
+  const heldEarly: number = servOut.summary.heldEarlyPaymentsCents;
   const accruedSince: number | undefined = servOut.closingSnapshot?.accruedSinceDueDateCents;
-  void [servOut.tila.annualPercentageRateBps, servBatch.succeeded, poSched.days, cmpOut.totalInterestDiffCents, cert.allInvariantsProved, held, projDate, accruedSince];
+  const carryNum: string | undefined = servOut.closingSnapshot?.accrualCarryExactNum;
+  const snapDueDay: number | undefined = servOut.closingSnapshot?.dueDay;
+  void [servOut.tila.annualPercentageRateBps, servBatch.succeeded, poSched.days, cmpOut.totalInterestDiffCents, cert.allInvariantsProved, held, projDate, unusedCredit, heldEarly, accruedSince, carryNum, snapDueDay];
 }
 
 void checkAllApiTypes;

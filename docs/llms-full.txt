@@ -54,8 +54,10 @@ All Rust enums serialize as `SCREAMING_SNAKE_CASE` JSON strings:
   `PER_PAYMENT` (default), `WITHIN_BILLING_PERIOD` (exact rational accumulator reset on real due dates via `firstDueDate`/`dueDates`/`dueDateOverrides`/servicing bills, or monthly `dueDay`)
 - **`BillingModel`** (`servicing.rs`):
   `AMORTIZED`, `DAILY_SIMPLE_INTEREST`, `MONTHLY_ON_BALANCE`
+- **`PartialMonthMode`** (`servicing.rs`):
+  `WHOLE` (default), `BY_DAYS`
 - **`PartialMonthRule`** (`servicing.rs`):
-  `WHOLE` (default), `BY_DAYS` (split mid-month rate/principal/odd-period changes by contract `convention`)
+  `'WHOLE' | 'BY_DAYS' | { periodLength?: 'WHOLE' | 'BY_DAYS', extraPrincipal?: 'WHOLE' | 'BY_DAYS' }` (separate rules for odd period lengths vs mid-month extra principal, #77; also overridable per deposit via `deposit.extraPrincipalRule`)
 - **`AllocationStrategy`** (`servicing.rs`):
   `FIFO`, `LIFO`, `CUSTOM_ORDER`, `EQUAL_DISTRIBUTION`
 - **`PaymentFrequency`** (`servicing.rs`):
@@ -180,22 +182,22 @@ Replays ordered `payment`, `fee_assess`, `fee_waive`, `fee_refund`, and `interes
 - **Billing models:**
   - `AMORTIZED`: Scheduled-interest billing with non-compounding excess-interest carry (`#23`), real-date payment solver or explicit `contractPaymentCents` (`#24`), and payment-date early payoff settlement (`#30`).
   - `DAILY_SIMPLE_INTEREST`: Continuous day-count accrual across receipts, rate overrides, and balance modifications.
-  - `MONTHLY_ON_BALANCE` (`#44`, `#49`, `#56`, flexible amortization): Adds `round(unpaidPrincipal * rateAtPeriodStart / periodsPerYear)` on each due date (day-of-payment invariant between due dates; rate changes never reach back over the prior month); `partialMonths: 'WHOLE' | 'BY_DAYS'` governs mid-month rate/principal/odd-period splits consistently across bills and payoff quotes; `earlyPaymentWindowDays` (default `15`, `0` disables, overridable per deposit) controls when an early regular payment pays the upcoming bill's full month interest; optional `creditUnusedDaysOnPayoff: true` credits unused days if paid off before that early-paid due date; exact quotes and near-payoffs are evaluated before early-window rules (`#49`).
+  - `MONTHLY_ON_BALANCE` (`#44`, `#49`, `#56`, `#74`, `#77`, flexible amortization): Adds `round(unpaidPrincipal * rateAtPeriodStart / periodsPerYear)` on each due date (day-of-payment invariant between due dates; rate changes never reach back over the prior month); `partialMonths` accepts `'WHOLE' | 'BY_DAYS'` OR `{ periodLength?, extraPrincipal? }` (plus per-deposit `extraPrincipalRule`, `#77`) governing odd period lengths and mid-month extra principal consistently across bills and payoff quotes; `earlyPaymentWindowDays` (default `15`, `0` disables, overridable per deposit) controls when an early regular payment pays the upcoming bill's full month interest; optional `creditUnusedDaysOnPayoff: true` subtracts unused-day credit from `payoffQuoteCents` and exposes `summary.unusedInterestCreditCents` (`#74`); exact quotes and near-payoffs are evaluated before early-window rules (`#49`).
 - **Rates & dates:** `annualRateBps` OR optional sub-bp `annualRatePct` (e.g., `11.375` = `11.375%`); optional `asKnownOnDate` filters any event (`deposits`, `refunds`, `fees`, `interestAdjustments`, `changes`, `balanceModifications`, `rateOverrides`) whose `enteredDate > asKnownOnDate`.
-- **Dated fees (`fees`) & delinquency (`#32`, `#33`):** `fees: [{ id, effectiveDate, enteredDate?, amountCents, kind: 'LATE' | 'RETURNED_PAYMENT' | 'OTHER', waivedDate?, label? }]`. `feesCountTowardDelinquency` defaults to `false` (FTC `16 CFR § 444.4`): unpaid fees appear in `summary.unpaidFeesCents`, `feeLedger`, and `payoffQuoteCents` without making on-time installments past due.
+- **Dated fees (`fees`) & delinquency (`#32`, `#33`, `#66`):** `fees: [{ id, effectiveDate, enteredDate?, amountCents, kind: 'LATE' | 'RETURNED_PAYMENT' | 'OTHER', waivedDate?, label? }]`. `feesCountTowardDelinquency` defaults to `false` (FTC `16 CFR § 444.4`): unpaid fees appear in `summary.unpaidFeesCents`, `feeLedger`, and `payoffQuoteCents` without making on-time installments past due.
 - **Dated interest adjustments (`interestAdjustments`, `#41`):** Signed cents (`amountCents < 0` lowers unpaid interest; `amountCents > 0` increases unpaid interest) without changing `totalPaidCents` or making an on-time borrower past due. Set `interestAdjustmentCreditToPrincipal: true` to spill negative credits exceeding unpaid interest into principal. Emits `summary.totalInterestAdjustmentsCents` and `report.interestAdjustments`.
-- **Dated loan changes (`changes`, `#34`, `#40`):** Tagged by `type` and never retroactively alter bills due before `effectiveDate`:
+- **Dated loan changes (`changes`, `#34`, `#40`, `#65`, `#68`, `#78`):** Tagged by `type`, order-independent across overlapping rates & suspensions (`#65`), and never retroactively alter bills due before `effectiveDate`:
   - `SKIP`: `{ type: 'SKIP', id, effectiveDate, dueDate, interest: 'NEXT_PAYMENTS'|'NEXT_BILL'|'AT_END'|'WAIVED', extendTerm? }`
-  - `DUE_DATE`: `{ type: 'DUE_DATE', id, effectiveDate, dueDate, newDueDate }`
+  - `DUE_DATE`: `{ type: 'DUE_DATE', id, effectiveDate, dueDate, newDueDate, dueDay? }` (optional `dueDay: 1..=31` carries month-end anchor forward, `#78`)
   - `PAYMENT`: `{ type: 'PAYMENT', id, effectiveDate, paymentCents, firstDueDate, lastDueDate? }`
-  - `RATE`: `{ type: 'RATE', id, effectiveDate, annualRateBps?, annualRatePct?, until?, payment: 'RECALCULATE'|'KEEP'|'REDUCE_BY_INTEREST_SAVED' }`
-  - `TERM`: `{ type: 'TERM', id, effectiveDate, addPayments, payment: 'KEEP'|'RECALCULATE' }`
-  - `ACCRUAL_SUSPEND` / `ACCRUAL_RESUME`: `{ type, id, effectiveDate, reason? }`
+  - `RATE`: `{ type: 'RATE', id, effectiveDate, annualRateBps?, annualRatePct?, until?, payment: 'RECALCULATE'|'KEEP'|'REDUCE_BY_INTEREST_SAVED' }` (live chronological `RECALCULATE` / `REDUCE_BY_INTEREST_SAVED` on actual remaining balance, `#68`)
+  - `TERM`: `{ type: 'TERM', id, effectiveDate, addPayments, payment: 'KEEP'|'RECALCULATE' }` (live chronological `RECALCULATE`, `#68`)
+  - `ACCRUAL_SUSPEND` / `ACCRUAL_RESUME`: `{ type, id, effectiveDate, reason? }` (independent of contract rates and never triggers payment recalculation, `#65`)
   - `FORGIVE`: `{ type: 'FORGIVE', id, effectiveDate, principalCents?, interestCents?, feesCents?, forgiveRemaining?, reason? }`
   - `RE_AGE`: `{ type: 'RE_AGE', id, effectiveDate, moveMissedToEnd?, reason? }`
   - `CANCEL`: `{ type: 'CANCEL', id, effectiveDate, reason? }`
-- **Mid-life onboarding (`opening`) & handoff (`closingSnapshot`, `#35`, `#52`):** Start partway through with `{ asOf, principalCents, unpaidInterestCents?, accruedSinceDueDateCents?, interestChargedThrough?, paidAheadCents?, unpaidFeesCents?, unpaidBills?, nextDueDate, paymentsLeft }` (post-opening `dueDateOverrides` supported; signed `unpaidInterestCents` preserves interest credits); every report emits `closingSnapshot` in the same shape.
-- **Payment rules & projections (`#29`, `#31`, `#36`, `#60`):** `waterfallScope: 'PER_BILL' | 'ALL_DUE_BILLS'`, `earlyInstallments: 'ON_RECEIPT' | 'ON_DUE_DATE'` (holds early regular payment with `heldUntilDueDate` until due date), `convertExcessToPrincipal`, `smallBalanceCents` maturity write-off, per-deposit `applyTo: ['PRINCIPAL']`, `excessTo: 'PRINCIPAL' | 'NEXT_BILLS'`, `earlyPaymentWindowDays`, `returnedDate`, and `summary.{projectedPayoffDate, projectedFinalPaymentCents, projectedRemainingPayments}`.
+- **Mid-life onboarding (`opening`) & handoff (`closingSnapshot`, `#35`, `#52`, `#69`, `#76`):** Start partway through with `{ asOf, principalCents, unpaidInterestCents?, accruedSinceDueDateCents?, interestChargedThrough?, paidAheadCents?, unpaidFeesCents?, unpaidBills?, nextDueDate?, paymentsLeft, currentAnnualRatePct?, permanentAnnualRatePct?, temporaryRateUntil?, accrualSuspended?, dueDay?, currentPeriodStart?, currentPeriodAnchorDay?, scheduledPrincipalCents?, accrualCarryExactNum?, accrualCarryExactDen?, accrualCarryBookedCents? }`; every report emits `closingSnapshot` in the same shape for `0¢`-drift mid-month, paid-ahead, past-due, past-maturity, rate/suspension, and ICMA handoffs.
+- **Payment rules & projections (`#29`, `#31`, `#36`, `#60`, `#67`, `#75`):** `waterfallScope: 'PER_BILL' | 'ALL_DUE_BILLS'`, `earlyInstallments: 'ON_RECEIPT' | 'ON_DUE_DATE'` (holds early regular payments across **all 3 billing models** with `heldUntilDueDate` and `summary.heldEarlyPaymentsCents`, `#75`), `convertExcessToPrincipal`, `smallBalanceCents` maturity write-off, per-deposit `applyTo: ['PRINCIPAL']`, `excessTo: 'PRINCIPAL' | 'NEXT_BILLS'`, `earlyPaymentWindowDays`, `extraPrincipalRule`, `returnedDate`, `summary.totalPastDueCents <= summary.payoffQuoteCents` (`#67`), `summary.unusedInterestCreditCents` (`#74`), and `summary.{projectedPayoffDate, projectedFinalPaymentCents, projectedRemainingPayments}`.
 - **Side-by-side method comparison (`#58`):** `compareInterestMethods({ loan, deposits?, a, b, closeOn? })` compares two interest rule sets over the same payment history with per-payment diffs, totals, optional `closeOn` payoff comparison, and cause classification.
 - **Observability & batch (`#28`, `#40`):** Every report includes `coreVersion`, hand-checkable `accrualLines`, `feeLedger`, `interestAdjustments`, `closingSnapshot`, `highlights.paidOffDate`, and `tila`. Use `generatePayoffSchedule(input, fromDate, throughDate)` for exact daily payoff letters and `evaluateServicingPortfolio(inputs)` for error-isolated batch runs.
 
@@ -371,10 +373,10 @@ assert_eq!(quote.total_payoff_cents, 3_693_500);
 
 | Language / Target | Target Ecosystem | Implementation Status | Notes |
 | --- | --- | --- | --- |
-| Rust library (`twinpencils-core`) | Rust / Cargo (`crates.io`) | **Published (`0.2.0`)** | `crates/twinpencils-core` (`serde` + `serde_json` only) |
-| JS / TS + WebAssembly (`@samemathco/twinpencils-core`) | JavaScript / TypeScript (`npm`) | **Published (`0.2.0`)** | `crates/twinpencils-wasm` + zero-dependency ESM/CJS wrapper and `.d.ts` declarations (24 WASM exports) |
+| Rust library (`twinpencils-core`) | Rust / Cargo (`crates.io`) | **Published (`0.2.3`)** | `crates/twinpencils-core` (`serde` + `serde_json` only) |
+| JS / TS + WebAssembly (`@samemathco/twinpencils-core`) | JavaScript / TypeScript (`npm`) | **Published (`0.2.3`)** | `crates/twinpencils-wasm` + zero-dependency ESM/CJS wrapper and `.d.ts` declarations (25 WASM exports) |
 | JSON Specs & Conformance (`@samemathco/specs`) | JSON Schema / Node.js (`npm`) | **Published (`0.1.0`)** | Versioned draft-07 contracts, 51 conformance vectors, 18 golden servicing loans, zero-dependency comparator CLI (`twinpencils-conformance`) |
-| Native CLI (`twinpencils-cli`) | Native binary (`crates.io`) | **Published (`0.2.0`)** | `crates/twinpencils-cli` (`conformance`, `eval-log`, `calculate`, `benchmark`) |
+| Native CLI (`twinpencils-cli`) | Native binary (`crates.io`) | **Published (`0.2.3`)** | `crates/twinpencils-cli` (`conformance`, `eval-log`, `calculate`, `benchmark`) |
 | C ABI (`twinpencils-ffi`) | Shared library | **Planned (Wave 2)** | Hardened JSON-in/JSON-out C99 ABI unlocking Python, .NET, Java, Go, PHP, Perl, Ruby |
 | Python | PyPI | **Planned** | Via `twinpencils-ffi` / `PyO3` + `maturin` abi3 wheels |
 | WASI Component (WIT) | OCI / wa.dev | **Planned** | Via `wit-bindgen` for pure-WASM Go (`wazero`), Java (`Chicory`), .NET (`Wasmtime`) |

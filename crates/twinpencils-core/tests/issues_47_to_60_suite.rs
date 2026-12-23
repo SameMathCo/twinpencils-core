@@ -553,6 +553,7 @@ fn issue_53_actual_actual_icma_moved_due_date_and_opening() {
         entered_date: None,
         due_date: "2026-04-18".into(),
         new_due_date: "2026-04-25".into(),
+        due_day: None,
     }];
 
     for use_changes in [true, false] {
@@ -965,6 +966,7 @@ fn issue_62_within_billing_period_real_due_dates_across_all_three_apis() {
         entered_date: None,
         due_date: "2026-04-15".into(),
         new_due_date: "2026-04-28".into(),
+        due_day: None,
     }];
     srv1.deposits = dates1
         .iter()
