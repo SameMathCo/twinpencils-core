@@ -1083,7 +1083,7 @@ fn issue_108_randomized_9_histories_all_3_models_and_certificate_tamper_killers(
                 let mut deps = Vec::new();
                 for m in 1..=paid_n {
                     let due = Ymd::new(2026, 1, 1).unwrap().add_months(m as i32, Some(1));
-                    let skip_m = matches!(hist, 3 | 4 | 5) && m == 4;
+                    let skip_m = matches!(hist, 3..=5) && m == 4;
                     if skip_m {
                         continue;
                     }
