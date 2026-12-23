@@ -422,6 +422,8 @@ impl WithinBillingPeriodAccrual {
     }
 }
 
+pub(crate) type ResolvedDsiDueDates = (Vec<Ymd>, Vec<(Ymd, u8)>);
+
 /// Build the exact billing due-date list and per-period anchor schedule from `dueDay`,
 /// `firstDueDate`, `dueDates`, and `dueDateOverrides` (#62).
 /// Returns `(vec![], vec![])` when only the legacy short-form `dueDay` is used.
@@ -432,7 +434,7 @@ pub(crate) fn resolve_dsi_due_dates(
     first_due_date_opt: Option<&str>,
     explicit_due_dates: &[String],
     due_date_overrides: &[crate::servicing::ServicingDueDateOverride],
-) -> Result<(Vec<Ymd>, Vec<(Ymd, u8)>), String> {
+) -> Result<ResolvedDsiDueDates, String> {
     let first_due_parsed = match first_due_date_opt {
         Some(s) if !s.trim().is_empty() => {
             let d = Ymd::parse(s).ok_or_else(|| format!("Invalid firstDueDate: {}", s))?;

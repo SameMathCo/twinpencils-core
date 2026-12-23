@@ -1149,8 +1149,7 @@ fn issue_62_within_billing_period_real_due_dates_across_all_three_apis() {
             let rate_bps = 799 + ((next_u64() % 1800) as i64);
             let pmt = 45_000 + ((next_u64() % 30_000) as i64);
 
-            let (due_dates_ymd, first_due_opt, ov_list): (Vec<Ymd>, Option<String>, Vec<ServicingDueDateOverride>) =
-                if mode_idx == 0 {
+            let (due_dates_ymd, first_due_opt, ov_list) = if mode_idx == 0 {
                     // Moved due date on period 3..12
                     let new_day = 1 + ((start_day as u64 + 5 + (next_u64() % 18)) % 28) as u8;
                     let mut dd = Vec::new();
