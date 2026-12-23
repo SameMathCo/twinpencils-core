@@ -1824,6 +1824,224 @@ for (const [label, amt, rate, term] of [
   );
   assert.equal(v63PrinOnly.firstDifference, undefined);
   passed += 1;
+
+  // Issues #65-#78 WASM smoke regressions (v0.2.3)
+  // #65 Order-independent overlapping rate + accrual suspension
+  const i65ChangesA = [
+    { type: 'RATE', id: 'R1', effectiveDate: '2026-02-01', annualRatePct: 6, until: '2026-04-01' },
+    { type: 'ACCRUAL_SUSPEND', id: 'S1', effectiveDate: '2026-02-15' },
+    { type: 'ACCRUAL_RESUME', id: 'S2', effectiveDate: '2026-03-15' },
+  ];
+  const i65A = core.evaluateServicingLoan({
+    id: 'WASM-65',
+    name: 'WASM-65',
+    startDate: '2026-01-01',
+    snapshotDate: '2026-05-01',
+    principalCents: 1_000_000,
+    annualRatePct: 12,
+    termMonths: 12,
+    billingModel: 'DAILY_SIMPLE_INTEREST',
+    allocationStrategy: 'FIFO',
+    convention: 'ACTUAL_365',
+    roundingMode: 'ROUND_HALF_UP',
+    changes: i65ChangesA,
+  });
+  const i65B = core.evaluateServicingLoan({
+    id: 'WASM-65',
+    name: 'WASM-65',
+    startDate: '2026-01-01',
+    snapshotDate: '2026-05-01',
+    principalCents: 1_000_000,
+    annualRatePct: 12,
+    termMonths: 12,
+    billingModel: 'DAILY_SIMPLE_INTEREST',
+    allocationStrategy: 'FIFO',
+    convention: 'ACTUAL_365',
+    roundingMode: 'ROUND_HALF_UP',
+    changes: [...i65ChangesA].reverse(),
+  });
+  assert.equal(i65A.summary.accruedInterestToSnapshotCents, i65B.summary.accruedInterestToSnapshotCents);
+  assert.equal(i65A.summary.accruedInterestToSnapshotCents, 25151);
+
+  // #67 totalPastDueCents <= payoffQuoteCents after curtailment
+  const i67In = {
+    id: 'WASM-67',
+    name: 'WASM-67',
+    startDate: '2026-01-01',
+    snapshotDate: '2026-05-05',
+    principalCents: 1_000_000,
+    annualRatePct: 12,
+    termMonths: 12,
+    contractPaymentCents: 88849,
+    billingModel: 'DAILY_SIMPLE_INTEREST',
+    allocationStrategy: 'FIFO',
+    convention: 'ACTUAL_365',
+    roundingMode: 'ROUND_HALF_UP',
+    deposits: [
+      { id: 'P1', effectiveDate: '2026-02-01', amountCents: 88849 },
+      { id: 'P2', effectiveDate: '2026-03-01', amountCents: 88849 },
+      { id: 'CURT', effectiveDate: '2026-03-10', amountCents: 800000, applyTo: ['PRINCIPAL'] },
+    ],
+  };
+  const i67 = core.evaluateServicingLoan(i67In);
+  assert.ok(i67.summary.totalPastDueCents <= i67.summary.payoffQuoteCents);
+  assert.equal(core.certifyServicingLoan(i67In).status, 'CERTIFIED');
+
+  // #68 live TERM RECALCULATE & #69/#76.4 exact mid-month DSI handoff (0c drift)
+  const i69Base = {
+    id: 'WASM-69',
+    name: 'WASM-69',
+    startDate: '2026-01-01',
+    snapshotDate: '2026-02-15',
+    principalCents: 1_000_000,
+    annualRatePct: 12,
+    termMonths: 12,
+    contractPaymentCents: 88849,
+    billingModel: 'DAILY_SIMPLE_INTEREST',
+    allocationStrategy: 'FIFO',
+    convention: 'ACTUAL_365',
+    roundingMode: 'ROUND_HALF_UP',
+    deposits: [{ id: 'P1', effectiveDate: '2026-02-01', amountCents: 88849 }],
+  };
+  const i69Snap = core.evaluateServicingLoan(i69Base).closingSnapshot;
+  assert.ok(i69Snap.accrualCarryExactNum && i69Snap.accrualCarryExactDen);
+  const i69Whole = core.evaluateServicingLoan({
+    ...i69Base,
+    snapshotDate: '2026-03-01',
+    deposits: [...i69Base.deposits, { id: 'P2', effectiveDate: '2026-03-01', amountCents: 88849 }],
+  });
+  const i69Resumed = core.evaluateServicingLoan({
+    ...i69Base,
+    snapshotDate: '2026-03-01',
+    opening: i69Snap,
+    deposits: [{ id: 'P2', effectiveDate: '2026-03-01', amountCents: 88849 }],
+  });
+  assert.equal(i69Resumed.summary.remainingPrincipalCents, i69Whole.summary.remainingPrincipalCents);
+
+  // #70 verifyLoan AMORTIZED early payoff passes cleanly
+  const v70 = core.verifyLoan(
+    {
+      loan: {
+        id: 'WASM-70',
+        loanAmount: 10000,
+        annualInterestRate: 0.12,
+        term: 12,
+        startDate: '2026-01-01',
+        billingModel: 'AMORTIZED',
+        convention: 'THIRTY_360',
+        roundingMode: 'ROUND_HALF_UP',
+        payments: [
+          { id: 'P1', date: '2026-02-01', amount: 888.49 },
+          { id: 'P2', date: '2026-02-16', amount: 9257.57 },
+        ],
+      },
+      reported: {
+        P1: { interest: 100.0, fees: 0, principal: 788.49, balance: 9211.51 },
+        P2: { interest: 46.06, fees: 0, principal: 9211.51, balance: 0 },
+      },
+    },
+    '2026-02-20',
+  );
+  assert.equal(v70.firstDifference, undefined);
+  assert.equal(v70.endingBalanceDelta, 0);
+
+  // #74 creditUnusedDaysOnPayoff reduces quote & reports unusedInterestCreditCents
+  const i74In = {
+    id: 'WASM-74',
+    name: 'WASM-74',
+    startDate: '2026-01-01',
+    snapshotDate: '2026-02-25',
+    principalCents: 1_000_000,
+    annualRatePct: 12,
+    termMonths: 12,
+    contractPaymentCents: 88849,
+    billingModel: 'MONTHLY_ON_BALANCE',
+    allocationStrategy: 'FIFO',
+    convention: 'THIRTY_360',
+    roundingMode: 'ROUND_HALF_UP',
+    creditUnusedDaysOnPayoff: true,
+    deposits: [
+      { id: 'P1', effectiveDate: '2026-02-01', amountCents: 88849 },
+      { id: 'P2', effectiveDate: '2026-02-20', amountCents: 88849 },
+    ],
+  };
+  const i74 = core.evaluateServicingLoan(i74In);
+  assert.equal(i74.summary.payoffQuoteCents, 839831);
+  assert.equal(i74.summary.unusedInterestCreditCents, 1683);
+  assert.equal(core.certifyServicingLoan(i74In).status, 'CERTIFIED');
+
+  // #75 held early payments in MONTHLY_ON_BALANCE & AMORTIZED + #77 separate partialMonths + #78 DUE_DATE.dueDay
+  const i75Mob = core.evaluateServicingLoan({
+    id: 'WASM-75',
+    name: 'WASM-75',
+    startDate: '2026-01-15',
+    snapshotDate: '2026-02-05',
+    principalCents: 1_000_000,
+    annualRatePct: 12,
+    termMonths: 12,
+    contractPaymentCents: 88849,
+    billingModel: 'MONTHLY_ON_BALANCE',
+    allocationStrategy: 'FIFO',
+    convention: 'THIRTY_360',
+    roundingMode: 'ROUND_HALF_UP',
+    earlyInstallments: 'ON_DUE_DATE',
+    deposits: [{ id: 'P1', effectiveDate: '2026-02-01', amountCents: 88849 }],
+  });
+  assert.equal(i75Mob.depositTraces[0].heldUntilDueDate, '2026-02-15');
+  assert.equal(i75Mob.summary.heldEarlyPaymentsCents, 88849);
+
+  const i77 = core.evaluateServicingLoan({
+    id: 'WASM-77',
+    name: 'WASM-77',
+    startDate: '2026-01-10',
+    snapshotDate: '2026-02-15',
+    principalCents: 1_000_000,
+    annualRatePct: 12,
+    termMonths: 12,
+    billingModel: 'MONTHLY_ON_BALANCE',
+    allocationStrategy: 'FIFO',
+    convention: 'THIRTY_360',
+    roundingMode: 'ROUND_HALF_UP',
+    dueDateOverrides: [{ period: 1, dueDate: '2026-02-15' }],
+    partialMonths: { periodLength: 'BY_DAYS', extraPrincipal: 'WHOLE' },
+    deposits: [{ id: 'X', effectiveDate: '2026-01-25', amountCents: 200_000, applyTo: ['PRINCIPAL'], extraPrincipalRule: 'WHOLE' }],
+  });
+  assert.equal(i77.summary.accruedInterestToSnapshotCents, 9333);
+
+  const i78 = core.evaluateServicingLoan({
+    id: 'WASM-78',
+    name: 'WASM-78',
+    startDate: '2026-01-15',
+    snapshotDate: '2026-05-01',
+    principalCents: 1_000_000,
+    annualRatePct: 12,
+    termMonths: 6,
+    billingModel: 'DAILY_SIMPLE_INTEREST',
+    allocationStrategy: 'FIFO',
+    convention: 'ACTUAL_365',
+    roundingMode: 'ROUND_HALF_UP',
+    changes: [{ type: 'DUE_DATE', id: 'DD', effectiveDate: '2026-02-01', dueDate: '2026-02-15', newDueDate: '2026-02-28', dueDay: 31 }],
+  });
+  assert.deepEqual(i78.bills.slice(0, 4).map((b) => b.dueDate), ['2026-02-28', '2026-03-31', '2026-04-30', '2026-05-31']);
+
+  // #76.1 excessive deposit refunds fail closed
+  expectThrows('Issue #76.1: deposit refunds exceeding deposit amount fail closed', () =>
+    core.evaluateServicingLoan({
+      ...i69Base,
+      deposits: [
+        {
+          id: 'P1',
+          effectiveDate: '2026-02-01',
+          amountCents: 10_000,
+          refunds: [
+            { id: 'R1', effectiveDate: '2026-02-02', amountCents: 6_000 },
+            { id: 'R2', effectiveDate: '2026-02-03', amountCents: 6_000 },
+          ],
+        },
+      ],
+    }),
+  );
+  passed += 1;
 }
 
 // 4. Native release CLI boundary checks (if --cli-bin provided)

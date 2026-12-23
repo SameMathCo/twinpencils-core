@@ -452,20 +452,33 @@ for (const payment of parseStringEnum(dts, 'TermChangePaymentRule')) {
   core.evaluateServicingLoan({ ...servIn, changes: [{ type: 'TERM', id: 'T', effectiveDate: '2025-02-01', addPayments: 2, payment }] });
   enumValuesVerified += 1;
 }
-for (const partialMonths of parseStringEnum(dts, 'PartialMonthRule')) {
+for (const partialMonths of parseStringEnum(dts, 'PartialMonthMode')) {
   core.evaluateServicingLoan({ ...servIn, billingModel: 'MONTHLY_ON_BALANCE', partialMonths });
   enumValuesVerified += 1;
 }
+core.evaluateServicingLoan({
+  ...servIn,
+  billingModel: 'MONTHLY_ON_BALANCE',
+  partialMonths: { periodLength: 'BY_DAYS', extraPrincipal: 'WHOLE' },
+});
+enumValuesVerified += 1;
 for (const interestRoundingRule of parseStringEnum(dts, 'DsiInterestRoundingRule')) {
   core.replayDsiLoan({ startDate: '2025-01-01', principalCents: 100_000, annualRateBps: 1200, convention: 'ACTUAL_365', roundingMode: 'ROUND_HALF_UP', payments: [], interestRoundingRule });
   enumValuesVerified += 1;
 }
-// Omitting optional opening.unpaidInterestCents must succeed (#57)
+// Omitting optional opening.unpaidInterestCents must succeed (#57), and closingSnapshot + unpaidBills parity (#69)
 const openingMin = core.evaluateServicingLoan({
   ...servIn,
   opening: { asOf: '2025-02-01', principalCents: 900_000, nextDueDate: '2025-03-01', paymentsLeft: 11 },
 });
 assertObjectMatchesFields(openingMin.closingSnapshot, ifaces.ServicingOpeningState.fields, 'evaluateServicingLoan.closingSnapshot');
+if (openingMin.closingSnapshot.unpaidBills && openingMin.closingSnapshot.unpaidBills.length > 0) {
+  assertObjectMatchesFields(
+    openingMin.closingSnapshot.unpaidBills[0],
+    ifaces.ServicingOpeningUnpaidBill.fields,
+    'evaluateServicingLoan.closingSnapshot.unpaidBills[0]',
+  );
+}
 // Passing an object to positional compareCalendars must throw TypeError, not WASM OOB (#57)
 assert.throws(() => core.compareCalendars({ startDate: '2025-01-01' }), TypeError);
 // verifyLoan with annualRatePct and fraction hint (#57)

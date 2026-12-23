@@ -740,7 +740,7 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
                 *r -= take;
                 bill_budget -= take;
             }
-            // Match #48 dated fee gap credit on due bills
+            // Match #48 & #66 dated fee gap credit: cover due bills, or at most the FIRST upcoming bill (never skipping past an already-paid upcoming bill!)
             if alloc_fees > 0 {
                 let mut fc = alloc_fees;
                 let due_rem_before: i64 = due_dates
@@ -754,16 +754,18 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
                     if fc <= 0 {
                         break;
                     }
-                    if *r <= 0 {
-                        continue;
-                    }
                     if due_dates[i] <= eff {
+                        if *r <= 0 {
+                            continue;
+                        }
                         let take = fc.min(*r);
                         *r -= take;
                         fc -= take;
-                    } else if cash_after_due >= rem_before[i] && rem_before[i] > 0 {
-                        let take = fc.min(*r);
-                        *r -= take;
+                    } else if rem_before[i] > 0 {
+                        if *r > 0 && cash_after_due >= rem_before[i] {
+                            let take = fc.min(*r);
+                            *r -= take;
+                        }
                         break;
                     }
                 }
@@ -847,6 +849,8 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
         interest_rem: i64,
         fees_rem: i64,
         principal_rem: i64,
+        paid_interest: i64,
+        paid_principal: i64,
     }
 
     let mut bills: Vec<BillState> = Vec::with_capacity(loan.term as usize);
@@ -895,6 +899,8 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
             interest_rem: int_c,
             fees_rem: 0,
             principal_rem: prin_c,
+            paid_interest: 0,
+            paid_principal: 0,
         });
         bal_sched = (bal_sched - prin_c).max(0);
         prev_due = due;
@@ -936,6 +942,111 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
             continue;
         }
 
+        // Issue #70: Early payoff check on AMORTIZED loans (matches evaluateServicingLoan)
+        if balance_cents > 0 {
+            let mut fees_due_now = 0i64;
+            for f in &fee_states {
+                if f.effective_date <= eff && f.waived_date.is_none_or(|w| eff < w) {
+                    fees_due_now = checked_add_i64(
+                        fees_due_now,
+                        (f.amount_cents - f.paid_cents).max(0),
+                        "verifyAmortFeesDue",
+                    )?;
+                }
+            }
+            let mut due_int_now = 0i64;
+            let mut last_due_le_eff: Option<Ymd> = None;
+            let mut future_prepaid_int = 0i64;
+            for (idx, bill) in bills.iter().enumerate() {
+                if due_dates[idx] <= eff {
+                    fees_due_now = checked_add_i64(fees_due_now, bill.fees_rem, "verifyAmortBillFeesDue")?;
+                    due_int_now = checked_add_i64(due_int_now, bill.interest_rem, "verifyAmortBillIntDue")?;
+                    last_due_le_eff = Some(due_dates[idx]);
+                } else {
+                    // Track any future bill interest already paid early
+                    future_prepaid_int = checked_add_i64(future_prepaid_int, bill.paid_interest, "verifyAmortPrepaidInt")?;
+                }
+            }
+            let anchor_from = last_due_le_eff.unwrap_or(start_date);
+            let mut future_prepaid_prin = 0i64;
+            for (idx, bill) in bills.iter().enumerate() {
+                if due_dates[idx] > eff {
+                    future_prepaid_prin = checked_add_i64(future_prepaid_prin, bill.paid_principal, "verifyAmortPrepaidPrin")?;
+                }
+            }
+            let stub_basis = checked_add_i64(balance_cents, future_prepaid_prin, "verifyAmortStubBasis")?;
+            let (stub_net, excess_prepaid_int) = if eff > anchor_from && stub_basis > 0 {
+                let sg = try_interest_cents_exact(
+                    stub_basis,
+                    base_rate_m,
+                    anchor_from,
+                    eff,
+                    convention,
+                    rounding_mode,
+                    Some(anchor_day),
+                    12,
+                )?;
+                let off = sg.min(future_prepaid_int);
+                (sg - off, future_prepaid_int - off)
+            } else {
+                (0, future_prepaid_int)
+            };
+            let eff_rem_prin = (balance_cents - excess_prepaid_int).max(0);
+            let total_int_needed = checked_add_i64(due_int_now, stub_net, "verifyAmortPayoffInt")?;
+            let payoff_needed = checked_add_i64(
+                checked_add_i64(fees_due_now, total_int_needed, "verifyAmortPayoffNeed")?,
+                eff_rem_prin,
+                "verifyAmortPayoffNeed",
+            )?;
+
+            if remaining >= payoff_needed {
+                // Close loan cleanly: pay fees -> earned interest to date -> principal
+                for f in &mut fee_states {
+                    if remaining <= 0 {
+                        break;
+                    }
+                    if f.effective_date <= eff && f.waived_date.is_none_or(|w| eff < w) {
+                        let due = (f.amount_cents - f.paid_cents).max(0);
+                        let pf = remaining.min(due);
+                        f.paid_cents += pf;
+                        alloc_fees += pf;
+                        remaining -= pf;
+                    }
+                }
+                for (idx, bill) in bills.iter_mut().enumerate() {
+                    if due_dates[idx] <= eff && bill.fees_rem > 0 {
+                        let pf = remaining.min(bill.fees_rem);
+                        bill.fees_rem -= pf;
+                        alloc_fees += pf;
+                        remaining -= pf;
+                    }
+                }
+                let pi = remaining.min(total_int_needed);
+                alloc_interest += pi;
+                remaining -= pi;
+                let pp = remaining.min(eff_rem_prin);
+                alloc_principal += pp;
+                for bill in &mut bills {
+                    bill.fees_rem = 0;
+                    bill.interest_rem = 0;
+                    bill.principal_rem = 0;
+                }
+                balance_cents = 0;
+                out.push(ReconstructedPayment {
+                    id: p.id.clone(),
+                    date: eff.to_iso(),
+                    amount: cents_to_usd(amt_cents),
+                    expected: Posting {
+                        interest: cents_to_usd(alloc_interest),
+                        fees: cents_to_usd(alloc_fees),
+                        principal: cents_to_usd(alloc_principal),
+                        balance: 0.0,
+                    },
+                });
+                continue;
+            }
+        }
+
         // Collect dated fees due on or before `eff` first
         for f in &mut fee_states {
             if remaining <= 0 {
@@ -965,11 +1076,13 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
 
             let pay_int = remaining.min(bill.interest_rem);
             bill.interest_rem -= pay_int;
+            bill.paid_interest += pay_int;
             alloc_interest += pay_int;
             remaining -= pay_int;
 
             let pay_prin = remaining.min(bill.principal_rem);
             bill.principal_rem -= pay_prin;
+            bill.paid_principal += pay_prin;
             alloc_principal += pay_prin;
             remaining -= pay_prin;
         }

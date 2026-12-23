@@ -54,4 +54,4 @@ jobs:
         run: |
           cargo install --locked kani-verifier --version 0.68.0
           cargo kani setup
-          cargo kani -p twinpencils-core --harness-timeout 120s
+          cargo kani -Z unstable-options -p twinpencils-core --harness-timeout 120s

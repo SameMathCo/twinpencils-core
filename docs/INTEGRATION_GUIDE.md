@@ -162,8 +162,8 @@ const report = evaluateServicingLoan({
   contractPaymentCents: 47_073,
   billingModel: 'MONTHLY_ON_BALANCE',
   earlyPaymentWindowDays: 15,
-  partialMonths: 'BY_DAYS',            // or 'WHOLE' (default) for uneven periods & mid-month changes
-  creditUnusedDaysOnPayoff: false,     // set true to rebate unused days after paying a monthly bill early
+  partialMonths: { periodLength: 'BY_DAYS', extraPrincipal: 'WHOLE' }, // or 'WHOLE' / 'BY_DAYS'; also overridable per deposit via extraPrincipalRule
+  creditUnusedDaysOnPayoff: false,     // set true to rebate unused days on early payoff (reported in summary.unusedInterestCreditCents)
   allocationStrategy: 'FIFO',
   convention: 'ACTUAL_ACTUAL_ICMA',
   roundingMode: 'ROUND_HALF_UP',
@@ -235,15 +235,17 @@ const report = evaluateServicingLoan({
   ],
   changes: [
     { type: 'SKIP', id: 'C1', effectiveDate: '2026-02-10', dueDate: '2026-02-15', interest: 'NEXT_PAYMENTS', extendTerm: true },
+    { type: 'DUE_DATE', id: 'C1B', effectiveDate: '2026-02-12', dueDate: '2026-03-15', newDueDate: '2026-03-31', dueDay: 31 },
     { type: 'RATE', id: 'C2', effectiveDate: '2026-03-15', annualRateBps: 600, until: '2026-09-15', payment: 'REDUCE_BY_INTEREST_SAVED' },
   ],
   deposits: [
     { id: 'P1', effectiveDate: '2026-03-15', enteredDate: '2026-03-15', amountCents: 55_000, excessTo: 'PRINCIPAL' },
-    { id: 'P2', effectiveDate: '2026-03-20', amountCents: 20_000, applyTo: ['PRINCIPAL'] },
+    { id: 'P2', effectiveDate: '2026-03-20', amountCents: 20_000, applyTo: ['PRINCIPAL'], extraPrincipalRule: 'BY_DAYS' },
   ],
 });
 // Hand-checkable stretches: report.accrualLines
-// Clean handoff snapshot:   report.closingSnapshot
+// Clean 0¢-drift handoff:   report.closingSnapshot (includes rate/suspension state, dueDay/ICMA anchor & exact DSI carry)
+// Held early cash & credit: report.summary.heldEarlyPaymentsCents, report.summary.unusedInterestCreditCents
 // Dated fee/adj ledgers:    report.feeLedger, report.interestAdjustments
 ```
 

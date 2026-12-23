@@ -266,8 +266,214 @@ pub(crate) fn accrue_across_rates_exact(
     Ok((total_interest, end_rate))
 }
 
+/// Exact rational fractional-cent carry across mid-period handoffs (`closingSnapshot` -> `opening`, #76).
+/// Represents exact unrounded accrued cents `booked_cents + rem_num / rem_den` with `|rem_num| <= rem_den`,
+/// `rem_den >= 1`, reduced by `gcd` so both integers fit well inside IEEE-754 safe integer bounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DsiExactCarry {
+    pub rem_num: i64,
+    pub rem_den: i64,
+    pub booked_cents: i64,
+}
+
+impl DsiExactCarry {
+    pub(crate) fn from_exact_and_booked(exact_num: i128, exact_den: i128, booked_cents: i64) -> Option<Self> {
+        if exact_den <= 0 {
+            return None;
+        }
+        let booked_scaled = (booked_cents as i128).checked_mul(exact_den)?;
+        let rem_n = exact_num.checked_sub(booked_scaled)?;
+        let g = gcd_i128(rem_n, exact_den);
+        let rn = rem_n / g;
+        let rd = exact_den / g;
+        let rem_num = i64::try_from(rn).ok()?;
+        let rem_den = i64::try_from(rd).ok()?;
+        if rem_den <= 0 {
+            return None;
+        }
+        Some(Self {
+            rem_num,
+            rem_den,
+            booked_cents,
+        })
+    }
+
+    pub(crate) fn to_exact_rational(self) -> Option<(i128, i128)> {
+        if self.rem_den <= 0 {
+            return None;
+        }
+        let den = self.rem_den as i128;
+        let num = (self.booked_cents as i128)
+            .checked_mul(den)?
+            .checked_add(self.rem_num as i128)?;
+        Some((num, den))
+    }
+}
+
 /// Accrue exact interest over `[from, to)` honoring both mid-interval rate changes AND
-/// per-period anchor-day transitions (`anchor_schedule: &[(effective_date, anchor_day)]`, #53).
+/// per-period anchor-day transitions (`anchor_schedule: &[(effective_date, anchor_day)]`, #53, #71),
+/// optionally folding an incoming exact rational carry from an interrupted stretch (`#76`) so
+/// mid-month handoffs round ONCE across the combined stretch with 0¢ drift.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn accrue_across_rates_and_anchors_with_carry(
+    principal_cents: i64,
+    from: Ymd,
+    to: Ymd,
+    base_rate_millionths: i64,
+    rate_changes_millionths: &[(Ymd, i64)],
+    conv: DayCountConvention,
+    mode: RoundingMode,
+    default_anchor_day: Option<u8>,
+    anchor_schedule: &[(Ymd, u8)],
+    periods_per_year: u32,
+    carry_in: Option<DsiExactCarry>,
+    mut trace: Option<&mut Vec<AccrualStretchLine>>,
+    note: Option<&str>,
+) -> Result<(i64, i64, Option<DsiExactCarry>), String> {
+    if to <= from || principal_cents <= 0 {
+        let end_r = rate_changes_millionths
+            .iter()
+            .rev()
+            .find(|(rd, _)| *rd <= to)
+            .map(|(_, r)| *r)
+            .unwrap_or(base_rate_millionths);
+        return Ok((0, end_r, carry_in));
+    }
+    let uses_anchor = matches!(
+        conv,
+        DayCountConvention::ActualActualIcma
+            | DayCountConvention::Thirty360
+            | DayCountConvention::Thirty360Us
+    );
+    let anchor_at = |d: Ymd| -> Option<u8> {
+        if !uses_anchor {
+            return None;
+        }
+        anchor_schedule
+            .iter()
+            .rev()
+            .find(|(ad, _)| *ad <= d)
+            .map(|(_, day)| *day)
+            .or(default_anchor_day)
+    };
+    let rate_at = |d: Ymd| -> i64 {
+        rate_changes_millionths
+            .iter()
+            .rev()
+            .find(|(rd, _)| *rd <= d)
+            .map(|(_, r)| *r)
+            .unwrap_or(base_rate_millionths)
+    };
+
+    // Outer splits: ONLY rate changes (preserves split-period rounding spec without due-date splits, #71!)
+    let mut rate_cuts: Vec<Ymd> = rate_changes_millionths
+        .iter()
+        .map(|&(d, _)| d)
+        .filter(|&d| d > from && d < to)
+        .collect();
+    rate_cuts.sort();
+    rate_cuts.dedup();
+    rate_cuts.push(to);
+
+    let mut cur = from;
+    let mut total_int = 0i64;
+    let mut active_carry = carry_in;
+    let mut last_carry: Option<DsiExactCarry> = None;
+
+    for r_end in rate_cuts {
+        if r_end <= cur {
+            continue;
+        }
+        let active_rate = rate_at(cur);
+        // Inner splits: anchor transitions strictly inside (cur, r_end) (only for anchor-using conventions)
+        let mut anc_cuts: Vec<Ymd> = if uses_anchor && !anchor_schedule.is_empty() {
+            let mut v: Vec<Ymd> = anchor_schedule
+                .iter()
+                .map(|&(d, _)| d)
+                .filter(|&d| d > cur && d < r_end)
+                .collect();
+            v.sort();
+            v.dedup();
+            v
+        } else {
+            Vec::new()
+        };
+        anc_cuts.push(r_end);
+
+        let mut sum_n: i128 = 0;
+        let mut sum_d: i128 = 1;
+        let mut sub_cur = cur;
+        for a_end in anc_cuts {
+            if a_end <= sub_cur {
+                continue;
+            }
+            let (yf_n, yf_d) = year_fraction_with_anchor(
+                sub_cur,
+                a_end,
+                conv,
+                anchor_at(sub_cur),
+                periods_per_year,
+            );
+            let part_n = (principal_cents as i128)
+                .checked_mul(active_rate as i128)
+                .and_then(|v| v.checked_mul(yf_n))
+                .ok_or_else(|| "Exact interest numerator overflow".to_string())?;
+            let part_d = RATE_MILLIONTHS_DENOM
+                .checked_mul(yf_d)
+                .ok_or_else(|| "Exact interest denominator overflow".to_string())?;
+            add_exact_fraction(&mut sum_n, &mut sum_d, part_n, part_d)?;
+            sub_cur = a_end;
+        }
+
+        let (seg_int, seg_carry) = if let Some(c) = active_carry.take() {
+            if let Some((prev_n, prev_d)) = c.to_exact_rational() {
+                let mut comb_n = prev_n;
+                let mut comb_d = prev_d;
+                add_exact_fraction(&mut comb_n, &mut comb_d, sum_n, sum_d)?;
+                let combined_rounded = i128_to_i64_checked(
+                    round_rational(comb_n, comb_d, mode),
+                    "carryCombinedInterestCents",
+                )?;
+                let delta = checked_sub_i64(combined_rounded, c.booked_cents, "carryDeltaInterestCents")?;
+                let next_c = DsiExactCarry::from_exact_and_booked(comb_n, comb_d, combined_rounded);
+                (delta, next_c)
+            } else {
+                let r = i128_to_i64_checked(round_rational(sum_n, sum_d, mode), "segInterestCents")?;
+                (r, DsiExactCarry::from_exact_and_booked(sum_n, sum_d, r))
+            }
+        } else {
+            let r = i128_to_i64_checked(round_rational(sum_n, sum_d, mode), "segInterestCents")?;
+            (r, DsiExactCarry::from_exact_and_booked(sum_n, sum_d, r))
+        };
+
+        if let Some(ref mut lines) = trace {
+            lines.push(AccrualStretchLine {
+                from_date: cur.to_iso(),
+                to_date: r_end.to_iso(),
+                days: days_between_convention(cur, r_end, conv),
+                principal_cents,
+                annual_rate_bps: (active_rate + 50) / 100,
+                annual_rate_pct: Some((active_rate as f64) / 10_000.0),
+                convention: conv,
+                interest_cents: seg_int,
+                note: note.map(|s| s.to_string()),
+            });
+        }
+        total_int = checked_add_i64(total_int, seg_int, "anchorSegmentInterestCents")?;
+        last_carry = seg_carry;
+        cur = r_end;
+    }
+    Ok((total_int, rate_at(to), last_carry))
+}
+
+/// Accrue exact interest over `[from, to)` honoring both mid-interval rate changes AND
+/// per-period anchor-day transitions (`anchor_schedule: &[(effective_date, anchor_day)]`, #53, #71).
+///
+/// Issue #71: Day-count conventions that do not depend on a due-day anchor (`ACTUAL_365`,
+/// `ACTUAL_360`, `ACTUAL_ACTUAL`, `THIRTY_ACTUAL`) never split on anchor transitions.
+/// Conventions that do use an anchor (`ACTUAL_ACTUAL_ICMA`, `THIRTY_360`, `THIRTY_360_US`)
+/// sum exact rational year fractions across anchor transitions within each constant-rate span
+/// and round ONCE per rate segment (never introducing 1¢ split-rounding drift on due-date moves).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn accrue_across_rates_and_anchors(
     principal_cents: i64,
@@ -280,67 +486,25 @@ pub(crate) fn accrue_across_rates_and_anchors(
     default_anchor_day: Option<u8>,
     anchor_schedule: &[(Ymd, u8)],
     periods_per_year: u32,
-    mut trace: Option<&mut Vec<AccrualStretchLine>>,
+    trace: Option<&mut Vec<AccrualStretchLine>>,
     note: Option<&str>,
 ) -> Result<(i64, i64), String> {
-    if anchor_schedule.is_empty() || to <= from || principal_cents <= 0 {
-        return accrue_across_rates_exact(
-            principal_cents,
-            from,
-            to,
-            base_rate_millionths,
-            rate_changes_millionths,
-            conv,
-            mode,
-            default_anchor_day,
-            periods_per_year,
-            trace,
-            note,
-        );
-    }
-    let anchor_at = |d: Ymd| -> Option<u8> {
-        anchor_schedule
-            .iter()
-            .rev()
-            .find(|(ad, _)| *ad <= d)
-            .map(|(_, day)| *day)
-            .or(default_anchor_day)
-    };
-    let mut splits: Vec<Ymd> = anchor_schedule
-        .iter()
-        .map(|&(d, _)| d)
-        .filter(|&d| d > from && d < to)
-        .collect();
-    splits.sort();
-    splits.dedup();
-    splits.push(to);
-
-    let mut cur = from;
-    let mut total_int = 0i64;
-    let mut last_rate = base_rate_millionths;
-    for seg_end in splits {
-        if seg_end <= cur {
-            continue;
-        }
-        let anc = anchor_at(cur);
-        let (seg_int, r_end) = accrue_across_rates_exact(
-            principal_cents,
-            cur,
-            seg_end,
-            base_rate_millionths,
-            rate_changes_millionths,
-            conv,
-            mode,
-            anc,
-            periods_per_year,
-            trace.as_deref_mut(),
-            note,
-        )?;
-        total_int = checked_add_i64(total_int, seg_int, "anchorSegmentInterestCents")?;
-        last_rate = r_end;
-        cur = seg_end;
-    }
-    Ok((total_int, last_rate))
+    let (total_int, end_rate, _) = accrue_across_rates_and_anchors_with_carry(
+        principal_cents,
+        from,
+        to,
+        base_rate_millionths,
+        rate_changes_millionths,
+        conv,
+        mode,
+        default_anchor_day,
+        anchor_schedule,
+        periods_per_year,
+        None,
+        trace,
+        note,
+    )?;
+    Ok((total_int, end_rate))
 }
 
 /// Accrue exact interest over `[from, to)` honoring any mid-interval rate changes (integer bps wrapper).
@@ -418,6 +582,25 @@ impl WithinBillingPeriodAccrual {
             exact_num: 0,
             exact_den: 1,
             booked_cents: 0,
+        }
+    }
+
+    pub(crate) fn to_carry(&self) -> Option<DsiExactCarry> {
+        if self.exact_num == 0 && self.booked_cents == 0 {
+            return None;
+        }
+        DsiExactCarry::from_exact_and_booked(self.exact_num, self.exact_den, self.booked_cents)
+    }
+
+    pub(crate) fn from_carry(c: DsiExactCarry) -> Self {
+        if let Some((num, den)) = c.to_exact_rational() {
+            Self {
+                exact_num: num,
+                exact_den: den,
+                booked_cents: c.booked_cents,
+            }
+        } else {
+            Self::new()
         }
     }
 }

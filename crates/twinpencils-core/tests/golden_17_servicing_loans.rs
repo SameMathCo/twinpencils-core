@@ -149,6 +149,7 @@ fn golden_17_servicing_loans_match_every_cent_and_certify() {
                         effective_date: ev["date"].as_str().unwrap().into(),
                         due_date: ev["dueDate"].as_str().unwrap().into(),
                         new_due_date: ev["firstNewDueDate"].as_str().unwrap().into(),
+                        due_day: None,
                         entered_date: None,
                     });
                 }

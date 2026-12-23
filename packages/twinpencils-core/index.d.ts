@@ -70,7 +70,14 @@ export type WaterfallScope = 'PER_BILL' | 'ALL_DUE_BILLS';
 export type EarlyInstallmentRule = 'ON_RECEIPT' | 'ON_DUE_DATE';
 export type DepositExcessPolicy = 'NEXT_BILLS' | 'PRINCIPAL';
 export type DatedFeeKind = 'LATE' | 'RETURNED_PAYMENT' | 'OTHER';
-export type PartialMonthRule = 'WHOLE' | 'BY_DAYS';
+export type PartialMonthMode = 'WHOLE' | 'BY_DAYS';
+export type PartialMonthRule =
+  | 'WHOLE'
+  | 'BY_DAYS'
+  | {
+      periodLength?: PartialMonthMode;
+      extraPrincipal?: PartialMonthMode;
+    };
 export type SkipInterestRule = 'NEXT_PAYMENTS' | 'NEXT_BILL' | 'AT_END' | 'WAIVED';
 export type RateChangePaymentRule = 'KEEP' | 'RECALCULATE' | 'REDUCE_BY_INTEREST_SAVED';
 export type TermChangePaymentRule = 'KEEP' | 'RECALCULATE';
@@ -930,6 +937,8 @@ export interface ServicingDatedFee {
 export interface ServicingOpeningUnpaidBill {
   dueDate: string;
   remainingCents: number;
+  remainingPrincipalCents?: number;
+  remainingInterestCents?: number;
 }
 
 export interface ServicingOpeningState {
@@ -941,8 +950,20 @@ export interface ServicingOpeningState {
   paidAheadCents?: number;
   unpaidFeesCents?: number;
   unpaidBills?: ServicingOpeningUnpaidBill[];
-  nextDueDate: string;
+  /** Next upcoming scheduled due date (empty string `""` when `paymentsLeft === 0`, e.g. past maturity). */
+  nextDueDate?: string;
   paymentsLeft: number;
+  currentAnnualRatePct?: number;
+  permanentAnnualRatePct?: number;
+  temporaryRateUntil?: string;
+  accrualSuspended?: boolean;
+  dueDay?: number;
+  currentPeriodStart?: string;
+  currentPeriodAnchorDay?: number;
+  scheduledPrincipalCents?: number;
+  accrualCarryExactNum?: string;
+  accrualCarryExactDen?: string;
+  accrualCarryBookedCents?: number;
 }
 
 export type ServicingChange =
@@ -961,6 +982,8 @@ export type ServicingChange =
       effectiveDate: string;
       dueDate: string;
       newDueDate: string;
+      /** Optional monthly due day (1..=31) to carry forward on subsequent months (e.g. `31` when `newDueDate` falls on `2026-02-28`). */
+      dueDay?: number;
       enteredDate?: string;
     }
   | {
@@ -1054,6 +1077,8 @@ export interface ServicingDeposit {
   applyTo?: Array<'FEES' | 'INTEREST' | 'PRINCIPAL'>;
   excessTo?: DepositExcessPolicy;
   earlyPaymentWindowDays?: number;
+  /** Optional per-deposit override (`'WHOLE' | 'BY_DAYS'`) for mid-month extra principal pricing under `MONTHLY_ON_BALANCE`. */
+  extraPrincipalRule?: PartialMonthMode;
 }
 
 export interface ServicingLoanInput {
@@ -1260,6 +1285,10 @@ export interface ServicingSummary {
   projectedPayoffDate?: string | null;
   projectedFinalPaymentCents?: number | null;
   projectedRemainingPayments: number;
+  /** Unused-day interest credit under `MONTHLY_ON_BALANCE` with `creditUnusedDaysOnPayoff: true`. */
+  unusedInterestCreditCents: number;
+  /** Total early installment cash held unapplied until its due date under `earlyInstallments: 'ON_DUE_DATE'`. */
+  heldEarlyPaymentsCents: number;
 }
 
 export interface ServicingEvaluationReport {
