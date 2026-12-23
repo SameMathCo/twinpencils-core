@@ -6,18 +6,18 @@
 
 ## 1. What TwinPencils Core Is (and Is Not)
 
-- **What it is:** A single deterministic Rust library (`crates/twinpencils-core`, 14 modules, ~7,700 LOC) with only two direct dependencies (`serde`, `serde_json`), compiling to:
+- **What it is:** A single deterministic Rust library (`crates/twinpencils-core`, 14 modules) with only two direct dependencies (`serde`, `serde_json`), compiling to:
   1. Native Rust crate (`twinpencils-core`)
-  2. WebAssembly (`crates/twinpencils-wasm`, 24 `wasm-bindgen` exports)
+  2. WebAssembly (`crates/twinpencils-wasm`, 24 `wasm-bindgen` exports; wrapped by `@samemathco/twinpencils-core`)
   3. Native CLI (`crates/twinpencils-cli`, commands: `conformance`, `eval-log`, `calculate`, `benchmark`)
 - **Arithmetic guarantees:**
   - Exact integer (`i128` + custom `BigUint`) rational arithmetic across all schedule, calendar, rounding, timing, DSI, fee-ledger, servicing, and transaction-log calculations.
   - **Two explicitly bounded `f64` sites (documented honestly):**
-    1. `tila::generate_tila_disclosure` solves the transcendental Regulation Z Appendix J APR equation via 80-iteration bracketed bisection in `f64`, rounded to `0.0001%` (4 decimal places) and integer basis points.
-    2. `verify::{verify_loan, verify_portfolio, reconstruct_loan}` accept/emit USD dollar `f64` values for compatibility with portfolio variance reports, strictly validating whole-cent inputs via `usd_to_cents` before running all math in exact integer cents.
+    1. `tila::generate_tila_disclosure_dated` solves the transcendental Regulation Z Appendix J APR equation via 80-iteration bracketed bisection in `f64`, rounded to `0.0001%` (4 decimal places) and integer basis points.
+    2. `verify::{verify_loan, verify_portfolio, reconstruct_loan, explain_loan_differences, explain_portfolio_differences}` accept/emit USD dollar `f64` values for compatibility with portfolio variance reports, strictly validating whole-cent inputs via `usd_to_cents` before running all math in exact integer cents.
 - **What it is NOT:**
   - Not third-party legal/regulatory certification; synthetic product rules (`synthetic-relief.v1`, `synthetic-locked.v1`) are reference conformance profiles.
-  - Does NOT yet include native Python (PyO3/PyPI), Go, Java, .NET, C ABI, or MCP server packages in source (see Section 8).
+  - Does NOT yet include released native Python (PyO3/PyPI), Go, Java, .NET, C ABI, PHP, Perl, Ruby, or MCP server packages (see Section 8).
   - Any older legacy TypeScript reference engines are retired and excluded from public core distribution.
 
 ---
@@ -26,13 +26,13 @@
 
 | Concept | Wire Representation | Examples | Notes |
 | --- | --- | --- | --- |
-| Money | Signed integer cents (`i64` / JS safe int) | `100000` = `$1,000.00` | Exception: `verifyLoan` / `verifyPortfolio` use whole-cent USD numbers (`1000.00`) |
-| Interest Rate | Integer basis points (`i64`) | `1200` = `12.00%`, `777` = `7.77%` | Exception: `verifyLoan` / `verifyPortfolio` use decimal rate (`0.12` = `12%`) |
-| Micro-cents | `1_000_000` micro-cents = `1` cent (`10^-8` USD) | `1_000_000_000` = `$10.00/day` | Used uniformly in `perDiemMicroCents`, `reAmortizedPerDiemMicroCents` (corrected pre-v0.1 from centi-cents), `exactInterestMicroCents`, `residueMicroCents` |
-| Civil Date | ISO-8601 `YYYY-MM-DD` (no zone) | `"2025-01-01"` | Proleptic Gregorian; validated strictly before range checks |
+| Money | Signed integer cents (`i64` / JS safe int) | `100000` = `$1,000.00` | Exception: `verifyLoan` / `verifyPortfolio` / `explainLoanDifferences` / `explainPortfolioDifferences` use whole-cent USD numbers (`1000.00`) |
+| Interest Rate | Integer basis points (`i64`) OR optional `annualRatePct` (`f64`, `10^-6` rate millionths) | `1200` = `12.00%`; `annualRatePct: 11.375` = `11.375%` | `annualRatePct` overrides `annualRateBps` when set; `verify*` / `explain*` use decimal rate (`0.12` = `12%`) |
+| Micro-cents | `1_000_000` micro-cents = `1` cent (`10^-8` USD) | `1_000_000_000` = `$10.00/day` | Used uniformly in `perDiemMicroCents`, `reAmortizedPerDiemMicroCents`, `exactInterestMicroCents`, `residueMicroCents` |
+| Civil Date | ISO-8601 `YYYY-MM-DD` (no zone) | `"2026-01-15"` | Proleptic Gregorian (`0000..=9999`); validated strictly before range checks |
 | Timestamp | RFC 3339 with offset (`Z` or `±HH:MM`) | `"2025-07-03T18:30:00-05:00"` | Used only in `TimingEvaluationInput.paymentCapturedAt` |
 
-**Fail-closed rule:** Versioned contracts (`fixed-monthly.v1`, `transaction-log.v1`, `fee-ledger.v1`) reject unknown fields, bad versions, invalid dates, out-of-range integers, or rule violations with structured failure objects and **never** emit partial schedules alongside an error.
+**Fail-closed rule:** Versioned contracts (`fixed-monthly.v1`, `transaction-log.v1`, `fee-ledger.v1`) reject unknown fields, bad versions, invalid dates, out-of-range integers, or rule violations with structured failure objects and **never** emit partial schedules alongside an error. Batch functions (`verifyPortfolio`, `evaluateServicingPortfolio`) isolate per-loan errors into `errors[]` rather than aborting the whole portfolio.
 
 ---
 
@@ -41,7 +41,7 @@
 All Rust enums serialize as `SCREAMING_SNAKE_CASE` JSON strings:
 
 - **`DayCountConvention`** (`calendar.rs`):
-  `ACTUAL_ACTUAL`, `ACTUAL_ACTUAL_ICMA` (period-anchored ICMA), `ACTUAL_360`, `ACTUAL_365`, `THIRTY_360` (30E/360), `THIRTY_360_US` (US / NASD 30U/360 Bond Basis with Feb EOM rule), `THIRTY_ACTUAL`
+  `ACTUAL_ACTUAL`, `ACTUAL_ACTUAL_ICMA` (period-anchored ICMA), `ACTUAL_360`, `ACTUAL_365`, `THIRTY_360` (30E/360 with due-day-aware Feb-EOM rule), `THIRTY_360_US` (US / NASD 30U/360 Bond Basis with Feb-EOM rule), `THIRTY_ACTUAL`
 - **`RoundingMode`** (`rounding.rs`):
   `ROUND_UP`, `ROUND_DOWN`, `ROUND_CEIL`, `ROUND_FLOOR`, `ROUND_HALF_UP`, `ROUND_HALF_DOWN`, `ROUND_HALF_EVEN`, `ROUND_HALF_ODD`, `ROUND_HALF_CEIL`, `ROUND_HALF_FLOOR`, `ROUND_TO_EVEN`, `ROUND_TO_ODD`
 - **`ResiduePolicy`** (`rounding.rs`):
@@ -50,12 +50,32 @@ All Rust enums serialize as `SCREAMING_SNAKE_CASE` JSON strings:
   `SAME_DAY_ZEROTH_HOUR`, `SAME_DAY_END_OF_DAY`, `INTRADAY_PRO_RATA`, `NEXT_CALENDAR_DAY`, `NEXT_BUSINESS_DAY`, `CUTOFF_TIME_ROLLOVER`
 - **`AccrualStartConvention`** (`timing.rs`):
   `DAY0_INCLUSIVE_HALF_OPEN`, `DAY1_EXCLUSIVE_HALF_OPEN`, `BOTH_ENDPOINTS_INCLUSIVE`, `BOTH_ENDPOINTS_EXCLUSIVE`
+- **`DsiInterestRoundingRule`** (`dsi.rs`):
+  `PER_PAYMENT` (default), `WITHIN_BILLING_PERIOD` (exact rational accumulator reset on monthly `dueDay`)
 - **`BillingModel`** (`servicing.rs`):
   `AMORTIZED`, `DAILY_SIMPLE_INTEREST`, `MONTHLY_ON_BALANCE`
 - **`AllocationStrategy`** (`servicing.rs`):
   `FIFO`, `LIFO`, `CUSTOM_ORDER`, `EQUAL_DISTRIBUTION`
 - **`PaymentFrequency`** (`servicing.rs`):
   `MONTHLY`, `SEMI_MONTHLY`, `BI_WEEKLY`, `WEEKLY`
+- **`WaterfallScope`** (`servicing.rs`):
+  `PER_BILL` (default, horizontal), `ALL_DUE_BILLS` (vertical across all due bills)
+- **`EarlyInstallmentRule`** (`servicing.rs`):
+  `ON_RECEIPT` (default), `ON_DUE_DATE` (hold early regular installment until next due date when `<= snapshotDate`)
+- **`DepositExcessPolicy`** (`servicing.rs`):
+  `PRINCIPAL`, `NEXT_BILLS`
+- **`DatedFeeKind`** (`servicing.rs`):
+  `LATE`, `RETURNED_PAYMENT`, `OTHER`
+- **`ServicingChange.type`** (`servicing.rs` tagged union):
+  `SKIP`, `DUE_DATE`, `PAYMENT`, `RATE`, `TERM`, `ACCRUAL_SUSPEND`, `ACCRUAL_RESUME`, `FORGIVE`, `RE_AGE`, `CANCEL`
+- **`SkipInterestRule`** (`servicing.rs`):
+  `NEXT_PAYMENTS`, `NEXT_BILL`, `AT_END`, `WAIVED`
+- **`RateChangePaymentRule`** (`servicing.rs`):
+  `RECALCULATE`, `KEEP`, `REDUCE_BY_INTEREST_SAVED` (SCRA `50 U.S.C. § 3937(a)`)
+- **`TermChangePaymentRule`** (`servicing.rs`):
+  `KEEP`, `RECALCULATE`
+- **`DifferenceCause.code`** (`verify.rs` forensics):
+  `DAY_COUNT`, `PAYMENT_DATE`, `RATE_CHANGE_DATE`, `SPLIT_REVERSED`, `FEE_SKIPPED`, `ROUNDING_MODE`, `INPUT_LIMITATION`
 - **Fee Ledger enums** (`fee_ledger.rs` string literals):
   - `waterfall`: `INTEREST_FEES_PRINCIPAL`, `FEES_INTEREST_PRINCIPAL`, `INTEREST_PRINCIPAL_FEES`
   - `calculation.mode`: `FLAT_CENTS`, `PERCENT_OF_INSTALLMENT`, `PERCENT_OF_PRINCIPAL`, `TIERED_BY_BALANCE`
@@ -97,14 +117,15 @@ All Rust enums serialize as `SCREAMING_SNAKE_CASE` JSON strings:
 
 Additional Rust-only primitives in `twinpencils-core` (not separately exposed in WASM):
 - `bigint::BigUint` (arbitrary-precision unsigned integer arithmetic for high-term rational powers)
-- `date::{Ymd, is_leap_year, days_in_year, days_in_month}` (prefer `Ymd::try_from_epoch_days`, `Ymd::try_add_months`, `Ymd::try_months_between`)
-- `calendar::{days_30e_360, days_30u_360, days_between_convention, year_fraction, interest_cents_for_interval}`
+- `date::{Ymd, is_leap_year, days_in_year, days_in_month, is_federal_reserve_holiday, is_federal_office_holiday}` (prefer `Ymd::try_from_epoch_days`, `Ymd::try_add_months`, `Ymd::try_months_between`)
+- `calendar::{days_30e_360, days_30u_360, days_30_360_anchored, days_between_convention, year_fraction, year_fraction_with_anchor, resolve_rate_millionths, try_interest_cents_exact, try_interest_cents_for_interval}`
 - `rounding::{round_rational, parse_decimal_rational}`
 - `timing::parse_timestamp`
-- `fixed_monthly::{monthly_interest_cents, level_payment_cents}`
+- `fixed_monthly::{monthly_interest_cents, level_payment_cents, try_level_payment_cents, try_build_fixed_monthly_schedule}`
 - `fee_ledger::{validate_fee_rule, calculate_expected_fee_cents}`
-- `tila::{generate_tila_disclosure, generate_tila_disclosure_with_frequency}` (also embedded inside `evaluate_servicing_loan` output under `.tila`)
-- `verify::{reconstruct_loan, dashboard_totals}`
+- `servicing::solve_level_payment_on_dates`
+- `tila::{generate_tila_disclosure, generate_tila_disclosure_with_frequency, generate_tila_disclosure_dated}` (also embedded inside `evaluate_servicing_loan` output under `.tila`)
+- `verify::{reconstruct_loan, dashboard_totals, try_dashboard_totals}`
 - `formal_proofs::verify_fixed_schedule_conservation` + `#[cfg(kani)]` harnesses
 
 ---
@@ -150,7 +171,37 @@ Takes `(log, catalog)` where `catalog` is a `fixed-installment-rules.v1` object 
 Replays ordered `payment`, `fee_assess`, `fee_waive`, `fee_refund`, and `interest_adjust` events against explicit `FeeRuleDefinition` policies (caps, grace days, per-period/lifetime limits, anti-pyramiding, exempt channels, capitalization). Computes `retroactiveAudit` by running a counterfactual replay when a capitalized/interest-bearing fee is refunded, quantifying exact `phantomInterestCents` and `endingBalanceDriftCents`.
 
 ### 5.4 `proof-certificate.v1`
-`certifyServicingLoan(input)` runs 7 live runtime mathematical **self-consistency** checks (`consistencyScope: "SELF_CONSISTENT_RUNTIME_INVARIANTS"`: `INV_BILL_CONSERVATION`, `INV_CASH_CONSERVATION`, `INV_NO_SILENT_NEG_AMORT`, `INV_PAYOFF_CONSERVATION`, `INV_SCHEDULE_CONSERVATION`, `INV_ROUNDING_12_MODE_BOUND`, and `INV_CALENDAR_ADDITIVITY` — or `INV_CALENDAR_ISDA_30U360` for `THIRTY_360_US`) and returns `status: "CERTIFIED"` or `"INVARIANT_FAILED"`. Note: `status: "CERTIFIED"` and `allInvariantsProved` certify that the library's outputs are internally self-consistent and satisfy conservation laws (including independent payoff/accrual reconciliation), NOT an external legal/regulatory audit or CI-run SMT proof; offline Kani harnesses live in `crates/twinpencils-core/src/formal_proofs.rs` (`#[cfg(kani)]`) and standalone Verus reference specs live in `proofs/verus/loan_invariants.rs` (neither runs in GitHub Actions CI).
+`certifyServicingLoan(input)` runs 7 live runtime mathematical **self-consistency** checks (`consistencyScope: "SELF_CONSISTENT_RUNTIME_INVARIANTS"`: `INV_BILL_CONSERVATION`, `INV_CASH_CONSERVATION`, `INV_NO_SILENT_NEG_AMORT`, `INV_PAYOFF_CONSERVATION`, `INV_SCHEDULE_CONSERVATION`, `INV_ROUNDING_12_MODE_BOUND`, and `INV_CALENDAR_ADDITIVITY` — or `INV_CALENDAR_ICMA_ADDITIVITY` / `INV_CALENDAR_ISDA_30U360`) and returns `status: "CERTIFIED"` or `"INVARIANT_FAILED"`. Note: `status: "CERTIFIED"` and `allInvariantsProved` certify that the library's outputs are internally self-consistent and satisfy conservation laws (including independent payoff/accrual reconciliation across all 3 billing models), NOT an external legal/regulatory audit or CI-run SMT proof; offline Kani harnesses live in `crates/twinpencils-core/src/formal_proofs.rs` (`#[cfg(kani)]`) and standalone Verus reference specs live in `proofs/verus/loan_invariants.rs` (neither runs in GitHub Actions CI).
+
+### 5.5 Full Servicing (`ServicingLoanInput` / `evaluateServicingLoan` / `generatePayoffSchedule` / `evaluateServicingPortfolio`)
+- **Billing models:**
+  - `AMORTIZED`: Scheduled-interest billing with non-compounding excess-interest carry (`#23`), real-date payment solver or explicit `contractPaymentCents` (`#24`), and payment-date early payoff settlement (`#30`).
+  - `DAILY_SIMPLE_INTEREST`: Continuous day-count accrual across receipts, rate overrides, and balance modifications.
+  - `MONTHLY_ON_BALANCE` (`#44`, flexible amortization): Adds `round(unpaidPrincipal * annualRate / periodsPerYear)` on each due date (day-of-payment invariant between due dates); `earlyPaymentWindowDays` (default `15`, `0` disables) controls when an early regular payment pays the upcoming bill's full month interest; extra principal lowers next-bill interest immediately; payoffs between due dates & snapshot quotes accrue partial-month interest via `convention` (`#37`); skipped bills honor `WAIVED` vs 1-month accrual (`#34`).
+- **Rates & dates:** `annualRateBps` OR optional sub-bp `annualRatePct` (e.g., `11.375` = `11.375%`); optional `asKnownOnDate` filters any event (`deposits`, `refunds`, `fees`, `interestAdjustments`, `changes`, `balanceModifications`, `rateOverrides`) whose `enteredDate > asKnownOnDate`.
+- **Dated fees (`fees`) & delinquency (`#32`, `#33`):** `fees: [{ id, effectiveDate, enteredDate?, amountCents, kind: 'LATE' | 'RETURNED_PAYMENT' | 'OTHER', waivedDate?, label? }]`. `feesCountTowardDelinquency` defaults to `false` (FTC `16 CFR § 444.4`): unpaid fees appear in `summary.unpaidFeesCents`, `feeLedger`, and `payoffQuoteCents` without making on-time installments past due.
+- **Dated interest adjustments (`interestAdjustments`, `#41`):** Signed cents (`amountCents < 0` lowers unpaid interest; `amountCents > 0` increases unpaid interest) without changing `totalPaidCents` or making an on-time borrower past due. Set `interestAdjustmentCreditToPrincipal: true` to spill negative credits exceeding unpaid interest into principal. Emits `summary.totalInterestAdjustmentsCents` and `report.interestAdjustments`.
+- **Dated loan changes (`changes`, `#34`, `#40`):** Tagged by `type` and never retroactively alter bills due before `effectiveDate`:
+  - `SKIP`: `{ type: 'SKIP', id, effectiveDate, dueDate, interest: 'NEXT_PAYMENTS'|'NEXT_BILL'|'AT_END'|'WAIVED', extendTerm? }`
+  - `DUE_DATE`: `{ type: 'DUE_DATE', id, effectiveDate, dueDate, newDueDate }`
+  - `PAYMENT`: `{ type: 'PAYMENT', id, effectiveDate, paymentCents, firstDueDate, lastDueDate? }`
+  - `RATE`: `{ type: 'RATE', id, effectiveDate, annualRateBps?, annualRatePct?, until?, payment: 'RECALCULATE'|'KEEP'|'REDUCE_BY_INTEREST_SAVED' }`
+  - `TERM`: `{ type: 'TERM', id, effectiveDate, addPayments, payment: 'KEEP'|'RECALCULATE' }`
+  - `ACCRUAL_SUSPEND` / `ACCRUAL_RESUME`: `{ type, id, effectiveDate, reason? }`
+  - `FORGIVE`: `{ type: 'FORGIVE', id, effectiveDate, principalCents?, interestCents?, feesCents?, forgiveRemaining?, reason? }`
+  - `RE_AGE`: `{ type: 'RE_AGE', id, effectiveDate, moveMissedToEnd?, reason? }`
+  - `CANCEL`: `{ type: 'CANCEL', id, effectiveDate, reason? }`
+- **Mid-life onboarding (`opening`) & handoff (`closingSnapshot`, `#35`):** Start partway through with `{ asOf, principalCents, unpaidInterestCents, unpaidFeesCents, unpaidBills: [{ dueDate, remainingDueCents }], nextDueDate, paymentsLeft }`; every report emits `closingSnapshot` in the same shape.
+- **Payment rules (`#29`, `#31`, `#36`):** `waterfallScope: 'PER_BILL' | 'ALL_DUE_BILLS'`, `earlyInstallments: 'ON_RECEIPT' | 'ON_DUE_DATE'`, `convertExcessToPrincipal`, `smallBalanceCents` maturity write-off, and per-deposit `applyTo: ['PRINCIPAL']`, `excessTo: 'PRINCIPAL' | 'NEXT_BILLS'`, `returnedDate` (active before `returnedDate`, returned on/after `returnedDate`).
+- **Observability & batch (`#28`, `#40`):** Every report includes `coreVersion`, hand-checkable `accrualLines`, `feeLedger`, `interestAdjustments`, `closingSnapshot`, `highlights.paidOffDate`, and `tila`. Use `generatePayoffSchedule(input, fromDate, throughDate)` for exact daily payoff letters and `evaluateServicingPortfolio(inputs)` for error-isolated batch runs.
+
+### 5.6 Daily Simple Interest (`DsiInput` / `replayDsiLoan`)
+Supports `annualRatePct`, `interestRoundingRule: 'PER_PAYMENT' | 'WITHIN_BILLING_PERIOD'`, `dueDay` (1..=31 anchor for billing-period rounding and `ACTUAL_ACTUAL_ICMA`), `openingUnpaidInterestCents`, `rateChanges`, and per-receipt `principalOnly: true`.
+
+### 5.7 Verification & Discrepancy Forensics (`verifyLoan` / `verifyPortfolio` / `explainLoanDifferences` / `explainPortfolioDifferences`)
+- `Loan` accepts `billingModel?: 'AMORTIZED' | 'DAILY_SIMPLE_INTEREST' | 'MONTHLY_ON_BALANCE'`, `convention?`, `roundingMode?`, `contractPaymentCents?`, `toleranceCents?`, `dueDay?`, `interestRoundingRule?`, `rateChanges?`, `fees?`, `earlyPaymentWindowDays?`, and 0-payment loans.
+- `verifyPortfolio` returns `{ coreVersion, asOf, checked, matched, flagged, largestDifference, affected, results, errors, totals }` (isolating bad loans into `errors[]`).
+- `explainLoanDifferences` tests exact-to-the-cent hypotheses (`DAY_COUNT`, `PAYMENT_DATE`, `RATE_CHANGE_DATE`, `SPLIT_REVERSED`, `FEE_SKIPPED`, `ROUNDING_MODE`, `INPUT_LIMITATION`), continues from the reported balance after each difference to separate new errors from carry-over, and ranks causes by `laterPaymentsExplained`. `explainPortfolioDifferences` aggregates loans into `causeGroups`.
 
 ---
 
@@ -162,13 +213,16 @@ import {
   init,
   calculateFixedMonthly,
   calculatePayoffQuote,
+  replayDsiLoan,
   evaluateServicingLoan,
+  generatePayoffSchedule,
+  explainLoanDifferences,
   certifyServicingLoan,
 } from '@samemathco/twinpencils-core';
 
 await init();
 
-// 1. Fixed-monthly v1 (verified output: regularPaymentCents = 34002, totalInterestCents = 2007)
+// 1. Fixed-monthly v1 (regularPaymentCents = 34002, totalInterestCents = 2007)
 const fm = calculateFixedMonthly({
   version: 'fixed-monthly.v1',
   currency: 'USD',
@@ -181,7 +235,7 @@ const fm = calculateFixedMonthly({
 });
 if (!fm.ok) throw new Error(`${fm.error.code} at ${fm.error.field}`);
 
-// 2. Leap-year ACTUAL/ACTUAL payoff quote (verified output: accruedInterestCents = 31000, totalPayoffCents = 3693500)
+// 2. Leap-year ACTUAL/ACTUAL payoff quote (accruedInterestCents = 31000, totalPayoffCents = 3693500)
 const payoff = calculatePayoffQuote(
   3_660_000,
   1000,
@@ -192,34 +246,81 @@ const payoff = calculatePayoffQuote(
   2500,
 );
 
-// 3. Full servicing + TILA APR + 5-invariant proof check
-const loan = {
-  id: 'LOAN-1',
-  name: 'Example Installment Loan',
-  startDate: '2025-01-01',
-  snapshotDate: '2025-03-01',
+// 3. Flexible amortization (MONTHLY_ON_BALANCE, #44) + 7-invariant certification
+const flexLoan = {
+  id: 'FLEX-1',
+  name: 'Monthly on Balance',
+  startDate: '2026-01-15',
+  snapshotDate: '2026-05-15',
   principalCents: 1_000_000,
   annualRateBps: 1200,
-  termMonths: 12,
-  billingModel: 'AMORTIZED',
+  termMonths: 24,
+  contractPaymentCents: 47_073,
+  billingModel: 'MONTHLY_ON_BALANCE',
+  earlyPaymentWindowDays: 15,
   allocationStrategy: 'FIFO',
-  convention: 'THIRTY_360',
-  roundingMode: 'ROUND_HALF_EVEN',
-  deposits: [{ id: 'D1', effectiveDate: '2025-02-01', amountCents: 88_849 }],
+  convention: 'ACTUAL_ACTUAL_ICMA',
+  roundingMode: 'ROUND_HALF_UP',
+  deposits: [
+    { id: 'P1', effectiveDate: '2026-02-15', amountCents: 47_073 },
+    { id: 'P2', effectiveDate: '2026-04-20', amountCents: 94_146 },
+    { id: 'P3', effectiveDate: '2026-05-15', amountCents: 47_073 },
+  ],
 };
-const servicing = evaluateServicingLoan(loan);
-const cert = certifyServicingLoan(loan);
-// cert.status === 'CERTIFIED' && cert.allInvariantsProved === true
+const flexReport = evaluateServicingLoan(flexLoan);
+// flexReport.depositTraces.map(t => t.allocatedInterestCents) === [10000, 19258, 8880]
+const flexCert = certifyServicingLoan(flexLoan);
+// flexCert.status === 'CERTIFIED' && flexCert.invariants.length === 7
+
+// 4. Daily payoff letter schedule (#40)
+const letter = generatePayoffSchedule(flexLoan, '2026-05-15', '2026-05-17');
+// letter.days.length === 3
+
+// 5. DSI replay with WITHIN_BILLING_PERIOD rounding & principalOnly (#26)
+const dsi = replayDsiLoan({
+  startDate: '2026-01-15',
+  principalCents: 1_000_000,
+  annualRateBps: 1200,
+  convention: 'ACTUAL_365',
+  roundingMode: 'ROUND_HALF_UP',
+  interestRoundingRule: 'WITHIN_BILLING_PERIOD',
+  dueDay: 15,
+  payments: [
+    { id: 'E1', date: '2026-02-01', amountCents: 50_000, principalOnly: true },
+    { id: 'P1', date: '2026-02-15', amountCents: 47_073 },
+  ],
+  asOf: '2026-02-15',
+});
+
+// 6. Root-cause discrepancy forensics (#38)
+const foren = explainLoanDifferences(
+  {
+    loan: {
+      id: 'EX-1',
+      loanAmount: 9265.71,
+      annualInterestRate: 0.12,
+      term: 24,
+      startDate: '2026-03-15',
+      billingModel: 'DAILY_SIMPLE_INTEREST',
+      convention: 'ACTUAL_365',
+      roundingMode: 'ROUND_HALF_UP',
+      payments: [{ id: 'P1', date: '2026-04-15', amount: 470.73 }],
+    },
+    reported: { P1: { fees: 0, interest: 100.53, principal: 370.20, balance: 8895.51 } },
+  },
+  '2026-04-20',
+);
+// foren.primaryCause === 'PAYMENT_DATE'
 ```
 
 ### Rust (`twinpencils-core`)
 ```rust
 use twinpencils_core::calendar::{calculate_payoff_quote, DayCountConvention};
 use twinpencils_core::date::Ymd;
-use twinpencils_core::fixed_monthly::build_fixed_monthly_schedule;
+use twinpencils_core::fixed_monthly::try_build_fixed_monthly_schedule;
 use twinpencils_core::rounding::RoundingMode;
 
-let sched = build_fixed_monthly_schedule(Ymd::parse("2025-01-01").unwrap(), 1_200_000, 1200, 12);
+let sched = try_build_fixed_monthly_schedule(Ymd::parse("2025-01-01").unwrap(), 1_200_000, 1200, 12).unwrap();
 assert_eq!(sched.regular_payment_cents, 106_619);
 assert_eq!(sched.schedule.last().unwrap().closing_cents, 0);
 
@@ -239,32 +340,39 @@ assert_eq!(quote.total_payoff_cents, 3_693_500);
 
 ## 7. Known Gotchas for AI Agents
 
-1. **Do not confuse `calculateFixedMonthly` vs `calculateLoanSchedule`:**
+1. **Do not confuse `calculateFixedMonthly` vs `calculateLoanSchedule` vs `evaluateServicingLoan`:**
    - `calculateFixedMonthly` enforces the strict `fixed-monthly.v1` profile (`termMonths` 1..=12, `annualRateBps` 0..=3000, `startDate` `YYYY-MM-01` in 2000..=2099, `30E/360`, `HALF_EVEN`).
    - `calculateLoanSchedule` supports broader schedules (`termMonths` 1..=360, `annualRateBps` 0..=10000, any valid `YYYY-MM-DD`).
-   - For multi-frequency, interest-only, balloon, rate collars, skipped periods, due-date overrides, or TILA APR, use `evaluateServicingLoan`.
-2. **Do not mix up `THIRTY_360` vs `THIRTY_360_US` vs `ACTUAL_ACTUAL_ICMA`:**
-   - `THIRTY_360` is European 30E/360 (both 31sts -> 30).
+   - For multi-frequency, interest-only, balloon, rate collars, dated fees/interest adjustments/changes, mid-life onboarding, `MONTHLY_ON_BALANCE`, `ACTUAL_ACTUAL_ICMA`, or TILA APR, use `evaluateServicingLoan`.
+2. **Pick the right `BillingModel`:**
+   - `AMORTIZED` bills scheduled interest per period (unaffected by payment day within a month, settles on early payoff date).
+   - `DAILY_SIMPLE_INTEREST` accrues interest daily on actual unpaid principal between event dates.
+   - `MONTHLY_ON_BALANCE` bills exact `1/12` monthly interest on the real unpaid principal on each due date; payment day between two due dates never changes interest, and `earlyPaymentWindowDays` (default `15`, `0` disables) controls early payments right before a due date.
+3. **Do not mix up `THIRTY_360` vs `THIRTY_360_US` vs `ACTUAL_ACTUAL_ICMA`:**
+   - `THIRTY_360` is European 30E/360 (with due-day-aware Feb-EOM rule for due days 29th–31st in servicing schedules).
    - `THIRTY_360_US` is US / NASD 30U/360 Bond Basis (Feb EOM rule: Feb 28 in non-leap year or Feb 29 in leap year maps to 30, while Feb 28 in leap year 2024 stays 28).
    - `ACTUAL_ACTUAL_ICMA` counts whole payment months as exact `k/12` and partial months by actual days divided by days in that payment period.
-3. **WASM init in browsers vs Node.js:**
-   - In Node.js 20.16+ / 22+ reading from disk, `@samemathco/twinpencils-core` auto-initializes synchronously via `process.getBuiltinModule`, while calling `await init()` at startup works across Node.js (verified on Node 24; Node 20/22 targeted) and browsers/Web Workers (verified in Chrome); Deno, Bun, and Cloudflare Workers are currently unverified.
-4. **Schema `$id` preservation in `v1`:**
+4. **Fee delinquency default (`feesCountTowardDelinquency: false`):**
+   - By default (per FTC `16 CFR § 444.4`), an unpaid late fee is included in `summary.unpaidFeesCents` and `payoffQuoteCents`, NOT in `totalPastDueCents` or `daysPastDue`. Set `feesCountTowardDelinquency: true` only when a contract explicitly counts unpaid fees as installment delinquency.
+5. **Two-date queries (`snapshotDate` vs `asKnownOnDate`):**
+   - `snapshotDate` filters by `effectiveDate <= snapshotDate`; `asKnownOnDate` additionally excludes events with `enteredDate > asKnownOnDate`.
+6. **WASM init in browsers vs Node.js:**
+   - Verified in **Node.js 20, 22, and 24** (ESM + CommonJS `require()` on Node 22.12+/24+, main thread and worker threads) and **Chrome** (main thread and module Web Workers). In Node.js 20.16+ / 22+ / 24+, `@samemathco/twinpencils-core` auto-initializes synchronously via `process.getBuiltinModule`; calling `await init()` at startup works uniformly across Node and browsers. Deno, Bun, and Cloudflare Workers are currently unverified.
+7. **Schema `$id` preservation in `v1`:**
    - `contracts/transaction-log/v1/request.schema.json` freezes `"$id": "https://lendpeak.invalid/contracts/transaction-log/v1/request.schema.json"` so offline JSON Schema draft-07 validators keep resolving `../../fixed-monthly/v1/request.schema.json` without breakage.
 
 ---
 
-## 8. Availability Matrix (Working Today vs Planned Bindings)
+## 8. Availability Matrix (Published Today vs Planned Bindings)
 
 | Language / Target | Target Ecosystem | Implementation Status | Notes |
 | --- | --- | --- | --- |
-| Rust library (`twinpencils-core`) | Rust / Cargo | **Implemented in source** | `crates/twinpencils-core` (`serde` + `serde_json` only) |
-| JS / TS + WebAssembly (`@samemathco/twinpencils-core`) | JavaScript / TypeScript (ESM + WASM) | **Implemented in source** | `crates/twinpencils-wasm` + zero-dependency ESM wrapper and `.d.ts` declarations |
-| JSON Specs & Conformance (`@samemathco/specs`) | JSON Schema / Node.js | **Implemented in source** | Versioned draft-07 contracts, 51 golden vectors, zero-dependency comparator CLI (`twinpencils-conformance`) |
-| Native CLI (`twinpencils-cli`) | Native binary | **Implemented in source** | `crates/twinpencils-cli` (`conformance`, `eval-log`, `calculate`, `benchmark`) |
-| Python | PyPI | **Not yet implemented** | Needs `crates/twinpencils-py` (`PyO3` + `maturin` abi3 wheels) |
-| WASI Component (WIT) | OCI / wa.dev | **Not yet implemented** | Needs `crates/twinpencils-wasi` (`wit-bindgen`) — unlocks Go/Java/.NET cleanly |
-| Go | pkg.go.dev | **Not yet implemented** | Best delivered via pure-Go `wazero` embedding WASI binary or CGo + `twinpencils-ffi` |
-| Java / Kotlin | Maven Central | **Not yet implemented** | Best delivered via pure-JVM `Chicory` (WASM) or JNI/FFM + `twinpencils-ffi` |
-| C# / .NET | NuGet | **Not yet implemented** | Best delivered via `Wasmtime.NET` or P/Invoke + `twinpencils-ffi` |
-| MCP Server | npm / crates.io | **Not yet implemented** | Recommended thin stdio MCP wrapper over `twinpencils-core` for AI tool use |
+| Rust library (`twinpencils-core`) | Rust / Cargo (`crates.io`) | **Published (`0.2.0`)** | `crates/twinpencils-core` (`serde` + `serde_json` only) |
+| JS / TS + WebAssembly (`@samemathco/twinpencils-core`) | JavaScript / TypeScript (`npm`) | **Published (`0.2.0`)** | `crates/twinpencils-wasm` + zero-dependency ESM/CJS wrapper and `.d.ts` declarations (24 WASM exports) |
+| JSON Specs & Conformance (`@samemathco/specs`) | JSON Schema / Node.js (`npm`) | **Published (`0.1.0`)** | Versioned draft-07 contracts, 51 conformance vectors, 18 golden servicing loans, zero-dependency comparator CLI (`twinpencils-conformance`) |
+| Native CLI (`twinpencils-cli`) | Native binary (`crates.io`) | **Published (`0.2.0`)** | `crates/twinpencils-cli` (`conformance`, `eval-log`, `calculate`, `benchmark`) |
+| C ABI (`twinpencils-ffi`) | Shared library | **Planned (Wave 2)** | Hardened JSON-in/JSON-out C99 ABI unlocking Python, .NET, Java, Go, PHP, Perl, Ruby |
+| Python | PyPI | **Planned** | Via `twinpencils-ffi` / `PyO3` + `maturin` abi3 wheels |
+| WASI Component (WIT) | OCI / wa.dev | **Planned** | Via `wit-bindgen` for pure-WASM Go (`wazero`), Java (`Chicory`), .NET (`Wasmtime`) |
+| Go / Java / .NET / PHP / Perl / Ruby | Native registries | **Planned** | Thin wrappers over `twinpencils-ffi` C ABI or WASI |
+| MCP Server | npm / crates.io | **Planned** | Thin stdio MCP wrapper over `twinpencils-core` exposing all 24 functions as tools |

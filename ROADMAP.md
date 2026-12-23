@@ -1,6 +1,6 @@
 # TwinPencils Core Roadmap & Scope Boundaries
 
-This document tracks post-`v0.1.x` features (including items raised in [Issue #10](https://github.com/SameMathCo/twinpencils-core/issues/10)) and clarifies intentional `v1` scope boundaries.
+This document tracks post-`v0.1.x` features (including items raised in [Issue #10](https://github.com/SameMathCo/twinpencils-core/issues/10) and [Issue #40](https://github.com/SameMathCo/twinpencils-core/issues/40)) and clarifies intentional `v1` scope boundaries.
 
 ## Already Shipped in `v0.1.1`
 - **Dated Regulation Z Appendix J APR math** (`tila.rs`, used internally by `evaluateServicingLoan`) across monthly, semi-monthly, bi-weekly, weekly, quarterly, semi-annual, annual, and 4-week schedules.
@@ -12,13 +12,14 @@ This document tracks post-`v0.1.x` features (including items raised in [Issue #1
 - **No bundled IANA `tzdata` inside the zero-dependency WASM kernel:** Shipping a multi-hundred-KB timezone database conflicts with keeping `@samemathco/twinpencils-core` compact and zero-dependency. Callers should resolve local civil offsets via standard host APIs (`Intl.DateTimeFormat` / `Temporal` / OS tzdb) and pass `ledgerTzOffsetMinutes`.
 
 ## Shipped in `v0.2.0`
+- **Flexible Amortization (`MONTHLY_ON_BALANCE`)** (#44): Third servicing billing model with configurable `earlyPaymentWindowDays` (default `15`), payment-date invariance between due dates, immediate extra-principal reduction, partial-month payoffs using the contract day-count convention (#37), skipped-bill rules (#34), `verifyLoan` support, and independent `ProofCertificate` reconciliation.
 - **Real-Date Level-Payment Solver & `contractPaymentCents`** (#24): Exact level-payment solver over real civil due dates (including odd first periods) plus explicit `contractPaymentCents`.
 - **Sub-Basis-Point Rates Across Calculators** (#40): Optional `annualRatePct` (exact `10^-6` rate millionths, e.g., `11.375%`) across `servicing`, `dsi`, and `verify`.
-- **Period-Anchored `ACTUAL_ACTUAL_ICMA` Day Count** (#37): 7th day-count convention with exact `k/12` whole months and period-length partial months.
-- **DSI Billing-Period Rounding & Principal-Only Payments** (#26): `interestRoundingRule: 'PER_PAYMENT' | 'WITHIN_BILLING_PERIOD'` and `DsiReceipt.principalOnly`.
-- **Dated Fees, Dated Changes, Mid-Life Onboarding & Payment Rules** (#32–#36, #40): `fees` with `effectiveDate`/`waivedDate`, `changes` (`SKIP`, `DUE_DATE`, `PAYMENT`, `RATE` incl. SCRA, `TERM`, `ACCRUAL_SUSPEND`/`ACCRUAL_RESUME`, `FORGIVE`, `RE_AGE`, `CANCEL`), `opening` + `closingSnapshot`, `waterfallScope: ALL_DUE_BILLS`, `earlyInstallments: ON_DUE_DATE`, `returnedDate`, `applyTo`, `smallBalanceCents`, two-date `enteredDate`/`asKnownOnDate`, and `accrualLines`.
-- **Daily-Interest Verification, Forensic Cause Explanation, Payoff Letters & Batch Servicing** (#25, #38, #40): `verifyLoan`/`verifyPortfolio` daily-interest & 0-payment support, `explainLoanDifferences`/`explainPortfolioDifferences`, `generatePayoffSchedule`, and `evaluateServicingPortfolio`.
-- **Plain-Text Spec & Golden Test Packs** (#27, #28, #39): `docs/CALCULATION_SPEC.md`, `contracts/golden-servicing-17/v1/loans.json` (17/17 exact-cent match), and all 18 published Reg Z Appendix J examples.
+- **Period-Anchored `ACTUAL_ACTUAL_ICMA` & Due-Day-Aware 30/360 Feb-EOM** (#37, #42): 7th day-count convention with exact `k/12` whole months and period-length partial months, plus due-day-aware 30/360 February end-of-month math across all 31 due days in normal and leap years.
+- **DSI Billing-Period Rounding & Principal-Only Payments** (#26): `interestRoundingRule: 'PER_PAYMENT' | 'WITHIN_BILLING_PERIOD'`, `dueDay`, `openingUnpaidInterestCents`, and `DsiReceipt.principalOnly`.
+- **Dated Fees, Dated Interest Adjustments, Dated Changes, Mid-Life Onboarding & Payment Rules** (#23, #29–#36, #40, #41): Non-compounding excess-interest capping (#23), `convertExcessToPrincipal` / `excessTo` (#29), payment-date early payoff settlement (#30), payment-date invariance (#31), `feesCountTowardDelinquency: false` default (#32), dated `fees` with `effectiveDate`/`waivedDate` (#33), dated `interestAdjustments` + `interestAdjustmentCreditToPrincipal` (#41), 10 dated `changes` (`SKIP`, `DUE_DATE`, `PAYMENT`, `RATE` incl. SCRA `REDUCE_BY_INTEREST_SAVED` + `until`, `TERM`, `ACCRUAL_SUSPEND`/`ACCRUAL_RESUME`, `FORGIVE`, `RE_AGE`, `CANCEL`), `opening` + `closingSnapshot` (#35), `waterfallScope: ALL_DUE_BILLS`, `earlyInstallments: ON_DUE_DATE`, `returnedDate`, `applyTo`, `smallBalanceCents` (#36), two-date `enteredDate`/`asKnownOnDate`, and `accrualLines` (#40).
+- **Daily-Interest & Flexible-Amortization Verification, Forensic Cause Explanation, Payoff Letters & Batch Servicing** (#25, #38, #40): `verifyLoan`/`verifyPortfolio` daily-interest, flexible-amortization & 0-payment support with per-loan `errors[]`, `explainLoanDifferences`/`explainPortfolioDifferences`, `generatePayoffSchedule`, and `evaluateServicingPortfolio`.
+- **Plain-Text Spec, Published Appendix J Suite & 18 Golden Servicing Loans** (#27, #28, #39): `docs/CALCULATION_SPEC.md`, `contracts/golden-servicing-17/v1/loans.json` (**18/18** exact-cent match & `CERTIFIED`, including Loan `C1`), and **18/18** published Reg Z Appendix J examples.
 
 ## Planned for `v0.3.0`+
 1. **Standalone Dated APR API:** Expose `calculateDatedApr(advances, payments, frequency)` directly in Rust, WASM, and C ABI.

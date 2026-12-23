@@ -1,6 +1,6 @@
 # twinpencils-wasm
 
-> Thin `wasm-bindgen` WebAssembly boundary over `twinpencils-core` exporting 20 deterministic JSON-boundary functions (`core_version` + 19 calculation, verification, forensics, servicing, and runtime-invariant entry points).
+> Thin `wasm-bindgen` WebAssembly boundary over `twinpencils-core` exporting 24 deterministic JSON-boundary functions (`core_version` + 23 calculation, verification, discrepancy-forensics, servicing, daily payoff-schedule, batch portfolio, and 7-invariant runtime-verification entry points).
 
 > License: **Apache License, Version 2.0** (`SPDX: Apache-2.0`; see [`LICENSE`](./LICENSE), [`NOTICE`](./NOTICE), and [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md)). Provided "AS IS" without warranty, trademark grant, or third-party financial/regulatory certification.
 
@@ -12,11 +12,22 @@
 - [Attribution & Scope (`NOTICE`)](./NOTICE)
 - [Third-Party Notices (`THIRD_PARTY_NOTICES.md`)](./THIRD_PARTY_NOTICES.md)
 
-The wrapped ESM/TypeScript package (`packages/twinpencils-core`) and full AI reference docs (`docs/llms-full.txt`, `docs/LLM_INSTRUCTIONS.md`, `docs/INTEGRATION_GUIDE.md`) live in the source repository (`https://github.com/SameMathCo/twinpencils-core`).
+The wrapped ESM/TypeScript package (`packages/twinpencils-core`) and full AI reference docs (`docs/CALCULATION_SPEC.md`, `docs/llms-full.txt`, `docs/LLM_INSTRUCTIONS.md`, `docs/INTEGRATION_GUIDE.md`) live in the source repository (`https://github.com/SameMathCo/twinpencils-core`).
+
+## Exported Functions (24)
+
+- `core_version`, `calculate_fixed_monthly_json`, `calculate_loan_schedule_json`, `validate_transaction_log_json`
+- `verify_loan_json`, `verify_portfolio_json`, `explain_loan_differences_json`, `explain_portfolio_differences_json`
+- `replay_fee_ledger_json`, `compare_fee_ledger_json`
+- `compare_calendars_json`, `check_calendar_additivity_json`, `calculate_payoff_quote_json`
+- `compare_rounding_modes_json`, `simulate_rounding_lifecycle_json`, `infer_rounding_policy_json`
+- `evaluate_payment_timing_json`, `infer_payment_timing_json`
+- `replay_dsi_loan_json`, `evaluate_dsi_three_view_json`
+- `evaluate_servicing_loan_json`, `evaluate_servicing_portfolio_json`, `generate_payoff_schedule_json`, `certify_servicing_loan_json`
 
 ## Mandatory Agent Guardrails
 
-- Prefer the wrapped ESM package (`packages/twinpencils-core`) for JavaScript/TypeScript consumers rather than calling raw `*_json` strings directly.
-- Pass money as **integer cents** (`principalCents`, `amountCents`, `unpaidFeesCents`) and rates as **integer basis points** (`annualRateBps`: `1200` = `12.00%`). Exception: `verify_loan_json` / `verify_portfolio_json` accept whole-cent USD decimals and reject sub-cent inputs.
+- Prefer the wrapped ESM package (`@samemathco/twinpencils-core`) for JavaScript/TypeScript consumers rather than calling raw `*_json` strings directly.
+- Pass money as **integer cents** (`principalCents`, `amountCents`, `contractPaymentCents`, `unpaidFeesCents`) and rates as **integer basis points** (`annualRateBps`: `1200` = `12.00%`) or optional sub-basis-point `annualRatePct` (`11.375` = `11.375%`). Exception: `verify_loan_json` / `verify_portfolio_json` / `explain_loan_differences_json` / `explain_portfolio_differences_json` accept whole-cent USD decimals and reject sub-cent inputs.
 - Check `.ok === true` (`fixed-monthly.v1`) or `.status === 'CALCULATED'` (`transaction-log.v1`, `fee-ledger.v1`) on parsed JSON outputs — contracts fail closed on domain/policy violations.
 - Strip host filesystem paths from release `.wasm` builds with `RUSTFLAGS="--remap-path-prefix=..."` when building binaries for redistribution.
