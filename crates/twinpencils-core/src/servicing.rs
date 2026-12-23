@@ -3637,7 +3637,18 @@ fn evaluate_servicing_loan_inner(
         let op = po.op;
         schedule_start = op_as_of;
         initial_balance = op.principal_cents;
-        bill_build_start_balance = op.scheduled_principal_cents.unwrap_or(op.principal_cents);
+        // The bills after the past-due ones are scheduled from the balance those would have left (#130).
+        let mut past_due_principal = 0i64;
+        for b in &op.unpaid_bills {
+            let rp = match (b.remaining_principal_cents, b.remaining_interest_cents) {
+                (Some(rp), _) => rp,
+                (None, Some(ri)) => (b.remaining_cents - ri).max(0),
+                (None, None) => b.remaining_cents,
+            };
+            past_due_principal = checked_add_i64(past_due_principal, rp, "openingPastDuePrincipal")?;
+        }
+        bill_build_start_balance =
+            op.scheduled_principal_cents.unwrap_or((op.principal_cents - past_due_principal).max(0));
         opening_unpaid_interest = op.unpaid_interest_cents;
         opening_next_bill_int = op.next_bill_deferred_interest_cents;
         opening_at_end_int = op.at_end_deferred_interest_cents;
@@ -4656,7 +4667,15 @@ fn evaluate_servicing_loan_inner(
                 let int_billed = total_int.min(target_pmt);
                 deferred_interest = total_int - int_billed;
                 let max_non_balloon = (balance - balloon_cents).max(0);
-                (int_billed, (target_pmt - int_billed).min(max_non_balloon))
+                let prin_billed = (target_pmt - int_billed).min(max_non_balloon);
+                // The bill that pays the last of the principal also takes waiting `AT_END` interest, up to the payment (#128).
+                let end_billed = if balance == prin_billed && balloon_cents == 0 && opening_set_aside_cents == 0 {
+                    (target_pmt - int_billed - prin_billed).min(skip_at_end_interest)
+                } else {
+                    0
+                };
+                skip_at_end_interest -= end_billed;
+                (checked_add_i64(int_billed, end_billed, "scheduledInterestCents")?, prin_billed)
             }
         };
 
@@ -5379,7 +5398,18 @@ fn evaluate_servicing_loan_inner(
                         0
                     };
                     sim_sa -= p_sa;
-                    (ib, checked_add_i64(p_ib, p_sa, "recalcPrinPlusSa")?, p_ib)
+                    // The bill that pays the last of the principal also takes waiting `AT_END` interest, up to the payment (#128).
+                    let ib_end = if sim_bal == p_ib && balloon_cents == 0 && sim_sa == 0 {
+                        (target - ib - p_ib - p_sa).max(0).min(sim_end)
+                    } else {
+                        0
+                    };
+                    sim_end -= ib_end;
+                    (
+                        checked_add_i64(ib, ib_end, "recalcIntPlusEnd")?,
+                        checked_add_i64(p_ib, p_sa, "recalcPrinPlusSa")?,
+                        p_ib,
+                    )
                 }
             };
             let closing = (sim_bal - p_ib_used).max(0);
@@ -7441,7 +7471,15 @@ fn evaluate_servicing_loan_inner(
                         fees_now += (b.scheduled_fees_cents - b.paid_fees_cents).max(0);
                     }
                 }
-                let need_with_at_end = fees_now + dsi_unpaid_interest.max(0) + dsi_at_end_deferred_int + dsi_principal;
+                let need_with_at_end = checked_add_i64(
+                    checked_add_i64(
+                        checked_add_i64(fees_now, dsi_unpaid_interest.max(0), "dsiPayoffNeed")?,
+                        dsi_at_end_deferred_int,
+                        "dsiPayoffNeed",
+                    )?,
+                    checked_add_i64(dsi_principal, set_aside_cents, "dsiPayoffNeed")?,
+                    "dsiPayoffNeed",
+                )?;
                 if net_cash >= need_with_at_end {
                     dsi_unpaid_interest = checked_add_i64(dsi_unpaid_interest, dsi_at_end_deferred_int, "dsiUnpaidInterestCents")?;
                     dsi_at_end_deferred_int = 0;
@@ -7542,16 +7580,18 @@ fn evaluate_servicing_loan_inner(
                     _ => unreachable!("buckets validated upfront"),
                 }
             }
-            // If cash remains after paying current interest & principal and AT_END interest is waiting,
-            // pay down waiting AT_END interest so the borrower never carries an unpayable residual (#123).
-            if remaining > 0 && dsi_at_end_deferred_int > 0 && active_buckets.iter().any(|b| b == "INTEREST") {
+            // `AT_END` interest bears no interest: cash left once principal and set-aside are paid goes to it (#123, #128).
+            if !is_principal_only
+                && remaining > 0
+                && dsi_at_end_deferred_int > 0
+                && dsi_principal == 0
+                && set_aside_cents == 0
+                && active_buckets.iter().any(|b| b == "INTEREST")
+            {
                 let pi_ae = remaining.min(dsi_at_end_deferred_int);
                 dsi_at_end_deferred_int -= pi_ae;
                 remaining -= pi_ae;
                 dep_int = checked_add_i64(dep_int, pi_ae, "depositInterestCents")?;
-                if dsi_at_end_deferred_int == 0 {
-                    dsi_at_end_released = true;
-                }
             }
 
             // Reconcile applied payment cash against scheduled bill installment obligations (#29, #31, #32, #36)
@@ -7696,6 +7736,7 @@ fn evaluate_servicing_loan_inner(
             if dsi_principal == 0
                 && set_aside_cents == 0
                 && dsi_unpaid_interest == 0
+                && dsi_at_end_deferred_int == 0
                 && fees_still_unpaid == 0
                 && paid_off_date.is_none()
             {
@@ -8190,7 +8231,7 @@ fn evaluate_servicing_loan_inner(
          -> Result<(), String> {
             let due_d = bd_list[bi].1;
             let period_start = *last_assessed;
-            let sched_period = (bi.saturating_sub(onboarding_unpaid_count) + 1) as u32;
+            let sched_period = b_list[bi].bill_no;
             let is_skipped = skipped_set.contains(&sched_period);
             let skip_rule = skip_interest_rule_by_period.get(&sched_period).copied();
             if is_skipped && skip_rule == Some(SkipInterestRule::Waived) {
@@ -9184,16 +9225,18 @@ fn evaluate_servicing_loan_inner(
                     _ => unreachable!("buckets validated upfront"),
                 }
             }
-            // If cash remains after paying current interest & principal and AT_END interest is waiting,
-            // pay down waiting AT_END interest so the borrower never carries an unpayable residual (#123).
-            if remaining > 0 && mob_at_end_deferred_int > 0 && active_buckets.iter().any(|b| b == "INTEREST") {
+            // `AT_END` interest bears no interest: cash left once principal and set-aside are paid goes to it (#123, #128).
+            if !is_principal_only
+                && remaining > 0
+                && mob_at_end_deferred_int > 0
+                && dsi_principal == 0
+                && set_aside_cents == 0
+                && active_buckets.iter().any(|b| b == "INTEREST")
+            {
                 let pi_ae = remaining.min(mob_at_end_deferred_int);
                 mob_at_end_deferred_int -= pi_ae;
                 remaining -= pi_ae;
                 dep_int = checked_add_i64(dep_int, pi_ae, "depositInterestCents")?;
-                if mob_at_end_deferred_int == 0 {
-                    mob_at_end_released = true;
-                }
             }
 
             let dep_excess_to_prin = match dep.excess_to {
@@ -9758,6 +9801,8 @@ fn evaluate_servicing_loan_inner(
         let mut amort_io_overpaid_credit = 0i64;
         let mut amort_prin_timeline: Vec<(Ymd, i64)> = vec![(schedule_start, initial_balance)];
         let mut amort_post_near_payoff: Option<(Ymd, i64, i64)> = None;
+        // The part of `np_int` that waits for the end of the loan (`AT_END`, #128).
+        let mut amort_np_waiting = 0i64;
 
         let apply_amort_int_adjs_up_to = |up_to: Ymd,
                                           a_idx: &mut usize,
@@ -10489,6 +10534,8 @@ fn evaluate_servicing_loan_inner(
                 let mut dep_fees = 0i64;
                 let mut dep_int = 0i64;
                 let mut dep_prin = 0i64;
+                let mut touched: Vec<u32> = Vec::new();
+                let mut bill_allocs: Vec<DepositBillAllocation> = Vec::new();
                 for bucket in &active_buckets {
                     if remaining <= 0 {
                         break;
@@ -10510,9 +10557,37 @@ fn evaluate_servicing_loan_inner(
                                     }
                                 }
                             }
+                            for (b, &(_, due_y)) in bills.iter_mut().zip(bill_dates.iter()) {
+                                if remaining <= 0 {
+                                    break;
+                                }
+                                if due_y <= *eff {
+                                    let u = (b.scheduled_fees_cents - b.paid_fees_cents).max(0);
+                                    let pf = remaining.min(u);
+                                    if pf > 0 {
+                                        remaining -= pf;
+                                        b.paid_fees_cents = checked_add_i64(b.paid_fees_cents, pf, "paidFeesCents")?;
+                                        b.total_paid_cents = checked_add_i64(b.total_paid_cents, pf, "billTotalPaidCents")?;
+                                        b.remaining_due_cents = (b.remaining_due_cents - pf).max(0);
+                                        dep_fees = checked_add_i64(dep_fees, pf, "depositFeesCents")?;
+                                        if !touched.contains(&b.bill_no) {
+                                            touched.push(b.bill_no);
+                                        }
+                                        bill_allocs.push(DepositBillAllocation {
+                                            bill_no: b.bill_no,
+                                            due_date: b.due_date.clone(),
+                                            allocated_fees_cents: pf,
+                                            allocated_interest_cents: 0,
+                                            allocated_principal_cents: 0,
+                                            total_cents: pf,
+                                            bill_remaining_after_cents: b.remaining_due_cents,
+                                        });
+                                    }
+                                }
+                            }
                         }
                         "INTEREST" => {
-                            let pi = remaining.min(np_int.max(0));
+                            let pi = remaining.min((np_int - amort_np_waiting).max(0));
                             np_int -= pi;
                             remaining -= pi;
                             dep_int = checked_add_i64(dep_int, pi, "depositInterestCents")?;
@@ -10528,6 +10603,19 @@ fn evaluate_servicing_loan_inner(
                         _ => {}
                     }
                 }
+                if !is_principal_only
+                    && remaining > 0
+                    && np_prin == 0
+                    && set_aside_cents == 0
+                    && amort_np_waiting > 0
+                    && active_buckets.iter().any(|b| b == "INTEREST")
+                {
+                    let pe = remaining.min(amort_np_waiting.min(np_int.max(0)));
+                    amort_np_waiting -= pe;
+                    np_int -= pe;
+                    remaining -= pe;
+                    dep_int = checked_add_i64(dep_int, pe, "depositInterestCents")?;
+                }
                 total_paid_prin_running =
                     checked_add_i64(total_paid_prin_running, dep_prin, "totalPaidPrincipalCents")?;
                 running_loan_principal = np_prin;
@@ -10536,16 +10624,12 @@ fn evaluate_servicing_loan_inner(
                 }
                 total_overpayment_cents =
                     checked_add_i64(total_overpayment_cents, remaining, "unallocatedOverpaymentCents")?;
-                let mut fees_left = 0i64;
-                for df in &dated_fees {
-                    if df.effective_date <= *eff && df.waived_date.is_none_or(|w| *eff < w) {
-                        fees_left += (df.amount_cents - df.paid_cents).max(0);
-                    }
-                }
+                let fees_left = sum_unpaid_fees_at(*eff, &bills, &bill_dates, &dated_fees)?;
                 if np_prin == 0 && set_aside_cents == 0 && np_int <= 0 && fees_left == 0 {
                     amort_paid_off = true;
                     paid_off_date = Some(*eff);
                     amort_post_near_payoff = None;
+                    amort_np_waiting = 0;
                     for b in &mut bills {
                         b.remaining_due_cents = 0;
                         b.days_past_due = 0;
@@ -10569,8 +10653,8 @@ fn evaluate_servicing_loan_inner(
                     allocated_principal_cents: dep_prin,
                     loan_principal_before_cents: loan_prin_before,
                     loan_principal_after_cents: running_loan_principal,
-                    bills_touched: Vec::new(),
-                    bill_allocations: Vec::new(),
+                    bills_touched: touched,
+                    bill_allocations: bill_allocs,
                     refunds: active_refunds_as_of,
                     active: dep.active && !returned_as_of,
                     applied_as_of_snapshot: true,
@@ -10758,11 +10842,21 @@ fn evaluate_servicing_loan_inner(
                         }
                     }
                 }
-                let dep_int = remaining.min(payoff_on_eff.total_unpaid_interest);
-                remaining -= dep_int;
-                let rem_int_after = (payoff_on_eff.total_unpaid_interest - dep_int).max(0);
+                // `AT_END` interest waits until the principal is paid: it comes last, and bears no interest (#128).
+                let waiting = bill_dates
+                    .iter()
+                    .rposition(|&(_, d)| d <= *eff)
+                    .map_or(opening_at_end_int, |li| at_end_carried_after.get(li).copied().unwrap_or(0))
+                    .min(payoff_on_eff.total_unpaid_interest);
+                let int_due = remaining.min(payoff_on_eff.total_unpaid_interest - waiting);
+                remaining -= int_due;
                 let dep_prin = remaining.min(payoff_on_eff.effective_rem_prin + set_aside_cents);
                 remaining -= dep_prin;
+                let waiting_paid = remaining.min(waiting);
+                remaining -= waiting_paid;
+                amort_np_waiting = waiting - waiting_paid;
+                let dep_int = checked_add_i64(int_due, waiting_paid, "depositInterestCents")?;
+                let rem_int_after = (payoff_on_eff.total_unpaid_interest - dep_int).max(0);
                 set_aside_cents -= (dep_prin - payoff_on_eff.effective_rem_prin).max(0);
                 let rem_prin_after = (payoff_on_eff.effective_rem_prin - dep_prin).max(0);
                 amort_opening_int_remaining = 0;
@@ -10915,6 +11009,51 @@ fn evaluate_servicing_loan_inner(
                         )?;
                     }
                 }
+                if dep_prin > 0 && running_loan_principal == 0 && set_aside_cents == 0 {
+                    // No balance is left to charge interest on, so no later bill may add any (#127).
+                    // Interest paid ahead for later bills is refunded to unallocated overpayment.
+                    let int_left = checked_sub_i64(
+                        payoff_on_eff.total_unpaid_interest,
+                        payoff_on_eff.unearned_interest_paid,
+                        "amortInterestAfterPrincipal",
+                    )?;
+                    dep_int = int_left.min(0);
+                    remaining = checked_sub_i64(remaining, dep_int, "unallocatedOverpaymentCents")?;
+                    amort_opening_int_remaining = 0;
+                    amort_fee_pushed_int = 0;
+                    amort_io_overpaid_credit = 0;
+                    amort_unapplied_int_credit = 0;
+                    let fees_left = sum_unpaid_fees_at(*eff, &bills, &bill_dates, &dated_fees)?;
+                    if int_left <= 0 && fees_left == 0 {
+                        amort_paid_off = true;
+                        paid_off_date = Some(*eff);
+                        amort_np_waiting = 0;
+                        for b in &mut bills {
+                            b.remaining_due_cents = 0;
+                            b.days_past_due = 0;
+                            b.status = "PAID".into();
+                        }
+                    } else {
+                        let int_owed = int_left.max(0);
+                        amort_np_waiting = bill_dates
+                            .iter()
+                            .rposition(|&(_, d)| d <= *eff)
+                            .map_or(opening_at_end_int, |li| at_end_carried_after.get(li).copied().unwrap_or(0))
+                            .min(int_owed);
+                        amort_post_near_payoff = Some((*eff, 0, int_owed));
+                        accrual_lines.push(AccrualStretchLine {
+                            from_date: eff.to_iso(),
+                            to_date: eff.to_iso(),
+                            days: 0,
+                            principal_cents: 0,
+                            annual_rate_bps: (rate_timeline.effective_rate_at(*eff) + 50) / 100,
+                            annual_rate_pct: Some((rate_timeline.effective_rate_at(*eff) as f64) / 10_000.0),
+                            convention: input.convention,
+                            interest_cents: 0,
+                            note: Some("Amortized near-payoff settlement".into()),
+                        });
+                    }
+                }
                 total_overpayment_cents =
                     checked_add_i64(total_overpayment_cents, remaining, "unallocatedOverpaymentCents")?;
                 deposit_traces.push(DepositAllocationTrace {
@@ -10924,11 +11063,11 @@ fn evaluate_servicing_loan_inner(
                     note: dep.note.clone(),
                     gross_amount_cents: dep.amount_cents,
                     refunded_cents: refunded_as_of,
-                    net_applied_cents: dep_prin,
+                    net_applied_cents: checked_add_i64(dep_prin, dep_int, "netAppliedCents")?,
                     excess_to_principal_cents: dep_prin,
                     unallocated_excess_cents: remaining,
                     allocated_fees_cents: 0,
-                    allocated_interest_cents: 0,
+                    allocated_interest_cents: dep_int,
                     allocated_principal_cents: dep_prin,
                     loan_principal_before_cents: loan_prin_before,
                     loan_principal_after_cents: running_loan_principal,
@@ -11681,6 +11820,9 @@ fn evaluate_servicing_loan_inner(
         amort_fee_pushed_int_final = amort_fee_pushed_int;
         amort_io_overpaid_credit_final = amort_io_overpaid_credit;
         amort_post_near_payoff_final = amort_post_near_payoff;
+        if let Some((_, _, np_i)) = amort_post_near_payoff {
+            closing_at_end_int = amort_np_waiting.min(np_i.max(0));
+        }
     }
 
     // 3. Classify bill statuses as of snapshot_date & compute highlights/payoff
@@ -12305,7 +12447,13 @@ fn evaluate_servicing_loan_inner(
             ),
             BillingModel::Amortized => {
                 if let Some((np_d, np_p, np_i)) = amort_post_near_payoff_final {
-                    (np_p, np_i, (accrued_interest_to_snapshot_cents - np_i).max(0), Some(np_d.to_iso()))
+                    closing_at_end_int_for_snap = closing_at_end_int;
+                    (
+                        np_p,
+                        np_i - closing_at_end_int,
+                        (accrued_interest_to_snapshot_cents - np_i).max(0),
+                        Some(np_d.to_iso()),
+                    )
                 } else {
                     // Issue #69 Case 2 & #117: Do NOT include unpaid interest already inside `closing_unpaid_bills`
                     // (otherwise `opening` charges that interest twice!). Carry `NEXT_PAYMENTS` deferred interest in
@@ -12464,11 +12612,23 @@ fn evaluate_servicing_loan_inner(
                 .map(|(b, _)| b.due_date.clone())
                 .unwrap_or_else(|| snapshot.to_iso());
             proj_final_period_int = accrued_interest_to_snapshot_cents;
-            (
-                Some(next_d),
-                Some(payoff_quote_cents),
-                if payoff_quote_cents > 0 { 1 } else { 0 },
-            )
+            // For the bill list: what is left once bills already due are paid (nothing when they cover payoff, #127).
+            let due_now: i64 = if due_paid {
+                bills
+                    .iter()
+                    .zip(bill_dates.iter())
+                    .filter(|(_, &(_, d))| d <= snapshot)
+                    .map(|(b, _)| b.remaining_due_cents)
+                    .sum()
+            } else {
+                0
+            };
+            let left = (payoff_quote_cents - due_now).max(0);
+            if due_paid && left == 0 {
+                (None, None, 0)
+            } else {
+                (Some(next_d), Some(left), if left > 0 { 1 } else { 0 })
+            }
         } else {
             let is_amort = input.billing_model == BillingModel::Amortized;
             let mut proj_prin = remaining_principal;
@@ -12754,11 +12914,19 @@ fn evaluate_servicing_loan_inner(
                         let mut rem = amt;
                         let mut fees_left = all_fees_now;
                         let mut int_left = (raw_int_all - excess_prepaid).max(0);
+                        // `AT_END` interest comes after principal and set-aside and bears no interest (#128).
+                        let mut end_left = bill_dates
+                            .iter()
+                            .rposition(|&(_, bd)| bd <= snapshot)
+                            .map_or(opening_at_end_int, |li| at_end_carried_after.get(li).copied().unwrap_or(0))
+                            .min(int_left);
+                        int_left -= end_left;
                         for owed in [
                             &mut fees_left,
                             &mut int_left,
                             &mut proj_prin,
                             &mut proj_set_aside,
+                            &mut end_left,
                         ] {
                             let part = rem.min(*owed);
                             *owed -= part;
@@ -12770,7 +12938,7 @@ fn evaluate_servicing_loan_inner(
                         proj_closed_bill_fees = 0;
                         proj_int = int_left;
                         proj_opening_int = 0;
-                        proj_end = 0;
+                        proj_end = end_left;
                         proj_int_credit = 0;
                         proj_amort_near_payoff = true;
                         proj_cursor = snapshot;
@@ -13189,11 +13357,15 @@ fn evaluate_servicing_loan_inner(
                         let mut rem = eff_pmt_c;
                         let mut fees_left = all_fees;
                         let mut int_left = (raw_int_all - excess_prepaid).max(0);
+                        // `AT_END` interest comes after principal and set-aside and bears no interest (#128).
+                        let mut end_left = at_end_carried_after.get(bill_idx).copied().unwrap_or(0).min(int_left);
+                        int_left -= end_left;
                         for owed in [
                             &mut fees_left,
                             &mut int_left,
                             &mut proj_prin,
                             &mut proj_set_aside,
+                            &mut end_left,
                         ] {
                             let part = rem.min(*owed);
                             *owed -= part;
@@ -13205,7 +13377,7 @@ fn evaluate_servicing_loan_inner(
                         proj_closed_bill_fees = 0;
                         proj_int = int_left;
                         proj_opening_int = 0;
-                        proj_end = 0;
+                        proj_end = end_left;
                         proj_int_credit = 0;
                         proj_amort_near_payoff = true;
                         proj_final = Some(eff_pmt_c);

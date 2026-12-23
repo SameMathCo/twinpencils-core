@@ -2,7 +2,7 @@
 
 Deterministic Rust financial calculation library with only two direct dependencies (`serde`, `serde_json`), compiling cleanly to native targets and WebAssembly.
 
-## Modules (`v0.6.0`)
+## Modules (`v0.7.0`)
 
 - `bigint`, `date` — arbitrary-precision unsigned integer arithmetic (`BigUint`), proleptic Gregorian calendar dates (`Ymd`), and separate Federal Reserve Bank vs OPM federal office holiday calendars
 - `calendar` — 7 day-count conventions (`ACTUAL_ACTUAL`, `ACTUAL_ACTUAL_ICMA`, `ACTUAL_360`, `ACTUAL_365`, `THIRTY_360`, `THIRTY_360_US`, `THIRTY_ACTUAL`), sub-basis-point rate millionths (`resolve_rate_millionths`, `compare_calendars_with_rate_pct`, `calculate_payoff_quote_with_rate_pct`), additivity checks, and payoff quotes
