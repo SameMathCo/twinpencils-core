@@ -268,11 +268,10 @@ fn issue_158_randomized_handoff_sweep_450_loans() {
             let sched = evaluate_servicing_loan(&base).unwrap();
             let mut deps: Vec<Value> = Vec::new();
             let mut changes: Vec<Value> = Vec::new();
-            for m in 0..paid_m {
+            for (m, b) in sched.bills.iter().enumerate().take(paid_m) {
                 if kind == 3 && m == paid_m - 2 {
                     continue;
                 }
-                let b = &sched.bills[m];
                 deps.push(pay(&b.due_date, b.total_due_cents));
             }
             let anchor_due = twinpencils_core::date::Ymd::parse(&sched.bills[paid_m - 1].due_date).unwrap();
