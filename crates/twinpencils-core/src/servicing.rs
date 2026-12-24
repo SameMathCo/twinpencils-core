@@ -5523,7 +5523,7 @@ fn evaluate_servicing_loan_inner(
         .get(onboarding_unpaid_count)
         .copied()
         .unwrap_or(first_due_anchor_day);
-    let p1_uses_start_day = opening_parsed.as_ref().map_or(true, |po| {
+    let p1_uses_start_day = opening_parsed.as_ref().is_none_or(|po| {
         po.current_period_start == Some(start)
     });
     let us30_code_for_period = |use_start_day: bool, feb_day: u8| -> u8 {

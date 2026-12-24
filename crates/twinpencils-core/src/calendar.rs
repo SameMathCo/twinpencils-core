@@ -288,6 +288,7 @@ pub(crate) fn decode_us30_anchor(code: u8) -> (u8, bool) {
 /// - Feb EOM becomes `feb_anchor_day.min(30)` when `feb_anchor_day > x.day` (#42; pass `0` to disable for Weekly/BiWeekly, #87);
 /// - the 31st becomes `30` when `clamp_31st` is true;
 /// - all other days remain `x.day`.
+///
 /// Because `days(a, b) = P(b) - P(a)`, splitting any period at any intermediate date (including the 31st) is strictly additive.
 pub(crate) fn days_30u_360_with_rules(start: Ymd, end: Ymd, feb_anchor_day: u8, clamp_31st: bool) -> i64 {
     let eff_pos = |x: Ymd| -> i64 {

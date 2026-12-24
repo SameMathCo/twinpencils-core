@@ -1378,7 +1378,7 @@ pub fn verify_servicing_report_invariants(
                     crate::servicing::PaymentFrequency::Monthly
                         | crate::servicing::PaymentFrequency::SemiMonthly
                 );
-                let p1_uses_start = input.opening.as_ref().map_or(true, |o| {
+                let p1_uses_start = input.opening.as_ref().is_none_or(|o| {
                     o.current_period_start.as_deref().and_then(Ymd::parse) == Some(s_d)
                 });
                 let enc = |use_s: bool, feb: u8| {
@@ -2114,7 +2114,7 @@ fn verify_payoff_invariant(
         input.payment_frequency,
         crate::servicing::PaymentFrequency::Monthly | crate::servicing::PaymentFrequency::SemiMonthly
     );
-    let p1_uses_start_fp = input.opening.as_ref().map_or(true, |o| {
+    let p1_uses_start_fp = input.opening.as_ref().is_none_or(|o| {
         o.current_period_start.as_deref().and_then(Ymd::parse) == Some(start)
     });
     let us30_enc_fp = |use_s: bool, feb: u8| -> u8 {
