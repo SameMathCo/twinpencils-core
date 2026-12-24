@@ -1001,6 +1001,8 @@ export interface ServicingOpeningUnpaidBill {
   remainingCents: number;
   remainingPrincipalCents?: number;
   remainingInterestCents?: number;
+  /** The day the bill counts as late from, when that is after its due date (a refund reopened it, #158). */
+  pastDueSince?: string;
 }
 
 export interface ServicingOpeningState {
@@ -1033,6 +1035,16 @@ export interface ServicingOpeningState {
   nextBillDeferredInterestCents?: number;
   /** Interest from a `SKIP` with `interest: 'AT_END'` waiting to be added to the final scheduled bill (#117). */
   atEndDeferredInterestCents?: number;
+  /** Mid-period balance split anchor date (`YYYY-MM-DD`) carried across `closingSnapshot -> opening` handoffs (#158). */
+  currentPeriodSplitDate?: string;
+  /** Pre-split accrued interest (`>= 0`, cents) through `currentPeriodSplitDate` for exact mid-month handoff (#158). */
+  currentPeriodPreSplitInterestCents?: number;
+  /** Principal earning interest from `currentPeriodSplitDate` forward on `AMORTIZED` mid-period handoffs (#158). */
+  currentPeriodStubPrincipalCents?: number;
+  /** Active regular payment as of `asOf` carried across `closingSnapshot -> opening` handoffs (#158). */
+  regularPaymentCents?: number;
+  /** Pure single-period scheduled interest of the first future `AMORTIZED` bill when a mid-period balance/rate change rebuilt it before handoff (#158). */
+  currentPeriodScheduledInterestCents?: number;
 }
 
 export type ServicingChange =
@@ -1256,7 +1268,7 @@ export interface ServicingModificationRecord {
   totalRemainingInterestCents: number;
 }
 
-export type RefundMode = 'CASH_REFUND' | 'BACKDATED_REVERSAL';
+export type RefundMode = 'CASH_REFUND' | 'BACKDATED_REVERSAL' | 'REVERSAL';
 
 export type OriginationFeeRebateMethod = 'NONE' | 'PRO_RATA_TIME' | 'RULE_OF_78';
 

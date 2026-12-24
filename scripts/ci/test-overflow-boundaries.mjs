@@ -3827,6 +3827,164 @@ for (const [label, amt, rate, term] of [
     );
     passed += 1;
   }
+
+  // Issue #156 WASM regression: AMORTIZED interestAdjustmentCreditToPrincipal: true honors full credit & certifies
+  {
+    const base156 = (paid) => ({
+      id: 'iss156',
+      name: 'iss156',
+      startDate: '2026-01-01',
+      snapshotDate: '2026-02-01',
+      principalCents: 1_000_000,
+      annualRateBps: 1200,
+      annualRatePct: 12.0,
+      termMonths: 12,
+      billingModel: 'AMORTIZED',
+      convention: 'THIRTY_360',
+      roundingMode: 'ROUND_HALF_UP',
+      allocationStrategy: 'FIFO',
+      deposits: paid ? [{ id: 'P1', effectiveDate: '2026-02-01', amountCents: 88_849 }] : [],
+      interestAdjustmentCreditToPrincipal: true,
+      interestAdjustments: [{ id: 'goodwill', effectiveDate: '2026-02-01', amountCents: -50_000 }],
+    });
+    const r0 = core.evaluateServicingLoan(base156(false));
+    const r1 = core.evaluateServicingLoan(base156(true));
+    assert.equal(r0.summary.payoffQuoteCents, 960_000, '#156 0-paid payoff');
+    assert.equal(r1.summary.payoffQuoteCents, 871_151, '#156 1-paid payoff');
+    assert.equal(core.certifyServicingLoan(base156(false)).status, 'CERTIFIED', '#156 0-paid cert');
+    assert.equal(core.certifyServicingLoan(base156(true)).status, 'CERTIFIED', '#156 1-paid cert');
+    passed += 1;
+  }
+
+  // Issue #157 WASM regression: credit covering remaining balance closes loan cleanly (0 owed, 0 DPD, CERTIFIED)
+  {
+    for (const model of ['DAILY_SIMPLE_INTEREST', 'MONTHLY_ON_BALANCE', 'AMORTIZED']) {
+      const loan157 = {
+        id: 'iss157',
+        name: 'iss157',
+        startDate: '2026-01-01',
+        snapshotDate: '2026-05-10',
+        principalCents: 100_000,
+        annualRateBps: 1200,
+        annualRatePct: 12.0,
+        termMonths: 12,
+        billingModel: model,
+        convention: 'THIRTY_360',
+        roundingMode: 'ROUND_HALF_UP',
+        allocationStrategy: 'FIFO',
+        deposits: [
+          { id: 'P1', effectiveDate: '2026-02-01', amountCents: 98_500 },
+        ],
+        interestAdjustmentCreditToPrincipal: true,
+        interestAdjustments: [{ id: 'CR', effectiveDate: '2026-02-01', amountCents: -4_000 }],
+      };
+      const rep157 = core.evaluateServicingLoan(loan157);
+      assert.equal(rep157.summary.payoffQuoteCents, 0, `#157 ${model} payoff`);
+      assert.equal(rep157.highlights.daysPastDue, 0, `#157 ${model} DPD`);
+      assert.equal(rep157.highlights.isPaidInFull, true, `#157 ${model} isPaidInFull`);
+      assert.equal(core.certifyServicingLoan(loan157).status, 'CERTIFIED', `#157 ${model} cert`);
+    }
+    passed += 1;
+  }
+
+  // Issue #158 WASM regression: mid-month handoff after refund & set-aside keeps exact DPD & payoff & certifies
+  {
+    const base158 = (model, day, more) => ({
+      id: 'iss158',
+      name: 'iss158',
+      startDate: '2026-01-01',
+      snapshotDate: day,
+      principalCents: 1_000_000,
+      annualRateBps: 1200,
+      annualRatePct: 12.0,
+      termMonths: 12,
+      billingModel: model,
+      convention: 'ACTUAL_360',
+      roundingMode: 'ROUND_HALF_UP',
+      allocationStrategy: 'FIFO',
+      ...more,
+    });
+    const more158 = {
+      deposits: [
+        { id: 'P1', effectiveDate: '2026-02-01', amountCents: 88_849, refunds: [{ id: 'R1', effectiveDate: '2026-02-12', amountCents: 40_000 }] },
+      ],
+      changes: [{ id: 'SA', type: 'SET_ASIDE', effectiveDate: '2026-02-15', principalCents: 20_000 }],
+    };
+    for (const model of ['DAILY_SIMPLE_INTEREST', 'MONTHLY_ON_BALANCE', 'AMORTIZED']) {
+      const snap = core.evaluateServicingLoan(base158(model, '2026-02-20', more158));
+      const stays = core.evaluateServicingLoan(base158(model, '2026-03-15', more158));
+      const movedIn = base158(model, '2026-03-15', { startDate: '2026-02-20', opening: snap.closingSnapshot, deposits: [] });
+      const moved = core.evaluateServicingLoan(movedIn);
+      assert.equal(moved.highlights.daysPastDue, stays.highlights.daysPastDue, `#158 ${model} DPD`);
+      assert.equal(moved.summary.payoffQuoteCents, stays.summary.payoffQuoteCents, `#158 ${model} payoff`);
+      assert.equal(core.certifyServicingLoan(movedIn).status, 'CERTIFIED', `#158 ${model} cert`);
+    }
+    passed += 1;
+  }
+
+  // Issue #159 WASM regression: documented aliases RULE_OF_78 and REVERSAL accepted & CERTIFIED
+  {
+    const loan159 = {
+      id: 'iss159',
+      name: 'iss159',
+      startDate: '2026-01-01',
+      snapshotDate: '2026-03-01',
+      principalCents: 1_000_000,
+      annualRateBps: 1200,
+      termMonths: 12,
+      originationFeeCents: 12_000,
+      originationFeeRebateMethod: 'RULE_OF_78',
+      billingModel: 'AMORTIZED',
+      convention: 'THIRTY_360',
+      roundingMode: 'ROUND_HALF_UP',
+      allocationStrategy: 'FIFO',
+      deposits: [{
+        id: 'P1',
+        effectiveDate: '2026-02-01',
+        amountCents: 88_849,
+        refunds: [{ id: 'R1', effectiveDate: '2026-02-10', amountCents: 10_000, mode: 'REVERSAL' }],
+      }],
+    };
+    const cert159 = core.certifyServicingLoan(loan159);
+    assert.equal(cert159.status, 'CERTIFIED', '#159 RULE_OF_78 + REVERSAL cert');
+    passed += 1;
+  }
+
+  // Issue #160 WASM regression: two same-day post-payoff refunds across multiple deposits conserve every penny
+  {
+    const loan160 = {
+      id: 'iss160',
+      name: 'iss160',
+      startDate: '2026-01-01',
+      snapshotDate: '2026-07-15',
+      principalCents: 1_000_000,
+      annualRateBps: 1200,
+      termMonths: 12,
+      billingModel: 'DAILY_SIMPLE_INTEREST',
+      convention: 'THIRTY_360',
+      roundingMode: 'ROUND_HALF_UP',
+      allocationStrategy: 'FIFO',
+      deposits: [
+        {
+          id: 'PO',
+          effectiveDate: '2026-05-15',
+          amountCents: 1_045_000,
+          refunds: [{ id: 'R1', effectiveDate: '2026-06-20', amountCents: 88_849 }],
+        },
+        {
+          id: 'AP',
+          effectiveDate: '2026-06-01',
+          amountCents: 88_849,
+          refunds: [{ id: 'R2', effectiveDate: '2026-06-20', amountCents: 88_849 }],
+        },
+      ],
+    };
+    const rep160 = core.evaluateServicingLoan(loan160);
+    assert.equal(rep160.summary.totalRefundedCents, 177_698, '#160 totalRefundedCents');
+    const cert160 = core.certifyServicingLoan(loan160);
+    assert.equal(cert160.status, 'CERTIFIED', '#160 cert');
+    passed += 1;
+  }
 }
 
 // 4. Native release CLI boundary checks (if --cli-bin provided)

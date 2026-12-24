@@ -585,6 +585,126 @@ pub fn verify_servicing_report_invariants(
                     "Unallocated overpayment mismatch: traces excess ({}¢) + prepaid credit ({}¢) = {:?} != summary.unallocatedOverpaymentCents ({}¢).",
                     sum_trace_excess, prepaid_overpay_credit, exp_overpay, s.unallocated_overpayment_cents
                 );
+            } else if !report.highlights.is_canceled {
+                // #160: Independent input-vs-totals penny conservation law:
+                // payments received - money sent back == fees + interest + principal paid + held early + unallocated overpayment.
+                let snap_ymd_cash = Ymd::parse(&input.snapshot_date);
+                let as_known_cash = input
+                    .as_known_on_date
+                    .as_deref()
+                    .filter(|st| !st.trim().is_empty())
+                    .and_then(Ymd::parse);
+                let is_known_cash = |ed: &Option<String>| -> bool {
+                    match (as_known_cash, ed.as_deref().filter(|st| !st.trim().is_empty())) {
+                        (Some(cutoff), Some(st)) => Ymd::parse(st).is_some_and(|d| d <= cutoff),
+                        _ => true,
+                    }
+                };
+                if let Some(sd) = snap_ymd_cash {
+                    let mut input_received = 0i64;
+                    let mut input_refunded = 0i64;
+                    let mut events: Vec<(Ymd, i64)> = Vec::new();
+                    let mut has_any_adhoc = false;
+                    let mut input_sum_ok = true;
+                    for dep in &input.deposits {
+                        if !dep.active || !is_known_cash(&dep.entered_date) {
+                            continue;
+                        }
+                        let Some(eff) = Ymd::parse(&dep.effective_date) else {
+                            continue;
+                        };
+                        if eff > sd {
+                            continue;
+                        }
+                        let returned = dep.returned_date.as_deref().is_some_and(|rs| {
+                            is_known_cash(&dep.return_entered_date)
+                                && Ymd::parse(rs).is_some_and(|rd| rd <= sd)
+                        });
+                        if returned {
+                            continue;
+                        }
+                        if dep.is_adhoc_refund {
+                            has_any_adhoc = true;
+                            match input_refunded.checked_add(dep.amount_cents) {
+                                Some(v) => input_refunded = v,
+                                None => { input_sum_ok = false; break; }
+                            }
+                            events.push((eff, -dep.amount_cents));
+                        } else {
+                            match input_received.checked_add(dep.amount_cents) {
+                                Some(v) => input_received = v,
+                                None => { input_sum_ok = false; break; }
+                            }
+                            events.push((eff, dep.amount_cents));
+                            for rf in &dep.refunds {
+                                if !is_known_cash(&rf.entered_date) {
+                                    continue;
+                                }
+                                if let Some(re) = Ymd::parse(&rf.effective_date) {
+                                    if re <= sd {
+                                        match input_refunded.checked_add(rf.amount_cents) {
+                                            Some(v) => input_refunded = v,
+                                            None => { input_sum_ok = false; break; }
+                                        }
+                                        events.push((re, -rf.amount_cents));
+                                    }
+                                }
+                            }
+                            if !input_sum_ok {
+                                break;
+                            }
+                        }
+                    }
+                    if input_sum_ok {
+                        let mut adhoc_covered = true;
+                        if has_any_adhoc {
+                            if input.opening.is_some() {
+                                adhoc_covered = false;
+                            } else {
+                                events.sort_by_key(|&(d, amt)| (d, if amt >= 0 { 0 } else { 1 }));
+                                let mut cum = 0i64;
+                                for &(_, delta) in &events {
+                                    cum = cum.saturating_add(delta);
+                                    if cum < 0 {
+                                        adhoc_covered = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if !has_adhoc_refund_in_traces || adhoc_covered {
+                            let expected_net = input_received.checked_sub(input_refunded);
+                            let reported_net = s
+                                .total_paid_cents
+                                .checked_add(s.held_early_payments_cents)
+                                .and_then(|v| {
+                                    v.checked_add(
+                                        s.unallocated_overpayment_cents - prepaid_overpay_credit,
+                                    )
+                                });
+                            if expected_net != reported_net {
+                                cash_ok = false;
+                                cash_detail = format!(
+                                    "Input cash conservation failed: received ({}¢) - refunded ({}¢) = {:?} != paid ({}¢) + held ({}¢) + overpay ({}¢) - prepaidCredit ({}¢) = {:?}.",
+                                    input_received,
+                                    input_refunded,
+                                    expected_net,
+                                    s.total_paid_cents,
+                                    s.held_early_payments_cents,
+                                    s.unallocated_overpayment_cents,
+                                    prepaid_overpay_credit,
+                                    reported_net
+                                );
+                            } else if s.total_refunded_cents != input_refunded {
+                                cash_ok = false;
+                                cash_detail = format!(
+                                    "Refund total mismatch: input refunded {}¢ != summary.totalRefundedCents {}¢.",
+                                    input_refunded, s.total_refunded_cents
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1296,6 +1416,17 @@ fn verify_payoff_invariant(
                 expected_sum,
                 s.payoff_quote_cents
             ),
+        );
+    }
+    // #157: An open loan can never report $0.00 pre-rebate payoff and $0.00 unpaid fees while remaining open/late!
+    if !report.highlights.is_paid_in_full
+        && !is_canceled
+        && pre_rebate_sum == Some(0)
+        && s.unpaid_fees_cents == 0
+    {
+        return (
+            false,
+            "Loan has $0.00 pre-rebate payoff and $0.00 unpaid fees yet isPaidInFull is false (open bills or days past due left active).".into(),
         );
     }
     // #145 Missing #4: Independently verify originationFeeRebateCents when enabled (both open and early-settled).
@@ -2080,6 +2211,41 @@ fn verify_payoff_invariant(
             });
             if !has_forgive && !has_cap_sa_or_mod && s.written_off_small_balance_cents == 0 && !has_forward_cash_refund {
                 let mut dsi_unused_credit_total = 0i64;
+                let mut dsi_closed_by_credit = false;
+                let mut dsi_fees_paid_so_far = 0i64;
+                let mut dsi_close_dates: Vec<Ymd> = int_adjs
+                    .iter()
+                    .filter(|&&(_, amt)| amt < 0)
+                    .map(|&(d, _)| d)
+                    .collect();
+                if !dsi_close_dates.is_empty() {
+                    for f in &report.fee_ledger {
+                        if let Some(wd) = f.waived_date.as_deref().and_then(Ymd::parse) {
+                            if wd <= snapshot {
+                                dsi_close_dates.push(wd);
+                            }
+                        }
+                    }
+                    dsi_close_dates.sort();
+                    dsi_close_dates.dedup();
+                }
+                let mut dsi_cd_idx = 0usize;
+                let dsi_assessed_fees_at = |cd: Ymd| -> i64 {
+                    let mut sum = 0i64;
+                    for b in &report.bills {
+                        if Ymd::parse(&b.due_date).is_some_and(|d| d <= cd) {
+                            sum = sum.saturating_add(b.scheduled_fees_cents.max(0));
+                        }
+                    }
+                    for f in &report.fee_ledger {
+                        let eff_ok = Ymd::parse(&f.effective_date).is_some_and(|d| d <= cd);
+                        let not_waived = f.waived_date.as_deref().and_then(Ymd::parse).is_none_or(|w| cd < w);
+                        if eff_ok && not_waived {
+                            sum = sum.saturating_add(f.amount_cents.max(0));
+                        }
+                    }
+                    sum
+                };
                 // #145 Missing #4: If early-settled with origination fee rebate, credit closing deposit's prin/int.
                 let last_applied_dep_id = if report.highlights.is_paid_in_full && s.origination_fee_rebate_cents > 0 {
                     report
@@ -2102,21 +2268,59 @@ fn verify_payoff_invariant(
                     let Some(eff) = Ymd::parse(&t.effective_date) else {
                         return (false, format!("Invalid trace effectiveDate: {}", t.effective_date));
                     };
-                    if let Err(e) = advance(eff, &mut prin, &mut unpaid_int, &mut at_end_int, &mut at_end_rel, &mut cursor, &mut mod_idx, &mut wbp_state, &mut stretch_carry) {
-                        return (false, format!("DSI independent replay error: {}", e));
-                    }
-                    if input.interest_rounding_rule != DsiInterestRoundingRule::KeepFraction {
-                        stretch_carry = None;
-                    }
-                    while adj_idx < int_adjs.len() && int_adjs[adj_idx].0 <= eff {
-                        unpaid_int = unpaid_int.saturating_add(int_adjs[adj_idx].1);
-                        if input.interest_adjustment_credit_to_principal && unpaid_int < 0 {
-                            let spill = (-unpaid_int).min(prin);
-                            prin -= spill;
-                            unpaid_int += spill;
+                    while dsi_cd_idx < dsi_close_dates.len() && dsi_close_dates[dsi_cd_idx] < eff {
+                        let cd = dsi_close_dates[dsi_cd_idx];
+                        dsi_cd_idx += 1;
+                        if !dsi_closed_by_credit && dsi_assessed_fees_at(cd) <= dsi_fees_paid_so_far {
+                            let (mut pt, mut uit, mut aet, mut aert, mut ct, mut mit, mut wt, mut sct, mut ait) =
+                                (prin, unpaid_int, at_end_int, at_end_rel, cursor, mod_idx, wbp_state.clone(), stretch_carry, adj_idx);
+                            if advance(cd, &mut pt, &mut uit, &mut aet, &mut aert, &mut ct, &mut mit, &mut wt, &mut sct).is_ok() {
+                                while ait < int_adjs.len() && int_adjs[ait].0 <= cd {
+                                    uit = uit.saturating_add(int_adjs[ait].1);
+                                    if input.interest_adjustment_credit_to_principal && uit < 0 {
+                                        let spill = (-uit).min(pt);
+                                        pt -= spill;
+                                        uit += spill;
+                                    }
+                                    ait += 1;
+                                }
+                                if (pt as i128) + (uit as i128) + (aet as i128) <= 0 {
+                                    let cr = (-(uit.saturating_add(aet))).max(0).min(pt);
+                                    dsi_unused_credit_total = dsi_unused_credit_total.saturating_add(cr);
+                                    prin = 0; unpaid_int = 0; at_end_int = 0; at_end_rel = aert;
+                                    cursor = ct; mod_idx = mit; wbp_state = wt; stretch_carry = None; adj_idx = ait;
+                                    dsi_closed_by_credit = true;
+                                }
+                            }
                         }
-                        adj_idx += 1;
                     }
+                    if !dsi_closed_by_credit {
+                        if let Err(e) = advance(eff, &mut prin, &mut unpaid_int, &mut at_end_int, &mut at_end_rel, &mut cursor, &mut mod_idx, &mut wbp_state, &mut stretch_carry) {
+                            return (false, format!("DSI independent replay error: {}", e));
+                        }
+                        if input.interest_rounding_rule != DsiInterestRoundingRule::KeepFraction {
+                            stretch_carry = None;
+                        }
+                        while adj_idx < int_adjs.len() && int_adjs[adj_idx].0 <= eff {
+                            unpaid_int = unpaid_int.saturating_add(int_adjs[adj_idx].1);
+                            if input.interest_adjustment_credit_to_principal && unpaid_int < 0 {
+                                let spill = (-unpaid_int).min(prin);
+                                prin -= spill;
+                                unpaid_int += spill;
+                            }
+                            adj_idx += 1;
+                        }
+                        if dsi_close_dates.binary_search(&eff).is_ok()
+                            && dsi_assessed_fees_at(eff) <= dsi_fees_paid_so_far
+                            && (prin as i128) + (unpaid_int as i128) + (at_end_int as i128) <= 0
+                        {
+                            let cr = (-(unpaid_int.saturating_add(at_end_int))).max(0).min(prin);
+                            dsi_unused_credit_total = dsi_unused_credit_total.saturating_add(cr);
+                            prin = 0; unpaid_int = 0; at_end_int = 0; stretch_carry = None;
+                            dsi_closed_by_credit = true;
+                        }
+                    }
+                    dsi_fees_paid_so_far = dsi_fees_paid_so_far.saturating_add(t.allocated_fees_cents);
                     if last_applied_dep_id == Some(t.deposit_id.as_str()) && s.origination_fee_rebate_cents > 0 {
                         let off_p = s.origination_fee_rebate_cents.min(prin);
                         prin -= off_p;
@@ -2187,26 +2391,54 @@ fn verify_payoff_invariant(
                         stretch_carry = None;
                     }
                 }
-                if snapshot >= cursor {
+                while dsi_cd_idx < dsi_close_dates.len() && dsi_close_dates[dsi_cd_idx] <= snapshot {
+                    let cd = dsi_close_dates[dsi_cd_idx];
+                    dsi_cd_idx += 1;
+                    if !dsi_closed_by_credit && dsi_assessed_fees_at(cd) <= dsi_fees_paid_so_far {
+                        let (mut pt, mut uit, mut aet, mut aert, mut ct, mut mit, mut wt, mut sct, mut ait) =
+                            (prin, unpaid_int, at_end_int, at_end_rel, cursor, mod_idx, wbp_state.clone(), stretch_carry, adj_idx);
+                        if advance(cd, &mut pt, &mut uit, &mut aet, &mut aert, &mut ct, &mut mit, &mut wt, &mut sct).is_ok() {
+                            while ait < int_adjs.len() && int_adjs[ait].0 <= cd {
+                                uit = uit.saturating_add(int_adjs[ait].1);
+                                if input.interest_adjustment_credit_to_principal && uit < 0 {
+                                    let spill = (-uit).min(pt);
+                                    pt -= spill;
+                                    uit += spill;
+                                }
+                                ait += 1;
+                            }
+                            if (pt as i128) + (uit as i128) + (aet as i128) <= 0 {
+                                let cr = (-(uit.saturating_add(aet))).max(0).min(pt);
+                                dsi_unused_credit_total = dsi_unused_credit_total.saturating_add(cr);
+                                prin = 0; unpaid_int = 0; at_end_int = 0; at_end_rel = aert;
+                                cursor = ct; mod_idx = mit; wbp_state = wt; stretch_carry = None; adj_idx = ait;
+                                dsi_closed_by_credit = true;
+                            }
+                        }
+                    }
+                }
+                if !dsi_closed_by_credit && snapshot >= cursor {
                     if let Err(e) = advance(snapshot, &mut prin, &mut unpaid_int, &mut at_end_int, &mut at_end_rel, &mut cursor, &mut mod_idx, &mut wbp_state, &mut stretch_carry) {
                         return (false, format!("DSI trailing accrual replay error: {}", e));
                     }
                 }
-                while adj_idx < int_adjs.len() && int_adjs[adj_idx].0 <= snapshot {
-                    unpaid_int = unpaid_int.saturating_add(int_adjs[adj_idx].1);
-                    if input.interest_adjustment_credit_to_principal && unpaid_int < 0 {
-                        let spill = (-unpaid_int).min(prin);
-                        prin -= spill;
-                        unpaid_int += spill;
+                if !dsi_closed_by_credit {
+                    while adj_idx < int_adjs.len() && int_adjs[adj_idx].0 <= snapshot {
+                        unpaid_int = unpaid_int.saturating_add(int_adjs[adj_idx].1);
+                        if input.interest_adjustment_credit_to_principal && unpaid_int < 0 {
+                            let spill = (-unpaid_int).min(prin);
+                            prin -= spill;
+                            unpaid_int += spill;
+                        }
+                        adj_idx += 1;
                     }
-                    adj_idx += 1;
-                }
-                if at_end_int > 0 {
-                    unpaid_int = unpaid_int.saturating_add(at_end_int);
-                }
-                if prin > 0 && unpaid_int < 0 {
-                    let open_cr = (-unpaid_int).min(prin);
-                    dsi_unused_credit_total = dsi_unused_credit_total.saturating_add(open_cr);
+                    if at_end_int > 0 {
+                        unpaid_int = unpaid_int.saturating_add(at_end_int);
+                    }
+                    if prin > 0 && unpaid_int < 0 {
+                        let open_cr = (-unpaid_int).min(prin);
+                        dsi_unused_credit_total = dsi_unused_credit_total.saturating_add(open_cr);
+                    }
                 }
                 let eff_unpaid_int = unpaid_int.max(0);
                 let raw_payoff = prin
@@ -2331,6 +2563,17 @@ fn verify_payoff_invariant(
                     .and_then(|o| o.interest_charged_through.as_ref())
                     .and_then(|s| Ymd::parse(s))
                     .unwrap_or(schedule_start);
+                let opening_mob_anchor = last_assessed;
+                let opening_mob_split: Option<(Ymd, i64)> = input.opening.as_ref().and_then(|op| {
+                    let sd_str = op.current_period_split_date.as_deref()?;
+                    let sd = Ymd::parse(sd_str)?;
+                    let pre = op.current_period_pre_split_interest_cents?;
+                    if sd >= opening_mob_anchor && sd <= schedule_start {
+                        Some((sd, pre))
+                    } else {
+                        None
+                    }
+                });
                 let mut next_bi = onboarding_unpaid_count;
                 let bill_due_dates = &bill_due_dates_all;
                 while next_bi < bill_due_dates.len() && bill_due_dates[next_bi] <= last_assessed {
@@ -2446,7 +2689,8 @@ fn verify_payoff_invariant(
                         .and_then(|i| bill_freqs.get(i).copied())
                         .unwrap_or(input.payment_frequency)
                         .periods_per_year_u32();
-                    let whole_cap = if !mob_period_by_days && !has_mid_split && cap_whole {
+                    let active_open_split = opening_mob_split.filter(|&(sd, _)| from_d == opening_mob_anchor && to_d >= sd);
+                    let whole_cap = if !mob_period_by_days && !has_mid_split && active_open_split.is_none() && cap_whole {
                         let num = (p_at_to as i128)
                             .checked_mul(sr as i128)
                             .ok_or_else(|| "verifyMob whole cap overflow".to_string())?;
@@ -2461,13 +2705,14 @@ fn verify_payoff_invariant(
                     let eff_rates_s: &[(Ymd, i64)] = &eff_rates_s;
                     // After the last due date no whole month follows, so every change counts from its own date (#141).
                     let past_last_due = final_due_mob.is_some_and(|last| from_d >= last);
+                    let split_floor = active_open_split.map(|(sd, _)| sd).unwrap_or(from_d);
                     let mid: Vec<(Ymd, i64)> = mh
                         .iter()
                         .copied()
-                        .filter(|&(d, a, split)| (split || past_last_due) && a != 0 && d > from_d && d <= to_d)
+                        .filter(|&(d, a, split)| (split || past_last_due) && a != 0 && d > split_floor && d <= to_d)
                         .map(|(d, a, _)| (d, a))
                         .collect();
-                    if mid.is_empty() {
+                    if mid.is_empty() && active_open_split.is_none() {
                         let (mut acc, _) = accrue_across_rates_and_anchors(
                             p_at_to,
                             from_d,
@@ -2489,8 +2734,10 @@ fn verify_payoff_invariant(
                     }
                     let delta_sum: i64 = mid.iter().map(|&(_, a)| a).sum();
                     let mut sp = (p_at_to - delta_sum).max(0);
-                    let mut sc = from_d;
-                    let mut tot = 0i64;
+                    let (mut sc, mut tot) = match active_open_split {
+                        Some((sd, pre_int)) => (sd, pre_int),
+                        None => (from_d, 0i64),
+                    };
                     for (md, amt) in mid {
                         if md > sc && sp > 0 {
                             let (acc, _) = accrue_across_rates_and_anchors(
@@ -2568,7 +2815,8 @@ fn verify_payoff_invariant(
                         let is_std = [sm_first, sm_now].iter().any(|&pair| {
                             bf.is_whole_period(period_start, due_d, anc, pair)
                         });
-                        let use_by_days = has_mid_split || (mob_period_by_days && !is_std) || has_split_bal;
+                        let has_open_split = opening_mob_split.is_some() && period_start == opening_mob_anchor;
+                        let use_by_days = has_mid_split || (mob_period_by_days && !is_std) || has_split_bal || has_open_split;
                         let monthly_int = if use_by_days {
                             calc_stub(period_start, due_d, p, mh, false)?
                         } else {
@@ -2683,6 +2931,60 @@ fn verify_payoff_invariant(
                 let dep_meta: std::collections::HashMap<&str, &crate::servicing::ServicingDeposit> =
                     input.deposits.iter().map(|d| (d.id.as_str(), d)).collect();
                 let mut mob_unused_credit_total = 0i64;
+                let mut mob_fees_paid_so_far = 0i64;
+                let mut mob_close_dates: Vec<Ymd> = int_adjs
+                    .iter()
+                    .filter(|&&(_, _, amt)| amt < 0)
+                    .map(|&(d, _, _)| d)
+                    .collect();
+                if !mob_close_dates.is_empty() {
+                    for f in &report.fee_ledger {
+                        if let Some(wd) = f.waived_date.as_deref().and_then(Ymd::parse) {
+                            if wd <= snapshot {
+                                mob_close_dates.push(wd);
+                            }
+                        }
+                    }
+                    mob_close_dates.sort();
+                    mob_close_dates.dedup();
+                }
+                let mut mob_cd_idx = 0usize;
+                let mob_assessed_fees_at = |cd: Ymd| -> i64 {
+                    let mut sum = 0i64;
+                    for b in &report.bills {
+                        if Ymd::parse(&b.due_date).is_some_and(|d| d <= cd) {
+                            sum = sum.saturating_add(b.scheduled_fees_cents.max(0));
+                        }
+                    }
+                    for f in &report.fee_ledger {
+                        let eff_ok = Ymd::parse(&f.effective_date).is_some_and(|d| d <= cd);
+                        let not_waived = f.waived_date.as_deref().and_then(Ymd::parse).is_none_or(|w| cd < w);
+                        if eff_ok && not_waived {
+                            sum = sum.saturating_add(f.amount_cents.max(0));
+                        }
+                    }
+                    sum
+                };
+                // Legacy fallback (#158): when handed off mid-month without `currentPeriodSplitDate`,
+                // honor the snapshot's own `accruedSinceDueDateCents` relative to today's principal.
+                if opening_mob_split.is_none() {
+                    if let Some(op) = input.opening.as_ref() {
+                        let next_is_io = next_bi >= onboarding_unpaid_count
+                            && next_bi - onboarding_unpaid_count < input.interest_only_periods as usize;
+                        if op.accrued_since_due_date_cents > 0
+                            && !next_is_io
+                            && next_bi < bill_due_dates.len()
+                            && schedule_start < bill_due_dates[next_bi]
+                        {
+                            match calc_stub(last_assessed, schedule_start, prin, &[], true) {
+                                Ok(v) => {
+                                    unpaid_int = unpaid_int.saturating_add(op.accrued_since_due_date_cents.saturating_sub(v));
+                                }
+                                Err(e) => return (false, e),
+                            }
+                        }
+                    }
+                }
 
                 // #145 Missing #4: If early-settled with origination fee rebate, credit closing deposit's prin/int.
                 let last_mob_applied_dep_id = if report.highlights.is_paid_in_full && s.origination_fee_rebate_cents > 0 {
@@ -2702,6 +3004,39 @@ fn verify_payoff_invariant(
                     let Some(eff) = Ymd::parse(&t.effective_date) else {
                         return (false, format!("Invalid deposit trace date: {}", t.effective_date));
                     };
+                    while mob_cd_idx < mob_close_dates.len() && mob_close_dates[mob_cd_idx] < eff {
+                        let cd = mob_close_dates[mob_cd_idx];
+                        mob_cd_idx += 1;
+                        if !paid_early && mob_assessed_fees_at(cd) <= mob_fees_paid_so_far {
+                            let (mut pt, mut uit, mut aet, mut aert, mut nbit, mut lat, mut mit, mut mht, mut pet, mut ait) =
+                                (prin, unpaid_int, mob_at_end_int, mob_at_end_rel, next_bi, last_assessed, mod_idx, mod_hist.clone(), paid_early, adj_idx);
+                            if advance_mob(cd, &mut pt, &mut uit, &mut aet, &mut aert, &mut nbit, &mut lat, &mut mit, &mut mht, &mut pet).is_ok() {
+                                while ait < int_adjs.len() && int_adjs[ait].0 <= cd {
+                                    uit = uit.saturating_add(int_adjs[ait].2);
+                                    if input.interest_adjustment_credit_to_principal && uit < 0 {
+                                        let spill = (-uit).min(pt);
+                                        pt -= spill;
+                                        uit += spill;
+                                    }
+                                    ait += 1;
+                                }
+                                let st = if !pet && pt > 0 && cd > lat {
+                                    let hu = nbit < bill_due_dates.len() && cd < bill_due_dates[nbit];
+                                    calc_stub(lat, cd, pt, &mht, hu).unwrap_or(0)
+                                } else {
+                                    0
+                                };
+                                if (pt as i128) + (uit as i128) + (aet as i128) + (st as i128) <= 0 {
+                                    let net_i = uit.saturating_add(aet).saturating_add(st);
+                                    let cr = (-net_i).max(0).min(pt);
+                                    mob_unused_credit_total = mob_unused_credit_total.saturating_add(cr);
+                                    prin = 0; unpaid_int = 0; mob_at_end_int = 0; mob_at_end_rel = aert;
+                                    next_bi = nbit; last_assessed = cd; mod_idx = mit; mod_hist = mht;
+                                    paid_early = true; adj_idx = ait;
+                                }
+                            }
+                        }
+                    }
                     if let Err(e) = advance_mob(
                         eff,
                         &mut prin,
@@ -2725,6 +3060,25 @@ fn verify_payoff_invariant(
                         }
                         adj_idx += 1;
                     }
+                    if !paid_early
+                        && mob_close_dates.binary_search(&eff).is_ok()
+                        && mob_assessed_fees_at(eff) <= mob_fees_paid_so_far
+                    {
+                        let st = if prin > 0 && eff > last_assessed {
+                            let hu = next_bi < bill_due_dates.len() && eff < bill_due_dates[next_bi];
+                            calc_stub(last_assessed, eff, prin, &mod_hist, hu).unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        if (prin as i128) + (unpaid_int as i128) + (mob_at_end_int as i128) + (st as i128) <= 0 {
+                            let net_i = unpaid_int.saturating_add(mob_at_end_int).saturating_add(st);
+                            let cr = (-net_i).max(0).min(prin);
+                            mob_unused_credit_total = mob_unused_credit_total.saturating_add(cr);
+                            prin = 0; unpaid_int = 0; mob_at_end_int = 0; last_assessed = eff;
+                            paid_early = true;
+                        }
+                    }
+                    mob_fees_paid_so_far = mob_fees_paid_so_far.saturating_add(t.allocated_fees_cents);
                     if last_mob_applied_dep_id == Some(t.deposit_id.as_str()) && s.origination_fee_rebate_cents > 0 {
                         let off_p = s.origination_fee_rebate_cents.min(prin);
                         prin -= off_p;
@@ -2994,6 +3348,39 @@ fn verify_payoff_invariant(
                     }
                 }
 
+                while mob_cd_idx < mob_close_dates.len() && mob_close_dates[mob_cd_idx] <= snapshot {
+                    let cd = mob_close_dates[mob_cd_idx];
+                    mob_cd_idx += 1;
+                    if !paid_early && mob_assessed_fees_at(cd) <= mob_fees_paid_so_far {
+                        let (mut pt, mut uit, mut aet, mut aert, mut nbit, mut lat, mut mit, mut mht, mut pet, mut ait) =
+                            (prin, unpaid_int, mob_at_end_int, mob_at_end_rel, next_bi, last_assessed, mod_idx, mod_hist.clone(), paid_early, adj_idx);
+                        if advance_mob(cd, &mut pt, &mut uit, &mut aet, &mut aert, &mut nbit, &mut lat, &mut mit, &mut mht, &mut pet).is_ok() {
+                            while ait < int_adjs.len() && int_adjs[ait].0 <= cd {
+                                uit = uit.saturating_add(int_adjs[ait].2);
+                                if input.interest_adjustment_credit_to_principal && uit < 0 {
+                                    let spill = (-uit).min(pt);
+                                    pt -= spill;
+                                    uit += spill;
+                                }
+                                ait += 1;
+                            }
+                            let st = if !pet && pt > 0 && cd > lat {
+                                let hu = nbit < bill_due_dates.len() && cd < bill_due_dates[nbit];
+                                calc_stub(lat, cd, pt, &mht, hu).unwrap_or(0)
+                            } else {
+                                0
+                            };
+                            if (pt as i128) + (uit as i128) + (aet as i128) + (st as i128) <= 0 {
+                                let net_i = uit.saturating_add(aet).saturating_add(st);
+                                let cr = (-net_i).max(0).min(pt);
+                                mob_unused_credit_total = mob_unused_credit_total.saturating_add(cr);
+                                prin = 0; unpaid_int = 0; mob_at_end_int = 0; mob_at_end_rel = aert;
+                                next_bi = nbit; last_assessed = cd; mod_idx = mit; mod_hist = mht;
+                                paid_early = true; adj_idx = ait;
+                            }
+                        }
+                    }
+                }
                 if let Err(e) = advance_mob(
                     snapshot,
                     &mut prin,
@@ -3147,6 +3534,114 @@ fn verify_payoff_invariant(
                         ),
                     );
                 }
+                // #156: On simple paid-off AMORTIZED loans with non-positive interestAdjustments,
+                // verify total P&I collected did not exceed contractual P&I minus the credit!
+                if input.changes.is_empty()
+                    && input.opening.is_none()
+                    && input.interest_only_periods == 0
+                    && s.written_off_small_balance_cents == 0
+                    && s.origination_fee_rebate_cents == 0
+                    && s.total_refunded_cents == 0
+                    && !report.warnings.iter().any(|w| {
+                        w.code == "INTEREST_CREDIT_EXCEEDS_BALANCE"
+                            || w.code == "POST_PAYOFF_INTEREST_CREDIT"
+                    })
+                {
+                    if let Some(po_d) = report.highlights.paid_off_date.as_deref().and_then(Ymd::parse) {
+                        let adjs_le: Vec<i64> = input
+                            .interest_adjustments
+                            .iter()
+                            .filter(|a| is_known(&a.entered_date) && Ymd::parse(&a.effective_date).is_some_and(|d| d <= po_d))
+                            .map(|a| a.amount_cents)
+                            .collect();
+                        if !adjs_le.is_empty() && adjs_le.iter().all(|&c| c <= 0) {
+                            let net_adj: i64 = adjs_le.iter().copied().fold(0i64, i64::saturating_add);
+                            if net_adj < 0 {
+                                let bal_mod_sum: i64 = input
+                                    .balance_modifications
+                                    .iter()
+                                    .filter(|bm| is_known(&bm.entered_date) && Ymd::parse(&bm.effective_date).is_some_and(|d| d <= po_d))
+                                    .map(|bm| bm.amount_cents)
+                                    .fold(0i64, i64::saturating_add);
+                                let credit_shifted_on_bills: i64 = report
+                                    .bills
+                                    .iter()
+                                    .filter(|b| Ymd::parse(&b.due_date).is_some_and(|d| d <= po_d))
+                                    .map(|b| {
+                                        let orig_prin = (b.opening_balance_cents.saturating_add(b.balance_mod_cents) - b.closing_balance_cents).max(0);
+                                        (b.scheduled_principal_cents - orig_prin).max(0)
+                                    })
+                                    .fold(0i64, i64::saturating_add);
+                                let billed_int: i64 = report
+                                    .bills
+                                    .iter()
+                                    .filter(|b| Ymd::parse(&b.due_date).is_some_and(|d| d <= po_d))
+                                    .map(|b| b.scheduled_interest_cents)
+                                    .fold(0i64, i64::saturating_add)
+                                    .saturating_add(credit_shifted_on_bills);
+                                let accrual_line_stub: i64 = report
+                                    .accrual_lines
+                                    .iter()
+                                    .filter(|l| l.note.as_deref() == Some("Amortized stub accrual"))
+                                    .map(|l| l.interest_cents)
+                                    .fold(0i64, i64::saturating_add);
+                                let last_due_opt = report
+                                    .bills
+                                    .iter()
+                                    .enumerate()
+                                    .rev()
+                                    .find(|(_, b)| Ymd::parse(&b.due_date).is_some_and(|d| d <= po_d));
+                                let anchor_start = last_due_opt
+                                    .and_then(|(_, b)| Ymd::parse(&b.due_date))
+                                    .unwrap_or(start);
+                                let next_idx = last_due_opt.map_or(0, |(i, _)| i + 1);
+                                let stub_basis = report
+                                    .bills
+                                    .get(next_idx)
+                                    .map(|b| b.opening_balance_cents)
+                                    .unwrap_or_else(|| input.principal_cents.saturating_add(bal_mod_sum).max(0));
+                                let computed_stub_int = if po_d > anchor_start && stub_basis > 0 {
+                                    accrue_across_rates_and_anchors(
+                                        stub_basis,
+                                        anchor_start,
+                                        po_d,
+                                        effective_base_rate_m,
+                                        &rate_overrides_m,
+                                        input.convention,
+                                        input.rounding_mode,
+                                        effective_anchor_opt,
+                                        &anchor_schedule,
+                                        ppy,
+                                        None,
+                                        None,
+                                    )
+                                    .map(|(v, _)| v)
+                                    .unwrap_or(0)
+                                } else {
+                                    0
+                                };
+                                let stub_int = accrual_line_stub.max(computed_stub_int);
+                                let max_pi = input
+                                    .principal_cents
+                                    .saturating_add(bal_mod_sum)
+                                    .saturating_add(billed_int)
+                                    .saturating_add(stub_int)
+                                    .saturating_add(net_adj)
+                                    .max(0);
+                                let actual_pi = s.total_paid_principal_cents.saturating_add(s.total_paid_interest_cents);
+                                if actual_pi > max_pi {
+                                    return (
+                                        false,
+                                        format!(
+                                            "Paid-off AMORTIZED loan dropped interest credit: collected P+I {}¢ > max {}¢ (netAdj={}¢).",
+                                            actual_pi, max_pi, net_adj
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
                 return (
                     true,
                     format!(
@@ -3205,51 +3700,129 @@ fn verify_payoff_invariant(
                 None
             };
             if let Some(reason) = amort_skip_reason {
-                // Issue #150: Independently verify unusedInterestCreditCents on simple open AMORTIZED loans
-                // with interestAdjustments (no deposits, mods, rates, changes, or opening) so dropped-credit
-                // regressions cannot slip past the AMORTIZED_INTEREST_ADJUSTMENT fast skip.
+                // Issue #150 & #156: Independently verify interest credit conservation on open AMORTIZED loans
+                // with interestAdjustments so dropped-credit regressions cannot slip past the fast skip.
                 if reason == "AMORTIZED_INTEREST_ADJUSTMENT"
-                    && input.deposits.iter().all(|d| !d.active)
-                    && input.balance_modifications.is_empty()
                     && input.rate_overrides.is_empty()
                     && input.changes.is_empty()
                     && input.opening.is_none()
-                    && !input.interest_adjustment_credit_to_principal
+                    && input.interest_only_periods == 0
                 {
-                    let net_adj: i64 = input
+                    let adjs_le: Vec<(Ymd, i64)> = input
                         .interest_adjustments
                         .iter()
-                        .filter(|a| {
-                            is_known(&a.entered_date)
-                                && Ymd::parse(&a.effective_date).is_some_and(|d| d <= snapshot)
+                        .filter_map(|a| {
+                            if !is_known(&a.entered_date) {
+                                return None;
+                            }
+                            let d = Ymd::parse(&a.effective_date)?;
+                            (d <= snapshot).then_some((d, a.amount_cents))
                         })
-                        .map(|a| a.amount_cents)
-                        .fold(0i64, i64::saturating_add);
-                    let billed_int: i64 = report
-                        .bills
+                        .collect();
+                    let net_adj: i64 = adjs_le.iter().map(|&(_, c)| c).fold(0i64, i64::saturating_add);
+                    let all_non_pos = adjs_le.iter().all(|&(_, c)| c <= 0);
+                    let bal_mod_sum: i64 = input
+                        .balance_modifications
                         .iter()
-                        .filter(|b| Ymd::parse(&b.due_date).is_some_and(|d| d <= snapshot))
-                        .map(|b| b.scheduled_interest_cents)
+                        .filter(|bm| is_known(&bm.entered_date) && Ymd::parse(&bm.effective_date).is_some_and(|d| d <= snapshot))
+                        .map(|bm| bm.amount_cents)
                         .fold(0i64, i64::saturating_add);
-                    let stub_int: i64 = report
-                        .accrual_lines
-                        .iter()
-                        .filter(|l| l.note.as_deref() == Some("Amortized stub accrual"))
-                        .map(|l| l.interest_cents)
-                        .fold(0i64, i64::saturating_add);
-                    let gross_int = billed_int.saturating_add(stub_int);
-                    let net_signed = gross_int.saturating_add(net_adj);
-                    let exp_unused = (-net_signed)
-                        .max(0)
-                        .min(s.remaining_principal_cents.saturating_add(s.set_aside_cents));
-                    if s.unused_interest_credit_cents != exp_unused {
-                        return (
-                            false,
-                            format!(
-                                "AMORTIZED unused interest credit mismatch: expected {}¢ (grossInt={}¢ + netAdj={}¢) != summary.unusedInterestCreditCents {}¢.",
-                                exp_unused, gross_int, net_adj, s.unused_interest_credit_cents
-                            ),
+                    if !input.interest_adjustment_credit_to_principal
+                        && input.deposits.iter().all(|d| !d.active)
+                        && input.balance_modifications.is_empty()
+                    {
+                        let billed_int: i64 = report
+                            .bills
+                            .iter()
+                            .filter(|b| Ymd::parse(&b.due_date).is_some_and(|d| d <= snapshot))
+                            .map(|b| b.scheduled_interest_cents)
+                            .fold(0i64, i64::saturating_add);
+                        let stub_int: i64 = report
+                            .accrual_lines
+                            .iter()
+                            .filter(|l| l.note.as_deref() == Some("Amortized stub accrual"))
+                            .map(|l| l.interest_cents)
+                            .fold(0i64, i64::saturating_add);
+                        let gross_int = billed_int.saturating_add(stub_int);
+                        let net_signed = gross_int.saturating_add(net_adj);
+                        let exp_unused = (-net_signed)
+                            .max(0)
+                            .min(s.remaining_principal_cents.saturating_add(s.set_aside_cents));
+                        if s.unused_interest_credit_cents != exp_unused {
+                            return (
+                                false,
+                                format!(
+                                    "AMORTIZED unused interest credit mismatch: expected {}¢ (grossInt={}¢ + netAdj={}¢) != summary.unusedInterestCreditCents {}¢.",
+                                    exp_unused, gross_int, net_adj, s.unused_interest_credit_cents
+                                ),
+                            );
+                        }
+                    } else if all_non_pos && net_adj < 0 && s.unearned_interest_paid_cents == 0 {
+                        let expected_prin_raw = input
+                            .principal_cents
+                            .saturating_add(bal_mod_sum)
+                            .saturating_sub(s.total_paid_principal_cents)
+                            .max(0);
+                        let billed_unpaid_int: i64 = report
+                            .bills
+                            .iter()
+                            .filter(|b| Ymd::parse(&b.due_date).is_some_and(|d| d <= snapshot))
+                            .map(|b| (b.scheduled_interest_cents - b.paid_interest_cents).max(0))
+                            .fold(0i64, i64::saturating_add);
+                        let stub_int: i64 = report
+                            .accrual_lines
+                            .iter()
+                            .filter(|l| l.note.as_deref() == Some("Amortized stub accrual"))
+                            .map(|l| l.interest_cents)
+                            .fold(0i64, i64::saturating_add);
+                        let credit_shifted_on_bills: i64 = report
+                            .bills
+                            .iter()
+                            .map(|b| {
+                                let orig_prin = (b.opening_balance_cents.saturating_add(b.balance_mod_cents) - b.closing_balance_cents).max(0);
+                                (b.scheduled_principal_cents - orig_prin).max(0)
+                            })
+                            .fold(0i64, i64::saturating_add);
+                        let gross_unpaid_int = billed_unpaid_int.saturating_add(stub_int);
+                        let credit_applied_to_prin = expected_prin_raw.saturating_sub(s.remaining_principal_cents);
+                        let credit_applied_to_int = gross_unpaid_int.saturating_sub(s.accrued_interest_to_snapshot_cents);
+                        let total_credit_applied = credit_applied_to_prin
+                            .saturating_add(credit_applied_to_int)
+                            .saturating_add(credit_shifted_on_bills)
+                            .saturating_add(s.unused_interest_credit_cents);
+                        let expected_credit = (-net_adj).min(
+                            expected_prin_raw
+                                .saturating_add(credit_shifted_on_bills)
+                                .saturating_add(gross_unpaid_int),
                         );
+                        if total_credit_applied != expected_credit {
+                            return (
+                                false,
+                                format!(
+                                    "AMORTIZED interest credit conservation failed: applied {}¢ (prin={}¢ + int={}¢ + shifted={}¢ + unused={}¢) != expected {}¢ (netAdj={}¢).",
+                                    total_credit_applied,
+                                    credit_applied_to_prin,
+                                    credit_applied_to_int,
+                                    credit_shifted_on_bills,
+                                    s.unused_interest_credit_cents,
+                                    expected_credit,
+                                    net_adj
+                                ),
+                            );
+                        }
+                        if input.interest_adjustment_credit_to_principal
+                            && adjs_le.iter().all(|&(d, c)| c == 0 || d == snapshot)
+                            && credit_applied_to_prin > 0
+                            && s.accrued_interest_to_snapshot_cents != 0
+                        {
+                            return (
+                                false,
+                                format!(
+                                    "AMORTIZED interestAdjustmentCreditToPrincipal spilled {}¢ to principal while {}¢ open interest remained on snapshot.",
+                                    credit_applied_to_prin, s.accrued_interest_to_snapshot_cents
+                                ),
+                            );
+                        }
                     }
                 }
                 // Payoff identity (step 2) and non-negative conservation already verified above.
@@ -3673,7 +4246,8 @@ fn verify_payoff_invariant(
                 .and_then(|ai| expected_prin.checked_add(ai))
                 .and_then(|v| v.checked_sub(expected_unearned))
                 .map(|v| v.max(0))
-                .and_then(|v| v.checked_add(s.unpaid_fees_cents));
+                .and_then(|v| v.checked_add(s.unpaid_fees_cents))
+                .map(|v| (v - s.origination_fee_rebate_cents).max(0));
             if expected_accrued != Some(s.accrued_interest_to_snapshot_cents)
                 || expected_payoff != Some(s.payoff_quote_cents)
                 || expected_overpayment != Some(s.unallocated_overpayment_cents)
@@ -4019,11 +4593,37 @@ fn verify_daily_accrual_sanity(
             // Post-maturity killer (#141): when snapshot is strictly after the last due date,
             // verify that post-maturity accrual wasn't wiped out!
             if post_mat_daily_cents > 25 && actual_total_int + (applied_deposits + report.bills.len() as i64 + 25) < total_daily_cents {
+                // A bill's interest, but never more than the lowest balance held in its month would earn (#159):
+                // principal paid early lowers every later month, while bills keep listing the contract schedule.
                 // Exclude the final bill because post-maturity interest is already appended to `bills.last()`.
-                let sched_int: i64 = report.bills[..report.bills.len().saturating_sub(1)]
-                    .iter()
-                    .map(|b| b.scheduled_interest_cents)
-                    .sum();
+                let mut sched_int = 0i64;
+                let mut held = input.principal_cents;
+                let mut from = start;
+                let mut moves = delta_by_day.iter().peekable();
+                for b in &report.bills[..report.bills.len().saturating_sub(1)] {
+                    let Some(due) = Ymd::parse(&b.due_date) else {
+                        continue;
+                    };
+                    let mut lowest = held;
+                    while let Some((_, &delta)) = moves.next_if(|&(&d, _)| d < due) {
+                        held = (held + delta).max(0);
+                        lowest = lowest.min(held);
+                    }
+                    let (num, den) = crate::calendar::year_fraction_with_anchor(
+                        from,
+                        due,
+                        input.convention,
+                        anchor_for_daily,
+                        ppy_for_daily,
+                    );
+                    let earned = if den > 0 {
+                        ((lowest as i128) * (rate_m as i128) * num / (den * 1_000_000)) as i64
+                    } else {
+                        0
+                    };
+                    sched_int = sched_int.saturating_add(b.scheduled_interest_cents.min(earned));
+                    from = due;
+                }
                 let floor_int = sched_int.saturating_add(post_mat_daily_cents).saturating_sub(applied_deposits * 2 + report.bills.len() as i64 * 3 + 25);
                 if actual_total_int < floor_int && s.remaining_principal_cents > 0 {
                     return (
