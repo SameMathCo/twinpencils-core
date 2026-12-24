@@ -142,7 +142,7 @@ const schedule = calculateLoanSchedule('2025-01-01', 1_200_000, 1200, 12);
 
 ---
 
-## Feature Recipes (`v0.14.0`)
+## Feature Recipes (`v0.15.0`)
 
 ### 1. Flexible Amortization (`MONTHLY_ON_BALANCE`), Early-Payment Windows & Partial-Month Payoffs
 Charge exact `1/12` of the annual rate on the real unpaid balance on each due date (day-of-payment invariant between due dates), with loan-wide or per-deposit `earlyPaymentWindowDays` (default `15`; set `0` to disable early billing), `partialMonths: 'WHOLE' | 'BY_DAYS'` (default `'WHOLE'`; set `'BY_DAYS'` to prorate uneven first/last periods and mid-month rate/principal changes using the contract `convention`), and optional `creditUnusedDaysOnPayoff`:
@@ -367,6 +367,14 @@ const withServiceFees = evaluateServicingLoan({
 });
 // Warning codes added in v0.10.0+: PER_TERM_FEE_FINANCE_CHARGE_ASSUMED, RATE_CLAMPED_TO_FLOOR,
 // RATE_CLAMPED_TO_CAP, OPENING_RATE_OVERRIDES_CONTRACT_RATE.
+// v0.15.0 fixes (#163, #164, #166, #167):
+// - 6-stage LIFO forward cash refund order (held overpayment -> own on-top principal -> other convertExcessToPrincipal
+//   -> unbilled future bills last-first -> own bills backwards -> other bills backwards -> own OutsideBills); AMORTIZED
+//   cancels `amort_paid_ahead` LIFO (zero phantom interest) and causally rebuilds future tail bills (incl. paid-ahead)
+//   for absorbed principal after earlier rebuilds (#163).
+// - IO bill rebalancing (`rebalance_io_bills`) across all 3 models + FIFO carry-preserving slice sync (#164).
+// - Monotonic `THIRTY_360_US` 31st-day anchoring & `accrualLines[].days` parity (standalone #54 untouched) (#166).
+// - `AMORTIZED` positive `interestAdjustments` credit bill gaps without polluting `lateFeeCreditCents` (#167).
 // v0.14.0 additions & fixes (#161):
 // - Mid-period `interestAdjustmentCreditToPrincipal: true` commits principal-spilling credits on `effectiveDate`
 //   across DSI and MOB (WHOLE and BY_DAYS) matching AMORTIZED handoff continuity (0¢ drift).

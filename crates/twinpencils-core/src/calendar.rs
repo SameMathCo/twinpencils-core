@@ -256,30 +256,138 @@ pub fn days_30_360_anchored(start: Ymd, end: Ymd, anchor_day: u8) -> i64 {
         + (d2 - d1)
 }
 
-/// Due-day-aware 30U/360 US (NASD Bond Basis) count (#42 + #54):
-/// - Applies the exact US/NASD 31st rule: `d2 == 31` becomes `30` ONLY when `d1` (after its own
-///   adjustment) is `30`.
-/// - Applies the due-day Feb-EOM rule when `anchor_day > 28/29` on the last day of February,
-///   preserving 30-day Feb/Mar bills for loans due on the 29th–31st while matching `days_30u_360`
-///   and QuantLib on all non-Feb-anchor intervals.
+/// Internal bit-flags packed into `anchor_day` for `THIRTY_360_US` inside multi-stretch loan timelines (#166).
+/// Never stored in `period_anchor_days` or `closing_snapshot`. Plain `1..=31` values decode to `(d, d >= 30)`.
+pub(crate) const US30_NO_CLAMP_31_BIT: u8 = 0x40;
+pub(crate) const US30_CLAMP_31_BIT: u8 = 0x80;
+
+#[inline]
+pub(crate) fn encode_us30_anchor(feb_day: u8, clamp_31st: bool) -> u8 {
+    let base = feb_day & 0x3F;
+    if clamp_31st {
+        base | US30_CLAMP_31_BIT
+    } else {
+        base | US30_NO_CLAMP_31_BIT
+    }
+}
+
+#[inline]
+pub(crate) fn decode_us30_anchor(code: u8) -> (u8, bool) {
+    if (code & US30_CLAMP_31_BIT) != 0 {
+        (code & 0x3F, true)
+    } else if (code & US30_NO_CLAMP_31_BIT) != 0 {
+        (code & 0x3F, false)
+    } else {
+        (code, code >= 30)
+    }
+}
+
+/// Additive anchored 30U/360 count (#42, #54, #166):
+/// Assigns every date a single monotonically non-decreasing position
+/// `P(x) = 360*y + 30*m + d_eff(x)` where:
+/// - Feb EOM becomes `feb_anchor_day.min(30)` when `feb_anchor_day > x.day` (#42; pass `0` to disable for Weekly/BiWeekly, #87);
+/// - the 31st becomes `30` when `clamp_31st` is true;
+/// - all other days remain `x.day`.
+/// Because `days(a, b) = P(b) - P(a)`, splitting any period at any intermediate date (including the 31st) is strictly additive.
+pub(crate) fn days_30u_360_with_rules(start: Ymd, end: Ymd, feb_anchor_day: u8, clamp_31st: bool) -> i64 {
+    let eff_pos = |x: Ymd| -> i64 {
+        let feb_eom = x.month == 2 && x.day == days_in_month(x.year, 2);
+        let d = if feb_eom && feb_anchor_day > x.day {
+            feb_anchor_day.min(30) as i64
+        } else if x.day == 31 && clamp_31st {
+            30
+        } else {
+            x.day as i64
+        };
+        (x.year as i64) * 360 + (x.month as i64) * 30 + d
+    };
+    eff_pos(end) - eff_pos(start)
+}
+
+/// Due-day-aware 30U/360 US (NASD Bond Basis) count (#42 + #54 + #166):
+/// Uses a single date position per anchor so splitting a month on the 31st is strictly additive
+/// (no phantom extra day when a payment falls on the 31st). Plain `anchor_day` values `1..=31`
+/// clamp the 31st to 30 iff `anchor_day >= 30`; internal packed codes may override `feb_anchor_day`
+/// and `clamp_31st` independently for period-1 start-date rules and Weekly/BiWeekly loans.
 pub fn days_30u_360_anchored(start: Ymd, end: Ymd, anchor_day: u8) -> i64 {
-    let start_feb_eom = start.month == 2 && start.day == days_in_month(start.year, 2);
-    let end_feb_eom = end.month == 2 && end.day == days_in_month(end.year, 2);
-    let d1 = if start_feb_eom && anchor_day > start.day {
-        anchor_day.min(30) as i64
-    } else {
-        start.day.min(30) as i64
+    let (feb_anchor_day, clamp_31st) = decode_us30_anchor(anchor_day);
+    days_30u_360_with_rules(start, end, feb_anchor_day, clamp_31st)
+}
+
+/// Anchor-aware day count matching `year_fraction_with_anchor` for accrual line display (#166).
+pub(crate) fn days_between_convention_with_anchor(
+    start: Ymd,
+    end: Ymd,
+    conv: DayCountConvention,
+    anchor_day: Option<u8>,
+) -> i64 {
+    if start == end {
+        return 0;
+    }
+    if let Some(ad) = anchor_day {
+        if conv == DayCountConvention::Thirty360 {
+            return days_30_360_anchored(start, end, ad);
+        }
+        if conv == DayCountConvention::Thirty360Us {
+            return days_30u_360_anchored(start, end, ad);
+        }
+    }
+    days_between_convention(start, end, conv)
+}
+
+/// Total anchor-aware day count over `[from, to)` honoring anchor-schedule transitions (#166).
+pub(crate) fn days_across_anchors(
+    from: Ymd,
+    to: Ymd,
+    conv: DayCountConvention,
+    default_anchor_day: Option<u8>,
+    anchor_schedule: &[(Ymd, u8)],
+) -> i64 {
+    if from == to {
+        return 0;
+    }
+    let uses_anchor = matches!(
+        conv,
+        DayCountConvention::Thirty360 | DayCountConvention::Thirty360Us
+    );
+    if !uses_anchor {
+        return days_between_convention(from, to, conv);
+    }
+    if to < from {
+        return -days_across_anchors(to, from, conv, default_anchor_day, anchor_schedule);
+    }
+    let anchor_at = |d: Ymd| -> Option<u8> {
+        anchor_schedule
+            .iter()
+            .rev()
+            .find(|(ad, _)| *ad <= d)
+            .map(|(_, day)| *day)
+            .or(default_anchor_day)
     };
-    let d2 = if end_feb_eom && anchor_day > end.day {
-        anchor_day.min(30) as i64
-    } else if end.day == 31 && d1 == 30 {
-        30
-    } else {
-        end.day as i64
-    };
-    (end.year as i64 - start.year as i64) * 360
-        + (end.month as i64 - start.month as i64) * 30
-        + (d2 - d1)
+    let mut cuts: Vec<Ymd> = anchor_schedule
+        .iter()
+        .map(|&(d, _)| d)
+        .filter(|&d| d > from && d < to)
+        .collect();
+    cuts.sort();
+    cuts.dedup();
+    cuts.push(to);
+
+    let mut cur = from;
+    let mut total = 0i64;
+    for end in cuts {
+        if end <= cur {
+            continue;
+        }
+        total = total.saturating_add(days_between_convention_with_anchor(
+            cur,
+            end,
+            conv,
+            anchor_at(cur),
+        ));
+        cur = end;
+    }
+    total
 }
 
 /// Exact year-fraction as `(numerator, denominator)` with `denominator > 0`,

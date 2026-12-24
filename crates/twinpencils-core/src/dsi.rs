@@ -4,7 +4,8 @@
 //! negative amortization, and zero-float i128 rational math.
 
 use crate::calendar::{
-    days_between_convention, resolve_rate_millionths, try_interest_cents_exact,
+    days_across_anchors, days_between_convention, days_between_convention_with_anchor,
+    encode_us30_anchor, resolve_rate_millionths, try_interest_cents_exact,
     year_fraction_with_anchor, DayCountConvention, RATE_MILLIONTHS_DENOM,
 };
 use crate::date::{days_in_month, Ymd};
@@ -415,18 +416,23 @@ pub(crate) fn accrue_across_rates_and_anchors_with_carry(
 
         let mut sum_n: i128 = 0;
         let mut sum_d: i128 = 1;
+        let mut seg_days: i64 = 0;
         let mut sub_cur = cur;
         for a_end in anc_cuts {
             if a_end <= sub_cur {
                 continue;
             }
+            let anc_here = anchor_at(sub_cur);
             let (yf_n, yf_d) = year_fraction_with_anchor(
                 sub_cur,
                 a_end,
                 conv,
-                anchor_at(sub_cur),
+                anc_here,
                 periods_per_year,
             );
+            seg_days = seg_days.saturating_add(days_between_convention_with_anchor(
+                sub_cur, a_end, conv, anc_here,
+            ));
             let part_n = (principal_cents as i128)
                 .checked_mul(active_rate as i128)
                 .and_then(|v| v.checked_mul(yf_n))
@@ -463,7 +469,7 @@ pub(crate) fn accrue_across_rates_and_anchors_with_carry(
             lines.push(AccrualStretchLine {
                 from_date: cur.to_iso(),
                 to_date: r_end.to_iso(),
-                days: days_between_convention(cur, r_end, conv),
+                days: seg_days,
                 principal_cents,
                 annual_rate_bps: (active_rate + 50) / 100,
                 annual_rate_pct: Some((active_rate as f64) / 10_000.0),
@@ -857,6 +863,7 @@ pub(crate) fn accrue_within_billing_period(
     let mut step_accrued = 0i64;
     let mut cur = from;
     let mut book_from = from;
+    let mut book_days = 0i64;
     for (seg_end, is_due) in merged {
         let active_m = rates
             .iter()
@@ -867,6 +874,9 @@ pub(crate) fn accrue_within_billing_period(
         if seg_end > cur && prin > 0 {
             let anc = anchor_at(cur);
             let (yf_n, yf_d) = year_fraction_with_anchor(cur, seg_end, conv, Some(anc), periods_per_year);
+            book_days = book_days.saturating_add(days_between_convention_with_anchor(
+                cur, seg_end, conv, Some(anc),
+            ));
             let seg_n = (prin as i128)
                 .checked_mul(active_m as i128)
                 .and_then(|v| v.checked_mul(yf_n))
@@ -888,7 +898,7 @@ pub(crate) fn accrue_within_billing_period(
                     lines.push(AccrualStretchLine {
                         from_date: book_from.to_iso(),
                         to_date: seg_end.to_iso(),
-                        days: days_between_convention(book_from, seg_end, conv),
+                        days: book_days,
                         principal_cents: prin,
                         annual_rate_bps: (active_m + 50) / 100,
                         annual_rate_pct: Some((active_m as f64) / 10_000.0),
@@ -906,10 +916,60 @@ pub(crate) fn accrue_within_billing_period(
                 state.booked_cents = target;
             }
             book_from = seg_end;
+            book_days = 0;
         }
         cur = seg_end;
     }
     Ok((step_accrued, end_rate_m))
+}
+
+/// Encode `THIRTY_360_US` anchor schedule so period 1 governs `clamp_31st` from `start.day`
+/// while subsequent periods govern `clamp_31st` from their own due day (#166).
+pub(crate) fn encode_us30_anchor_schedule(
+    start: Ymd,
+    due_day_opt: Option<u8>,
+    resolved_due_dates: &[Ymd],
+    raw_anchors: &[(Ymd, u8)],
+) -> (Option<u8>, Vec<(Ymd, u8)>) {
+    let p1_clamp = start.day >= 30;
+    if raw_anchors.is_empty() {
+        let feb = due_day_opt.unwrap_or(0);
+        let p1_code = encode_us30_anchor(feb, p1_clamp);
+        let mut sched = vec![(start, p1_code)];
+        if let Some(dd) = due_day_opt {
+            if (dd >= 30) != p1_clamp {
+                let d1_opt = resolved_due_dates
+                    .first()
+                    .copied()
+                    .or_else(|| start.try_add_months(1, Some(dd)));
+                if let Some(d1) = d1_opt {
+                    if d1 > start {
+                        sched.push((d1, encode_us30_anchor(dd, dd >= 30)));
+                    }
+                }
+            }
+        }
+        return (Some(p1_code), sched);
+    }
+    let mut sched: Vec<(Ymd, u8)> = Vec::with_capacity(raw_anchors.len() + 1);
+    for (idx, &(d, a)) in raw_anchors.iter().enumerate() {
+        let clamp = if idx == 0 && d == start {
+            p1_clamp
+        } else {
+            a >= 30
+        };
+        sched.push((d, encode_us30_anchor(a, clamp)));
+        if idx == 0 && d == start && (a >= 30) != p1_clamp {
+            if let Some(&d1) = resolved_due_dates.first() {
+                let has_early_override = raw_anchors.get(1).is_some_and(|&(nd, _)| nd <= d1);
+                if d1 > start && !has_early_override {
+                    sched.push((d1, encode_us30_anchor(a, a >= 30)));
+                }
+            }
+        }
+    }
+    let first_code = sched[0].1;
+    (Some(first_code), sched)
 }
 
 /// Replay a Daily Simple Interest (DSI) loan chronologically.
@@ -967,7 +1027,7 @@ pub fn replay_dsi_loan(input: &DsiInput) -> Result<DsiReport, String> {
         _ => last_pay_date,
     };
 
-    let (resolved_due_dates, anchor_schedule) = resolve_dsi_due_dates(
+    let (resolved_due_dates, raw_anchor_schedule) = resolve_dsi_due_dates(
         start,
         as_of,
         input.due_day,
@@ -975,6 +1035,23 @@ pub fn replay_dsi_loan(input: &DsiInput) -> Result<DsiReport, String> {
         &input.due_dates,
         &input.due_date_overrides,
     )?;
+    let (us30_default_anchor, anchor_schedule) = if input.convention == DayCountConvention::Thirty360Us {
+        encode_us30_anchor_schedule(start, input.due_day, &resolved_due_dates, &raw_anchor_schedule)
+    } else {
+        (None, raw_anchor_schedule)
+    };
+    let eff_anchor_for_conv = if input.convention == DayCountConvention::Thirty360Us {
+        us30_default_anchor
+    } else if input.convention == DayCountConvention::ActualActualIcma {
+        Some(due_day)
+    } else {
+        input.due_day
+    };
+    let wbp_anchor_day = if input.convention == DayCountConvention::Thirty360Us {
+        us30_default_anchor.unwrap_or(due_day)
+    } else {
+        due_day
+    };
 
     let mut principal = input.principal_cents;
     let mut unpaid_interest = input.opening_unpaid_interest_cents;
@@ -989,11 +1066,6 @@ pub fn replay_dsi_loan(input: &DsiInput) -> Result<DsiReport, String> {
                        kc: &mut Option<DsiExactCarry>|
      -> Result<(i64, i64), String> {
         if input.interest_rounding_rule == DsiInterestRoundingRule::PerPayment {
-            let eff_anchor = if input.convention == DayCountConvention::ActualActualIcma {
-                Some(due_day)
-            } else {
-                input.due_day
-            };
             let (acc, end_m) = accrue_across_rates_and_anchors(
                 prin,
                 from,
@@ -1002,7 +1074,7 @@ pub fn replay_dsi_loan(input: &DsiInput) -> Result<DsiReport, String> {
                 &rates,
                 input.convention,
                 input.rounding_mode,
-                eff_anchor,
+                eff_anchor_for_conv,
                 &anchor_schedule,
                 12,
                 None,
@@ -1011,11 +1083,6 @@ pub fn replay_dsi_loan(input: &DsiInput) -> Result<DsiReport, String> {
             return Ok((acc, (end_m + 50) / 100));
         }
         if input.interest_rounding_rule == DsiInterestRoundingRule::KeepFraction {
-            let eff_anchor = if input.convention == DayCountConvention::ActualActualIcma {
-                Some(due_day)
-            } else {
-                input.due_day
-            };
             let (acc, end_m, next_c) = accrue_across_rates_and_anchors_with_carry(
                 prin,
                 from,
@@ -1024,7 +1091,7 @@ pub fn replay_dsi_loan(input: &DsiInput) -> Result<DsiReport, String> {
                 &rates,
                 input.convention,
                 input.rounding_mode,
-                eff_anchor,
+                eff_anchor_for_conv,
                 &anchor_schedule,
                 12,
                 kc.take(),
@@ -1043,7 +1110,7 @@ pub fn replay_dsi_loan(input: &DsiInput) -> Result<DsiReport, String> {
             &rates,
             input.convention,
             input.rounding_mode,
-            due_day,
+            wbp_anchor_day,
             &anchor_schedule,
             12,
             &resolved_due_dates,
@@ -1062,7 +1129,13 @@ pub fn replay_dsi_loan(input: &DsiInput) -> Result<DsiReport, String> {
     for (pay_date, _, p) in payments {
         let opening_principal = principal;
         let opening_unpaid = unpaid_interest;
-        let days_elapsed = days_between_convention(last_date, pay_date, input.convention);
+        let days_elapsed = days_across_anchors(
+            last_date,
+            pay_date,
+            input.convention,
+            eff_anchor_for_conv,
+            &anchor_schedule,
+        );
         let (accrued, eff_rate) = accrue_span(principal, last_date, pay_date, &mut wbp_state, &mut keep_carry)?;
         total_accrued_interest = checked_add_i64(total_accrued_interest, accrued, "totalAccruedInterestCents")?;
         let interest_due = checked_add_i64(unpaid_interest, accrued, "interestDueCents")?;
