@@ -3984,6 +3984,103 @@ for (const [label, amt, rate, term] of [
     const cert160 = core.certifyServicingLoan(loan160);
     assert.equal(cert160.status, 'CERTIFIED', '#160 cert');
     passed += 1;
+
+    // Issue #161: Q1 mid-period credit timing, Q2 perTermFees scheduledPrincipal conservation, delinquencyThresholdCents
+    const q1Base = {
+      id: 'ISS161-Q1',
+      name: 'ISS161-Q1',
+      startDate: '2026-01-01',
+      snapshotDate: '2026-02-01',
+      principalCents: 1_000_000,
+      annualRateBps: 1200,
+      termMonths: 12,
+      convention: 'THIRTY_360',
+      roundingMode: 'ROUND_HALF_UP',
+      allocationStrategy: 'FIFO',
+      interestAdjustmentCreditToPrincipal: true,
+      interestAdjustments: [{ id: 'G1', effectiveDate: '2026-01-20', amountCents: -50_000 }],
+    };
+    assert.equal(
+      core.evaluateServicingLoan({ ...q1Base, billingModel: 'DAILY_SIMPLE_INTEREST' }).summary.payoffQuoteCents,
+      959_840,
+      '#161 Q1 DSI',
+    );
+    assert.equal(
+      core.evaluateServicingLoan({ ...q1Base, billingModel: 'MONTHLY_ON_BALANCE' }).summary.payoffQuoteCents,
+      959_500,
+      '#161 Q1 MOB WHOLE',
+    );
+    assert.equal(
+      core.evaluateServicingLoan({
+        ...q1Base,
+        billingModel: 'MONTHLY_ON_BALANCE',
+        partialMonths: { periodLength: 'WHOLE', extraPrincipal: 'BY_DAYS' },
+      }).summary.payoffQuoteCents,
+      959_816,
+      '#161 Q1 MOB BY_DAYS',
+    );
+    passed += 1;
+
+    const q2Loan = {
+      id: 'ISS161-Q2',
+      name: 'ISS161-Q2',
+      startDate: '2026-01-01',
+      snapshotDate: '2026-01-01',
+      principalCents: 1_000_000,
+      annualRateBps: 1200,
+      termMonths: 12,
+      billingModel: 'AMORTIZED',
+      convention: 'THIRTY_360',
+      roundingMode: 'ROUND_HALF_UP',
+      allocationStrategy: 'FIFO',
+      perTermFees: Array.from({ length: 12 }, (_, i) => ({
+        period: i + 1,
+        feeCents: 2_500,
+        label: 'Service charge',
+        financeCharge: true,
+      })),
+    };
+    const r161Q2 = core.evaluateServicingLoan(q2Loan);
+    assert.equal(
+      r161Q2.bills.reduce((a, b) => a + b.scheduledPrincipalCents, 0),
+      1_000_000,
+      '#161 Q2 sum(scheduledPrincipalCents)',
+    );
+    assert.equal(core.certifyServicingLoan(q2Loan).status, 'CERTIFIED', '#161 Q2 cert');
+    passed += 1;
+
+    const dtLoan = {
+      id: 'ISS161-DT',
+      name: 'ISS161-DT',
+      startDate: '2026-01-01',
+      snapshotDate: '2026-03-02',
+      principalCents: 1_000_000,
+      annualRateBps: 1200,
+      termMonths: 12,
+      billingModel: 'AMORTIZED',
+      convention: 'THIRTY_360',
+      roundingMode: 'ROUND_HALF_UP',
+      allocationStrategy: 'FIFO',
+      delinquencyThresholdCents: 100,
+      deposits: [{ id: 'P1', effectiveDate: '2026-02-01', amountCents: 88_848 }],
+    };
+    const rDtOn = core.evaluateServicingLoan(dtLoan);
+    const rDtOff = core.evaluateServicingLoan({ ...dtLoan, delinquencyThresholdCents: 0 });
+    assert.equal(rDtOff.highlights.daysPastDue, 29, '#161 DT=0 dpd');
+    assert.equal(rDtOn.highlights.daysPastDue, 1, '#161 DT=100 dpd');
+    assert.equal(rDtOn.summary.totalPastDueCents, 88_849, '#161 DT=100 totalPastDue');
+    assert.equal(rDtOn.summary.payoffQuoteCents, rDtOff.summary.payoffQuoteCents, '#161 DT never forgives cents');
+    assert.equal(core.certifyServicingLoan(dtLoan).status, 'CERTIFIED', '#161 DT cert');
+    expectThrows('delinquencyThresholdCents rejects -1', () =>
+      core.evaluateServicingLoan({ ...dtLoan, delinquencyThresholdCents: -1 }),
+    );
+    expectThrows('delinquencyThresholdCents rejects NaN', () =>
+      core.evaluateServicingLoan({ ...dtLoan, delinquencyThresholdCents: Number.NaN }),
+    );
+    expectThrows('delinquencyThresholdCents rejects MAX+1', () =>
+      core.evaluateServicingLoan({ ...dtLoan, delinquencyThresholdCents: MAX_MONETARY_CENTS + 1 }),
+    );
+    passed += 1;
   }
 }
 

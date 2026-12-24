@@ -4,7 +4,24 @@ All notable changes to `twinpencils-core`, `twinpencils-wasm`, `twinpencils-cli`
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.13.0] - 2026-12-24
+## [0.14.0] - 2026-12-24
+
+### Behavioral & Numeric Changes (Before vs. After per #95)
+
+| Area | Example Input | Prior (`v0.13.0`) Behavior | `v0.14.0` Behavior | Issue |
+| --- | --- | --- | --- | --- |
+| Mid-period `interestAdjustmentCreditToPrincipal: true` (DSI & MOB) | `$10,000 @ 12%`, 30/360, `startDate: 2026-01-01`, `-$500` credit on `2026-01-20` (no payments) | DSI waited until `snapshotDate` to spill onto principal (`$9,600.00` on `02-01`, `$1.60` handoff drift); MOB waited until deposit/snapshot | Commits principal-spilling credit on `effectiveDate` (`2026-01-20`): DSI **`$9,598.40`**, MOB `WHOLE` **`$9,595.00`**, MOB `BY_DAYS` **`$9,598.16`**, `AMORTIZED` **`$9,600.00`** (`0¢` handoff drift on all models) | #161 |
+| `perTermFees` inside fixed payment (`feesCountTowardDelinquency: false`) | `$10,000 @ 12%`, 12m, 30/360, `12 × $25.00` per-term fees, unpaid | Bill 12 added `$275.00` displaced principal while bills 1–11 kept original principal (`sum(scheduledPrincipalCents) = $10,275.00`) | Trims fee-displaced principal from earlier fee-bearing bills (capped at `scheduledPrincipal - paidPrincipal`): **`sum(scheduledPrincipalCents) = $10,000.00`**, bill 1 parts sum to `$888.49`, TILA & `totalDueCents` unchanged | #161 |
+| Optional `delinquencyThresholdCents` (smallest amount that counts as late) | `$888.48` paid on Feb `$888.49`, Mar `$888.49` unpaid, `snapshotDate: 2026-03-02` | Always aged Feb `1¢` (`29 DPD`, `totalPastDueCents = $888.50`) | Default `0` unchanged; with `delinquencyThresholdCents: 100`, Feb `1¢` has `daysPastDue: 0`, `status: 'PARTIAL'`, `highlights.daysPastDue: 1`, `totalPastDueCents: $888.49`, `lateFeeRule` skips `<= threshold` shortfalls, and `payoffQuoteCents` keeps the exact unpaid `1¢` | #161 |
+| Release pipeline ordering (`scripts/release/release-all.mjs`) | Tag release via `release-all.mjs` | Published to crates.io before `release.yml` verification gates finished | Waits for `release.yml` Release Gate 1 & Gate 2 to succeed BEFORE publishing to crates.io or npm (fails closed if either gate fails) | #161 |
+
+### Added
+- **`ServicingLoanInput.delinquencyThresholdCents?: number`** (`0..=MAX_MONETARY_CENTS`, default `0`): suppresses `daysPastDue`, `'PAST_DUE'` status, `totalPastDueCents`, and `lateFeeRule` assessments on de minimis shortfalls (`0 < remainingDueCents <= delinquencyThresholdCents`) without ever forgiving unpaid cents (supported across all 3 billing models, `ALL_DUE_BILLS`, post-maturity shortfalls, handoffs, and `ProofCertificateV1`).
+- **`formal_proofs.rs` tightenings:** Verifies `delinquencyThresholdCents` and `highlights.daysPastDue` / `isPastDue` / `totalPastDueCents` consistency in `INV_BILL_CONSERVATION`; commits mid-period principal-spilling interest credits in independent DSI and MOB replayers; enforces `prin_sum_ok` unconditionally on clean origination schedules in `INV_SCHEDULE_CONSERVATION` (catching `$10,275 != $10,000`); filters `credit_shifted_on_bills` to paid bills (`total_paid_cents > 0`).
+- **Workflow documentation (`GEMINI.md`):** Adds rule-before-code specification, all-3-billing-model test coverage, and single-operator mutation-audit requirements.
+- **Regression suites:** Added `issue_161_suite.rs` (7 tests incl. 300-loan `delinquencyThresholdCents` sweep, handoff parity, and tamper killers), updated `issue_156_suite.rs` mid-period assertions, added live WASM checks in `scripts/ci/test-overflow-boundaries.mjs`, and added `evaluateReleaseGateJobs` self-tests in `scripts/release/release-all.mjs`. Total workspace tests: **252/252**.
+
+## [0.13.0] - 2026-12-24 *(Superseded by 0.14.0)*
 
 ### Behavioral & Numeric Changes (Before vs. After per #95)
 

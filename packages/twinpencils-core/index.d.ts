@@ -1329,6 +1329,8 @@ export interface ServicingLoanInput {
   earlyInstallments?: EarlyInstallmentRule;
   feesCountTowardDelinquency?: boolean;
   smallBalanceCents?: number;
+  /** Optional delinquency tolerance threshold in cents: past-due bills with `remainingDueCents <= delinquencyThresholdCents` do not accrue `daysPastDue`, do not mark the loan past due, and do not trigger `lateFeeRule` fees (default `0`, off). Unpaid cents are never forgiven and remain in `remainingDueCents` and `payoffQuoteCents`. */
+  delinquencyThresholdCents?: number;
   rateOverrides?: ServicingRateOverride[];
   paymentOverrides?: ServicingPaymentOverride[];
   balanceModifications?: ServicingBalanceMod[];

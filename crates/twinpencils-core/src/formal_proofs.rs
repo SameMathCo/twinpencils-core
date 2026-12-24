@@ -264,6 +264,43 @@ pub fn verify_servicing_report_invariants(
             sum_bill_late_fee_credit, s.late_fee_credit_cents
         );
     }
+    // #161: Verify delinquencyThresholdCents & highlights DPD consistency on open loans.
+    if bill_conservation_ok && !report.highlights.is_paid_in_full && !report.bills.is_empty() {
+        let is_all_due_amort = input.billing_model == BillingModel::Amortized
+            && input.waterfall_scope == crate::servicing::WaterfallScope::AllDueBills;
+        if !is_all_due_amort {
+            for b in &report.bills {
+                if b.remaining_due_cents <= input.delinquency_threshold_cents
+                    && (b.days_past_due != 0 || b.status == "PAST_DUE")
+                {
+                    bill_conservation_ok = false;
+                    bill_fail_detail = format!(
+                        "Bill #{} remainingDueCents ({}¢) <= delinquencyThresholdCents ({}¢) must have daysPastDue=0 and status!=PAST_DUE (got dpd={}, status={}).",
+                        b.bill_no, b.remaining_due_cents, input.delinquency_threshold_cents, b.days_past_due, b.status
+                    );
+                    break;
+                }
+            }
+        }
+        if bill_conservation_ok {
+            let max_bill_dpd = report.bills.iter().map(|b| b.days_past_due).max().unwrap_or(0);
+            if report.highlights.days_past_due != max_bill_dpd
+                || report.highlights.is_past_due != (max_bill_dpd > 0)
+            {
+                bill_conservation_ok = false;
+                bill_fail_detail = format!(
+                    "Highlights DPD mismatch: highlights(isPastDue={}, daysPastDue={}) != max bill daysPastDue ({}).",
+                    report.highlights.is_past_due, report.highlights.days_past_due, max_bill_dpd
+                );
+            } else if max_bill_dpd == 0 && s.total_past_due_cents != 0 {
+                bill_conservation_ok = false;
+                bill_fail_detail = format!(
+                    "totalPastDueCents ({}¢) must be 0 when no bill has daysPastDue > 0.",
+                    s.total_past_due_cents
+                );
+            }
+        }
+    }
     // Issue #140: Verify bill-vs-trace interest split parity on clean loans without IO-overpay moves,
     // opening unpaid interest, post-near-payoff residual settlement, unused-day/unearned interest credits,
     // or dated-fee bill-gap credits (#48).
@@ -868,10 +905,17 @@ pub fn verify_servicing_report_invariants(
         }) || input.convert_excess_to_principal
             || input.changes.iter().any(|c| matches!(c, ServicingChange::Forgive { .. }))
             || !input.interest_adjustments.is_empty();
+        let snap_ymd_sched = Ymd::parse(&input.snapshot_date);
         let has_dsi_or_mob_timing_shift = input.billing_model != BillingModel::Amortized
             && (!input.deposits.is_empty()
                 || report.summary.total_past_due_cents > 0
-                || input.opening.is_some());
+                || input.opening.is_some()
+                || report.bills.iter().any(|b| {
+                    b.remaining_due_cents > 0
+                        && snap_ymd_sched.is_some_and(|sd| {
+                            Ymd::parse(&b.due_date).is_some_and(|d| d < sd)
+                        })
+                }));
         let prin_sum_ok = if opening_post_maturity
             || has_live_recalc
             || has_dsi_or_mob_timing_shift
@@ -1053,7 +1097,34 @@ pub fn verify_servicing_report_invariants(
         } else if !report.highlights.is_paid_in_full && !open_bills.is_empty() {
             skipped_checks.push("INV_SCHEDULE_CONSERVATION:open_bills_closure_replay(missing_dates)".into());
         }
-        if !(prin_sum_ok || open_bills_replay_ran) || !closing_ok || !tila_ok || !open_bills_close_ok {
+        let clean_origination_no_overprin = input.deposits.is_empty()
+            && input.opening.is_none()
+            && input.fees.is_empty()
+            && !has_live_recalc
+            && !has_extra_or_forgive
+            && !amort_has_int_credit
+            && !opening_post_maturity
+            && !report.highlights.is_paid_in_full
+            && !report.highlights.is_canceled
+            && report.summary.total_past_due_cents == 0
+            && input.small_balance_cents == 0
+            && input.interest_only_periods == 0
+            && input.balloon_payment_cents.is_none()
+            && input.contract_payment_cents.is_none()
+            && input.skipped_periods.is_empty();
+        let over_prin_on_clean = clean_origination_no_overprin
+            && expected_prin.is_some_and(|ep| sched_prin_sum > ep);
+        let exact_amort_clean_fail = clean_origination_no_overprin
+            && input.billing_model == BillingModel::Amortized
+            && input.allocation_strategy != crate::servicing::AllocationStrategy::CustomOrder
+            && !prin_sum_ok;
+        if over_prin_on_clean
+            || exact_amort_clean_fail
+            || !(prin_sum_ok || open_bills_replay_ran)
+            || !closing_ok
+            || !tila_ok
+            || !open_bills_close_ok
+        {
             sched_ok = false;
             if !open_bills_close_ok {
                 sched_detail = open_bills_detail;
@@ -2271,10 +2342,11 @@ fn verify_payoff_invariant(
                     while dsi_cd_idx < dsi_close_dates.len() && dsi_close_dates[dsi_cd_idx] < eff {
                         let cd = dsi_close_dates[dsi_cd_idx];
                         dsi_cd_idx += 1;
-                        if !dsi_closed_by_credit && dsi_assessed_fees_at(cd) <= dsi_fees_paid_so_far {
+                        if !dsi_closed_by_credit {
                             let (mut pt, mut uit, mut aet, mut aert, mut ct, mut mit, mut wt, mut sct, mut ait) =
                                 (prin, unpaid_int, at_end_int, at_end_rel, cursor, mod_idx, wbp_state.clone(), stretch_carry, adj_idx);
                             if advance(cd, &mut pt, &mut uit, &mut aet, &mut aert, &mut ct, &mut mit, &mut wt, &mut sct).is_ok() {
+                                let before_p = pt;
                                 while ait < int_adjs.len() && int_adjs[ait].0 <= cd {
                                     uit = uit.saturating_add(int_adjs[ait].1);
                                     if input.interest_adjustment_credit_to_principal && uit < 0 {
@@ -2284,12 +2356,17 @@ fn verify_payoff_invariant(
                                     }
                                     ait += 1;
                                 }
-                                if (pt as i128) + (uit as i128) + (aet as i128) <= 0 {
+                                if dsi_assessed_fees_at(cd) <= dsi_fees_paid_so_far
+                                    && (pt as i128) + (uit as i128) + (aet as i128) <= 0
+                                {
                                     let cr = (-(uit.saturating_add(aet))).max(0).min(pt);
                                     dsi_unused_credit_total = dsi_unused_credit_total.saturating_add(cr);
                                     prin = 0; unpaid_int = 0; at_end_int = 0; at_end_rel = aert;
                                     cursor = ct; mod_idx = mit; wbp_state = wt; stretch_carry = None; adj_idx = ait;
                                     dsi_closed_by_credit = true;
+                                } else if input.interest_adjustment_credit_to_principal && pt < before_p {
+                                    prin = pt; unpaid_int = uit; at_end_int = aet; at_end_rel = aert;
+                                    cursor = ct; mod_idx = mit; wbp_state = wt; stretch_carry = None; adj_idx = ait;
                                 }
                             }
                         }
@@ -2394,10 +2471,11 @@ fn verify_payoff_invariant(
                 while dsi_cd_idx < dsi_close_dates.len() && dsi_close_dates[dsi_cd_idx] <= snapshot {
                     let cd = dsi_close_dates[dsi_cd_idx];
                     dsi_cd_idx += 1;
-                    if !dsi_closed_by_credit && dsi_assessed_fees_at(cd) <= dsi_fees_paid_so_far {
+                    if !dsi_closed_by_credit {
                         let (mut pt, mut uit, mut aet, mut aert, mut ct, mut mit, mut wt, mut sct, mut ait) =
                             (prin, unpaid_int, at_end_int, at_end_rel, cursor, mod_idx, wbp_state.clone(), stretch_carry, adj_idx);
                         if advance(cd, &mut pt, &mut uit, &mut aet, &mut aert, &mut ct, &mut mit, &mut wt, &mut sct).is_ok() {
+                            let before_p = pt;
                             while ait < int_adjs.len() && int_adjs[ait].0 <= cd {
                                 uit = uit.saturating_add(int_adjs[ait].1);
                                 if input.interest_adjustment_credit_to_principal && uit < 0 {
@@ -2407,12 +2485,17 @@ fn verify_payoff_invariant(
                                 }
                                 ait += 1;
                             }
-                            if (pt as i128) + (uit as i128) + (aet as i128) <= 0 {
+                            if dsi_assessed_fees_at(cd) <= dsi_fees_paid_so_far
+                                && (pt as i128) + (uit as i128) + (aet as i128) <= 0
+                            {
                                 let cr = (-(uit.saturating_add(aet))).max(0).min(pt);
                                 dsi_unused_credit_total = dsi_unused_credit_total.saturating_add(cr);
                                 prin = 0; unpaid_int = 0; at_end_int = 0; at_end_rel = aert;
                                 cursor = ct; mod_idx = mit; wbp_state = wt; stretch_carry = None; adj_idx = ait;
                                 dsi_closed_by_credit = true;
+                            } else if input.interest_adjustment_credit_to_principal && pt < before_p {
+                                prin = pt; unpaid_int = uit; at_end_int = aet; at_end_rel = aert;
+                                cursor = ct; mod_idx = mit; wbp_state = wt; stretch_carry = None; adj_idx = ait;
                             }
                         }
                     }
@@ -3007,16 +3090,21 @@ fn verify_payoff_invariant(
                     while mob_cd_idx < mob_close_dates.len() && mob_close_dates[mob_cd_idx] < eff {
                         let cd = mob_close_dates[mob_cd_idx];
                         mob_cd_idx += 1;
-                        if !paid_early && mob_assessed_fees_at(cd) <= mob_fees_paid_so_far {
+                        if !paid_early {
                             let (mut pt, mut uit, mut aet, mut aert, mut nbit, mut lat, mut mit, mut mht, mut pet, mut ait) =
                                 (prin, unpaid_int, mob_at_end_int, mob_at_end_rel, next_bi, last_assessed, mod_idx, mod_hist.clone(), paid_early, adj_idx);
                             if advance_mob(cd, &mut pt, &mut uit, &mut aet, &mut aert, &mut nbit, &mut lat, &mut mit, &mut mht, &mut pet).is_ok() {
+                                let before_p = pt;
                                 while ait < int_adjs.len() && int_adjs[ait].0 <= cd {
+                                    let adj_d = int_adjs[ait].0;
                                     uit = uit.saturating_add(int_adjs[ait].2);
                                     if input.interest_adjustment_credit_to_principal && uit < 0 {
                                         let spill = (-uit).min(pt);
-                                        pt -= spill;
-                                        uit += spill;
+                                        if spill > 0 {
+                                            pt -= spill;
+                                            uit += spill;
+                                            mht.push((adj_d, -spill, mob_extra_by_days_default));
+                                        }
                                     }
                                     ait += 1;
                                 }
@@ -3026,13 +3114,19 @@ fn verify_payoff_invariant(
                                 } else {
                                     0
                                 };
-                                if (pt as i128) + (uit as i128) + (aet as i128) + (st as i128) <= 0 {
+                                if mob_assessed_fees_at(cd) <= mob_fees_paid_so_far
+                                    && (pt as i128) + (uit as i128) + (aet as i128) + (st as i128) <= 0
+                                {
                                     let net_i = uit.saturating_add(aet).saturating_add(st);
                                     let cr = (-net_i).max(0).min(pt);
                                     mob_unused_credit_total = mob_unused_credit_total.saturating_add(cr);
                                     prin = 0; unpaid_int = 0; mob_at_end_int = 0; mob_at_end_rel = aert;
                                     next_bi = nbit; last_assessed = cd; mod_idx = mit; mod_hist = mht;
                                     paid_early = true; adj_idx = ait;
+                                } else if input.interest_adjustment_credit_to_principal && pt < before_p {
+                                    prin = pt; unpaid_int = uit; mob_at_end_int = aet; mob_at_end_rel = aert;
+                                    next_bi = nbit; last_assessed = lat; mod_idx = mit; mod_hist = mht;
+                                    paid_early = pet; adj_idx = ait;
                                 }
                             }
                         }
@@ -3052,11 +3146,15 @@ fn verify_payoff_invariant(
                         return (false, e);
                     }
                     while adj_idx < int_adjs.len() && int_adjs[adj_idx].0 <= eff {
+                        let adj_d = int_adjs[adj_idx].0;
                         unpaid_int = unpaid_int.saturating_add(int_adjs[adj_idx].2);
                         if input.interest_adjustment_credit_to_principal && unpaid_int < 0 {
                             let spill = (-unpaid_int).min(prin);
-                            prin -= spill;
-                            unpaid_int += spill;
+                            if spill > 0 {
+                                prin -= spill;
+                                unpaid_int += spill;
+                                mod_hist.push((adj_d, -spill, mob_extra_by_days_default));
+                            }
                         }
                         adj_idx += 1;
                     }
@@ -3351,16 +3449,21 @@ fn verify_payoff_invariant(
                 while mob_cd_idx < mob_close_dates.len() && mob_close_dates[mob_cd_idx] <= snapshot {
                     let cd = mob_close_dates[mob_cd_idx];
                     mob_cd_idx += 1;
-                    if !paid_early && mob_assessed_fees_at(cd) <= mob_fees_paid_so_far {
+                    if !paid_early {
                         let (mut pt, mut uit, mut aet, mut aert, mut nbit, mut lat, mut mit, mut mht, mut pet, mut ait) =
                             (prin, unpaid_int, mob_at_end_int, mob_at_end_rel, next_bi, last_assessed, mod_idx, mod_hist.clone(), paid_early, adj_idx);
                         if advance_mob(cd, &mut pt, &mut uit, &mut aet, &mut aert, &mut nbit, &mut lat, &mut mit, &mut mht, &mut pet).is_ok() {
+                            let before_p = pt;
                             while ait < int_adjs.len() && int_adjs[ait].0 <= cd {
+                                let adj_d = int_adjs[ait].0;
                                 uit = uit.saturating_add(int_adjs[ait].2);
                                 if input.interest_adjustment_credit_to_principal && uit < 0 {
                                     let spill = (-uit).min(pt);
-                                    pt -= spill;
-                                    uit += spill;
+                                    if spill > 0 {
+                                        pt -= spill;
+                                        uit += spill;
+                                        mht.push((adj_d, -spill, mob_extra_by_days_default));
+                                    }
                                 }
                                 ait += 1;
                             }
@@ -3370,13 +3473,19 @@ fn verify_payoff_invariant(
                             } else {
                                 0
                             };
-                            if (pt as i128) + (uit as i128) + (aet as i128) + (st as i128) <= 0 {
+                            if mob_assessed_fees_at(cd) <= mob_fees_paid_so_far
+                                && (pt as i128) + (uit as i128) + (aet as i128) + (st as i128) <= 0
+                            {
                                 let net_i = uit.saturating_add(aet).saturating_add(st);
                                 let cr = (-net_i).max(0).min(pt);
                                 mob_unused_credit_total = mob_unused_credit_total.saturating_add(cr);
                                 prin = 0; unpaid_int = 0; mob_at_end_int = 0; mob_at_end_rel = aert;
                                 next_bi = nbit; last_assessed = cd; mod_idx = mit; mod_hist = mht;
                                 paid_early = true; adj_idx = ait;
+                            } else if input.interest_adjustment_credit_to_principal && pt < before_p {
+                                prin = pt; unpaid_int = uit; mob_at_end_int = aet; mob_at_end_rel = aert;
+                                next_bi = nbit; last_assessed = lat; mod_idx = mit; mod_hist = mht;
+                                paid_early = pet; adj_idx = ait;
                             }
                         }
                     }
@@ -3396,11 +3505,15 @@ fn verify_payoff_invariant(
                     return (false, e);
                 }
                 while adj_idx < int_adjs.len() && int_adjs[adj_idx].0 <= snapshot {
+                    let adj_d = int_adjs[adj_idx].0;
                     unpaid_int = unpaid_int.saturating_add(int_adjs[adj_idx].2);
                     if input.interest_adjustment_credit_to_principal && unpaid_int < 0 {
                         let spill = (-unpaid_int).min(prin);
-                        prin -= spill;
-                        unpaid_int += spill;
+                        if spill > 0 {
+                            prin -= spill;
+                            unpaid_int += spill;
+                            mod_hist.push((adj_d, -spill, mob_extra_by_days_default));
+                        }
                     }
                     adj_idx += 1;
                 }
@@ -3778,6 +3891,7 @@ fn verify_payoff_invariant(
                         let credit_shifted_on_bills: i64 = report
                             .bills
                             .iter()
+                            .filter(|b| b.total_paid_cents > 0)
                             .map(|b| {
                                 let orig_prin = (b.opening_balance_cents.saturating_add(b.balance_mod_cents) - b.closing_balance_cents).max(0);
                                 (b.scheduled_principal_cents - orig_prin).max(0)

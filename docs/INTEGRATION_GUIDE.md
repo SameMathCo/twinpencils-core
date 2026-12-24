@@ -142,7 +142,7 @@ const schedule = calculateLoanSchedule('2025-01-01', 1_200_000, 1200, 12);
 
 ---
 
-## Feature Recipes (`v0.13.0`)
+## Feature Recipes (`v0.14.0`)
 
 ### 1. Flexible Amortization (`MONTHLY_ON_BALANCE`), Early-Payment Windows & Partial-Month Payoffs
 Charge exact `1/12` of the annual rate on the real unpaid balance on each due date (day-of-payment invariant between due dates), with loan-wide or per-deposit `earlyPaymentWindowDays` (default `15`; set `0` to disable early billing), `partialMonths: 'WHOLE' | 'BY_DAYS'` (default `'WHOLE'`; set `'BY_DAYS'` to prorate uneven first/last periods and mid-month rate/principal changes using the contract `convention`), and optional `creditUnusedDaysOnPayoff`:
@@ -367,6 +367,13 @@ const withServiceFees = evaluateServicingLoan({
 });
 // Warning codes added in v0.10.0+: PER_TERM_FEE_FINANCE_CHARGE_ASSUMED, RATE_CLAMPED_TO_FLOOR,
 // RATE_CLAMPED_TO_CAP, OPENING_RATE_OVERRIDES_CONTRACT_RATE.
+// v0.14.0 additions & fixes (#161):
+// - Mid-period `interestAdjustmentCreditToPrincipal: true` commits principal-spilling credits on `effectiveDate`
+//   across DSI and MOB (WHOLE and BY_DAYS) matching AMORTIZED handoff continuity (0¢ drift).
+// - With `perTermFees` inside a fixed payment (`feesCountTowardDelinquency: false`), earlier bills trim displaced
+//   `scheduledPrincipalCents` so `sum(bills[].scheduledPrincipalCents)` equals loan principal (TILA unchanged).
+// - Optional `delinquencyThresholdCents` (default `0`, off): ignores de minimis shortfalls `<= threshold` for DPD,
+//   `PAST_DUE`, `totalPastDueCents`, and `lateFeeRule` without forgiving unpaid cents.
 // v0.13.0 fixes (#156–#160):
 // - `AMORTIZED` `interestAdjustmentCreditToPrincipal: true` applies credits to open interest first and spills excess to principal (#156).
 // - Credits covering all remaining balance auto-close loans across all 3 models (`payoffQuoteCents: 0`, `daysPastDue: 0`, `isPaidInFull: true`, #157).

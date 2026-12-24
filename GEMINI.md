@@ -12,6 +12,9 @@ Concise standing instructions for AI agents and contributors working on `twinpen
   - Panics/unwraps, non-ASCII string slicing, unbounded loops/DoS, and silent data corruption
   - Embedded host/runner paths, secrets, and `ProofCertificateV1` invariant bypasses
 - **Fix the true root cause**, even when it differs from the reported symptom or contradicts the suggested patch. Reject or clarify invalid/out-of-scope requests honestly.
+- **Write the rule before coding:** note its authority/source, one non-trivial worked example, and which alternative readings are wrong.
+- **Test across all 3 billing models** (`DAILY_SIMPLE_INTEREST`, `MONTHLY_ON_BALANCE`, `AMORTIZED`) for every new option or rule, not just the model named in the ticket.
+- **Verify tests kill mutations:** check that new tests catch single-operator flips (`<` vs `<=`, `+` vs `-`, swapped guards; use `cargo mutants --in-diff` when available).
 - Whenever a real bug slipped past `ProofCertificateV1`, strengthen [`crates/twinpencils-core/src/formal_proofs.rs`](./crates/twinpencils-core/src/formal_proofs.rs) (keeping `invariants.len() == 7`) and add **tamper-killer tests** proving the verifier fails closed.
 
 ## 2. Implementation Rules
