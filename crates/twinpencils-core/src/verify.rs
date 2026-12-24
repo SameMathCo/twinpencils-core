@@ -10,8 +10,9 @@ use crate::calendar::{resolve_rate_millionths, try_interest_cents_exact, DayCoun
 use crate::date::Ymd;
 use crate::dsi::{
     accrue_across_rates_and_anchors, accrue_across_rates_and_anchors_with_carry,
-    accrue_across_rates_exact, accrue_within_billing_period, resolve_dsi_due_dates,
-    DsiExactCarry, DsiInterestRoundingRule, DsiRateSegment, WithinBillingPeriodAccrual,
+    accrue_across_rates_exact, accrue_within_billing_period, encode_us30_anchor_schedule,
+    resolve_dsi_due_dates, DsiExactCarry, DsiInterestRoundingRule, DsiRateSegment,
+    WithinBillingPeriodAccrual,
 };
 use crate::rounding::{round_rational, RoundingMode};
 use crate::servicing::{
@@ -438,7 +439,7 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
         let rounding_rule = loan
             .interest_rounding_rule
             .unwrap_or(DsiInterestRoundingRule::PerPayment);
-        let (resolved_due_dates, anchor_schedule) = resolve_dsi_due_dates(
+        let (resolved_due_dates, raw_anchor_schedule) = resolve_dsi_due_dates(
             start_date,
             current_date,
             loan.due_day,
@@ -446,6 +447,21 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
             &loan.due_dates,
             &loan.due_date_overrides,
         )?;
+        let (us30_default_anchor, anchor_schedule) = if convention == DayCountConvention::Thirty360Us {
+            encode_us30_anchor_schedule(start_date, loan.due_day, &resolved_due_dates, &raw_anchor_schedule)
+        } else {
+            (None, raw_anchor_schedule)
+        };
+        let anchor_day_opt = if convention == DayCountConvention::Thirty360Us {
+            us30_default_anchor
+        } else {
+            anchor_day_opt
+        };
+        let due_day = if convention == DayCountConvention::Thirty360Us {
+            us30_default_anchor.unwrap_or(due_day)
+        } else {
+            due_day
+        };
 
         let mut bal = principal_cents;
         let mut unpaid_int = 0i64;

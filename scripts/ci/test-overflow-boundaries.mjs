@@ -4082,6 +4082,156 @@ for (const [label, amt, rate, term] of [
     );
     passed += 1;
   }
+
+  // Issues #163, #164, #166, #167 (v0.15.0) WASM smoke regressions
+  {
+    const BILL = 88_849;
+    // #163: duplicate Feb payment + refund on AMORTIZED & DAILY_SIMPLE_INTEREST
+    for (const billingModel of ['AMORTIZED', 'DAILY_SIMPLE_INTEREST']) {
+      const inp163 = {
+        id: `ISS163-${billingModel}`,
+        name: 'ISS163',
+        startDate: '2026-01-01',
+        snapshotDate: '2026-02-25',
+        principalCents: 1_000_000,
+        annualRateBps: 1200,
+        annualRatePct: 12.0,
+        termMonths: 12,
+        contractPaymentCents: BILL,
+        billingModel,
+        convention: 'THIRTY_360',
+        roundingMode: 'ROUND_HALF_UP',
+        allocationStrategy: 'FIFO',
+        deposits: [
+          { id: 'first', effectiveDate: '2026-02-01', amountCents: BILL },
+          {
+            id: 'second',
+            effectiveDate: '2026-02-03',
+            amountCents: BILL,
+            refunds: [{ id: 'back', effectiveDate: '2026-02-10', amountCents: BILL }],
+          },
+        ],
+      };
+      const rep163 = core.evaluateServicingLoan(inp163);
+      assert.equal(rep163.summary.totalPastDueCents, 0, `#163 ${billingModel} totalPastDueCents`);
+      assert.equal(rep163.highlights.daysPastDue, 0, `#163 ${billingModel} daysPastDue`);
+      if (billingModel === 'AMORTIZED') {
+        assert.equal(rep163.summary.payoffQuoteCents, 928_520, '#163 AMORTIZED payoff');
+      }
+      assert.equal(core.certifyServicingLoan(inp163).status, 'CERTIFIED', `#163 ${billingModel} cert`);
+    }
+    passed += 1;
+
+    // #164: 3-month IO loan with $500 paid ahead + $100 refunded across all 3 models
+    const base164 = (billingModel) => ({
+      id: `ISS164-${billingModel}`,
+      name: 'ISS164',
+      startDate: '2026-01-01',
+      snapshotDate: '2026-02-20',
+      principalCents: 1_000_000,
+      annualRateBps: 1200,
+      annualRatePct: 12.0,
+      termMonths: 12,
+      interestOnlyPeriods: 3,
+      billingModel,
+      convention: 'THIRTY_360',
+      roundingMode: 'ROUND_HALF_UP',
+      allocationStrategy: 'FIFO',
+      deposits: [
+        {
+          id: 'p',
+          effectiveDate: '2026-02-01',
+          amountCents: 50_000,
+          refunds: [{ id: 'p back', effectiveDate: '2026-02-05', amountCents: 10_000 }],
+        },
+      ],
+    });
+    const am164 = base164('AMORTIZED');
+    const r164Am = core.evaluateServicingLoan(am164);
+    assert.deepEqual(
+      [r164Am.bills[1].totalDueCents, r164Am.bills[2].totalDueCents],
+      [9_987, 10_000],
+      '#164 AMORTIZED IO bills',
+    );
+    assert.equal(core.certifyServicingLoan(am164).status, 'CERTIFIED', '#164 AMORTIZED cert');
+    for (const billingModel of ['DAILY_SIMPLE_INTEREST', 'MONTHLY_ON_BALANCE']) {
+      const inp164 = base164(billingModel);
+      const rep164 = core.evaluateServicingLoan(inp164);
+      assert.deepEqual(
+        rep164.bills.slice(0, 3).map((b) => [b.totalDueCents, b.totalPaidCents]),
+        [[10_000, 10_000], [9_687, 9_687], [9_700, 9_700]],
+        `#164 ${billingModel} IO bills`,
+      );
+      for (const b of rep164.bills) {
+        assert.ok(b.totalPaidCents <= b.totalDueCents, `#164 ${billingModel} bill #${b.billNo} overpaid`);
+      }
+      assert.equal(core.certifyServicingLoan(inp164).status, 'CERTIFIED', `#164 ${billingModel} cert`);
+    }
+    passed += 1;
+
+    // #166: THIRTY_360_US May 15 -> Jun 10 with $1 paid on May 31
+    const inp166 = {
+      id: 'ISS166',
+      name: 'ISS166',
+      startDate: '2026-05-15',
+      snapshotDate: '2026-06-10',
+      principalCents: 1_000_000,
+      annualRateBps: 1200,
+      annualRatePct: 12.0,
+      termMonths: 12,
+      billingModel: 'DAILY_SIMPLE_INTEREST',
+      convention: 'THIRTY_360_US',
+      roundingMode: 'ROUND_HALF_UP',
+      allocationStrategy: 'FIFO',
+      deposits: [{ id: 'p1', effectiveDate: '2026-05-31', amountCents: 100 }],
+    };
+    const r166 = core.evaluateServicingLoan(inp166);
+    assert.ok(
+      Math.abs(r166.summary.payoffQuoteCents - 1_008_233) <= 1,
+      `#166 payoff=${r166.summary.payoffQuoteCents}`,
+    );
+    assert.deepEqual(
+      r166.accrualLines.map((l) => l.days),
+      [16, 9],
+      '#166 accrualLines days',
+    );
+    assert.equal(core.certifyServicingLoan(inp166).status, 'CERTIFIED', '#166 cert');
+    passed += 1;
+
+    // #167: AMORTIZED with $150 positive interestAdjustments + Feb/Mar/Apr payments
+    const inp167 = {
+      id: 'ISS167',
+      name: 'ISS167',
+      startDate: '2026-01-01',
+      snapshotDate: '2026-04-15',
+      principalCents: 1_000_000,
+      annualRateBps: 1200,
+      annualRatePct: 12.0,
+      termMonths: 12,
+      billingModel: 'AMORTIZED',
+      convention: 'THIRTY_360',
+      roundingMode: 'ROUND_HALF_UP',
+      allocationStrategy: 'FIFO',
+      interestAdjustments: [
+        { id: 'correction', effectiveDate: '2026-03-20', amountCents: 15_000, reason: 'correction' },
+      ],
+      deposits: [2, 3, 4].map((m) => ({
+        id: `p${m}`,
+        effectiveDate: `2026-0${m}-01`,
+        amountCents: BILL,
+      })),
+    };
+    const r167 = core.evaluateServicingLoan(inp167);
+    assert.equal(r167.summary.totalPastDueCents, 0, '#167 totalPastDueCents');
+    assert.equal(r167.summary.lateFeeCreditCents, 0, '#167 lateFeeCreditCents');
+    assert.equal(
+      r167.warnings.some((w) => w.code === 'LATE_FEE_COUNTED_ON_BILL'),
+      false,
+      '#167 no LATE_FEE_COUNTED_ON_BILL warning',
+    );
+    assert.equal(core.certifyServicingLoan(inp167).status, 'CERTIFIED', '#167 cert');
+    passed += 1;
+  }
 }
 
 // 4. Native release CLI boundary checks (if --cli-bin provided)
