@@ -235,6 +235,7 @@ mod tests {
             mode: RoundingMode::RoundDown,
             residue_policy: ResiduePolicy::FlushAtThreshold,
             annual_rate_pct: None,
+            contract_payment_cents: None,
         })
         .unwrap();
         let obs: Vec<i64> = sim.periods.iter().map(|p| p.billed_interest_cents).collect();
@@ -988,6 +989,7 @@ mod tests {
             mode: RoundingMode::RoundHalfEven,
             residue_policy: crate::rounding::ResiduePolicy::FlushAtThreshold,
             annual_rate_pct: None,
+            contract_payment_cents: None,
         })
         .expect("MAX_MONETARY_CENTS rounding lifecycle must succeed");
         assert!(max_round.total_interest_cents > 0);
@@ -1008,6 +1010,7 @@ mod tests {
                     mode: RoundingMode::RoundHalfEven,
                     residue_policy: crate::rounding::ResiduePolicy::Swallowed,
                     annual_rate_pct: None,
+                    contract_payment_cents: None,
                 })
                 .is_err(),
                 "simulate_rounding_lifecycle must reject {}",
@@ -2674,7 +2677,7 @@ mod tests {
             ..Default::default()
         };
 
-        // --- Issue #1 returned payment ---
+        // --- Issue #1 returned payment (BACKDATED_REVERSAL / returnedDate) vs #147 forward CashRefund ---
         let mut ret_loan = mk_loan(BillingModel::DailySimpleInterest, "2025-02-10");
         let ret_none = evaluate_servicing_loan(&ret_loan).unwrap().summary.payoff_quote_cents;
         let mut dep_ret = mk_dep("D1", "2025-02-01", 33_214);
@@ -2683,12 +2686,34 @@ mod tests {
             effective_date: "2025-02-06".into(),
             amount_cents: 33_214,
             reason: "NSF return".into(),
+            mode: crate::servicing::RefundMode::BackdatedReversal,
             ..Default::default()
         });
         ret_loan.deposits.push(dep_ret);
         let ret_after = evaluate_servicing_loan(&ret_loan).unwrap().summary.payoff_quote_cents;
         assert_eq!(ret_none, 1_013_151);
         assert_eq!(ret_after, ret_none);
+
+        // (a) returnedDate matches BackdatedReversal
+        let mut ret_bounced = mk_loan(BillingModel::DailySimpleInterest, "2025-02-10");
+        let mut dep_bounced = mk_dep("D1", "2025-02-01", 33_214);
+        dep_bounced.returned_date = Some("2025-02-06".into());
+        ret_bounced.deposits.push(dep_bounced);
+        assert_eq!(evaluate_servicing_loan(&ret_bounced).unwrap().summary.payoff_quote_cents, ret_none);
+
+        // (b) Default CashRefund (#147) charges 0 interest for the days the lender held the money (02-01..02-06)
+        let mut ret_cash = mk_loan(BillingModel::DailySimpleInterest, "2025-02-10");
+        let mut dep_cash = mk_dep("D1", "2025-02-01", 33_214);
+        dep_cash.refunds.push(ServicingRefund {
+            id: "RF1".into(),
+            effective_date: "2025-02-06".into(),
+            amount_cents: 33_214,
+            reason: "Customer refund".into(),
+            ..Default::default()
+        });
+        ret_cash.deposits.push(dep_cash);
+        let ret_cash_po = evaluate_servicing_loan(&ret_cash).unwrap().summary.payoff_quote_cents;
+        assert!(ret_cash_po < ret_none, "expected CashRefund {} < BackdatedReversal {}", ret_cash_po, ret_none);
 
         // --- Issue #2: mid-period rate/principal splits & Amortized future cut isolation ---
         let mut mid_rate = mk_loan(BillingModel::DailySimpleInterest, "2025-07-01");

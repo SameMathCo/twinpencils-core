@@ -9,8 +9,9 @@
 use crate::calendar::{resolve_rate_millionths, try_interest_cents_exact, DayCountConvention};
 use crate::date::Ymd;
 use crate::dsi::{
-    accrue_across_rates_and_anchors, accrue_across_rates_exact, accrue_within_billing_period,
-    resolve_dsi_due_dates, DsiInterestRoundingRule, DsiRateSegment, WithinBillingPeriodAccrual,
+    accrue_across_rates_and_anchors, accrue_across_rates_and_anchors_with_carry,
+    accrue_across_rates_exact, accrue_within_billing_period, resolve_dsi_due_dates,
+    DsiExactCarry, DsiInterestRoundingRule, DsiRateSegment, WithinBillingPeriodAccrual,
 };
 use crate::rounding::{round_rational, RoundingMode};
 use crate::servicing::{
@@ -450,6 +451,7 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
         let mut unpaid_int = 0i64;
         let mut cursor = start_date;
         let mut wbp_state = WithinBillingPeriodAccrual::new();
+        let mut keep_carry: Option<DsiExactCarry> = None;
         let mut out = Vec::with_capacity(deposits.len());
 
         for (eff, p, amt_cents) in deposits {
@@ -471,6 +473,24 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
                         None,
                         None,
                     )?
+                } else if rounding_rule == DsiInterestRoundingRule::KeepFraction {
+                    let (a, em, nc) = accrue_across_rates_and_anchors_with_carry(
+                        bal,
+                        cursor,
+                        eff,
+                        base_rate_m,
+                        &rate_changes,
+                        convention,
+                        rounding_mode,
+                        anchor_day_opt,
+                        &anchor_schedule,
+                        12,
+                        keep_carry.take(),
+                        None,
+                        None,
+                    )?;
+                    keep_carry = nc.map(DsiExactCarry::keep_fraction_only);
+                    (a, em)
                 } else {
                     accrue_across_rates_and_anchors(
                         bal,
@@ -521,6 +541,9 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
                 // Issue #63: do NOT throw on closing payoff overpayment; report via field comparisons + toleranceCents!
                 (af, ai, ap)
             };
+            if rounding_rule == DsiInterestRoundingRule::KeepFraction && unpaid_int <= 0 {
+                keep_carry = None;
+            }
             out.push(ReconstructedPayment {
                 id: p.id.clone(),
                 date: eff.to_iso(),
@@ -652,6 +675,8 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
                 }
             }
 
+            // The part of this payment that settles what is overdue, when the rest pays the next bill (#149).
+            let mut overdue_part = 0i64;
             // Issue #49 & #55: Compare against payoff quote BEFORE early-window/regular logic!
             if !paid_early && bal > 0 {
                 let stub = if eff > last_assessed {
@@ -697,38 +722,59 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
                         && early_window_days > 0
                         && days_early > 0
                         && days_early <= early_window_days as i64;
-                    let has_unpaid_past_or_current_bill = bill_rem
+                    let overdue_bills: i64 = bill_rem
                         .iter()
                         .zip(due_dates.iter())
-                        .any(|(&r, &dy)| dy <= eff && r > 0);
-                    if in_early_win && unpaid_int <= 0 && !has_unpaid_past_or_current_bill {
+                        .filter(|&(_, &dy)| dy <= eff)
+                        .map(|(&r, _)| r.max(0))
+                        .sum();
+                    if in_early_win && unpaid_int <= 0 && overdue_bills == 0 {
                         let due_d = due_dates[next_bi];
                         next_bi += 1;
                         assess_one(due_d, bal, &mut unpaid_int, &mut last_assessed)?;
+                    } else if in_early_win {
+                        let need = (fees_due_now + unpaid_int.max(0)).max(overdue_bills);
+                        if amt_cents > need {
+                            overdue_part = need;
+                        }
                     }
                 }
             }
 
-            let mut rem = amt_cents;
-            let mut alloc_fees = 0i64;
-            for f in &mut fee_states {
-                if rem <= 0 {
-                    break;
+            let mut rem = if overdue_part > 0 { overdue_part } else { amt_cents };
+            let (mut alloc_fees, mut alloc_int, mut alloc_prin) = (0i64, 0i64, 0i64);
+            for rest in [false, true] {
+                if rest {
+                    if overdue_part == 0 {
+                        break;
+                    }
+                    rem += amt_cents - overdue_part;
+                    let due_d = due_dates[next_bi];
+                    next_bi += 1;
+                    assess_one(due_d, bal, &mut unpaid_int, &mut last_assessed)?;
                 }
-                if f.effective_date <= eff && f.waived_date.is_none_or(|w| eff < w) {
-                    let due = (f.amount_cents - f.paid_cents).max(0);
-                    let pf = rem.min(due);
-                    f.paid_cents += pf;
-                    alloc_fees += pf;
-                    rem -= pf;
+                for f in &mut fee_states {
+                    if rem <= 0 {
+                        break;
+                    }
+                    if f.effective_date <= eff && f.waived_date.is_none_or(|w| eff < w) {
+                        let due = (f.amount_cents - f.paid_cents).max(0);
+                        let pf = rem.min(due);
+                        f.paid_cents += pf;
+                        alloc_fees += pf;
+                        rem -= pf;
+                    }
                 }
-            }
-            let alloc_int = rem.min(unpaid_int.max(0));
-            unpaid_int -= alloc_int;
-            rem -= alloc_int;
+                let pi = rem.min(unpaid_int.max(0));
+                unpaid_int -= pi;
+                alloc_int += pi;
+                rem -= pi;
 
-            let alloc_prin = rem.min(bal);
-            bal -= alloc_prin;
+                let pp = rem.min(bal);
+                bal -= pp;
+                alloc_prin += pp;
+                rem -= pp;
+            }
             // Issue #63: do NOT throw on closing payoff overpayment; report via field comparisons + toleranceCents!
             // Track bill satisfaction FIFO (matches evaluateServicingLoan for #55 early-window check!)
             let mut bill_budget = alloc_int + alloc_prin;

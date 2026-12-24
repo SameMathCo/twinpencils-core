@@ -391,6 +391,8 @@ fn issue_51_skip_rules_rate_recalculate_and_chronological_re_age() {
             until: None,
             payment: RateChangePaymentRule::Recalculate,
             first_due_date: None,
+            ignore_floor: false,
+            ignore_cap: false,
         }];
         let r = evaluate_servicing_loan(&l).unwrap();
         assert_eq!(r.bills[3].total_due_cents, 86_693, "cp={:?}", cp);
@@ -667,7 +669,8 @@ fn issue_55_and_57_verify_loan_mob_early_window_and_annual_rate_pct() {
     l.snapshot_date = "2026-04-15".into();
     l.deposits = deps_from(&paid);
     let r = evaluate_servicing_loan(&l).unwrap();
-    assert_eq!(r.deposit_traces[2].allocated_interest_cents, 0);
+    // #149: $388.49 settles overdue March; the remaining $500.00 pays the April bill (1% of $8,415.xx = $84.15).
+    assert_eq!(r.deposit_traces[2].allocated_interest_cents, 8_415);
 
     let mut reported = HashMap::new();
     for t in &r.deposit_traces {
@@ -755,6 +758,8 @@ fn issue_56_mob_rate_change_partial_months_per_deposit_window_and_unused_days() 
             until: None,
             payment: RateChangePaymentRule::Keep,
             first_due_date: None,
+            ignore_floor: false,
+            ignore_cap: false,
         }];
         let r = evaluate_servicing_loan(&l).unwrap();
         assert_eq!(r.deposit_traces[2].allocated_interest_cents, 8415, "pm={:?}", pm);
@@ -775,6 +780,8 @@ fn issue_56_mob_rate_change_partial_months_per_deposit_window_and_unused_days() 
         until: None,
         payment: RateChangePaymentRule::Keep,
         first_due_date: None,
+        ignore_floor: false,
+        ignore_cap: false,
     }];
     let rm = evaluate_servicing_loan(&mid_rate).unwrap();
     assert_eq!(rm.deposit_traces[2].allocated_interest_cents, 6312);

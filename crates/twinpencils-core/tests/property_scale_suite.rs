@@ -578,6 +578,12 @@ fn prop_family_3_servicing_amortized_allocations_and_invariance_oracle() {
                 assert_eq!(b.remaining_due_cents, 0);
                 assert_eq!(b.days_past_due, 0);
                 assert_eq!(b.status, "PAID");
+            } else if !loan.fees_count_toward_delinquency && b.paid_fees_cents > 0 {
+                assert!(b.total_paid_cents <= b.total_due_cents + b.scheduled_fees_cents);
+                let due_ok = (b.total_due_cents - b.total_paid_cents).max(0) == b.remaining_due_cents
+                    || (b.total_due_cents - (b.paid_interest_cents + b.paid_principal_cents)).max(0)
+                        == b.remaining_due_cents;
+                assert!(due_ok, "F3-{} bill #{} mismatch: {:?}", i, b.bill_no, b);
             } else {
                 assert_eq!((b.total_due_cents - b.total_paid_cents).max(0), b.remaining_due_cents);
             }

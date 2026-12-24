@@ -15,7 +15,7 @@ use twinpencils_core::fixed_monthly::{
 };
 use twinpencils_core::formal_proofs::certify_servicing_loan;
 use twinpencils_core::rounding::{
-    compare_all_rounding_modes, infer_rounding_policy_with_rate_pct, simulate_rounding_lifecycle,
+    compare_all_rounding_modes, infer_rounding_policy_with_options, simulate_rounding_lifecycle,
     RoundingMode, RoundingSimulationInput,
 };
 use twinpencils_core::servicing::{
@@ -173,12 +173,17 @@ pub fn infer_rounding_policy_json(
     term_months: f64,
     observed_interest_cents_json: &str,
     annual_rate_pct: Option<f64>,
+    contract_payment_cents: Option<f64>,
 ) -> Result<String, JsValue> {
     let obs: Vec<i64> = serde_json::from_str(observed_interest_cents_json).map_err(to_js_err)?;
     let p = f64_to_safe_i64(principal_cents, "principalCents")?;
     let bps = f64_to_safe_i64(annual_rate_bps, "annualRateBps")?;
     let term = f64_to_safe_u32(term_months, "termMonths")?;
-    let out = infer_rounding_policy_with_rate_pct(p, bps, annual_rate_pct, term, &obs)
+    let cp = match contract_payment_cents {
+        Some(v) => Some(f64_to_safe_i64(v, "contractPaymentCents")?),
+        None => None,
+    };
+    let out = infer_rounding_policy_with_options(p, bps, annual_rate_pct, term, &obs, cp)
         .map_err(to_js_err)?;
     serde_json::to_string(&out).map_err(to_js_err)
 }

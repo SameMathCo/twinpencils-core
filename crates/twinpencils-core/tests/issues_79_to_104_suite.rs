@@ -733,6 +733,8 @@ fn issue_92_late_fee_rule_exact_table_anti_pyramiding_and_returned_payment() {
         apply_to_loan: true,
         assess_on_skipped: false,
         assess_while_suspended: false,
+        holiday_calendar: None,
+        custom_holidays: Vec::new(),
     });
     let r = evaluate_servicing_loan(&l).unwrap();
     assert_eq!(r.late_fees.len(), 2);
@@ -1031,6 +1033,8 @@ fn issue_98_same_day_changes_combine_order_independently() {
         until: None,
         payment: RateChangePaymentRule::Recalculate,
         first_due_date: None,
+        ignore_floor: false,
+        ignore_cap: false,
     };
     let term = ServicingChange::Term {
         id: "T".into(),
@@ -1126,6 +1130,7 @@ fn issue_98_same_day_changes_combine_order_independently() {
         entered_date: None,
         amount_cents: 28_000,
         reason: String::new(),
+        planned_at_origination: false,
     }];
     let r_re = evaluate_servicing_loan(&re).unwrap();
     let fut_re: Vec<i64> = r_re.bills.iter().filter(|x| x.due_date.as_str() > "2026-07-17").map(|x| x.total_due_cents).collect();
@@ -1156,6 +1161,8 @@ fn issue_99_modify_change_three_examples_and_find_modification_terms() {
         past_due_bills: ModifyPastDueBillsRule::Clear,
         set_aside_cents: None,
         reason: String::new(),
+        ignore_floor: false,
+        ignore_cap: false,
     }];
     let r1 = evaluate_servicing_loan(&m1).unwrap();
     assert_eq!(r1.modifications.len(), 1);
@@ -1188,6 +1195,8 @@ fn issue_99_modify_change_three_examples_and_find_modification_terms() {
         past_due_bills: ModifyPastDueBillsRule::Clear,
         set_aside_cents: None,
         reason: String::new(),
+        ignore_floor: false,
+        ignore_cap: false,
     }];
     let r2 = evaluate_servicing_loan(&m2).unwrap();
     assert_eq!(r2.modifications[0].new_principal_cents, 1_131_786);
@@ -1212,6 +1221,8 @@ fn issue_99_modify_change_three_examples_and_find_modification_terms() {
         past_due_bills: ModifyPastDueBillsRule::Clear,
         set_aside_cents: None,
         reason: String::new(),
+        ignore_floor: false,
+        ignore_cap: false,
     }];
     let r3 = evaluate_servicing_loan(&m3).unwrap();
     assert_eq!(r3.modifications[0].payments, 49);
@@ -1410,6 +1421,7 @@ fn issue_104_payment_timing_day_count_opm_holidays_and_sub_bp_rates() {
         term_months: 24,
         mode: RoundingMode::RoundHalfUp,
         residue_policy: ResiduePolicy::Swallowed,
+        contract_payment_cents: None,
     })
     .unwrap();
     assert_eq!(sim.periods[0].billed_interest_cents, 11_987);
@@ -1511,6 +1523,8 @@ fn issue_95_behavioral_snapshot_regression_guard() {
         until: None,
         payment: RateChangePaymentRule::Keep,
         first_due_date: None,
+        ignore_floor: false,
+        ignore_cap: false,
     }];
     assert_eq!(evaluate_servicing_loan(&mob_rate).unwrap().summary.payoff_quote_cents, 1_036_628);
 

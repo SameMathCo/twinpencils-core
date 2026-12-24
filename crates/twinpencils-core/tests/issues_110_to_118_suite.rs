@@ -12,7 +12,7 @@ use twinpencils_core::servicing::{
     evaluate_servicing_loan, generate_payoff_schedule, month_end_totals, AddToPrincipalAmount,
     AllocationStrategy, BillingModel, DatedFeeKind, LateFeeCalcMode, ModifyPastDueBillsRule,
     ModifyUnpaidInterestRule, MonthEndTotalsInput, PartialMonthMode, PartialMonthRule,
-    RateChangePaymentRule, ServicingBalanceMod, ServicingChange, ServicingDatedFee,
+    RateChangePaymentRule, RefundMode, ServicingBalanceMod, ServicingChange, ServicingDatedFee,
     ServicingDeposit, ServicingLateFeeCalculation, ServicingLateFeeRule, ServicingLoanInput,
     ServicingRefund, ServicingReportSection, SkipInterestRule, TermChangePaymentRule,
 };
@@ -278,6 +278,8 @@ fn issue_110_randomized_150_loans_skip_probe_exact() {
                     until: None,
                     payment: RateChangePaymentRule::Recalculate,
                     first_due_date: None,
+                    ignore_floor: false,
+                    ignore_cap: false,
                 },
                 ServicingChange::Skip {
                     id: "S".into(),
@@ -322,6 +324,8 @@ fn issue_111_five_exact_cases_all_models() {
         until: None,
         payment: RateChangePaymentRule::Recalculate,
         first_due_date: None,
+        ignore_floor: false,
+        ignore_cap: false,
     };
     let term = |eff: &str| ServicingChange::Term {
         id: "T".into(),
@@ -401,6 +405,8 @@ fn issue_111_scra_persists_across_later_non_recalc_and_240_random() {
                 until: None,
                 payment: RateChangePaymentRule::ReduceByInterestSaved,
                 first_due_date: None,
+                ignore_floor: false,
+                ignore_cap: false,
             },
             ServicingChange::Skip {
                 id: "SK".into(),
@@ -439,6 +445,8 @@ fn issue_111_scra_persists_across_later_non_recalc_and_240_random() {
                 until: None,
                 payment: RateChangePaymentRule::Recalculate,
                 first_due_date: None,
+                ignore_floor: false,
+                ignore_cap: false,
             }],
             1 => vec![
                 ServicingChange::Skip {
@@ -458,6 +466,8 @@ fn issue_111_scra_persists_across_later_non_recalc_and_240_random() {
                     until: None,
                     payment: RateChangePaymentRule::Recalculate,
                     first_due_date: None,
+                    ignore_floor: false,
+                    ignore_cap: false,
                 },
             ],
             2 => vec![
@@ -470,6 +480,8 @@ fn issue_111_scra_persists_across_later_non_recalc_and_240_random() {
                     until: None,
                     payment: RateChangePaymentRule::Recalculate,
                     first_due_date: None,
+                    ignore_floor: false,
+                    ignore_cap: false,
                 },
                 ServicingChange::Skip {
                     id: "S".into(),
@@ -538,6 +550,8 @@ fn issue_112_four_exact_cases_all_models() {
             past_due_bills: pb,
             set_aside_cents: sa,
             reason: String::new(),
+            ignore_floor: false,
+            ignore_cap: false,
         }
     };
     let cases = [
@@ -623,6 +637,8 @@ fn issue_112_randomized_180_loans_modify_with_missed_bills() {
             past_due_bills: pb,
             set_aside_cents: sa,
             reason: String::new(),
+            ignore_floor: false,
+            ignore_cap: false,
         };
         let make = |snap: &str, deps: &[ServicingDeposit]| {
             let mut l = base_loan(bm, snap);
@@ -1139,6 +1155,8 @@ fn issue_118_three_exact_rows_and_180_random_mob_vs_dsi() {
         until: None,
         payment: RateChangePaymentRule::Keep,
         first_due_date: None,
+        ignore_floor: false,
+        ignore_cap: false,
     };
     let rows: [(&str, ServicingChange, i64); 3] = [
         (
@@ -1152,6 +1170,8 @@ fn issue_118_three_exact_rows_and_180_random_mob_vs_dsi() {
                 until: None,
                 payment: RateChangePaymentRule::Recalculate,
                 first_due_date: None,
+                ignore_floor: false,
+                ignore_cap: false,
             },
             87_662,
         ),
@@ -1178,6 +1198,8 @@ fn issue_118_three_exact_rows_and_180_random_mob_vs_dsi() {
                 until: Some("2026-07-01".into()),
                 payment: RateChangePaymentRule::Recalculate,
                 first_due_date: None,
+                ignore_floor: false,
+                ignore_cap: false,
             },
             86_483,
         ),
@@ -1216,6 +1238,8 @@ fn issue_118_three_exact_rows_and_180_random_mob_vs_dsi() {
                 until: None,
                 payment: RateChangePaymentRule::Recalculate,
                 first_due_date: None,
+                ignore_floor: false,
+                ignore_cap: false,
             },
             1 => ServicingChange::Term {
                 id: "T1".into(),
@@ -1234,6 +1258,8 @@ fn issue_118_three_exact_rows_and_180_random_mob_vs_dsi() {
                 until: Some("2026-07-01".into()),
                 payment: RateChangePaymentRule::Recalculate,
                 first_due_date: None,
+                ignore_floor: false,
+                ignore_cap: false,
             },
         };
         let second = ServicingChange::Rate {
@@ -1249,6 +1275,8 @@ fn issue_118_three_exact_rows_and_180_random_mob_vs_dsi() {
                 RateChangePaymentRule::Recalculate
             },
             first_due_date: None,
+            ignore_floor: false,
+            ignore_cap: false,
         };
         let mut l_dsi = base_loan(BillingModel::DailySimpleInterest, "2026-03-01");
         l_dsi.annual_rate_bps = base_bps;
@@ -1349,6 +1377,8 @@ fn issue_113_differential_bit_identical_payoff_latefee_and_month_end() {
             apply_to_loan: apply,
             assess_on_skipped: false,
             assess_while_suspended: false,
+            holiday_calendar: None,
+            custom_holidays: Vec::new(),
         });
         let mut l_ref = l_fast.clone();
         // Force fallback path via a zero-effect balance modification dated before start
@@ -1358,6 +1388,7 @@ fn issue_113_differential_bit_identical_payoff_latefee_and_month_end() {
             entered_date: None,
             amount_cents: 0,
             reason: "force_ref".into(),
+            planned_at_origination: false,
         });
         let rf = evaluate_servicing_loan(&l_fast).unwrap();
         let rr = evaluate_servicing_loan(&l_ref).unwrap();
@@ -1411,6 +1442,7 @@ fn issue_113_differential_bit_identical_payoff_latefee_and_month_end() {
         entered_date: Some("2026-04-05".into()),
         amount_cents: 10_000,
         reason: String::new(),
+        mode: RefundMode::CashRefund,
     });
     let me_ref = month_end_totals(&MonthEndTotalsInput {
         loan: with_late_refund,
@@ -1453,6 +1485,8 @@ fn issue_113_differential_bit_identical_payoff_latefee_and_month_end() {
         apply_to_loan: false,
         assess_on_skipped: false,
         assess_while_suspended: false,
+        holiday_calendar: None,
+        custom_holidays: Vec::new(),
     });
     let mut lf_eol_ref = lf_eol.clone();
     lf_eol_ref.balance_modifications.push(ServicingBalanceMod {
@@ -1461,6 +1495,7 @@ fn issue_113_differential_bit_identical_payoff_latefee_and_month_end() {
         entered_date: None,
         amount_cents: 0,
         reason: "force_ref".into(),
+        planned_at_origination: false,
     });
     let r_eol_f = evaluate_servicing_loan(&lf_eol).unwrap();
     let r_eol_r = evaluate_servicing_loan(&lf_eol_ref).unwrap();

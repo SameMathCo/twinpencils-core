@@ -108,31 +108,31 @@ fn unit_periods_appendix_j(start: Ymd, payment: Ymd, series: &[Ymd], periods_per
 }
 
 /// Solve periodic rate `r` (such that APR = periods_per_year * r * 100%) using Regulation Z
-/// Appendix J General Equation:
-/// `amount_financed = sum_k payment_k / ((1 + f_k * r) * (1 + r)^t_k)`.
+/// Appendix J General Equation with one or more dated advances:
+/// `sum_j advance_j / ((1 + f_j * r) * (1 + r)^w_j) = sum_k payment_k / ((1 + f_k * r) * (1 + r)^t_k)`.
 /// Fails closed if the true periodic rate exceeds the solver's bracket ceiling instead of clamping.
-fn solve_dated_apr_pct(
-    amount_financed_cents: i64,
+fn solve_multi_advance_apr_pct(
+    dated_advances: &[(u32, f64, i64)],
     dated_payments: &[(u32, f64, i64)],
     periods_per_year: f64,
 ) -> Result<f64, String> {
     if !periods_per_year.is_finite() || periods_per_year <= 0.0 || periods_per_year > 366.0 {
         return Err("periodsPerYear must be finite and within (0, 366] for TILA APR".into());
     }
-    if amount_financed_cents <= 0 || dated_payments.is_empty() {
+    let total_adv: f64 = dated_advances.iter().map(|&(_, _, a)| a as f64).sum();
+    if total_adv <= 0.0 || dated_payments.is_empty() {
         return Ok(0.0);
     }
-    let af = amount_financed_cents as f64;
-    let total: f64 = dated_payments.iter().map(|&(_, _, p)| p as f64).sum();
-    if total <= af {
+    let total_pmt: f64 = dated_payments.iter().map(|&(_, _, p)| p as f64).sum();
+    if total_pmt <= total_adv {
         return Ok(0.0);
     }
 
-    let pv = |r: f64| -> f64 {
+    let pv_series = |series: &[(u32, f64, i64)], r: f64| -> f64 {
         let mut sum = 0.0;
         let factor = 1.0 + r;
-        for &(t, f, p) in dated_payments {
-            if p == 0 {
+        for &(t, f, amt) in series {
+            if amt == 0 {
                 continue;
             }
             let pow_t = factor.powi(t as i32);
@@ -140,18 +140,19 @@ fn solve_dated_apr_pct(
             if !denom.is_finite() || denom <= 0.0 {
                 continue;
             }
-            sum += (p as f64) / denom;
+            sum += (amt as f64) / denom;
         }
         sum
     };
+    let net_diff = |r: f64| -> f64 { pv_series(dated_payments, r) - pv_series(dated_advances, r) };
 
-    // Bracket root in [0.0, hi] where pv(lo) >= af >= pv(hi)
+    // Bracket root in [0.0, hi] where net_diff(lo) >= 0 >= net_diff(hi)
     let mut lo = 0.0_f64;
     let mut hi = 0.5_f64;
-    while pv(hi) > af && hi < 50.0 {
+    while net_diff(hi) > 0.0 && hi < 50.0 {
         hi *= 2.0;
     }
-    if pv(hi) > af {
+    if net_diff(hi) > 0.0 {
         return Err(format!(
             "TILA APR exceeds solver bracket ceiling (>{:.0}% APR); cannot compute without clamping",
             hi * periods_per_year * 100.0
@@ -159,7 +160,7 @@ fn solve_dated_apr_pct(
     }
     for _ in 0..80 {
         let mid = 0.5 * (lo + hi);
-        if pv(mid) > af {
+        if net_diff(mid) > 0.0 {
             lo = mid;
         } else {
             hi = mid;
@@ -190,11 +191,39 @@ fn build_tila_disclosure_from_dated_payments(
     if prepaid_finance_charge_cents < 0 || prepaid_finance_charge_cents >= principal_cents {
         return Err("Prepaid finance charge must be non-negative and less than principal".into());
     }
+    let af = principal_cents - prepaid_finance_charge_cents;
+    build_tila_disclosure_from_multi_advance(
+        principal_cents,
+        prepaid_finance_charge_cents,
+        &[(0, 0.0, af)],
+        schedule,
+        dated_payments,
+        periods_per_year,
+    )
+}
+
+fn build_tila_disclosure_from_multi_advance(
+    total_principal_cents: i64,
+    prepaid_finance_charge_cents: i64,
+    dated_advances: &[(u32, f64, i64)],
+    schedule: Vec<TilaPaymentRow>,
+    dated_payments: &[(u32, f64, i64)],
+    periods_per_year: f64,
+) -> Result<TilaDisclosure, String> {
+    if !(1..=MAX_MONETARY_CENTS).contains(&total_principal_cents) {
+        return Err(format!(
+            "Principal must be 1..{} for TILA disclosure",
+            MAX_MONETARY_CENTS
+        ));
+    }
+    if prepaid_finance_charge_cents < 0 || prepaid_finance_charge_cents >= total_principal_cents {
+        return Err("Prepaid finance charge must be non-negative and less than principal".into());
+    }
     if schedule.is_empty() {
         return Err("Schedule cannot be empty for TILA disclosure".into());
     }
 
-    let amount_financed_cents = principal_cents - prepaid_finance_charge_cents;
+    let amount_financed_cents = total_principal_cents - prepaid_finance_charge_cents;
     let mut total_of_payments_cents = 0i64;
     for r in &schedule {
         if r.payment_amount_cents < 0 {
@@ -205,7 +234,7 @@ fn build_tila_disclosure_from_dated_payments(
     }
     let finance_charge_cents =
         checked_sub_i64(total_of_payments_cents, amount_financed_cents, "financeChargeCents")?.max(0);
-    let apr_pct = solve_dated_apr_pct(amount_financed_cents, dated_payments, periods_per_year)?;
+    let apr_pct = solve_multi_advance_apr_pct(dated_advances, dated_payments, periods_per_year)?;
     let apr_bps_f = (apr_pct * 100.0).round();
     if !apr_bps_f.is_finite() || apr_bps_f < 0.0 || apr_bps_f > 9_007_199_254_740_991.0 {
         return Err("TILA APR basis points exceeded safe integer bounds".into());
@@ -292,6 +321,76 @@ pub fn generate_tila_disclosure_with_frequency(
         prepaid_finance_charge_cents,
         schedule,
         &dated,
+        periods_per_year,
+    )
+}
+
+/// Generate a TILA / Regulation Z Appendix J `(b)(8)` disclosure for loans with planned future advances
+/// disclosed at consummation (`sum_j A_j / ((1+f_j*i)(1+i)^w_j) = sum_k P_k / ((1+f_k*i)(1+i)^t_k)`).
+pub fn generate_tila_disclosure_dated_multi_advance(
+    start_date: Ymd,
+    initial_principal_cents: i64,
+    prepaid_finance_charge_cents: i64,
+    planned_advances: &[(Ymd, i64)],
+    schedule: Vec<TilaPaymentRow>,
+    periods_per_year: f64,
+) -> Result<TilaDisclosure, String> {
+    if !(1..=MAX_MONETARY_CENTS).contains(&initial_principal_cents) {
+        return Err(format!(
+            "Principal must be 1..{} for TILA disclosure",
+            MAX_MONETARY_CENTS
+        ));
+    }
+    if prepaid_finance_charge_cents < 0 || prepaid_finance_charge_cents >= initial_principal_cents {
+        return Err("Prepaid finance charge must be non-negative and less than principal".into());
+    }
+    if planned_advances.is_empty() {
+        return generate_tila_disclosure_dated(
+            start_date,
+            initial_principal_cents,
+            prepaid_finance_charge_cents,
+            schedule,
+            periods_per_year,
+        );
+    }
+    let dates = schedule
+        .iter()
+        .map(|r| Ymd::parse(&r.payment_date).ok_or_else(|| format!("Invalid TILA paymentDate: {}", r.payment_date)))
+        .collect::<Result<Vec<_>, String>>()?;
+    let dated_payments: Vec<(u32, f64, i64)> = schedule
+        .iter()
+        .zip(&dates)
+        .map(|(r, &d)| {
+            let (t, f) = unit_periods_appendix_j(start_date, d, &dates, periods_per_year);
+            (t, f, r.payment_amount_cents)
+        })
+        .collect();
+    let mut total_principal = initial_principal_cents;
+    let mut dated_advances: Vec<(u32, f64, i64)> =
+        vec![(0, 0.0, initial_principal_cents - prepaid_finance_charge_cents)];
+    for &(adv_date, amt) in planned_advances {
+        if adv_date < start_date {
+            return Err(format!(
+                "Planned advance date {} precedes loan startDate {}",
+                adv_date, start_date
+            ));
+        }
+        if !(1..=MAX_MONETARY_CENTS).contains(&amt) {
+            return Err(format!("Planned advance amount must be 1..{}", MAX_MONETARY_CENTS));
+        }
+        total_principal = checked_add_i64(total_principal, amt, "totalPlannedPrincipalCents")?;
+        if total_principal > MAX_MONETARY_CENTS {
+            return Err(format!("Total planned principal exceeds {}", MAX_MONETARY_CENTS));
+        }
+        let (w, f) = unit_periods_appendix_j(start_date, adv_date, &dates, periods_per_year);
+        dated_advances.push((w, f, amt));
+    }
+    build_tila_disclosure_from_multi_advance(
+        total_principal,
+        prepaid_finance_charge_cents,
+        &dated_advances,
+        schedule,
+        &dated_payments,
         periods_per_year,
     )
 }

@@ -166,6 +166,8 @@ fn golden_17_servicing_loans_match_every_cent_and_certify() {
                         payment: RateChangePaymentRule::Keep,
                         entered_date: None,
                         first_due_date: None,
+                        ignore_floor: false,
+                        ignore_cap: false,
                     });
                 }
                 "payment_change" => {

@@ -516,6 +516,8 @@ fn issue_128_exact_examples_and_rate_cut_all_three_models() {
         until: None,
         first_due_date: None,
         entered_date: None,
+        ignore_floor: false,
+        ignore_cap: false,
     };
     for bm in ALL_MODELS {
         let mut loan = base_loan(bm, 24, "2026-02-01");
@@ -593,6 +595,8 @@ fn issue_128_randomized_sweep_90_loans_all_models() {
                     until: None,
                     first_due_date: None,
                     entered_date: None,
+                    ignore_floor: false,
+                    ignore_cap: false,
                 });
             }
 

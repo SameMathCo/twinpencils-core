@@ -94,6 +94,8 @@ fn rate_ch(id: &str, eff: &str, pct: f64, until: Option<&str>, payment: RateChan
         until: until.map(|s| s.to_string()),
         payment,
         first_due_date: None,
+        ignore_floor: false,
+        ignore_cap: false,
     }
 }
 
@@ -630,6 +632,8 @@ fn issue_106_exact_table_both_orders_same_day_tie_and_modify() {
             set_aside_cents: Some(0),
             past_due_bills: twinpencils_core::servicing::ModifyPastDueBillsRule::Keep,
             reason: String::new(),
+            ignore_floor: false,
+            ignore_cap: false,
         },
     ];
     let r_m = evaluate_servicing_loan(&m).unwrap();
