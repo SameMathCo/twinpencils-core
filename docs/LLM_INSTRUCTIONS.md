@@ -9,7 +9,7 @@ Drop this snippet into `AGENTS.md`, `CLAUDE.md`, `.cursor/rules/`, or an agent s
 1. **Never do loan arithmetic in prose or JavaScript `Number` floats.**
    - Delegate amortization, interest accrual, payoff quotes, day-count year fractions, rounding forensics, DSI replay, fee ledgers, TILA APR, servicing allocation, verification, and discrepancy forensics to `twinpencils-core` (Rust) or `@samemathco/twinpencils-core` (JS/TS WASM).
 2. **Enforce exact integer units at every call boundary:**
-   - Money fields (`principalCents`, `amountCents`, `contractPaymentCents`, `unpaidFeesCents`, `originationFeeCents`, `balloonPaymentCents`, `smallBalanceCents`) are **integer cents** (`100000` = `$1,000.00`). Never pass dollar floats to `*Cents` fields.
+   - Money fields (`principalCents`, `amountCents`, `contractPaymentCents`, `unpaidFeesCents`, `originationFeeCents`, `balloonPaymentCents`, `smallBalanceCents`, `delinquencyThresholdCents`) are **integer cents** (`100000` = `$1,000.00`). Never pass dollar floats to `*Cents` fields.
    - Rate fields (`annualRateBps`, `rateFloorBps`, `rateCapBps`) are **integer basis points** (`1200` = `12.00%`, `525` = `5.25%`). When a contract needs sub-basis-point rates (e.g. `11.375%`), pass `annualRatePct: 11.375` (exact `10^-6` rate millionths; overrides `annualRateBps` when set).
    - Only `verifyLoan`, `verifyPortfolio`, `explainLoanDifferences`, and `explainPortfolioDifferences` accept USD dollar decimals (`loanAmount`, `amount`, `Posting`) and either fraction `annualInterestRate` (`0.09` = `9%`) OR percent `annualRatePct` (`9` = `9%`), rejecting sub-cent fractional values.
 3. **Initialize WASM explicitly in portable JS/TS code:**

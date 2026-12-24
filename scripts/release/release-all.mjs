@@ -3,10 +3,11 @@
  * Unified single-command release orchestrator for `SameMathCo/twinpencils-core`.
  *
  * Designed so an entire release (CI artifact download -> PR merge -> tag ->
- * crates.io dependency-order publish -> yank superseded crates -> CI-exact npm
- * publish -> npm deprecate -> live registry download + byte-for-byte SHA-256
- * verification + JS runtime smoke test -> GitHub Release with live checksums ->
- * issue comments & closing) executes under ONE approval of this executable.
+ * wait for release.yml verification gates & OIDC publish -> crates.io fallback
+ * publish -> yank superseded crates -> npm fallback publish -> npm deprecate ->
+ * live registry download + byte-for-byte SHA-256 verification + JS runtime
+ * smoke test -> GitHub Release with live checksums -> issue comments & closing)
+ * executes under ONE approval of this executable.
  *
  * Safe by default: runs in --dry-run mode unless --execute is explicitly passed.
  * Zero external dependencies (Node.js >= 20 built-ins only).
@@ -233,6 +234,66 @@ function buildPendingDeploymentApprovalPayload(pending, comment = 'Approved by r
   };
 }
 
+function evaluateReleaseGateJobs(jobs, { waitForPublishJob = false, runCompleted = false } = {}) {
+  const list = Array.isArray(jobs) ? jobs : [];
+  const gate1 = list.find((j) => typeof j?.name === 'string' && j.name.startsWith('Release Gate 1:'));
+  const gate2 = list.find((j) => typeof j?.name === 'string' && j.name.startsWith('Release Gate 2:'));
+  const publishJob = list.find(
+    (j) => typeof j?.name === 'string' && j.name.startsWith('Publish to crates.io & npm'),
+  );
+
+  for (const [label, job] of [
+    ['Release Gate 1', gate1],
+    ['Release Gate 2', gate2],
+  ]) {
+    if (job && job.status === 'completed' && job.conclusion !== 'success') {
+      return {
+        state: 'abort',
+        reason: `${label} failed with conclusion=${job.conclusion}`,
+        publishConclusion: publishJob?.conclusion ?? null,
+      };
+    }
+  }
+
+  const gatesPassed =
+    Boolean(gate1 && gate1.status === 'completed' && gate1.conclusion === 'success') &&
+    Boolean(gate2 && gate2.status === 'completed' && gate2.conclusion === 'success');
+  if (!gatesPassed) {
+    if (runCompleted) {
+      return {
+        state: 'abort',
+        reason: 'release.yml completed before Release Gate 1 and Release Gate 2 both succeeded',
+        publishConclusion: publishJob?.conclusion ?? null,
+      };
+    }
+    return { state: 'wait', reason: 'waiting for Release Gate 1 and Release Gate 2', publishConclusion: null };
+  }
+
+  if (waitForPublishJob) {
+    if (
+      runCompleted ||
+      (publishJob && (publishJob.status === 'completed' || publishJob.conclusion === 'skipped'))
+    ) {
+      return {
+        state: 'ready',
+        reason: 'gates passed and publish job finished',
+        publishConclusion: publishJob?.conclusion ?? null,
+      };
+    }
+    return {
+      state: 'wait',
+      reason: 'gates passed; waiting for OIDC publish job',
+      publishConclusion: null,
+    };
+  }
+
+  return {
+    state: 'ready',
+    reason: 'Release Gate 1 and Release Gate 2 succeeded',
+    publishConclusion: publishJob?.conclusion ?? null,
+  };
+}
+
 function sleepMs(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
@@ -371,8 +432,8 @@ function waitForNpmTarballUrl(pkg, version, npmCache, maxAttempts = 60, delayMs 
   throw new Error(`Timed out waiting for ${pkg}@${version} on registry.npmjs.org`);
 }
 
-function publishNpmViaOidc(opts, tag, ciTgzPath, workDir, npmCacheDir, ciNpmSha, prRunId) {
-  console.log(`  Waiting for tag ${tag} release.yml workflow to reach publish-registries gate...`);
+function waitForReleaseWorkflowAndOidc(opts, tag, ciTgzPath, workDir, npmCacheDir, ciNpmSha, prRunId) {
+  console.log(`  Waiting for tag ${tag} release.yml workflow to appear...`);
   let runId = null;
   for (let i = 0; i < 36; i += 1) {
     const raw = run('gh', [
@@ -393,11 +454,9 @@ function publishNpmViaOidc(opts, tag, ciTgzPath, workDir, npmCacheDir, ciNpmSha,
     sleepMs(5000);
   }
   if (!runId) {
-    console.warn(`  WARN: Could not locate release.yml push run for ${tag}; falling back to local npm publish.`);
-    run('npm', ['publish', ciTgzPath, '--access', 'public', '--cache', npmCacheDir], { capture: false });
-    return { expectedNpmSha: ciNpmSha, npmRunId: prRunId, usedOidc: false };
+    throw new Error(`Could not locate tag ${tag} release.yml push run; refusing to publish before verification gates run.`);
   }
-  console.log(`  Found release.yml run ${runId}; waiting for verification gates & pending deployment approval...`);
+  console.log(`  Found release.yml run ${runId}; waiting for Release Gate 1 & Gate 2 before any registry publish...`);
   let approved = false;
   for (let i = 0; i < 180; i += 1) {
     const infoRaw = run('gh', [
@@ -407,7 +466,14 @@ function publishNpmViaOidc(opts, tag, ciTgzPath, workDir, npmCacheDir, ciNpmSha,
     ], { allowFail: true });
     if (infoRaw.ok) {
       const info = JSON.parse(infoRaw.stdout);
-      if (!approved) {
+      const gateState = evaluateReleaseGateJobs(info.jobs, {
+        waitForPublishJob: opts.oidcNpm,
+        runCompleted: info.status === 'completed',
+      });
+      if (gateState.state === 'abort') {
+        throw new Error(`Aborting release: release.yml run ${runId} — ${gateState.reason}. Nothing was published from this script.`);
+      }
+      if (opts.oidcNpm && !approved) {
         const pdRaw = run('gh', [
           'api', `repos/${opts.repo}/actions/runs/${runId}/pending_deployments`,
         ], { allowFail: true });
@@ -431,40 +497,38 @@ function publishNpmViaOidc(opts, tag, ciTgzPath, workDir, npmCacheDir, ciNpmSha,
           }
         }
       }
-      if (info.status === 'completed') {
-        const alreadyLive = run(
+      if (gateState.state === 'ready') {
+        console.log(`  release.yml run ${runId} verification gates passed (${gateState.reason}).`);
+        const oidcDir = path.join(workDir, 'oidc-npm');
+        fs.mkdirSync(oidcDir, { recursive: true });
+        const dl = run('gh', [
+          'run', 'download', runId,
+          '--repo', opts.repo,
+          '-n', 'verified-release-npm',
+          '-D', oidcDir,
+        ], { allowFail: true });
+        const oidcTgzPath = path.join(oidcDir, `samemathco-twinpencils-core-${opts.version}.tgz`);
+        const verifiedTgzPath = dl.ok && fs.existsSync(oidcTgzPath) ? oidcTgzPath : ciTgzPath;
+        const verifiedNpmSha = verifiedTgzPath === oidcTgzPath ? sha256File(oidcTgzPath) : ciNpmSha;
+        const verifiedRunId = verifiedTgzPath === oidcTgzPath ? runId : prRunId;
+        const npmAlreadyLive = run(
           'npm',
           ['view', `@samemathco/twinpencils-core@${opts.version}`, 'version', '--cache', npmCacheDir],
           { allowFail: true },
         );
-        if (alreadyLive.ok && alreadyLive.stdout === opts.version) {
-          const oidcDir = path.join(workDir, 'oidc-npm');
-          fs.mkdirSync(oidcDir, { recursive: true });
-          const dl = run('gh', [
-            'run', 'download', runId,
-            '--repo', opts.repo,
-            '-n', 'verified-release-npm',
-            '-D', oidcDir,
-          ], { allowFail: true });
-          const oidcTgzPath = path.join(oidcDir, `samemathco-twinpencils-core-${opts.version}.tgz`);
-          if (dl.ok && fs.existsSync(oidcTgzPath)) {
-            const oidcSha = sha256File(oidcTgzPath);
-            console.log(`  release.yml run ${runId} published npm (OIDC --provenance)! Artifact SHA-256: ${oidcSha}`);
-            return { expectedNpmSha: oidcSha, npmRunId: runId, usedOidc: true };
-          }
-          console.warn(`  WARN: @samemathco/twinpencils-core@${opts.version} is live from run ${runId}, but verified-release-npm download failed; skipping SHA compare mismatch against PR tarball.`);
-          return { expectedNpmSha: null, npmRunId: runId, usedOidc: true };
-        }
-        console.warn(`  WARN: release.yml run ${runId} finished with conclusion=${info.conclusion} before publishing npm (e.g. OIDC Trusted Publisher not yet configured). Falling back to local npm publish of CI-verified tarball.`);
-        run('npm', ['publish', ciTgzPath, '--access', 'public', '--cache', npmCacheDir], { capture: false });
-        return { expectedNpmSha: ciNpmSha, npmRunId: prRunId, usedOidc: false };
+        const usedOidcNpm = Boolean(opts.oidcNpm && npmAlreadyLive.ok && npmAlreadyLive.stdout === opts.version);
+        return {
+          tgzPath: verifiedTgzPath,
+          expectedNpmSha: dl.ok && fs.existsSync(oidcTgzPath) ? verifiedNpmSha : (usedOidcNpm ? null : ciNpmSha),
+          npmRunId: verifiedRunId,
+          usedOidcNpm,
+          releaseRunId: runId,
+        };
       }
     }
     sleepMs(10000);
   }
-  console.warn(`  WARN: Timed out waiting for release.yml run ${runId}; falling back to local npm publish.`);
-  run('npm', ['publish', ciTgzPath, '--access', 'public', '--cache', npmCacheDir], { capture: false });
-  return { expectedNpmSha: ciNpmSha, npmRunId: prRunId, usedOidc: false };
+  throw new Error(`Timed out waiting for release.yml run ${runId} verification gates; refusing to publish unverified artifacts.`);
 }
 
 function runSelfTest() {
@@ -507,6 +571,20 @@ function runSelfTest() {
   ) {
     throw new Error(`Self-test failed: approval payload must use integer environment_ids (got ${approvalJson})`);
   }
+  // #161: Verify gate-first release workflow evaluator across all states.
+  const g1 = { name: 'Release Gate 1: Rust Clippy, 10k Properties, CLI & Standalone Crates', status: 'completed', conclusion: 'success' };
+  const g2 = { name: 'Release Gate 2: WASM Build, npm Pack, Schema, TypeScript & Runtime Checks', status: 'completed', conclusion: 'success' };
+  const g1Fail = { ...g1, conclusion: 'failure' };
+  const g2Fail = { ...g2, conclusion: 'failure' };
+  const g2Pend = { ...g2, status: 'in_progress', conclusion: null };
+  const pubPend = { name: 'Publish to crates.io & npm (OIDC Trusted Publishing + Live Verification)', status: 'waiting', conclusion: null };
+  const pubDone = { ...pubPend, status: 'completed', conclusion: 'failure' };
+  if (evaluateReleaseGateJobs([g1Fail, g2]).state !== 'abort') throw new Error('Self-test failed: gate1 fail must abort');
+  if (evaluateReleaseGateJobs([g1, g2Fail]).state !== 'abort') throw new Error('Self-test failed: gate2 fail must abort');
+  if (evaluateReleaseGateJobs([g1, g2Pend]).state !== 'wait') throw new Error('Self-test failed: pending gate2 must wait');
+  if (evaluateReleaseGateJobs([g1, g2, pubPend], { waitForPublishJob: true }).state !== 'wait') throw new Error('Self-test failed: pending publish job must wait under --oidc-npm');
+  if (evaluateReleaseGateJobs([g1, g2, pubDone], { waitForPublishJob: true }).state !== 'ready') throw new Error('Self-test failed: completed publish job must be ready under --oidc-npm');
+  if (evaluateReleaseGateJobs([g1, g2, pubPend], { waitForPublishJob: false }).state !== 'ready') throw new Error('Self-test failed: non-OIDC mode must proceed once gates pass');
   console.log(
     JSON.stringify(
       {
@@ -561,28 +639,29 @@ function main() {
       console.log(`  2. Squash-merge PR #${opts.pr} (currently ${ci.prState}) and fast-forward local main`);
     }
     console.log(`  3. Verify version agreement (${opts.version}), create & push annotated tag ${tag}`);
+    console.log(`  4. Wait for release.yml Release Gate 1 & Gate 2 to succeed BEFORE any registry publish${opts.oidcNpm ? ' (approving OIDC release environment when pending)' : ''}`);
     if (!opts.skipCrates) {
-      console.log(`  4. Publish crates.io in order: ${CRATES_IN_ORDER.join(' -> ')} (${opts.version})`);
+      console.log(`  5. Publish crates.io in order: ${CRATES_IN_ORDER.join(' -> ')} (${opts.version}) if not already published by OIDC`);
       if (opts.supersede) {
         console.log(`     Yank ${opts.supersede} on crates.io across all 3 crates`);
       }
     }
     if (!opts.skipNpm) {
       if (opts.oidcNpm) {
-        console.log(`  5. Publish exact CI-verified @samemathco/twinpencils-core@${opts.version} via release.yml OIDC Trusted Publishing (--provenance), with clean local fallback if not configured`);
+        console.log(`  6. Publish exact CI-verified @samemathco/twinpencils-core@${opts.version} to npm if not already published by OIDC --provenance`);
       } else {
-        console.log(`  5. Publish exact CI-verified @samemathco/twinpencils-core@${opts.version} to npm`);
+        console.log(`  6. Publish exact CI-verified @samemathco/twinpencils-core@${opts.version} to npm`);
       }
       if (opts.supersede) {
         console.log(`     Deprecate @samemathco/twinpencils-core@${opts.supersede} on npm`);
       }
     }
-    console.log(`  6. Download live registry tarballs, verify LIVE_NPM_SHA256 === CI_NPM_SHA256, run JS runtime smoke test`);
+    console.log(`  7. Download live registry tarballs, verify LIVE_NPM_SHA256 === CI_NPM_SHA256, run JS runtime smoke test`);
     if (!opts.skipGithubRelease) {
-      console.log(`  7. Create/update GitHub Release ${tag} with release-${tag}-tarballs.sha256 attached`);
+      console.log(`  8. Create/update GitHub Release ${tag} with release-${tag}-tarballs.sha256 attached`);
     }
     if (opts.closeIssues.length > 0) {
-      console.log(`  8. Comment on & close GitHub issues: ${opts.closeIssues.map((n) => `#${n}`).join(', ')}`);
+      console.log(`  9. Comment on & close GitHub issues: ${opts.closeIssues.map((n) => `#${n}`).join(', ')}`);
     }
     console.log('\nNo remote or local mutations performed.');
     return;
@@ -632,9 +711,17 @@ function main() {
   }
   run('git', ['push', 'origin', tag], { capture: false });
 
-  // 5. Publish crates.io in dependency order + yank superseded version
+  // 5. Wait for tag release.yml verification gates (and optional OIDC publish) BEFORE publishing from local (#161)
+  console.log(`\n[3/8] Waiting for release.yml verification gates for ${tag}...`);
+  const rel = waitForReleaseWorkflowAndOidc(opts, tag, ciTgzPath, workDir, npmCacheDir, ciNpmSha, ci.runId);
+  const effectiveTgzPath = rel.tgzPath;
+  const expectedNpmSha = rel.expectedNpmSha;
+  const npmRunId = rel.npmRunId;
+  const usedOidc = rel.usedOidcNpm;
+
+  // 6. Publish crates.io in dependency order (only if OIDC didn't already publish) + yank superseded version
   if (!opts.skipCrates) {
-    console.log(`\n[3/8] Publishing Rust crates (${opts.version}) to crates.io...`);
+    console.log(`\n[4/8] Publishing Rust crates (${opts.version}) to crates.io (fallback if not already live via OIDC)...`);
     for (const crate of CRATES_IN_ORDER) {
       if (isCratePublished(crate, opts.version)) {
         console.log(`  ${crate}@${opts.version} already published on crates.io; skipping.`);
@@ -649,32 +736,26 @@ function main() {
       }
     }
     if (opts.supersede) {
-      console.log(`\n[4/8] Yanking superseded crates (${opts.supersede}) on crates.io...`);
+      console.log(`  Yanking superseded crates (${opts.supersede}) on crates.io...`);
       for (const crate of CRATES_IN_ORDER) {
         run('cargo', ['yank', '--version', opts.supersede, crate], { capture: false });
       }
     }
   }
 
-  // 6. Publish CI-verified npm tarball + deprecate superseded version
-  let expectedNpmSha = ciNpmSha;
-  let npmRunId = ci.runId;
-  let usedOidc = false;
+  // 7. Publish CI-verified npm tarball (only if OIDC didn't already publish) + deprecate superseded version
   if (!opts.skipNpm) {
-    console.log(`\n[5/8] Publishing CI-verified @samemathco/twinpencils-core@${opts.version} to npm...`);
+    console.log(`\n[5/8] Publishing CI-verified @samemathco/twinpencils-core@${opts.version} to npm (fallback if not already live via OIDC)...`);
     const alreadyOnNpm = run(
       'npm',
       ['view', `@samemathco/twinpencils-core@${opts.version}`, 'version', '--cache', npmCacheDir],
       { allowFail: true },
     );
     if (alreadyOnNpm.ok && alreadyOnNpm.stdout === opts.version) {
-      console.log(`  @samemathco/twinpencils-core@${opts.version} already published on npm; skipping.`);
-    } else if (opts.oidcNpm) {
-      ({ expectedNpmSha, npmRunId, usedOidc } = publishNpmViaOidc(
-        opts, tag, ciTgzPath, workDir, npmCacheDir, ciNpmSha, ci.runId,
-      ));
+      console.log(`  @samemathco/twinpencils-core@${opts.version} already published on npm${usedOidc ? ' (via OIDC --provenance)' : ''}; skipping.`);
     } else {
-      run('npm', ['publish', ciTgzPath, '--access', 'public', '--cache', npmCacheDir], {
+      console.warn(`  WARN: OIDC publish did not publish @samemathco/twinpencils-core@${opts.version} (e.g. Trusted Publisher not yet configured). Publishing verified CI tarball ${effectiveTgzPath} (run ${npmRunId}).`);
+      run('npm', ['publish', effectiveTgzPath, '--access', 'public', '--cache', npmCacheDir], {
         capture: false,
       });
     }

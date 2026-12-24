@@ -74,11 +74,29 @@ fn issue_156_mid_period_credit_counts_and_certifies() {
             "amountCents": -50_000
         }]
     });
-    for m in MODELS {
-        assert_eq!(summary(m, "2026-02-01", 0, more.clone())["payoffQuoteCents"], 960_000, "{m}");
+    for (m, expected) in [
+        ("DAILY_SIMPLE_INTEREST", 959_840),
+        ("MONTHLY_ON_BALANCE", 959_500),
+        ("AMORTIZED", 960_000),
+    ] {
+        assert_eq!(summary(m, "2026-02-01", 0, more.clone())["payoffQuoteCents"], expected, "{m}");
         let c = certify_servicing_loan(&loan(m, "2026-02-01", 0, more.clone())).unwrap();
         assert_eq!(c.status, "CERTIFIED", "{m}: {:?}", c.invariants);
     }
+    let mob_by_days = json!({
+        "partialMonths": { "periodLength": "WHOLE", "extraPrincipal": "BY_DAYS" },
+        "interestAdjustments": [{
+            "id": "goodwill",
+            "effectiveDate": "2026-01-20",
+            "amountCents": -50_000
+        }]
+    });
+    assert_eq!(
+        summary("MONTHLY_ON_BALANCE", "2026-02-01", 0, mob_by_days.clone())["payoffQuoteCents"],
+        959_816
+    );
+    let c_bd = certify_servicing_loan(&loan("MONTHLY_ON_BALANCE", "2026-02-01", 0, mob_by_days)).unwrap();
+    assert_eq!(c_bd.status, "CERTIFIED", "MOB BY_DAYS: {:?}", c_bd.invariants);
 }
 
 #[test]
