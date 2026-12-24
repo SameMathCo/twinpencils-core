@@ -106,7 +106,8 @@ pub fn verify_servicing_report_invariants(
         || s.total_scheduled_fees_cents < 0
         || s.total_paid_cents < 0
         || s.total_paid_principal_cents < 0
-        || s.total_paid_interest_cents < 0
+        || s.total_paid_interest_cents
+            < -s.unused_interest_credit_cents.saturating_add(s.unearned_interest_paid_cents)
         || s.total_paid_fees_cents < 0
         || s.total_past_due_cents < 0
         || s.unpaid_fees_cents < 0
@@ -1251,7 +1252,7 @@ fn verify_payoff_invariant(
         );
     }
 
-    // 2. Core payoff identity: payoff_quote == max(0, remaining_principal + set_aside + unpaid_accrued_interest - unearned_interest_paid) + unpaid_fees (- unused_interest_credit when open in MOB) - origination_fee_rebate (#74, #80, #96, #145 Missing #4)
+    // 2. Core payoff identity: payoff_quote == max(0, remaining_principal + set_aside + unpaid_accrued_interest - unearned_interest_paid) + unpaid_fees (- unused_interest_credit when open) - origination_fee_rebate (#74, #80, #96, #145 Missing #4, #150)
     let raw_p_and_i = s
         .remaining_principal_cents
         .checked_add(s.set_aside_cents)
@@ -1259,9 +1260,8 @@ fn verify_payoff_invariant(
         .and_then(|v| v.checked_sub(s.unearned_interest_paid_cents))
         .map(|v| v.max(0));
     let raw_sum = raw_p_and_i.and_then(|v| v.checked_add(s.unpaid_fees_cents));
-    let pre_rebate_sum = if input.billing_model == BillingModel::MonthlyOnBalance
-        && !report.highlights.is_paid_in_full
-        && s.remaining_principal_cents > 0
+    let pre_rebate_sum = if !report.highlights.is_paid_in_full
+        && (s.remaining_principal_cents > 0 || s.set_aside_cents > 0)
         && s.unused_interest_credit_cents > 0
     {
         raw_sum.map(|v| (v - s.unused_interest_credit_cents).max(s.unpaid_fees_cents))
@@ -2067,6 +2067,7 @@ fn verify_payoff_invariant(
                 })
             });
             if !has_forgive && !has_cap_sa_or_mod && s.written_off_small_balance_cents == 0 && !has_forward_cash_refund {
+                let mut dsi_unused_credit_total = 0i64;
                 // #145 Missing #4: If early-settled with origination fee rebate, credit closing deposit's prin/int.
                 let last_applied_dep_id = if report.highlights.is_paid_in_full && s.origination_fee_rebate_cents > 0 {
                     report
@@ -2113,11 +2114,43 @@ fn verify_payoff_invariant(
                         }
                     }
                     let avail_int = unpaid_int.max(0);
+                    let mut dsi_credit_this_dep = 0i64;
+                    if t.allocated_interest_cents < 0 {
+                        let req_cr = -t.allocated_interest_cents;
+                        let max_cr = (-unpaid_int - at_end_int).max(0).min(prin);
+                        if t.allocated_principal_cents != prin || req_cr > max_cr {
+                            return (
+                                false,
+                                format!(
+                                    "DSI deposit {} applied invalid negative interest credit ({}¢, max={}¢, prin={}/{}).",
+                                    t.deposit_id, t.allocated_interest_cents, max_cr, t.allocated_principal_cents, prin
+                                ),
+                            );
+                        }
+                        dsi_credit_this_dep = req_cr;
+                        dsi_unused_credit_total = dsi_unused_credit_total.saturating_add(req_cr);
+                    } else if prin > 0
+                        && t.allocated_principal_cents == prin
+                        && unpaid_int.saturating_add(at_end_int) < 0
+                        && !input.deposits.iter().find(|d| d.id == t.deposit_id).is_some_and(|d| {
+                            d.apply_to.len() == 1 && d.apply_to[0].eq_ignore_ascii_case("PRINCIPAL")
+                        })
+                    {
+                        return (
+                            false,
+                            format!(
+                                "DSI deposit {} closed loan while dropping negative interest credit ({}¢).",
+                                t.deposit_id,
+                                unpaid_int.saturating_add(at_end_int)
+                            ),
+                        );
+                    }
+                    let dsi_int_pay = t.allocated_interest_cents.saturating_add(dsi_credit_this_dep);
                     if t.allocated_principal_cents > prin
-                        || (t.allocated_interest_cents > avail_int
+                        || (dsi_int_pay > avail_int
                             && !(at_end_int > 0
                                 && t.allocated_principal_cents == prin
-                                && t.allocated_interest_cents <= avail_int.saturating_add(at_end_int)))
+                                && dsi_int_pay <= avail_int.saturating_add(at_end_int)))
                     {
                         return (
                             false,
@@ -2127,7 +2160,10 @@ fn verify_payoff_invariant(
                             ),
                         );
                     }
-                    if t.allocated_interest_cents > avail_int {
+                    if dsi_credit_this_dep > 0 {
+                        at_end_int = 0;
+                        unpaid_int = 0;
+                    } else if t.allocated_interest_cents > avail_int {
                         let from_at_end = t.allocated_interest_cents - avail_int;
                         at_end_int -= from_at_end;
                         unpaid_int -= avail_int;
@@ -2156,17 +2192,26 @@ fn verify_payoff_invariant(
                 if at_end_int > 0 {
                     unpaid_int = unpaid_int.saturating_add(at_end_int);
                 }
+                if prin > 0 && unpaid_int < 0 {
+                    let open_cr = (-unpaid_int).min(prin);
+                    dsi_unused_credit_total = dsi_unused_credit_total.saturating_add(open_cr);
+                }
                 let eff_unpaid_int = unpaid_int.max(0);
-                let expected_payoff = prin
+                let raw_payoff = prin
                     .checked_add(eff_unpaid_int)
-                    .and_then(|v| v.checked_add(s.unpaid_fees_cents))
-                    .map(|v| {
-                        if !report.highlights.is_paid_in_full {
-                            (v - s.origination_fee_rebate_cents).max(0)
-                        } else {
-                            v
-                        }
-                    });
+                    .and_then(|v| v.checked_add(s.unpaid_fees_cents));
+                let expected_payoff = if prin > 0 && dsi_unused_credit_total > 0 {
+                    raw_payoff.map(|v| (v - dsi_unused_credit_total).max(s.unpaid_fees_cents))
+                } else {
+                    raw_payoff
+                }
+                .map(|v| {
+                    if !report.highlights.is_paid_in_full {
+                        (v - s.origination_fee_rebate_cents).max(0)
+                    } else {
+                        v
+                    }
+                });
                 let mut trace_overpayment = 0i64;
                 for t in report.deposit_traces.iter().filter(|t| t.active && t.applied_as_of_snapshot) {
                     match trace_overpayment.checked_add(t.unallocated_excess_cents) {
@@ -2176,6 +2221,7 @@ fn verify_payoff_invariant(
                 }
                 if prin != s.remaining_principal_cents
                     || eff_unpaid_int != s.accrued_interest_to_snapshot_cents
+                    || dsi_unused_credit_total != s.unused_interest_credit_cents
                     || expected_payoff != Some(s.payoff_quote_cents)
                     || trace_overpayment != s.unallocated_overpayment_cents
                     || report.highlights.overpayment_cents != s.unallocated_overpayment_cents
@@ -2183,13 +2229,15 @@ fn verify_payoff_invariant(
                     return (
                         false,
                         format!(
-                            "DSI ledger mismatch: expected(prin={}, unpaidInt={}, payoff={:?}, overpay={}) != summary(prin={}, unpaidInt={}, payoff={}, overpay={}).",
+                            "DSI ledger mismatch: expected(prin={}, unpaidInt={}, credit={}, payoff={:?}, overpay={}) != summary(prin={}, unpaidInt={}, credit={}, payoff={}, overpay={}).",
                             prin,
                             eff_unpaid_int,
+                            dsi_unused_credit_total,
                             expected_payoff,
                             trace_overpayment,
                             s.remaining_principal_cents,
                             s.accrued_interest_to_snapshot_cents,
+                            s.unused_interest_credit_cents,
                             s.payoff_quote_cents,
                             s.unallocated_overpayment_cents
                         ),
@@ -2706,7 +2754,7 @@ fn verify_payoff_invariant(
                         };
                         let net_cash = t.net_applied_cents + t.unallocated_excess_cents;
                         let quote_int = unpaid_int + mob_at_end_int + stub_preview;
-                        let eff_prin = if quote_int < 0 && input.credit_unused_days_on_payoff && stub_preview < 0 {
+                        let eff_prin = if quote_int < 0 {
                             (prin + quote_int).max(0)
                         } else {
                             prin
@@ -2737,6 +2785,12 @@ fn verify_payoff_invariant(
                                 unpaid_int += mob_at_end_int;
                                 mob_at_end_int = 0;
                                 mob_at_end_rel = true;
+                            }
+                            if unpaid_int < 0 {
+                                let extra_cr = (-unpaid_int).min((prin - unused_credit_this_dep).max(0));
+                                mob_unused_credit_total += extra_cr;
+                                unused_credit_this_dep += extra_cr;
+                                unpaid_int = 0;
                             }
                             last_assessed = eff;
                             paid_early = true;
@@ -2831,7 +2885,23 @@ fn verify_payoff_invariant(
                         }
                     }
 
-                    // Issue #74: When closing with an unused-day credit, trace.allocated_interest_cents is offset by -unused_credit_this_dep
+                    // Issue #74 & #150: When closing with an unused-day or excess interest credit, trace.allocated_interest_cents is offset by -unused_credit_this_dep
+                    if prin > 0
+                        && t.allocated_principal_cents - caught_up_prin == prin
+                        && unpaid_int.saturating_add(mob_at_end_int) < 0
+                        && t.allocated_interest_cents >= 0
+                        && unused_credit_this_dep == 0
+                        && !(dep_order.len() == 1 && dep_order[0] == "PRINCIPAL")
+                    {
+                        return (
+                            false,
+                            format!(
+                                "MONTHLY_ON_BALANCE deposit {} closed loan while dropping negative interest credit ({}¢).",
+                                t.deposit_id,
+                                unpaid_int.saturating_add(mob_at_end_int)
+                            ),
+                        );
+                    }
                     let mob_int_pay = t.allocated_interest_cents + unused_credit_this_dep;
                     let mob_avail_int = unpaid_int.max(0);
                     if mob_int_pay > mob_avail_int
@@ -2951,6 +3021,10 @@ fn verify_payoff_invariant(
                 }
                 if mob_at_end_int > 0 {
                     unpaid_int = unpaid_int.saturating_add(mob_at_end_int);
+                }
+                if !paid_early && prin > 0 && unpaid_int < 0 {
+                    let open_cr = (-unpaid_int).min(prin);
+                    mob_unused_credit_total += open_cr;
                 }
 
                 let eff_unpaid_int = unpaid_int.max(0);
@@ -3119,6 +3193,53 @@ fn verify_payoff_invariant(
                 None
             };
             if let Some(reason) = amort_skip_reason {
+                // Issue #150: Independently verify unusedInterestCreditCents on simple open AMORTIZED loans
+                // with interestAdjustments (no deposits, mods, rates, changes, or opening) so dropped-credit
+                // regressions cannot slip past the AMORTIZED_INTEREST_ADJUSTMENT fast skip.
+                if reason == "AMORTIZED_INTEREST_ADJUSTMENT"
+                    && input.deposits.iter().all(|d| !d.active)
+                    && input.balance_modifications.is_empty()
+                    && input.rate_overrides.is_empty()
+                    && input.changes.is_empty()
+                    && input.opening.is_none()
+                    && !input.interest_adjustment_credit_to_principal
+                {
+                    let net_adj: i64 = input
+                        .interest_adjustments
+                        .iter()
+                        .filter(|a| {
+                            is_known(&a.entered_date)
+                                && Ymd::parse(&a.effective_date).is_some_and(|d| d <= snapshot)
+                        })
+                        .map(|a| a.amount_cents)
+                        .fold(0i64, i64::saturating_add);
+                    let billed_int: i64 = report
+                        .bills
+                        .iter()
+                        .filter(|b| Ymd::parse(&b.due_date).is_some_and(|d| d <= snapshot))
+                        .map(|b| b.scheduled_interest_cents)
+                        .fold(0i64, i64::saturating_add);
+                    let stub_int: i64 = report
+                        .accrual_lines
+                        .iter()
+                        .filter(|l| l.note.as_deref() == Some("Amortized stub accrual"))
+                        .map(|l| l.interest_cents)
+                        .fold(0i64, i64::saturating_add);
+                    let gross_int = billed_int.saturating_add(stub_int);
+                    let net_signed = gross_int.saturating_add(net_adj);
+                    let exp_unused = (-net_signed)
+                        .max(0)
+                        .min(s.remaining_principal_cents.saturating_add(s.set_aside_cents));
+                    if s.unused_interest_credit_cents != exp_unused {
+                        return (
+                            false,
+                            format!(
+                                "AMORTIZED unused interest credit mismatch: expected {}¢ (grossInt={}¢ + netAdj={}¢) != summary.unusedInterestCreditCents {}¢.",
+                                exp_unused, gross_int, net_adj, s.unused_interest_credit_cents
+                            ),
+                        );
+                    }
+                }
                 // Payoff identity (step 2) and non-negative conservation already verified above.
                 skipped_checks.push(format!("INV_PAYOFF_IDENTITY:independent_recompute({})", reason));
                 return (

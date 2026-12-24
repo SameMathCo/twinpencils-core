@@ -193,12 +193,13 @@ function parseArgs(argv) {
   return opts;
 }
 
-function run(cmd, args, { cwd = REPO_ROOT, capture = true, allowFail = false } = {}) {
+function run(cmd, args, { cwd = REPO_ROOT, capture = true, allowFail = false, input = undefined } = {}) {
   try {
     const out = execFileSync(cmd, args, {
       cwd,
       encoding: 'utf8',
-      stdio: capture ? ['ignore', 'pipe', 'pipe'] : 'inherit',
+      input,
+      stdio: capture ? [input !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'] : (input !== undefined ? ['pipe', 'inherit', 'inherit'] : 'inherit'),
     });
     return { ok: true, stdout: (out ?? '').trim() };
   } catch (err) {
@@ -219,6 +220,17 @@ function sha256File(filePath) {
   const hash = crypto.createHash('sha256');
   hash.update(fs.readFileSync(filePath));
   return hash.digest('hex');
+}
+
+function buildPendingDeploymentApprovalPayload(pending, comment = 'Approved by release-all.mjs --oidc-npm') {
+  const environmentIds = (Array.isArray(pending) ? pending : [])
+    .map((p) => Number(p?.environment?.id))
+    .filter((n) => Number.isSafeInteger(n) && n > 0);
+  return {
+    environment_ids: environmentIds,
+    state: 'approved',
+    comment,
+  };
 }
 
 function sleepMs(ms) {
@@ -402,21 +414,14 @@ function publishNpmViaOidc(opts, tag, ciTgzPath, workDir, npmCacheDir, ciNpmSha,
         if (pdRaw.ok) {
           const pending = JSON.parse(pdRaw.stdout);
           if (Array.isArray(pending) && pending.length > 0) {
-            const envArgs = [];
-            for (const p of pending) {
-              if (p.environment?.id != null) {
-                envArgs.push('-f', `environment_ids[]=${p.environment.id}`);
-              }
-            }
-            if (envArgs.length > 0) {
+            const payload = buildPendingDeploymentApprovalPayload(pending);
+            if (payload.environment_ids.length > 0) {
               console.log(`  Approving pending release environment deployment for run ${runId}...`);
               const app = run('gh', [
                 'api', '--method', 'POST',
                 `repos/${opts.repo}/actions/runs/${runId}/pending_deployments`,
-                ...envArgs,
-                '-f', 'state=approved',
-                '-f', 'comment=Approved by release-all.mjs --oidc-npm',
-              ], { allowFail: true });
+                '--input', '-',
+              ], { allowFail: true, input: JSON.stringify(payload) });
               if (app.ok) {
                 approved = true;
               } else {
@@ -486,6 +491,21 @@ function runSelfTest() {
   }
   if (!threw) {
     throw new Error('Self-test failed: invalid semver did not throw');
+  }
+  const approvalPayload = buildPendingDeploymentApprovalPayload([
+    { environment: { id: 31786735991 } },
+    { environment: { id: '31786735992' } },
+    { environment: { id: 'not-a-number' } },
+  ]);
+  const approvalJson = JSON.stringify(approvalPayload);
+  const decoded = JSON.parse(approvalJson);
+  if (
+    !Array.isArray(decoded.environment_ids)
+    || decoded.environment_ids.length !== 2
+    || !decoded.environment_ids.every((n) => typeof n === 'number' && Number.isSafeInteger(n))
+    || decoded.state !== 'approved'
+  ) {
+    throw new Error(`Self-test failed: approval payload must use integer environment_ids (got ${approvalJson})`);
   }
   console.log(
     JSON.stringify(

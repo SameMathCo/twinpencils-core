@@ -1490,7 +1490,7 @@ export interface ServicingSummary {
   projectedPayoffDate?: string | null;
   projectedFinalPaymentCents?: number | null;
   projectedRemainingPayments: number;
-  /** Unused-day interest credit under `MONTHLY_ON_BALANCE` with `creditUnusedDaysOnPayoff: true`. */
+  /** Unused interest credit applied against payoff (MOB early-payoff unused days, or excess unapplied interest credit from negative `interestAdjustments`/`FORGIVE`/opening across all 3 models, #74, #150). */
   unusedInterestCreditCents: number;
   /** Total early installment cash held unapplied until its due date under `earlyInstallments: 'ON_DUE_DATE'`. */
   heldEarlyPaymentsCents: number;
