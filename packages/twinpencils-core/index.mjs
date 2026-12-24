@@ -219,9 +219,16 @@ export function simulateRoundingLifecycle(input) {
   return JSON.parse(simulate_rounding_lifecycle_json(JSON.stringify(input)));
 }
 
-export function inferRoundingPolicy(principalCents, annualRateBps, termMonths, observedInterestCents, annualRatePct) {
+export function inferRoundingPolicy(
+  principalCents,
+  annualRateBps,
+  termMonths,
+  observedInterestCents,
+  annualRatePct,
+  contractPaymentCents,
+) {
   assertReady();
-  const sig = 'inferRoundingPolicy(principalCents, annualRateBps, termMonths, observedInterestCents, annualRatePct?)';
+  const sig = 'inferRoundingPolicy(principalCents, annualRateBps, termMonths, observedInterestCents, annualRatePct?, contractPaymentCents?)';
   assertPositionalNumber(principalCents, 'principalCents', sig);
   assertPositionalNumber(annualRateBps, 'annualRateBps', sig);
   assertPositionalNumber(termMonths, 'termMonths', sig);
@@ -229,8 +236,16 @@ export function inferRoundingPolicy(principalCents, annualRateBps, termMonths, o
     throw new TypeError(`${sig}: expected number[] for \`observedInterestCents\``);
   }
   if (annualRatePct !== undefined) assertPositionalNumber(annualRatePct, 'annualRatePct', sig);
+  if (contractPaymentCents !== undefined) assertPositionalNumber(contractPaymentCents, 'contractPaymentCents', sig);
   return JSON.parse(
-    infer_rounding_policy_json(principalCents, annualRateBps, termMonths, JSON.stringify(observedInterestCents), annualRatePct),
+    infer_rounding_policy_json(
+      principalCents,
+      annualRateBps,
+      termMonths,
+      JSON.stringify(observedInterestCents),
+      annualRatePct,
+      contractPaymentCents,
+    ),
   );
 }
 

@@ -96,6 +96,8 @@ fn issue_65_two_list_rate_and_suspension_exact_and_order_independent() {
         until: until.map(|s| s.into()),
         payment: RateChangePaymentRule::Keep,
         first_due_date: None,
+        ignore_floor: false,
+        ignore_cap: false,
     };
 
     // Exact 6 cases from Issue #65 across ALL THREE billing models
@@ -425,6 +427,8 @@ fn issue_68_live_recalculate_and_reduce_by_interest_saved_with_opening_parity() 
         until: None,
         payment: RateChangePaymentRule::ReduceByInterestSaved,
         first_due_date: None,
+        ignore_floor: false,
+        ignore_cap: false,
     }];
     let r_scra = evaluate_servicing_loan(&scra).unwrap();
     let jul_due = r_scra.bills.iter().find(|b| b.due_date == "2026-07-01").unwrap().total_due_cents;
@@ -452,6 +456,8 @@ fn issue_68_live_recalculate_and_reduce_by_interest_saved_with_opening_parity() 
         until: None,
         payment: RateChangePaymentRule::Recalculate,
         first_due_date: None,
+        ignore_floor: false,
+        ignore_cap: false,
     }];
     let mut full24 = l24.clone();
     full24.snapshot_date = "2026-05-05".into();
@@ -508,7 +514,8 @@ fn issue_69_all_seven_closing_snapshot_to_opening_handoff_cases_and_exact_carry(
                 | ServicingChange::Cancel { effective_date, .. }
                 | ServicingChange::AddToPrincipal { effective_date, .. }
                 | ServicingChange::SetAside { effective_date, .. }
-                | ServicingChange::Modify { effective_date, .. } => effective_date.as_str(),
+                | ServicingChange::Modify { effective_date, .. }
+                | ServicingChange::Frequency { effective_date, .. } => effective_date.as_str(),
             }
         }
         let up_to_ch: Vec<_> = changes.iter().filter(|c| ch_eff(c) <= stop).cloned().collect();
@@ -601,6 +608,8 @@ fn issue_69_all_seven_closing_snapshot_to_opening_handoff_cases_and_exact_carry(
         until: None,
         payment: RateChangePaymentRule::Keep,
         first_due_date: None,
+        ignore_floor: false,
+        ignore_cap: false,
     }];
     let stopped = vec![ServicingChange::AccrualSuspend {
         id: "S".into(),

@@ -727,6 +727,8 @@ fn issue_136_samemonth_pairwise_matrix_and_set_aside_extra() {
             until: None,
             payment: RateChangePaymentRule::Recalculate,
             first_due_date: None,
+            ignore_floor: false,
+            ignore_cap: false,
         }),
         "rateKeep" => l.changes.push(ServicingChange::Rate {
             id: format!("rk{day}"),
@@ -737,6 +739,8 @@ fn issue_136_samemonth_pairwise_matrix_and_set_aside_extra() {
             until: None,
             payment: RateChangePaymentRule::Keep,
             first_due_date: None,
+            ignore_floor: false,
+            ignore_cap: false,
         }),
         "rateOverride" => l.rate_overrides.push(ServicingRateOverride {
             effective_date: day.into(),

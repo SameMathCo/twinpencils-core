@@ -418,6 +418,8 @@ fn issue_34_35_36_changes_onboarding_handoff_early_installments_and_small_balanc
                 payment: RateChangePaymentRule::ReduceByInterestSaved,
                 entered_date: None,
                 first_due_date: None,
+                ignore_floor: false,
+                ignore_cap: false,
             },
             ServicingChange::Term {
                 id: "EXT-1".into(),

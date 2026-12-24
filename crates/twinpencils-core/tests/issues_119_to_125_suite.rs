@@ -135,6 +135,8 @@ fn flat_late_rule(grace_days: u32, flat_cents: i64, apply_to_loan: bool) -> Serv
         apply_to_loan,
         assess_on_skipped: false,
         assess_while_suspended: false,
+        holiday_calendar: None,
+        custom_holidays: Vec::new(),
     }
 }
 
@@ -450,6 +452,8 @@ fn issue_120_exact_four_examples_all_models() {
             past_due_bills: ModifyPastDueBillsRule::Clear,
             set_aside_cents: Some(100_000),
             reason: String::new(),
+            ignore_floor: false,
+            ignore_cap: false,
         }];
         let r1 = evaluate_servicing_loan(&l1).unwrap();
         let m = &r1.modifications[0];
@@ -610,6 +614,8 @@ fn issue_120_randomized_find_modification_terms_minimal_relief() {
                         past_due_bills: ModifyPastDueBillsRule::Clear,
                         set_aside_cents: if sa > 0 { Some(sa) } else { None },
                         reason: String::new(),
+                        ignore_floor: false,
+                        ignore_cap: false,
                     });
                     evaluate_servicing_loan(&c).unwrap().modifications[0].payment_cents
                 };
@@ -1070,6 +1076,8 @@ fn issue_123_exact_four_cases_plus_bonus_a_and_b() {
         first_due_date: None,
         until: None,
         payment: RateChangePaymentRule::Recalculate,
+        ignore_floor: false,
+        ignore_cap: false,
     }];
     assert_certified(&bb, "#123 Bonus B");
     assert_eq!(pay_listed_open_bills(&bb, "2027-01-01"), 0, "#123 Bonus B closure");
@@ -1304,6 +1312,8 @@ fn issue_125_exact_three_examples_scra_warning_and_sweep() {
             first_due_date: Some("2026-07-01".into()),
             until: None,
             payment: RateChangePaymentRule::Recalculate,
+            ignore_floor: false,
+            ignore_cap: false,
         }];
         let rr = evaluate_servicing_loan(&r_ch).unwrap();
         assert_eq!(rr.bills[2..5].iter().map(|b| b.total_due_cents).collect::<Vec<_>>(), vec![88_849, 88_849, 88_849], "#125.2 {bm:?} Apr-Jun");
@@ -1326,6 +1336,8 @@ fn issue_125_exact_three_examples_scra_warning_and_sweep() {
         first_due_date: Some("2026-07-01".into()),
         until: None,
         payment: RateChangePaymentRule::ReduceByInterestSaved,
+        ignore_floor: false,
+        ignore_cap: false,
     }];
     let rs = evaluate_servicing_loan(&scra).unwrap();
     assert!(
@@ -1362,6 +1374,8 @@ fn issue_125_exact_three_examples_scra_warning_and_sweep() {
                 first_due_date: Some(fd.clone()),
                 until: None,
                 payment: RateChangePaymentRule::Recalculate,
+                ignore_floor: false,
+                ignore_cap: false,
             }
         } else {
             ServicingChange::Term {

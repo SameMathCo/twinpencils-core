@@ -34,6 +34,9 @@ pub enum DsiInterestRoundingRule {
     /// booking `round(exact_since_due_date) - booked_since_due_date` at each payment and due date,
     /// resetting to zero on every billing due date.
     WithinBillingPeriod,
+    /// Keep the exact fractional cent carried forward across payments whenever unpaid interest remains
+    /// (`unpaid_interest_cents > 0`), rounding only once when interest is finally paid (#145 Missing #8).
+    KeepFraction,
 }
 
 /// One hand-checkable interest accrual stretch (dates, days, principal, rate, convention, amount).
@@ -307,6 +310,16 @@ impl DsiExactCarry {
             .checked_mul(den)?
             .checked_add(self.rem_num as i128)?;
         Some((num, den))
+    }
+
+    /// Normalize carry to retain only the fractional cent remainder `rem_num / rem_den` (`booked_cents = 0`),
+    /// used by `DsiInterestRoundingRule::KeepFraction` (#145 Missing #8).
+    pub(crate) fn keep_fraction_only(self) -> Self {
+        Self {
+            rem_num: self.rem_num,
+            rem_den: self.rem_den,
+            booked_cents: 0,
+        }
     }
 }
 
@@ -967,11 +980,13 @@ pub fn replay_dsi_loan(input: &DsiInput) -> Result<DsiReport, String> {
     let mut unpaid_interest = input.opening_unpaid_interest_cents;
     let mut last_date = start;
     let mut wbp_state = WithinBillingPeriodAccrual::new();
+    let mut keep_carry: Option<DsiExactCarry> = None;
 
     let accrue_span = |prin: i64,
                        from: Ymd,
                        to: Ymd,
-                       wbp: &mut WithinBillingPeriodAccrual|
+                       wbp: &mut WithinBillingPeriodAccrual,
+                       kc: &mut Option<DsiExactCarry>|
      -> Result<(i64, i64), String> {
         if input.interest_rounding_rule == DsiInterestRoundingRule::PerPayment {
             let eff_anchor = if input.convention == DayCountConvention::ActualActualIcma {
@@ -993,6 +1008,30 @@ pub fn replay_dsi_loan(input: &DsiInput) -> Result<DsiReport, String> {
                 None,
                 None,
             )?;
+            return Ok((acc, (end_m + 50) / 100));
+        }
+        if input.interest_rounding_rule == DsiInterestRoundingRule::KeepFraction {
+            let eff_anchor = if input.convention == DayCountConvention::ActualActualIcma {
+                Some(due_day)
+            } else {
+                input.due_day
+            };
+            let (acc, end_m, next_c) = accrue_across_rates_and_anchors_with_carry(
+                prin,
+                from,
+                to,
+                base_rate_m,
+                &rates,
+                input.convention,
+                input.rounding_mode,
+                eff_anchor,
+                &anchor_schedule,
+                12,
+                kc.take(),
+                None,
+                None,
+            )?;
+            *kc = next_c.map(DsiExactCarry::keep_fraction_only);
             return Ok((acc, (end_m + 50) / 100));
         }
 
@@ -1024,7 +1063,7 @@ pub fn replay_dsi_loan(input: &DsiInput) -> Result<DsiReport, String> {
         let opening_principal = principal;
         let opening_unpaid = unpaid_interest;
         let days_elapsed = days_between_convention(last_date, pay_date, input.convention);
-        let (accrued, eff_rate) = accrue_span(principal, last_date, pay_date, &mut wbp_state)?;
+        let (accrued, eff_rate) = accrue_span(principal, last_date, pay_date, &mut wbp_state, &mut keep_carry)?;
         total_accrued_interest = checked_add_i64(total_accrued_interest, accrued, "totalAccruedInterestCents")?;
         let interest_due = checked_add_i64(unpaid_interest, accrued, "interestDueCents")?;
 
@@ -1041,6 +1080,9 @@ pub fn replay_dsi_loan(input: &DsiInput) -> Result<DsiReport, String> {
             principal -= ap;
             (ai, ap)
         };
+        if input.interest_rounding_rule == DsiInterestRoundingRule::KeepFraction && unpaid_interest <= 0 {
+            keep_carry = None;
+        }
 
         total_paid_interest = checked_add_i64(total_paid_interest, applied_interest, "totalPaidInterestCents")?;
         total_paid_principal = checked_add_i64(total_paid_principal, applied_principal, "totalPaidPrincipalCents")?;
@@ -1066,7 +1108,7 @@ pub fn replay_dsi_loan(input: &DsiInput) -> Result<DsiReport, String> {
     // Accrue trailing interest from last payment to `as_of` if `as_of > last_date`
     let mut trailing_interest = 0i64;
     if as_of > last_date && principal > 0 {
-        let (accrued, _) = accrue_span(principal, last_date, as_of, &mut wbp_state)?;
+        let (accrued, _) = accrue_span(principal, last_date, as_of, &mut wbp_state, &mut keep_carry)?;
         trailing_interest = accrued;
         total_accrued_interest = checked_add_i64(total_accrued_interest, accrued, "totalAccruedInterestCents")?;
     }

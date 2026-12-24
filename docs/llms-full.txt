@@ -53,7 +53,11 @@ All Rust enums serialize as `SCREAMING_SNAKE_CASE` JSON strings:
 - **`HolidayCalendar`** (`timing.rs`):
   `FEDERAL_RESERVE` (default), `FEDERAL_OFFICE_OPM`
 - **`DsiInterestRoundingRule`** (`dsi.rs`):
-  `PER_PAYMENT` (default), `WITHIN_BILLING_PERIOD` (exact rational accumulator reset on real due dates via `firstDueDate`/`dueDates`/`dueDateOverrides`/servicing bills, or monthly `dueDay`)
+  `PER_PAYMENT` (default), `WITHIN_BILLING_PERIOD` (exact rational accumulator reset on real due dates via `firstDueDate`/`dueDates`/`dueDateOverrides`/servicing bills, or monthly `dueDay`), `KEEP_FRACTION` (carries exact unrounded fractional interest across payment boundaries without truncating)
+- **`RefundMode`** (`servicing.rs`):
+  `CASH_REFUND` (default, forward-dated on `refund.effectiveDate`), `REVERSAL` (legacy back-dated reversal to original payment date)
+- **`OriginationFeeRebateMethod`** (`servicing.rs`):
+  `NONE` (default), `PRO_RATA_TIME`, `RULE_OF_78`
 - **`BillingModel`** (`servicing.rs`):
   `AMORTIZED`, `DAILY_SIMPLE_INTEREST`, `MONTHLY_ON_BALANCE`
 - **`PartialMonthMode`** (`servicing.rs`):
@@ -82,8 +86,8 @@ All Rust enums serialize as `SCREAMING_SNAKE_CASE` JSON strings:
   `KEEP`, `CLEAR`
 - **`ServicingReportSection`** (`servicing.rs`):
   `SUMMARY`, `HIGHLIGHTS`, `TILA`, `BILLS`, `DEPOSIT_TRACES`, `FEE_LEDGER`, `INTEREST_ADJUSTMENTS`, `ACCRUAL_LINES`, `CLOSING_SNAPSHOT`, `MARKDOWN`, `LATE_FEES`, `MODIFICATIONS`, `WARNINGS`
-- **`ServicingChange.type`** (`servicing.rs` tagged union, 13 variants):
-  `SKIP`, `DUE_DATE`, `PAYMENT`, `RATE`, `TERM`, `ACCRUAL_SUSPEND`, `ACCRUAL_RESUME`, `FORGIVE`, `RE_AGE`, `ADD_TO_PRINCIPAL`, `SET_ASIDE`, `MODIFY`, `CANCEL`
+- **`ServicingChange.type`** (`servicing.rs` tagged union, 14 variants):
+  `SKIP`, `DUE_DATE`, `PAYMENT`, `RATE`, `TERM`, `FREQUENCY`, `ACCRUAL_SUSPEND`, `ACCRUAL_RESUME`, `FORGIVE`, `RE_AGE`, `ADD_TO_PRINCIPAL`, `SET_ASIDE`, `MODIFY`, `CANCEL`
 - **`SkipInterestRule`** (`servicing.rs`):
   `NEXT_PAYMENTS`, `NEXT_BILL`, `AT_END`, `WAIVED`
 - **`RateChangePaymentRule`** (`servicing.rs`):
@@ -394,10 +398,10 @@ assert_eq!(quote.total_payoff_cents, 3_693_500);
 
 | Language / Target | Target Ecosystem | Implementation Status | Notes |
 | --- | --- | --- | --- |
-| Rust library (`twinpencils-core`) | Rust / Cargo (`crates.io`) | **Published (`0.10.0`)** | `crates/twinpencils-core` (`serde` + `serde_json` only) |
-| JS / TS + WebAssembly (`@samemathco/twinpencils-core`) | JavaScript / TypeScript (`npm`) | **Published (`0.10.0`)** | `crates/twinpencils-wasm` + zero-dependency ESM/CJS wrapper and `.d.ts` declarations (29 WASM exports) |
+| Rust library (`twinpencils-core`) | Rust / Cargo (`crates.io`) | **Published (`0.11.0`)** | `crates/twinpencils-core` (`serde` + `serde_json` only) |
+| JS / TS + WebAssembly (`@samemathco/twinpencils-core`) | JavaScript / TypeScript (`npm`) | **Published (`0.11.0`)** | `crates/twinpencils-wasm` + zero-dependency ESM/CJS wrapper and `.d.ts` declarations (29 WASM exports) |
 | JSON Specs & Conformance (`@samemathco/specs`) | JSON Schema / Node.js (`npm`) | **Published (`0.1.0`)** | Versioned draft-07 contracts, 51 conformance vectors, 43 golden servicing loans (`18` + `25` in source repo), zero-dependency comparator CLI (`twinpencils-conformance`) |
-| Native CLI (`twinpencils-cli`) | Native binary (`crates.io`) | **Published (`0.10.0`)** | `crates/twinpencils-cli` (`conformance`, `eval-log`, `calculate`, `benchmark`) |
+| Native CLI (`twinpencils-cli`) | Native binary (`crates.io`) | **Published (`0.11.0`)** | `crates/twinpencils-cli` (`conformance`, `eval-log`, `calculate`, `benchmark`) |
 | C ABI (`twinpencils-ffi`) | Shared library | **Planned (Wave 2)** | Hardened JSON-in/JSON-out C99 ABI unlocking Python, .NET, Java, Go, PHP, Perl, Ruby |
 | Python | PyPI | **Planned** | Via `twinpencils-ffi` / `PyO3` + `maturin` abi3 wheels |
 | WASI Component (WIT) | OCI / wa.dev | **Planned** | Via `wit-bindgen` for pure-WASM Go (`wazero`), Java (`Chicory`), .NET (`Wasmtime`) |

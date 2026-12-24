@@ -220,6 +220,8 @@ fn main() {
             apply_to_loan: apply,
             assess_on_skipped: false,
             assess_while_suspended: false,
+            holiday_calendar: None,
+            custom_holidays: Vec::new(),
         });
         let t0 = Instant::now();
         let rep = evaluate_servicing_loan(&base).unwrap();

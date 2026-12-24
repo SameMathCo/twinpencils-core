@@ -308,6 +308,8 @@ fn issue_139_tila_per_term_fees_exact_table_and_classification() {
         apply_to_loan: false,
         assess_on_skipped: false,
         assess_while_suspended: false,
+        holiday_calendar: None,
+        custom_holidays: Vec::new(),
     });
     let r_late = evaluate_servicing_loan(&late_kind).unwrap();
     assert_eq!(r_late.tila.finance_charge_cents, 66_186);
@@ -843,9 +845,9 @@ fn issue_142_large_apply_to_and_late_payment_near_payoff_boundaries() {
 
     // Table 2: 10 missed bills then $9,999.99 / $10,000.00 / $5,000+$5,000 on MOB (WHOLE & BY_DAYS).
     for (pm, exps) in [
-        (PartialMonthRule::Whole, [101_001i64, 101_000, 101_000]),
-        // BY_DAYS splits Nov 16: 1_000_000 * 1% * 15/30 + rem_prin * 1% * 15/30 = 5_500.
-        (PartialMonthRule::ByDays, [105_501i64, 105_500, 105_500]),
+        // #149: $8,884.90 settles overdue bills; the rest pays the December bill ($21.15 on $2,115.10 left).
+        (PartialMonthRule::Whole, [102_116i64, 102_115, 102_115]),
+        (PartialMonthRule::ByDays, [106_059i64, 106_058, 106_058]),
     ] {
         for (amts, exp) in [
             (&[999_999i64][..], exps[0]),
@@ -1152,6 +1154,8 @@ fn issue_145_v0_10_0_small_fixes_and_payment_deferral_recipe() {
         until: None,
         payment: RateChangePaymentRule::Keep,
         first_due_date: None,
+        ignore_floor: false,
+        ignore_cap: false,
     }];
     let r9f = evaluate_servicing_loan(&s9_floor).unwrap();
     assert!(
@@ -1170,6 +1174,8 @@ fn issue_145_v0_10_0_small_fixes_and_payment_deferral_recipe() {
         until: None,
         payment: RateChangePaymentRule::Keep,
         first_due_date: None,
+        ignore_floor: false,
+        ignore_cap: false,
     }];
     let r9c = evaluate_servicing_loan(&s9_cap).unwrap();
     assert!(

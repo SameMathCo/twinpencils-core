@@ -65,7 +65,7 @@ export type AccrualStartConvention =
 export type BillingModel = 'AMORTIZED' | 'DAILY_SIMPLE_INTEREST' | 'MONTHLY_ON_BALANCE';
 export type AllocationStrategy = 'FIFO' | 'LIFO' | 'CUSTOM_ORDER' | 'EQUAL_DISTRIBUTION';
 export type PaymentFrequency = 'MONTHLY' | 'SEMI_MONTHLY' | 'BI_WEEKLY' | 'WEEKLY';
-export type DsiInterestRoundingRule = 'PER_PAYMENT' | 'WITHIN_BILLING_PERIOD';
+export type DsiInterestRoundingRule = 'PER_PAYMENT' | 'WITHIN_BILLING_PERIOD' | 'KEEP_FRACTION';
 export type WaterfallScope = 'PER_BILL' | 'ALL_DUE_BILLS';
 export type EarlyInstallmentRule = 'ON_RECEIPT' | 'ON_DUE_DATE';
 export type DepositExcessPolicy = 'NEXT_BILLS' | 'PRINCIPAL';
@@ -627,6 +627,7 @@ export interface RoundingSimulationInput {
   termMonths: number;
   mode: RoundingMode;
   residuePolicy: ResiduePolicy;
+  contractPaymentCents?: number;
 }
 
 export interface RoundingSimulationPeriod {
@@ -933,6 +934,10 @@ export interface ServicingRateOverride {
   annualRatePct?: number;
   label?: string;
   enteredDate?: string;
+  /** Bypass contract `rateFloorBps` (e.g., statutory SCRA or hardship cut). */
+  ignoreFloor?: boolean;
+  /** Bypass contract `rateCapBps`. */
+  ignoreCap?: boolean;
 }
 
 export interface ServicingPaymentOverride {
@@ -947,6 +952,8 @@ export interface ServicingBalanceMod {
   amountCents: number;
   reason?: string;
   enteredDate?: string;
+  /** True when this positive advance was planned and disclosed at origination (included in Reg Z Appendix J multi-advance APR and `amountFinancedCents`). */
+  plannedAtOrigination?: boolean;
 }
 
 export interface ServicingFeeItem {
@@ -1065,6 +1072,10 @@ export type ServicingChange =
       until?: string;
       payment?: RateChangePaymentRule;
       firstDueDate?: string;
+      /** Bypass contract `rateFloorBps` (e.g., statutory SCRA or hardship cut). */
+      ignoreFloor?: boolean;
+      /** Bypass contract `rateCapBps`. */
+      ignoreCap?: boolean;
       enteredDate?: string;
     }
   | {
@@ -1148,8 +1159,26 @@ export type ServicingChange =
       unpaidInterest?: ModifyUnpaidInterestRule;
       pastDueBills?: ModifyPastDueBillsRule;
       setAsideCents?: number;
+      /** Bypass contract `rateFloorBps` when `MODIFY` sets a rate. */
+      ignoreFloor?: boolean;
+      /** Bypass contract `rateCapBps` when `MODIFY` sets a rate. */
+      ignoreCap?: boolean;
       reason?: string;
       enteredDate?: string;
+    }
+  | {
+      type: 'FREQUENCY';
+      id: string;
+      effectiveDate: string;
+      enteredDate?: string;
+      paymentFrequency: PaymentFrequency;
+      firstDueDate: string;
+      dueDay?: number;
+      dueDays?: [number, number];
+      payments?: number;
+      payment?: TermChangePaymentRule;
+      paymentCents?: number;
+      reason?: string;
     };
 
 export interface ServicingWarning {
@@ -1171,6 +1200,10 @@ export interface ServicingLateFeeCalculation {
 export interface ServicingLateFeeRule {
   graceDays: number;
   extendGraceToBusinessDay?: boolean;
+  /** Holiday calendar used when `extendGraceToBusinessDay` is true (defaults to `'FEDERAL_RESERVE'`). */
+  holidayCalendar?: HolidayCalendar;
+  /** Optional custom holiday dates (`YYYY-MM-DD`) treated as non-business days when `extendGraceToBusinessDay` is true. */
+  customHolidays?: string[];
   calculation: ServicingLateFeeCalculation;
   maxOccurrencesPerPeriod?: number;
   antiPyramiding?: boolean;
@@ -1204,12 +1237,18 @@ export interface ServicingModificationRecord {
   totalRemainingInterestCents: number;
 }
 
+export type RefundMode = 'CASH_REFUND' | 'BACKDATED_REVERSAL';
+
+export type OriginationFeeRebateMethod = 'NONE' | 'PRO_RATA_TIME' | 'RULE_OF_78';
+
 export interface ServicingRefund {
   id: string;
   effectiveDate: string;
   amountCents: number;
   reason?: string;
   enteredDate?: string;
+  /** Forward-dated `'CASH_REFUND'` (default) vs `'BACKDATED_REVERSAL'` from the original deposit's effective date. */
+  mode?: RefundMode;
 }
 
 export interface ServicingDeposit {
@@ -1246,6 +1285,8 @@ export interface ServicingLoanInput {
   termMonths: number;
   termExtensionMonths?: number;
   originationFeeCents?: number;
+  /** Unearned origination fee rebate method applied on early payoff (`'NONE'` default). */
+  originationFeeRebateMethod?: OriginationFeeRebateMethod;
   contractPaymentCents?: number | null;
   billingModel: BillingModel;
   allocationStrategy: AllocationStrategy;
@@ -1459,8 +1500,16 @@ export interface ServicingSummary {
   unearnedInterestPaidCents: number;
   /** Non-interest-bearing balance set aside via `SET_ASIDE` or `MODIFY` (#96). */
   setAsideCents: number;
+  /** Unearned origination fee rebate credited on early payoff (when `originationFeeRebateMethod` is not `'NONE'`). */
+  originationFeeRebateCents: number;
 }
 
+/**
+ * Note: When `input.include` (or `options.include` on `evaluateServicingPortfolio`) is specified,
+ * unrequested top-level section keys are omitted from the serialized JSON at runtime rather than
+ * filled with zeroed placeholder objects. Properties remain required on this type for strict
+ * backward compatibility with full-report callers.
+ */
 export interface ServicingEvaluationReport {
   coreVersion: string;
   loanId: string;
@@ -1586,7 +1635,7 @@ export declare function compareFeeLedger(result: FeeLedgerResult, statement?: Se
 export declare function compareCalendars(startDate: string, endDate: string, principalCents: number, annualRateBps: number, roundingMode?: RoundingMode, annualRatePct?: number): CalendarComparisonReport;
 export declare function compareRoundingModes(inputDecimal: string, decimals: number): RoundingComparisonReport;
 export declare function simulateRoundingLifecycle(input: RoundingSimulationInput): RoundingSimulationReport;
-export declare function inferRoundingPolicy(principalCents: number, annualRateBps: number, termMonths: number, observedInterestCents: number[], annualRatePct?: number): RoundingForensicsReport;
+export declare function inferRoundingPolicy(principalCents: number, annualRateBps: number, termMonths: number, observedInterestCents: number[], annualRatePct?: number, contractPaymentCents?: number | null): RoundingForensicsReport;
 export declare function evaluatePaymentTiming(input: TimingEvaluationInput): TimingEvaluationReport;
 export declare function inferPaymentTiming(input: TimingEvaluationInput, observedInterestCents: number): TimingForensicsReport;
 export declare function checkCalendarAdditivity(startDate: string, midDate: string, endDate: string): CalendarAdditivityReport;

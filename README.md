@@ -5,12 +5,12 @@ Deterministic Rust financial calculation engine compiling from a single core cra
 ## Quick Documentation Map
 
 - **[Plain-Text Calculation Specification](./docs/CALCULATION_SPEC.md)** — Exact mathematical rules behind every formula (7 day-count conventions, level-payment solvers, split-period rounding, same-day event ordering, DSI rounding, all 3 servicing billing models, `compareInterestMethods`, Reg Z Appendix J APR, verification, and forensics).
-- **[Cross-Language Integration Guide](./docs/INTEGRATION_GUIDE.md)** — Copy-pasteable recipes for Rust, JS/TS (Node 20/22/24, Browser, Web Workers), `@samemathco/specs`, and `twinpencils-cli` covering all `v0.10.0` features.
+- **[Cross-Language Integration Guide](./docs/INTEGRATION_GUIDE.md)** — Copy-pasteable recipes for Rust, JS/TS (Node 20/22/24, Browser, Web Workers), `@samemathco/specs`, and `twinpencils-cli` covering all `v0.11.0` features.
 - **[AI / LLM Index (`docs/llms.txt`)](./docs/llms.txt)** & **[Full Single-File LLM Reference (`docs/llms-full.txt`)](./docs/llms-full.txt)** — Complete API map, wire contracts, exact enum literals, verified runnable examples, and agent guardrails.
 - **[Drop-In Agent Instructions (`docs/LLM_INSTRUCTIONS.md`)](./docs/LLM_INSTRUCTIONS.md)** — Ready for `AGENTS.md`, `CLAUDE.md`, or `.cursor/rules/`.
 - **[Changelog](./CHANGELOG.md)** & **[Roadmap](./ROADMAP.md)** — Release history with before/after numeric tables and scope boundaries.
 
-## Key Capabilities (`v0.10.0`)
+## Key Capabilities (`v0.11.0`)
 
 - **3 Servicing Billing Models (`evaluateServicingLoan`) + Side-by-Side Comparison (`compareInterestMethods`):**
   - `AMORTIZED` (scheduled-interest with payment-date early payoff & near-payoff settlement, real `remainingPrincipalCents` + separate `summary.unearnedInterestPaidCents` on early prepayments, and non-compounding excess-interest carry)
@@ -43,7 +43,7 @@ Use `include` to omit unneeded heavy arrays (`bills`, `accrualLines`, `depositTr
 
 ## Repository Contents (Public Core Only)
 
-- `crates/twinpencils-core/` — 14-module Rust math engine (`serde` + `serde_json` only; exact `i128` + word-level Knuth Algorithm D `BigUint` arithmetic; 166 workspace tests including 43 golden servicing loans across two corpora, 18 published Reg Z Appendix J examples, 8 universal-rule property tests across 3 billing models, `#110`–`#118`, `#119`–`#125`, `#127`/`#128`/`#130`, `#131`/`#132`/`#134`, `#135`/`#136`/`#138`, and `#139`–`#143` + `#145` suites, and 8 scaled property families)
+- `crates/twinpencils-core/` — 14-module Rust math engine (`serde` + `serde_json` only; exact `i128` + word-level Knuth Algorithm D `BigUint` arithmetic; 173 workspace tests including 43 golden servicing loans across two corpora, 18 published Reg Z Appendix J examples, 12 universal-law + pairwise `ServicingChange` suites across 3 billing models, `#110`–`#118`, `#119`–`#125`, `#127`/`#128`/`#130`, `#131`/`#132`/`#134`, `#135`/`#136`/`#138`, `#139`–`#143`, `#145`, and `#147`–`#149` suites, and 8 scaled property families)
 - `crates/twinpencils-wasm/` — `wasm-bindgen` bindings exporting 29 deterministic JSON-boundary functions
 - `crates/twinpencils-cli/` — native CLI (`conformance`, `eval-log`, `calculate`, `benchmark`)
 - `packages/twinpencils-core/` — zero-dependency ESM + TypeScript npm package wrapper (`index.mjs`, `index.d.ts`, `package.json`, `llms.txt`, bundled `CALCULATION_SPEC.md` and `CHANGELOG.md`) around compiled `twinpencils-wasm` artifacts

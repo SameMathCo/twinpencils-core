@@ -154,6 +154,8 @@ fn golden_25_servicing_loans_match_every_cent_and_certify() {
                             until: None,
                             payment: RateChangePaymentRule::Keep,
                             first_due_date: None,
+                            ignore_floor: false,
+                            ignore_cap: false,
                         });
                         changes.push(ServicingChange::Payment {
                             id: format!("CH-{}-PMT", ev_i),
@@ -178,6 +180,8 @@ fn golden_25_servicing_loans_match_every_cent_and_certify() {
                             until: None,
                             payment: rule,
                             first_due_date: None,
+                            ignore_floor: false,
+                            ignore_cap: false,
                         });
                     }
                 }

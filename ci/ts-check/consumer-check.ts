@@ -49,6 +49,9 @@ import {
   type FeeLedgerResult,
   type TimingEvaluationInput,
   type HolidayCalendar,
+  type RefundMode,
+  type OriginationFeeRebateMethod,
+  type DsiInterestRoundingRule,
   type DsiInput,
   type DsiReamortInput,
   type ServicingLoanInput,
@@ -189,8 +192,9 @@ async function checkAllApiTypes(bytes: Uint8Array, wasmMod: WebAssembly.Module):
     termMonths: 6,
     mode: 'ROUND_HALF_EVEN',
     residuePolicy: 'SWALLOWED',
+    contractPaymentCents: 17_050,
   });
-  const ri = inferRoundingPolicy(100_000, 777, 6, [648]);
+  const ri = inferRoundingPolicy(100_000, 777, 6, [648], undefined, 17_050);
   void [cal.actualDays, add.rows, po.totalPayoffCents, rc.rows, rs.totalInterestCents, ri.diagnosis];
 
   const tIn: TimingEvaluationInput = {
@@ -208,13 +212,16 @@ async function checkAllApiTypes(bytes: Uint8Array, wasmMod: WebAssembly.Module):
   const tInf = inferPaymentTiming(tIn, 1000);
   void [tOut.outcomes, tInf.exactMatches];
 
+  const keepRule: DsiInterestRoundingRule = 'KEEP_FRACTION';
+  const refundMode: RefundMode = 'CASH_REFUND';
+  const rebateMethod: OriginationFeeRebateMethod = 'PRO_RATA_TIME';
   const dsiIn: DsiInput = {
     startDate: '2025-01-01',
     principalCents: 1_000_000,
     annualRateBps: 1200,
     convention: 'ACTUAL_365',
     roundingMode: 'ROUND_HALF_EVEN',
-    interestRoundingRule: 'WITHIN_BILLING_PERIOD',
+    interestRoundingRule: keepRule,
     firstDueDate: '2025-02-28',
     dueDates: ['2025-02-28'],
     dueDateOverrides: [{ period: 1, dueDate: '2025-02-28' }],
@@ -251,9 +258,30 @@ async function checkAllApiTypes(bytes: Uint8Array, wasmMod: WebAssembly.Module):
     partialMonths: partialRule,
     creditUnusedDaysOnPayoff: true,
     interestRoundingRule: 'WITHIN_BILLING_PERIOD',
+    originationFeeRebateMethod: rebateMethod,
+    rateOverrides: [{ effectiveDate: '2025-02-15', annualRatePct: 5.5, ignoreFloor: true, ignoreCap: false }],
+    balanceModifications: [{ id: 'BM1', effectiveDate: '2025-02-20', amountCents: 10_000, plannedAtOrigination: true }],
+    lateFeeRule: {
+      graceDays: 10,
+      extendGraceToBusinessDay: true,
+      holidayCalendar: 'FEDERAL_RESERVE',
+      customHolidays: ['2025-02-14'],
+      calculation: { mode: 'FLAT_CENTS', flatCents: 1500 },
+    },
     fees: [{ id: 'F1', effectiveDate: '2025-02-10', amountCents: 1500, kind: feeKind }],
-    changes: [{ type: 'DUE_DATE', id: 'DD1', effectiveDate: '2025-01-15', dueDate: '2025-02-01', newDueDate: '2025-02-28', dueDay: 31 }],
-    deposits: [{ id: 'D1', effectiveDate: '2025-02-01', amountCents: 88_849, earlyPaymentWindowDays: 10, extraPrincipalRule: 'BY_DAYS' }],
+    changes: [
+      { type: 'DUE_DATE', id: 'DD1', effectiveDate: '2025-01-15', dueDate: '2025-02-01', newDueDate: '2025-02-28', dueDay: 31 },
+      { type: 'RATE', id: 'RC1', effectiveDate: '2025-02-01', annualRatePct: 5.0, ignoreFloor: true, ignoreCap: false },
+      { type: 'FREQUENCY', id: 'FQ1', effectiveDate: '2025-03-01', paymentFrequency: 'BI_WEEKLY', firstDueDate: '2025-03-15', payment: 'RECALCULATE' },
+    ],
+    deposits: [{
+      id: 'D1',
+      effectiveDate: '2025-02-01',
+      amountCents: 88_849,
+      earlyPaymentWindowDays: 10,
+      extraPrincipalRule: 'BY_DAYS',
+      refunds: [{ id: 'RF1', effectiveDate: '2025-02-15', amountCents: 500, mode: refundMode }],
+    }],
   };
   const servOut = evaluateServicingLoan(servIn);
   const servBatch = evaluateServicingPortfolio([servIn]);
@@ -273,6 +301,7 @@ async function checkAllApiTypes(bytes: Uint8Array, wasmMod: WebAssembly.Module):
   const curPmt: number = servOut.summary.currentPaymentCents;
   const unearned: number = servOut.summary.unearnedInterestPaidCents;
   const setAside: number = servOut.summary.setAsideCents;
+  const origRebate: number = servOut.summary.originationFeeRebateCents;
   const accruedSince: number | undefined = servOut.closingSnapshot?.accruedSinceDueDateCents;
   const carryNum: string | undefined = servOut.closingSnapshot?.accrualCarryExactNum;
   const snapDueDay: number | undefined = servOut.closingSnapshot?.dueDay;
@@ -308,7 +337,7 @@ async function checkAllApiTypes(bytes: Uint8Array, wasmMod: WebAssembly.Module):
     servOut.tila.annualPercentageRateBps, servOut.warnings, servOut.lateFees, servOut.modifications,
     servBatch.succeeded, servBatch.totals.remainingPrincipalCents, batchProj.totals.loanCount,
     poSched.days, cmpOut.totalInterestDiffCents, cert.allInvariantsProved, cert.warningCount,
-    held, projDate, unusedCredit, heldEarly, curPmt, unearned, setAside, accruedSince, carryNum, snapDueDay,
+    held, projDate, unusedCredit, heldEarly, curPmt, unearned, setAside, origRebate, accruedSince, carryNum, snapDueDay,
     timingOpm.outcomes, svOut.endingBalanceDelta, me.principal.closingCents, mep.succeeded,
     split.ownerTotals, modTerms.reachedTarget, subBpCal.actualDays, subBpInf.diagnosis, subBpPo.totalPayoffCents, subBpSched.regularPaymentCents,
   ];

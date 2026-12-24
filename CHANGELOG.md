@@ -4,7 +4,39 @@ All notable changes to `twinpencils-core`, `twinpencils-wasm`, `twinpencils-cli`
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.10.0] - 2026-12-23
+## [0.11.0] - 2026-12-24
+
+### Behavioral & Numeric Changes (Before vs. After per #95)
+
+| Area | Example Input | Prior (`v0.10.0`) Behavior | `v0.11.0` Behavior | Issue |
+| --- | --- | --- | --- | --- |
+| `AMORTIZED` post-maturity `applyTo` leftover | `$10,000 @ 12%`, 12m, 30/360, 11 paid, `$1,200` on `2027-07-01` (`['PRINCIPAL']` / `['INTEREST']`) | Post-maturity `applyTo` leftover missing from `summary.unallocatedOverpaymentCents`, certificate passed | Leftover counted accurately in `summary.unallocatedOverpaymentCents` and reconciled in `INV_CASH_CONSERVATION` (`CERTIFIED`) | #148 |
+| `MONTHLY_ON_BALANCE` overdue catch-up + next bill same day | `$10,000 @ 12%`, 12m, 30/360, overdue bill + next bill paid same day (1 or 2 payments) | Paying overdue bill + next bill same day cost less interest than paying on time; broke `verifyLoan` parity | Early-payment window unlocks *"once what is overdue is paid"* consistently for 1 or 2 same-day payments; `verifyLoan` matches (`CERTIFIED`) | #149 |
+| Forward-dated cash refunds & ad-hoc refunds | `$10,000 @ 12%`, 12m, 30/360: Ex A `$7,686.91` payoff `05-01`, `$7,000` refund `07-01`; Ex B double Mar `03-01`, `$888.49` refund `04-15` | Back-dated to original payment date across all 3 models, charging retroactive interest & causing up to 61-day false lateness; `isAdhocRefund: true` ignored | Forward `CASH_REFUND` (default; opt into `REVERSAL` for legacy back-dating) applies on `refund.effectiveDate`, `0` false lateness, `isAdhocRefund: true` honored. Ex A `07-01`: `$7,000.00` (0d late), `08-01`: `$7,070.00` (0d late). Ex B `04-15`: `AMORTIZED` `$8,534.81`, DSI & MOB `$8,525.53` (exact split-day accrual, 0 extra interest Apr 1–14, vs `$8,529.68` under `WHOLE` workaround) | #147 |
+| `#145` Small fixes (`#2`, `#8`, `#11`, `#18–#23`) | Due-date balance mod (`md == due`), mid-period IO handoff, post-payoff reopen (`#19`), IO overpayment slice parity (`#20`), dup due date (`#21`), fee-only overpayment (`#23`) | `md == due` mis-bucketed; IO handoff stub dropped mid-period principal; reopened June opening showed prior balance; duplicate due dates not rejected | All resolved and `CERTIFIED`; non-rebuilt `AMORTIZED` refund principal tracked beside `openingBalanceCents` until rebuild; `project()` uses per-bill `pf_ppy` across `FREQUENCY` changes | #145 |
+| `#145` Missing features (`#2–#8`) | `ignoreFloor`/`ignoreCap`, `lateFeeRule` holidays, origination fee rebate, `FREQUENCY` change, `plannedAtOrigination` multi-advance TILA, `inferRoundingPolicy` 6th arg, `KEEP_FRACTION` | Unavailable | All 7 added across Rust, WASM, TypeScript declarations, and verifier (`pure_dsi_oracle` excludes rebate-bearing payoff loans) | #145 |
+
+### Added & Fixed
+- **`AMORTIZED` post-maturity `applyTo` leftover (`#148`):** Tracks post-maturity `applyTo` leftover cleanly in `summary.unallocatedOverpaymentCents` and enforces exact cash conservation in `INV_CASH_CONSERVATION`.
+- **`MONTHLY_ON_BALANCE` overdue catch-up rule (`#149`):** Replaced `day_started_current` with *"once what is overdue is paid"* so paying an overdue bill and next bill on the same day (1 payment or 2 split payments) never charges less interest than paying on time, restoring `verifyLoan` parity.
+- **Forward-dated cash refunds & ad-hoc refunds (`#147`):** Added `RefundMode` (`CASH_REFUND` default, `REVERSAL` for legacy back-dated reversal) and honored `isAdhocRefund: true` across all 3 models. Calls `split_bill_lines_like_payments` prior to DSI/MOB `apply_cash_refund_event` so principal refunds cut real bill principal rather than mislabeled interest, and tracks non-rebuilt `AMORTIZED` refund principal separately in `amort_refund_moves` (`mods_beside` for scheduled bills, `mods_inside` post-maturity) until a schedule rebuild absorbs it. Note on MOB Example B: exact split-day accrual yields `$8,525.53` (matching DSI, `$0` extra interest for Apr 1–14) vs `$8,529.68` (`+$4.15`) from the `WHOLE` workaround.
+- **`#145` Small `#2` (`md == due`), `#8`, `#11`, `#18–#23`:** Aligned `AMORTIZED` `bal_mods` window (`md == due` on final bill), IO handoff stub walking `amort_prin_timeline`, `opening_paid_ahead_cap` in `INV_BILL_CONSERVATION`, reopened bill opening (`0` before post-payoff advance in `balanceModCents`), IO overpayment slice sync, duplicate due-date rejection, fee-only overpayment handling, and per-bill `pf_ppy = pf.periods_per_year_u32()` inside `project()` (fixing `Skip + FREQUENCY` projection).
+- **`#145` Missing `#2–#8`:**
+  - `#2`: `ignoreFloor` / `ignoreCap` on `ServicingRateOverride` and `ServicingChange::Rate` / `Modify`.
+  - `#3`: `lateFeeRule.{holidayCalendar, customHolidays}` for business-day grace extensions.
+  - `#4`: `OriginationFeeRebateMethod` (`NONE` | `PRO_RATA_TIME` | `RULE_OF_78`) + `summary.originationFeeRebateCents`.
+  - `#5`: `ServicingChange::Frequency` (`FREQUENCY`) for live mid-life frequency changes.
+  - `#6`: `plannedAtOrigination` on balance modifications for multi-advance TILA Appendix J APR disclosures.
+  - `#7`: Optional 6th argument `contractPaymentCents` on `inferRoundingPolicy` / `RoundingSimulationInput`.
+  - `#8`: `DsiInterestRoundingRule::KeepFraction` (`KEEP_FRACTION`) carrying exact unrounded interest fractions without truncating between payments.
+- **`#145` Nice-to-haves `#1`, `#2`, `#3`, `#5`:**
+  - `#1`: Added `--oidc-npm` provenance support to `scripts/release/release-all.mjs` and decoupled `verify-cross-os` from publishing in `.github/workflows/release.yml` (with `timeout-minutes: 25`).
+  - `#2` & `#3`: Added `crates/twinpencils-core/tests/universal_invariants_and_pairs_suite.rs` testing all 12 universal lending laws across all 3 billing models and random pairs of `ServicingChange` combinations in both orders (scaled in release & nightly CI).
+  - `#5`: Added day-by-day accrual sanity check inside `INV_PAYOFF_CONSERVATION`.
+- **Intentional contracts preserved (`#145` triage):** Small `#3` (`AMORTIZED` scheduled interest while principal > `$0`), Small `#5` (`#86` schedule-length invariant `bills.len() == term + moved_by_re_age + added_by_term`; `projectedPayoffDate` reports actual payoff), Small `#7` (`feesCountTowardDelinquency: false` schema default per FTC `16 CFR § 444.4`), Small `#12` (level P&I bill stays fixed while payoff shortens; IO drops), and mid-period `#2` (`#105` auto-recalc when `contractPaymentCents` is omitted).
+- **Regression suite expansion:** Added `crates/twinpencils-core/tests/issues_147_148_149_and_145_suite.rs` (5 tests incl. `#147` 900-loan sweep, `#148`/`#149` exact tables & tamper killers, Small `#2/#8/#11/#18–#23`, Missing `#2–#8`, and documented contracts) and `crates/twinpencils-core/tests/universal_invariants_and_pairs_suite.rs` (2 tests), plus section `3h` end-to-end WASM assertions in `scripts/ci/test-overflow-boundaries.mjs`. Total workspace tests: **173/173**.
+
+## [0.10.0] - 2026-12-23 *(Superseded by 0.11.0)*
 
 ### Behavioral & Numeric Changes (Before vs. After per #95)
 

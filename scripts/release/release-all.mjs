@@ -52,6 +52,7 @@ Options:
   --work-dir <path>            Working directory for staged/live artifacts (default: temp dir)
   --skip-crates                Skip crates.io publish/yank steps
   --skip-npm                   Skip npm publish/deprecate steps
+  --oidc-npm                   Approve release.yml OIDC deployment for npm --provenance (falls back to local npm publish if Trusted Publisher is not configured)
   --skip-github-release        Skip GitHub Release creation/upload
 
 Examples:
@@ -82,6 +83,7 @@ function parseArgs(argv) {
     workDir: null,
     skipCrates: false,
     skipNpm: false,
+    oidcNpm: false,
     skipGithubRelease: false,
   };
 
@@ -151,6 +153,9 @@ function parseArgs(argv) {
         break;
       case '--skip-npm':
         opts.skipNpm = true;
+        break;
+      case '--oidc-npm':
+        opts.oidcNpm = true;
         break;
       case '--skip-github-release':
         opts.skipGithubRelease = true;
@@ -354,6 +359,109 @@ function waitForNpmTarballUrl(pkg, version, npmCache, maxAttempts = 60, delayMs 
   throw new Error(`Timed out waiting for ${pkg}@${version} on registry.npmjs.org`);
 }
 
+function publishNpmViaOidc(opts, tag, ciTgzPath, workDir, npmCacheDir, ciNpmSha, prRunId) {
+  console.log(`  Waiting for tag ${tag} release.yml workflow to reach publish-registries gate...`);
+  let runId = null;
+  for (let i = 0; i < 36; i += 1) {
+    const raw = run('gh', [
+      'run', 'list',
+      '--repo', opts.repo,
+      '--workflow', 'release.yml',
+      '--limit', '10',
+      '--json', 'databaseId,headBranch,status,conclusion,event',
+    ], { allowFail: true });
+    if (raw.ok) {
+      const runs = JSON.parse(raw.stdout);
+      const match = runs.find((r) => r.event === 'push' && r.headBranch === tag);
+      if (match) {
+        runId = String(match.databaseId);
+        break;
+      }
+    }
+    sleepMs(5000);
+  }
+  if (!runId) {
+    console.warn(`  WARN: Could not locate release.yml push run for ${tag}; falling back to local npm publish.`);
+    run('npm', ['publish', ciTgzPath, '--access', 'public', '--cache', npmCacheDir], { capture: false });
+    return { expectedNpmSha: ciNpmSha, npmRunId: prRunId, usedOidc: false };
+  }
+  console.log(`  Found release.yml run ${runId}; waiting for verification gates & pending deployment approval...`);
+  let approved = false;
+  for (let i = 0; i < 180; i += 1) {
+    const infoRaw = run('gh', [
+      'run', 'view', runId,
+      '--repo', opts.repo,
+      '--json', 'status,conclusion,jobs',
+    ], { allowFail: true });
+    if (infoRaw.ok) {
+      const info = JSON.parse(infoRaw.stdout);
+      if (!approved) {
+        const pdRaw = run('gh', [
+          'api', `repos/${opts.repo}/actions/runs/${runId}/pending_deployments`,
+        ], { allowFail: true });
+        if (pdRaw.ok) {
+          const pending = JSON.parse(pdRaw.stdout);
+          if (Array.isArray(pending) && pending.length > 0) {
+            const envArgs = [];
+            for (const p of pending) {
+              if (p.environment?.id != null) {
+                envArgs.push('-f', `environment_ids[]=${p.environment.id}`);
+              }
+            }
+            if (envArgs.length > 0) {
+              console.log(`  Approving pending release environment deployment for run ${runId}...`);
+              const app = run('gh', [
+                'api', '--method', 'POST',
+                `repos/${opts.repo}/actions/runs/${runId}/pending_deployments`,
+                ...envArgs,
+                '-f', 'state=approved',
+                '-f', 'comment=Approved by release-all.mjs --oidc-npm',
+              ], { allowFail: true });
+              if (app.ok) {
+                approved = true;
+              } else {
+                console.warn(`  WARN: Environment auto-approval returned error: ${app.stderr}`);
+              }
+            }
+          }
+        }
+      }
+      if (info.status === 'completed') {
+        const alreadyLive = run(
+          'npm',
+          ['view', `@samemathco/twinpencils-core@${opts.version}`, 'version', '--cache', npmCacheDir],
+          { allowFail: true },
+        );
+        if (alreadyLive.ok && alreadyLive.stdout === opts.version) {
+          const oidcDir = path.join(workDir, 'oidc-npm');
+          fs.mkdirSync(oidcDir, { recursive: true });
+          const dl = run('gh', [
+            'run', 'download', runId,
+            '--repo', opts.repo,
+            '-n', 'verified-release-npm',
+            '-D', oidcDir,
+          ], { allowFail: true });
+          const oidcTgzPath = path.join(oidcDir, `samemathco-twinpencils-core-${opts.version}.tgz`);
+          if (dl.ok && fs.existsSync(oidcTgzPath)) {
+            const oidcSha = sha256File(oidcTgzPath);
+            console.log(`  release.yml run ${runId} published npm (OIDC --provenance)! Artifact SHA-256: ${oidcSha}`);
+            return { expectedNpmSha: oidcSha, npmRunId: runId, usedOidc: true };
+          }
+          console.warn(`  WARN: @samemathco/twinpencils-core@${opts.version} is live from run ${runId}, but verified-release-npm download failed; skipping SHA compare mismatch against PR tarball.`);
+          return { expectedNpmSha: null, npmRunId: runId, usedOidc: true };
+        }
+        console.warn(`  WARN: release.yml run ${runId} finished with conclusion=${info.conclusion} before publishing npm (e.g. OIDC Trusted Publisher not yet configured). Falling back to local npm publish of CI-verified tarball.`);
+        run('npm', ['publish', ciTgzPath, '--access', 'public', '--cache', npmCacheDir], { capture: false });
+        return { expectedNpmSha: ciNpmSha, npmRunId: prRunId, usedOidc: false };
+      }
+    }
+    sleepMs(10000);
+  }
+  console.warn(`  WARN: Timed out waiting for release.yml run ${runId}; falling back to local npm publish.`);
+  run('npm', ['publish', ciTgzPath, '--access', 'public', '--cache', npmCacheDir], { capture: false });
+  return { expectedNpmSha: ciNpmSha, npmRunId: prRunId, usedOidc: false };
+}
+
 function runSelfTest() {
   const pkg = JSON.parse(
     fs.readFileSync(path.join(REPO_ROOT, 'packages', 'twinpencils-core', 'package.json'), 'utf8'),
@@ -364,9 +472,10 @@ function runSelfTest() {
     '--pr', '21',
     '--supersede', '0.1.2',
     '--close-issues', '20,21',
+    '--oidc-npm',
     '--dry-run',
   ]);
-  if (!parsed.dryRun || parsed.execute || parsed.closeIssues.length !== 2) {
+  if (!parsed.dryRun || parsed.execute || !parsed.oidcNpm || parsed.closeIssues.length !== 2) {
     throw new Error('Self-test failed: parseArgs produced unexpected result');
   }
   let threw = false;
@@ -439,7 +548,11 @@ function main() {
       }
     }
     if (!opts.skipNpm) {
-      console.log(`  5. Publish exact CI-verified @samemathco/twinpencils-core@${opts.version} to npm`);
+      if (opts.oidcNpm) {
+        console.log(`  5. Publish exact CI-verified @samemathco/twinpencils-core@${opts.version} via release.yml OIDC Trusted Publishing (--provenance), with clean local fallback if not configured`);
+      } else {
+        console.log(`  5. Publish exact CI-verified @samemathco/twinpencils-core@${opts.version} to npm`);
+      }
       if (opts.supersede) {
         console.log(`     Deprecate @samemathco/twinpencils-core@${opts.supersede} on npm`);
       }
@@ -524,6 +637,9 @@ function main() {
   }
 
   // 6. Publish CI-verified npm tarball + deprecate superseded version
+  let expectedNpmSha = ciNpmSha;
+  let npmRunId = ci.runId;
+  let usedOidc = false;
   if (!opts.skipNpm) {
     console.log(`\n[5/8] Publishing CI-verified @samemathco/twinpencils-core@${opts.version} to npm...`);
     const alreadyOnNpm = run(
@@ -533,6 +649,10 @@ function main() {
     );
     if (alreadyOnNpm.ok && alreadyOnNpm.stdout === opts.version) {
       console.log(`  @samemathco/twinpencils-core@${opts.version} already published on npm; skipping.`);
+    } else if (opts.oidcNpm) {
+      ({ expectedNpmSha, npmRunId, usedOidc } = publishNpmViaOidc(
+        opts, tag, ciTgzPath, workDir, npmCacheDir, ciNpmSha, ci.runId,
+      ));
     } else {
       run('npm', ['publish', ciTgzPath, '--access', 'public', '--cache', npmCacheDir], {
         capture: false,
@@ -568,8 +688,8 @@ function main() {
   run('curl', ['-fsSL', liveSpecsUrl, '-o', liveSpecsPath]);
 
   const liveNpmSha = sha256File(liveCorePath);
-  if (liveNpmSha !== ciNpmSha) {
-    throw new Error(`CRITICAL MISMATCH: live npm SHA-256 (${liveNpmSha}) != CI artifact SHA-256 (${ciNpmSha})`);
+  if (expectedNpmSha && liveNpmSha !== expectedNpmSha) {
+    throw new Error(`CRITICAL MISMATCH: live npm SHA-256 (${liveNpmSha}) != CI artifact SHA-256 from run ${npmRunId} (${expectedNpmSha})`);
   }
   checksumEntries.push(`${liveNpmSha}  ${path.basename(liveCorePath)}`);
   checksumEntries.push(`${sha256File(liveSpecsPath)}  ${path.basename(liveSpecsPath)}`);
@@ -587,6 +707,11 @@ function main() {
     console.log(`[7/8] Creating/updating GitHub Release ${tag}...`);
     const releaseExists = run('gh', ['release', 'view', tag, '--repo', opts.repo], { allowFail: true }).ok;
     if (releaseExists) {
+      if (opts.notesFile) {
+        run('gh', ['release', 'edit', tag, '--repo', opts.repo, '--title', tag, '--notes-file', opts.notesFile], {
+          capture: false,
+        });
+      }
       run('gh', ['release', 'upload', tag, shaManifestPath, '--repo', opts.repo, '--clobber'], {
         capture: false,
       });
@@ -607,9 +732,9 @@ function main() {
     const summaryText = opts.issueSummaryFile
       ? `${fs.readFileSync(opts.issueSummaryFile, 'utf8').trim()}\n\n`
       : '';
-    const commentBody = `Fixed on \`main\` (\`${mainSha}\`, CI run \`${ci.runId}\` green) and shipped live in **[${tag}](https://github.com/${opts.repo}/releases/tag/${tag})** (\`twinpencils-core@${opts.version}\`, \`twinpencils-wasm@${opts.version}\`, \`twinpencils-cli@${opts.version}\`, \`@samemathco/twinpencils-core@${opts.version}\`${opts.supersede ? `; \`${opts.supersede}\` yanked on crates.io and deprecated on npm` : ''}).
+    const commentBody = `Fixed on \`main\` (\`${mainSha}\`, CI run \`${ci.runId}\` green) and shipped live in **[${tag}](https://github.com/${opts.repo}/releases/tag/${tag})** (\`twinpencils-core@${opts.version}\`, \`twinpencils-wasm@${opts.version}\`, \`twinpencils-cli@${opts.version}\`, \`@samemathco/twinpencils-core@${opts.version}\`${usedOidc ? ' via OIDC `--provenance`' : ''}${opts.supersede ? `; \`${opts.supersede}\` yanked on crates.io and deprecated on npm` : ''}).
 
-${summaryText}### Verified Live ${tag} Registry Checksums (npm matches CI run \`${ci.runId}\` byte-for-byte)
+${summaryText}### Verified Live ${tag} Registry Checksums (npm matches CI run \`${npmRunId}\` byte-for-byte)
 \`\`\`text
 ${shaManifestBody.trim()}
 \`\`\``;

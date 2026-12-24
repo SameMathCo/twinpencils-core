@@ -283,6 +283,8 @@ pub struct RoundingSimulationInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub annual_rate_pct: Option<f64>,
     pub term_months: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract_payment_cents: Option<i64>,
     pub mode: RoundingMode,
     pub residue_policy: ResiduePolicy,
 }
@@ -330,11 +332,22 @@ pub fn simulate_rounding_lifecycle(input: &RoundingSimulationInput) -> Result<Ro
         return Err("Annual rate must be 0..=100% (10000 bps)".into());
     }
 
-    let pmt = crate::fixed_monthly::try_level_payment_cents_millionths(
-        input.principal_cents,
-        rate_m,
-        input.term_months,
-    )?;
+    let pmt = match input.contract_payment_cents {
+        Some(cp) => {
+            if !(1..=crate::MAX_MONETARY_CENTS).contains(&cp) {
+                return Err(format!(
+                    "contractPaymentCents must be 1..={}",
+                    crate::MAX_MONETARY_CENTS
+                ));
+            }
+            cp
+        }
+        None => crate::fixed_monthly::try_level_payment_cents_millionths(
+            input.principal_cents,
+            rate_m,
+            input.term_months,
+        )?,
+    };
 
     const MICRO: i128 = 1_000_000;
     let mut balance_micro: i128 = (input.principal_cents as i128) * MICRO;
@@ -488,6 +501,26 @@ pub fn infer_rounding_policy_with_rate_pct(
     term_months: u32,
     observed_interest_cents: &[i64],
 ) -> Result<RoundingForensicsReport, String> {
+    infer_rounding_policy_with_options(
+        principal_cents,
+        annual_rate_bps,
+        annual_rate_pct,
+        term_months,
+        observed_interest_cents,
+        None,
+    )
+}
+
+/// Forensics with optional exact sub-basis-point `annual_rate_pct` (#104) and explicit
+/// `contract_payment_cents` (#145 Missing #7, e.g., when lenders round scheduled payments up).
+pub fn infer_rounding_policy_with_options(
+    principal_cents: i64,
+    annual_rate_bps: i64,
+    annual_rate_pct: Option<f64>,
+    term_months: u32,
+    observed_interest_cents: &[i64],
+    contract_payment_cents: Option<i64>,
+) -> Result<RoundingForensicsReport, String> {
     if observed_interest_cents.is_empty() {
         return Err("Provide at least one observed interest period in cents".into());
     }
@@ -512,6 +545,7 @@ pub fn infer_rounding_policy_with_rate_pct(
                 annual_rate_bps,
                 annual_rate_pct,
                 term_months,
+                contract_payment_cents,
                 mode,
                 residue_policy,
             })?;
