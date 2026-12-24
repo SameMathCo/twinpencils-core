@@ -1405,7 +1405,7 @@ pub struct ServicingHighlights {
     pub is_canceled: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServicingSummary {
     pub regular_payment_cents: i64,
@@ -1528,44 +1528,6 @@ impl Default for ServicingHighlights {
             has_pre_bill_days: false,
             accrual_suspended: false,
             is_canceled: false,
-        }
-    }
-}
-
-impl Default for ServicingSummary {
-    fn default() -> Self {
-        Self {
-            regular_payment_cents: 0,
-            remaining_principal_cents: 0,
-            total_scheduled_interest_cents: 0,
-            total_scheduled_fees_cents: 0,
-            total_paid_cents: 0,
-            total_paid_principal_cents: 0,
-            total_paid_interest_cents: 0,
-            total_paid_fees_cents: 0,
-            unpaid_fees_cents: 0,
-            total_interest_adjustments_cents: 0,
-            total_refunded_cents: 0,
-            total_forgiven_cents: 0,
-            written_off_small_balance_cents: 0,
-            total_past_due_cents: 0,
-            unallocated_overpayment_cents: 0,
-            payoff_quote_cents: 0,
-            accrued_interest_to_snapshot_cents: 0,
-            per_diem_micro_cents: 0,
-            last_satisfied_bill_no: None,
-            next_upcoming_due_date: None,
-            bills_paid: 0,
-            bills_total: 0,
-            projected_payoff_date: None,
-            projected_final_payment_cents: None,
-            projected_remaining_payments: 0,
-            unused_interest_credit_cents: 0,
-            held_early_payments_cents: 0,
-            current_payment_cents: 0,
-            unearned_interest_paid_cents: 0,
-            set_aside_cents: 0,
-            origination_fee_rebate_cents: 0,
         }
     }
 }
@@ -17997,8 +17959,7 @@ fn rebuild_reopened_bills_after_payoff(
     let mut moved_prin = 0i64;
     let mut moved_slices: Vec<BillPaymentSlice> = Vec::new();
     let mut moved_bill_nos: Vec<u32> = Vec::new();
-    for bi in (own_idx + 1)..bills.len() {
-        let b = &mut bills[bi];
+    for b in bills.iter_mut().skip(own_idx + 1) {
         if b.total_paid_cents > 0 || !b.payments.is_empty() {
             moved_bill_nos.push(b.bill_no);
             moved_fees += b.paid_fees_cents;
@@ -18226,6 +18187,7 @@ fn rebuild_reopened_bills_after_payoff(
 ///    back-dating interest before `ref_date`.
 /// 3. For reopened bills due before `ref_date` (when the loan was not previously paid off), floor their
 ///    delinquency date to `ref_date` so the borrower is 0 days late on `ref_date`.
+///
 /// Returns `(rev_principal_cents, rev_interest_cents, rev_fees_cents)` to add back to live balances.
 #[allow(clippy::too_many_arguments)]
 fn apply_cash_refund_event(

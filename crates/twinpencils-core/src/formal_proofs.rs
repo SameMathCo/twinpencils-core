@@ -3803,7 +3803,7 @@ fn verify_daily_accrual_sanity(
             ppy_for_daily,
         );
         if bal > 0 && num > 0 && den > 0 {
-            let term = (bal as i128) * (rate_m as i128) * (num as i128);
+            let term = (bal as i128) * (rate_m as i128) * num;
             match den {
                 360 => {
                     acc_360 += term;
@@ -3825,7 +3825,7 @@ fn verify_daily_accrual_sanity(
                 }
                 _ => {
                     // Fallback exact scaling per-day (rare non-standard den).
-                    let scaled = term / (den as i128);
+                    let scaled = term / den;
                     acc_360 += scaled * 360;
                 }
             }
