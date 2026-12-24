@@ -141,8 +141,10 @@ pub fn verify_servicing_report_invariants(
         .any(|c| matches!(c, ServicingChange::ReAge { .. }));
     let mut total_slice_gap = 0i64;
     let mut sum_bill_paid_fees = 0i64;
+    let mut sum_bill_late_fee_credit = 0i64;
     for b in &report.bills {
         sum_bill_paid_fees = sum_bill_paid_fees.saturating_add(b.paid_fees_cents);
+        sum_bill_late_fee_credit = sum_bill_late_fee_credit.saturating_add(b.late_fee_credit_cents);
         if !bill_conservation_ok {
             break;
         }
@@ -155,6 +157,8 @@ pub fn verify_servicing_report_invariants(
             || b.paid_interest_cents < 0
             || b.paid_principal_cents < 0
             || b.total_paid_cents < 0
+            || b.late_fee_credit_cents < 0
+            || b.late_fee_credit_cents > b.total_paid_cents
             || b.remaining_due_cents < 0
             || b.closing_balance_cents < 0
         {
@@ -252,6 +256,13 @@ pub fn verify_servicing_report_invariants(
                 }
             }
         }
+    }
+    if bill_conservation_ok && sum_bill_late_fee_credit != s.late_fee_credit_cents {
+        bill_conservation_ok = false;
+        bill_fail_detail = format!(
+            "Sum of bill lateFeeCreditCents ({}¢) disagrees with summary lateFeeCreditCents ({}¢).",
+            sum_bill_late_fee_credit, s.late_fee_credit_cents
+        );
     }
     // Issue #140: Verify bill-vs-trace interest split parity on clean loans without IO-overpay moves,
     // opening unpaid interest, post-near-payoff residual settlement, unused-day/unearned interest credits,
@@ -800,6 +811,7 @@ pub fn verify_servicing_report_invariants(
                 replay.snapshot_date = end_d.to_iso();
                 replay.as_known_on_date = None;
                 replay.small_balance_cents = 0;
+                replay.amounts_asked.clear();
                 replay.deposits.retain(|dep| {
                     dep.active
                         && is_known_for_close(&dep.entered_date)
@@ -3798,6 +3810,30 @@ fn verify_forward_cash_refund_conservation(
                     }
                 }
             }
+        }
+    }
+    // #153 Part A: Held overpayment must be consumed before reopening a loan whenever deposits can reach principal.
+    if !report.highlights.is_paid_in_full && s.remaining_principal_cents > 0 {
+        let all_reach_principal = input
+            .deposits
+            .iter()
+            .all(|d| d.apply_to.is_empty() || d.apply_to.iter().any(|b| b == "PRINCIPAL"))
+            && (input.allocation_strategy != crate::servicing::AllocationStrategy::CustomOrder
+                || input.custom_waterfall.iter().any(|b| b == "PRINCIPAL"));
+        let sum_trace_excess: i64 = report
+            .deposit_traces
+            .iter()
+            .filter(|t| t.active && t.applied_as_of_snapshot)
+            .map(|t| t.unallocated_excess_cents)
+            .fold(0i64, i64::saturating_add);
+        if all_reach_principal && sum_trace_excess > 0 {
+            return (
+                false,
+                format!(
+                    "Forward cash refund left {}¢ held in unallocated overpayment while loan remains open with {}¢ principal owed.",
+                    sum_trace_excess, s.remaining_principal_cents
+                ),
+            );
         }
     }
     (

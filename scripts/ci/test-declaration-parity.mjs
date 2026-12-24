@@ -353,6 +353,20 @@ assertObjectMatchesFields(servOut.bills[0], ifaces.ServicingBill.fields, 'evalua
 assertObjectMatchesFields(servOut.bills[0].payments[0], ifaces.BillPaymentSlice.fields, 'evaluateServicingLoan.bills[0].payments[0]');
 assertObjectMatchesFields(servOut.depositTraces[0], ifaces.DepositAllocationTrace.fields, 'evaluateServicingLoan.depositTraces[0]');
 assertObjectMatchesFields(servOut.depositTraces[0].billAllocations[0], ifaces.DepositBillAllocation.fields, 'evaluateServicingLoan.depositTraces[0].billAllocations[0]');
+assert.equal(typeof servOut.summary.lateFeeCreditCents, 'number');
+assert.equal(typeof servOut.bills[0].lateFeeCreditCents, 'number');
+const servAsked = core.evaluateServicingLoan({
+  ...servIn,
+  amountsAsked: [
+    { id: 'A1', date: '2025-02-01', amountCents: 88_849 },
+    { id: 'A2', date: '2025-02-20', dueDate: '2025-03-01', amountCents: 88_849 },
+  ],
+});
+assertObjectMatchesFields(servAsked, ifaces.ServicingEvaluationReport.fields, 'evaluateServicingLoan(amountsAsked)');
+assert.equal(servAsked.amountsAsked.length, 2);
+for (const row of servAsked.amountsAsked) {
+  assertObjectMatchesFields(row, ifaces.ServicingAmountAskedCheck.fields, 'evaluateServicingLoan.amountsAsked[]');
+}
 testedFunctions.add('evaluateServicingLoan');
 
 const servPort = core.evaluateServicingPortfolio([servIn]);
