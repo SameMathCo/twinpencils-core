@@ -142,7 +142,7 @@ const schedule = calculateLoanSchedule('2025-01-01', 1_200_000, 1200, 12);
 
 ---
 
-## Feature Recipes (`v0.9.0`)
+## Feature Recipes (`v0.10.0`)
 
 ### 1. Flexible Amortization (`MONTHLY_ON_BALANCE`), Early-Payment Windows & Partial-Month Payoffs
 Charge exact `1/12` of the annual rate on the real unpaid balance on each due date (day-of-payment invariant between due dates), with loan-wide or per-deposit `earlyPaymentWindowDays` (default `15`; set `0` to disable early billing), `partialMonths: 'WHOLE' | 'BY_DAYS'` (default `'WHOLE'`; set `'BY_DAYS'` to prorate uneven first/last periods and mid-month rate/principal changes using the contract `convention`), and optional `creditUnusedDaysOnPayoff`:
@@ -318,6 +318,55 @@ const split = splitBetweenOwners({
   lateFeesTo: 'SERVICER',               // optional: 'OWNERS' (default) or 'SERVICER'
 });
 console.log(split.totalServicingFeeCents, split.totalServicerFeesCents, split.ownerTotals);
+```
+
+### 3c. Hardship Payment Deferral Recipe (`SET_ASIDE` + `RE_AGE` with `moveMissedToEnd: false`) & Per-Term Fee Classification (`#139`, `#145`)
+Defer a missed installment to maturity without shifting remaining bill amounts, and explicitly classify `perTermFees` for TILA finance-charge inclusion and anti-pyramiding:
+
+```ts
+import { init, evaluateServicingLoan, certifyServicingLoan } from '@samemathco/twinpencils-core';
+await init();
+
+// 1. Payment deferral: set aside the missed bill's principal & interest + RE_AGE with moveMissedToEnd: false
+//    (default of moveMissedToEnd is true). On the missed bill's due date (2026-03-01), all 3 models keep later
+//    bills at $888.49, set the final bill to $1,776.96, leave payoffQuoteCents unchanged, and pass CERTIFIED.
+const pre = evaluateServicingLoan(baseLoan);
+const missed = pre.bills[1];
+const deferredLoan = {
+  ...baseLoan,
+  changes: [
+    {
+      id: 'defer_sa',
+      type: 'SET_ASIDE',
+      effectiveDate: missed.dueDate,
+      principalCents: missed.scheduledPrincipalCents,
+      interestCents: missed.scheduledInterestCents,
+    },
+    {
+      id: 'defer_ra',
+      type: 'RE_AGE',
+      effectiveDate: missed.dueDate,
+      moveMissedToEnd: false,
+    },
+  ],
+};
+const deferredReport = evaluateServicingLoan(deferredLoan);
+const deferredCert = certifyServicingLoan(deferredLoan); // status === 'CERTIFIED'
+
+// 2. Explicit perTermFees classification (#139, #145 Missing #1) — suppresses PER_TERM_FEE_FINANCE_CHARGE_ASSUMED
+const withServiceFees = evaluateServicingLoan({
+  ...baseLoan,
+  feesCountTowardDelinquency: true,
+  perTermFees: Array.from({ length: 12 }, (_, i) => ({
+    period: i + 1,
+    feeCents: 2500,
+    label: 'Monthly service charge',
+    financeCharge: true, // included in TILA APR / financeChargeCents / paymentSchedule[].feesCents
+    kind: 'OTHER',       // avoids label substring checks ('LATE' excluded from TILA & anti-pyramiding)
+  })),
+});
+// Warning codes added in v0.10.0: PER_TERM_FEE_FINANCE_CHARGE_ASSUMED, RATE_CLAMPED_TO_FLOOR,
+// RATE_CLAMPED_TO_CAP, OPENING_RATE_OVERRIDES_CONTRACT_RATE.
 ```
 
 ### 4. Daily Simple Interest (`replayDsiLoan`) with Billing-Period Rounding & Principal-Only Receipts

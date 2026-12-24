@@ -62,6 +62,7 @@ fn issue_47_per_term_fees_never_collected_before_bill_opens_and_cert_enforces() 
             period: 5,
             fee_cents: 2500,
             label: "Bill 5 fee".into(),
+            ..Default::default()
         }];
         l5.deposits = deps_from(&due5);
         let r5 = evaluate_servicing_loan(&l5).unwrap();
@@ -77,6 +78,7 @@ fn issue_47_per_term_fees_never_collected_before_bill_opens_and_cert_enforces() 
             period: 12,
             fee_cents: 10_000,
             label: "Bill 12 fee".into(),
+            ..Default::default()
         }];
         l12.deposits = deps_from(&due5);
         let r12 = evaluate_servicing_loan(&l12).unwrap();

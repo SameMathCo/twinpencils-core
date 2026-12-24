@@ -101,6 +101,23 @@ impl PaymentFrequency {
         }
     }
 
+    /// Whether `start..due` is one whole period. The due day counts only when the period starts on it
+    /// (Feb 28 -> Mar 31 with due day 31), so Jan 1 -> Feb 15 and Jan 15 -> Feb 1 aren't whole months (#143).
+    pub fn is_whole_period(self, start: Ymd, due: Ymd, due_day: u8, pair: [u8; 2]) -> bool {
+        let last = days_in_month(start.year, start.month);
+        match self {
+            PaymentFrequency::Monthly => {
+                start.add_months(1, Some(start.day)) == due
+                    || (start.day == due_day.min(last) && start.add_months(1, Some(due_day)) == due)
+            }
+            PaymentFrequency::SemiMonthly => {
+                pair.iter().any(|&d| start.day == d.min(last))
+                    && Self::next_semi_monthly_on_pair(start, pair, false) == due
+            }
+            _ => self.due_date_for_period(start, 1) == due,
+        }
+    }
+
     /// Next semi-monthly due date strictly after `after` (or `>= after` when `inclusive == true`)
     /// using the fixed pair `[d1, d2]` (where `d1 < d2`, clamped only per month length, #85, #91).
     pub fn next_semi_monthly_on_pair(after: Ymd, pair: [u8; 2], inclusive: bool) -> Ymd {
@@ -373,13 +390,25 @@ pub struct ServicingBalanceMod {
     pub reason: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ServicingFeeItem {
     pub period: u32,
     pub fee_cents: i64,
     #[serde(default)]
     pub label: String,
+    /// Explicit Regulation Z finance-charge classification for TILA disclosures (#139, #145).
+    /// When omitted, non-late per-term fees are treated as finance charges and a warning is emitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finance_charge: Option<bool>,
+    /// Optional fee classification (`LATE`, `RETURNED_PAYMENT`, `OTHER`) avoiding label-substring heuristics (#145).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<DatedFeeKind>,
+}
+
+fn is_late_per_term_fee(f: &ServicingFeeItem) -> bool {
+    f.kind == Some(DatedFeeKind::Late)
+        || (f.kind.is_none() && f.label.to_ascii_lowercase().contains("late"))
 }
 
 /// Dated adjustment to accrued/unpaid interest (negative = credit, positive = debit, #41).
@@ -1725,6 +1754,33 @@ pub(crate) fn solve_level_payment_on_dates(
         periods_per_year,
         balloon_cents,
     )
+}
+
+/// The parts a payment pays, in order: its own `applyTo`, or the loan's (#141, #142).
+pub(crate) fn payment_order(input: &ServicingLoanInput, dep: &ServicingDeposit) -> Vec<String> {
+    if !dep.apply_to.is_empty() {
+        dep.apply_to.clone()
+    } else if input.allocation_strategy == AllocationStrategy::CustomOrder && !input.custom_waterfall.is_empty() {
+        input.custom_waterfall.clone()
+    } else {
+        vec!["FEES".into(), "INTEREST".into(), "PRINCIPAL".into()]
+    }
+}
+
+/// The cash a payment needs before the last of the principal is paid: the principal, and the fees and interest its order
+/// pays first. `None` when the payment doesn't pay principal at all (#141, #142).
+pub(crate) fn cash_to_clear_principal<S: AsRef<str>>(
+    order: &[S],
+    fees: i64,
+    interest: i64,
+    principal: i64,
+) -> Option<i64> {
+    let at = order.iter().position(|b| b.as_ref() == "PRINCIPAL")?;
+    let first: i64 = order[..at]
+        .iter()
+        .map(|b| if b.as_ref() == "FEES" { fees } else { interest.max(0) })
+        .sum();
+    principal.checked_add(first)
 }
 
 /// Bills one payment may cover, oldest first. When extra money goes to principal, that is settled on the
@@ -3126,6 +3182,95 @@ fn evaluate_servicing_loan_inner(
     let rate_timeline = build_effective_rate_timeline(input, base_rate_m, as_known_on, &clamp_rate_m)?;
     let effective_base_rate_m = rate_timeline.base_rate_m;
     let rate_overrides_m = rate_timeline.effective_schedule.clone();
+    // Issue #145 Small #9 & #10: warn when floor/cap clamps a rate or opening overrides contract rate.
+    if let Some(op) = &opening_parsed {
+        let opening_rate_pct = op
+            .op
+            .permanent_annual_rate_pct
+            .or_else(|| {
+                if op.op.temporary_rate_until.is_none() {
+                    op.op.current_annual_rate_pct
+                } else {
+                    None
+                }
+            });
+        if let Some(o_pct) = opening_rate_pct {
+            if let Ok(o_m) = resolve_rate_millionths(0, Some(o_pct)) {
+                if clamp_rate_m(o_m) != base_rate_m {
+                    warnings.push(ServicingWarning {
+                        code: "OPENING_RATE_OVERRIDES_CONTRACT_RATE".into(),
+                        id: None,
+                        date: Some(op.op.as_of.clone()),
+                        message: format!(
+                            "opening rate ({:.4}%) overrides contract annual rate ({:.4}%).",
+                            o_pct,
+                            (base_rate_m as f64) / 10_000.0
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    let check_rate_clamp = |raw_m: i64, id: Option<String>, date: &str, warnings: &mut Vec<ServicingWarning>| {
+        if let Some(floor) = input.rate_floor_bps {
+            let floor_m = floor.saturating_mul(100);
+            if raw_m < floor_m {
+                warnings.push(ServicingWarning {
+                    code: "RATE_CLAMPED_TO_FLOOR".into(),
+                    id: id.clone(),
+                    date: Some(date.to_string()),
+                    message: format!(
+                        "Rate {:.4}% is below rateFloorBps ({} bps); raised to {:.4}%.",
+                        (raw_m as f64) / 10_000.0,
+                        floor,
+                        (floor_m as f64) / 10_000.0
+                    ),
+                });
+            }
+        }
+        if let Some(cap) = input.rate_cap_bps {
+            let cap_m = cap.saturating_mul(100);
+            if raw_m > cap_m {
+                warnings.push(ServicingWarning {
+                    code: "RATE_CLAMPED_TO_CAP".into(),
+                    id,
+                    date: Some(date.to_string()),
+                    message: format!(
+                        "Rate {:.4}% exceeds rateCapBps ({} bps); lowered to {:.4}%.",
+                        (raw_m as f64) / 10_000.0,
+                        cap,
+                        (cap_m as f64) / 10_000.0
+                    ),
+                });
+            }
+        }
+    };
+    for ro in &input.rate_overrides {
+        if !event_known_on(&ro.entered_date, as_known_on)? {
+            continue;
+        }
+        if let Ok(raw_m) = resolve_rate_millionths(ro.annual_rate_bps, ro.annual_rate_pct) {
+            check_rate_clamp(raw_m, None, &ro.effective_date, &mut warnings);
+        }
+    }
+    for ch in &input.changes {
+        if let ServicingChange::Rate {
+            id,
+            effective_date,
+            entered_date,
+            annual_rate_bps,
+            annual_rate_pct,
+            ..
+        } = ch
+        {
+            if !event_known_on(entered_date, as_known_on)? {
+                continue;
+            }
+            if let Ok(raw_m) = resolve_rate_millionths(*annual_rate_bps, *annual_rate_pct) {
+                check_rate_clamp(raw_m, Some(id.clone()), effective_date, &mut warnings);
+            }
+        }
+    }
     let mut rate_recalc_dates: HashMap<Ymd, RateChangePaymentRule> = HashMap::new();
     for &(d, _, _, rule) in &rate_timeline.permanent {
         rate_recalc_dates.insert(d, rule);
@@ -3579,7 +3724,25 @@ fn evaluate_servicing_loan_inner(
         calc_pmt_equal(input.principal_cents, base_rate_m, amortizing_terms)
     };
 
-    // Build TILA disclosure strictly from origination terms (12 CFR § 1026.17(b) / #3 / #24 / #27 / #79 / #90)
+    // Issue #139 & #145 Missing #1: classify per-term fees for TILA finance-charge inclusion.
+    let assumed_fc_count = input
+        .per_term_fees
+        .iter()
+        .filter(|f| f.fee_cents > 0 && f.finance_charge.is_none() && !is_late_per_term_fee(f))
+        .count();
+    if assumed_fc_count > 0 {
+        warnings.push(ServicingWarning {
+            code: "PER_TERM_FEE_FINANCE_CHARGE_ASSUMED".into(),
+            id: None,
+            date: None,
+            message: format!(
+                "{} perTermFees item(s) omit financeCharge; non-late per-term fees are included as finance charges in TILA disclosure (12 CFR § 1026.4(b)). Set financeCharge explicitly to suppress this warning.",
+                assumed_fc_count
+            ),
+        });
+    }
+
+    // Build TILA disclosure strictly from origination terms (12 CFR § 1026.17(b) / #3 / #24 / #27 / #79 / #90 / #139 / #143)
     // Skip computing TILA when `include` omits `TILA` and `MARKDOWN_EXPLANATION` (#90)!
     let need_tila = wants_section(ServicingReportSection::Tila)
         || wants_section(ServicingReportSection::Markdown);
@@ -3588,24 +3751,57 @@ fn evaluate_servicing_loan_inner(
         let mut orig_bal = input.principal_cents;
         let mut orig_deferred = 0i64;
         let mut orig_prev = start;
+        // Fees the contract charges with the bills: explicit `financeCharge`, else non-late `perTermFees` (12 CFR § 1026.4).
+        let contract_fees: Vec<&ServicingFeeItem> = input
+            .per_term_fees
+            .iter()
+            .filter(|f| f.finance_charge.unwrap_or_else(|| !is_late_per_term_fee(f)))
+            .collect();
+        let tila_buckets: Vec<&str> = if input.allocation_strategy == AllocationStrategy::CustomOrder
+            && ["FEES", "INTEREST", "PRINCIPAL"]
+                .iter()
+                .all(|req| input.custom_waterfall.iter().any(|w| w == req))
+        {
+            input.custom_waterfall.iter().map(String::as_str).collect()
+        } else {
+            vec!["FEES", "INTEREST", "PRINCIPAL"]
+        };
+        let mut paid_bal = input.principal_cents;
+        let mut int_owed = 0i64;
+        let mut fee_owed = 0i64;
         for (idx, &due) in orig_due_dates.iter().enumerate() {
             let period = (idx + 1) as u32;
             let is_io = period <= input.interest_only_periods;
-            // Issue #79: In MONTHLY_ON_BALANCE, TILA uses the exact same 1/ppy interest rule as the bills!
-            let p_int = if input.billing_model == BillingModel::MonthlyOnBalance {
-                let is_whole_std = match input.payment_frequency {
-                    PaymentFrequency::Monthly => {
-                        orig_prev.add_months(1, Some(orig_monthly_due_day)) == due
-                            || orig_prev.add_months(1, Some(orig_prev.day)) == due
+            // Issue #79 & #143: In MONTHLY_ON_BALANCE, TILA uses the exact same 1/ppy & `is_whole_period` rule as the bills!
+            let interest_on = |bal: i64| -> Result<i64, String> {
+                if input.billing_model == BillingModel::MonthlyOnBalance {
+                    let is_whole_std = input.payment_frequency.is_whole_period(
+                        orig_prev,
+                        due,
+                        orig_monthly_due_day,
+                        orig_sm_pair,
+                    );
+                    if input.partial_months.period_length_is_by_days() && !is_whole_std {
+                        try_interest_cents_exact(
+                            bal,
+                            base_rate_m,
+                            orig_prev,
+                            due,
+                            input.convention,
+                            input.rounding_mode,
+                            orig_anchor_opt,
+                            ppy_u32,
+                        )
+                    } else {
+                        let num = (bal as i128)
+                            .checked_mul(base_rate_m as i128)
+                            .ok_or_else(|| "TILA MOB interest overflow".to_string())?;
+                        let den = (ppy_u32 as i128) * 1_000_000i128;
+                        i128_to_i64_checked(round_rational(num, den, input.rounding_mode), "tilaMobInt")
                     }
-                    PaymentFrequency::SemiMonthly => {
-                        PaymentFrequency::next_semi_monthly_on_pair(orig_prev, orig_sm_pair, false) == due
-                    }
-                    _ => input.payment_frequency.due_date_for_period(orig_prev, 1) == due,
-                };
-                if input.partial_months.period_length_is_by_days() && !is_whole_std {
+                } else {
                     try_interest_cents_exact(
-                        orig_bal,
+                        bal,
                         base_rate_m,
                         orig_prev,
                         due,
@@ -3613,26 +3809,10 @@ fn evaluate_servicing_loan_inner(
                         input.rounding_mode,
                         orig_anchor_opt,
                         ppy_u32,
-                    )?
-                } else {
-                    let num = (orig_bal as i128)
-                        .checked_mul(base_rate_m as i128)
-                        .ok_or_else(|| "TILA MOB interest overflow".to_string())?;
-                    let den = (ppy_u32 as i128) * 1_000_000i128;
-                    i128_to_i64_checked(round_rational(num, den, input.rounding_mode), "tilaMobInt")?
+                    )
                 }
-            } else {
-                try_interest_cents_exact(
-                    orig_bal,
-                    base_rate_m,
-                    orig_prev,
-                    due,
-                    input.convention,
-                    input.rounding_mode,
-                    orig_anchor_opt,
-                    ppy_u32,
-                )?
             };
+            let p_int = interest_on(orig_bal)?;
             let total_int = checked_add_i64(p_int, orig_deferred, "tilaInterestCents")?;
             let (int_c, prin_c) = if period == total_terms {
                 orig_deferred = 0;
@@ -3648,16 +3828,73 @@ fn evaluate_servicing_loan_inner(
                 let max_non_balloon = (orig_bal - balloon_cents).max(0);
                 (ib, (target_pmt - ib).min(max_non_balloon))
             };
-            let pmt_c = checked_add_i64(int_c, prin_c, "tilaPaymentCents")?;
+            let bill_c = checked_add_i64(int_c, prin_c, "tilaPaymentCents")?;
+            let row = if contract_fees.is_empty() {
+                (bill_c, prin_c, int_c, 0, orig_bal - prin_c)
+            } else {
+                let mut fee_c = 0i64;
+                for f in contract_fees.iter().filter(|f| f.period == period) {
+                    if !(0..=MAX_MONETARY_CENTS).contains(&f.fee_cents) {
+                        return Err(format!("Per-term fee must be 0..{}", MAX_MONETARY_CENTS));
+                    }
+                    fee_c = checked_add_i64(fee_c, f.fee_cents, "tilaFeesCents")?;
+                }
+                fee_owed = checked_add_i64(fee_owed, fee_c, "tilaFeesCents")?;
+                // AMORTIZED charges the scheduled interest; DSI/MOB charge interest on the balance really owed.
+                let accrued = if input.billing_model == BillingModel::Amortized {
+                    p_int
+                } else {
+                    interest_on(paid_bal)?
+                };
+                int_owed = checked_add_i64(int_owed, accrued, "tilaInterestCents")?;
+                let owed = checked_add_i64(
+                    checked_add_i64(fee_owed, int_owed, "tilaOwedCents")?,
+                    paid_bal,
+                    "tilaOwedCents",
+                )?;
+                let asked = if period == total_terms {
+                    owed
+                } else if input.fees_count_toward_delinquency {
+                    checked_add_i64(bill_c, fee_c, "tilaPaymentCents")?.min(owed)
+                } else {
+                    bill_c.min(owed)
+                };
+                let mut rem = asked;
+                let (mut fee_paid, mut int_paid, mut prin_paid) = (0i64, 0i64, 0i64);
+                for &bucket in &tila_buckets {
+                    match bucket {
+                        "FEES" => {
+                            let take = fee_owed.min(rem);
+                            fee_owed -= take;
+                            fee_paid += take;
+                            rem -= take;
+                        }
+                        "INTEREST" => {
+                            let take = int_owed.min(rem);
+                            int_owed -= take;
+                            int_paid += take;
+                            rem -= take;
+                        }
+                        "PRINCIPAL" => {
+                            let take = paid_bal.min(rem);
+                            paid_bal -= take;
+                            prin_paid += take;
+                            rem -= take;
+                        }
+                        _ => {}
+                    }
+                }
+                (asked, prin_paid, int_paid, fee_paid, paid_bal)
+            };
             orig_bal = (orig_bal - prin_c).max(0);
             tila_rows.push(TilaPaymentRow {
                 payment_number: period,
                 payment_date: due.to_iso(),
-                payment_amount_cents: pmt_c,
-                principal_cents: prin_c,
-                interest_cents: int_c,
-                fees_cents: 0,
-                balance_cents: orig_bal,
+                payment_amount_cents: row.0,
+                principal_cents: row.1,
+                interest_cents: row.2,
+                fees_cents: row.3,
+                balance_cents: row.4.max(0),
             });
             orig_prev = due;
         }
@@ -4440,16 +4677,12 @@ fn evaluate_servicing_loan_inner(
                     mob_period_by_days_sched,
                     None,
                 );
-                let is_whole_std = match input.payment_frequency {
-                    PaymentFrequency::Monthly => {
-                        period_start.add_months(1, Some(anchor_d)) == due
-                            || period_start.add_months(1, Some(period_start.day)) == due
-                    }
-                    PaymentFrequency::SemiMonthly => {
-                        PaymentFrequency::next_semi_monthly_on_pair(period_start, active_sm_pair, false) == due
-                    }
-                    _ => input.payment_frequency.due_date_for_period(period_start, 1) == due,
-                };
+                let is_whole_std = input.payment_frequency.is_whole_period(
+                    period_start,
+                    due,
+                    anchor_d,
+                    active_sm_pair,
+                );
                 if mob_extra_by_days_sched && period_mods.iter().any(|&(md, _)| md > period_start && md < due) {
                     let mut seg_bal = opening_before_mod;
                     let mut seg_cursor = period_start;
@@ -5256,17 +5489,12 @@ fn evaluate_servicing_loan_inner(
                         None,
                     )
                 };
-                let is_whole_std = match input.payment_frequency {
-                    PaymentFrequency::Monthly => {
-                        p_start.add_months(1, Some(anchor_d)) == due
-                            || p_start.add_months(1, Some(p_start.day)) == due
-                    }
-                    PaymentFrequency::SemiMonthly => {
-                        PaymentFrequency::next_semi_monthly_on_pair(p_start, sm_pair_cell.get(), false)
-                            == due
-                    }
-                    _ => input.payment_frequency.due_date_for_period(p_start, 1) == due,
-                };
+                let is_whole_std = input.payment_frequency.is_whole_period(
+                    p_start,
+                    due,
+                    anchor_d,
+                    sm_pair_cell.get(),
+                );
                 if !moved_in_period.is_empty() || (!period_mods.is_empty() && mob_extra_by_days_sched) {
                     let moved_sum: i64 = moved_in_period.iter().map(|m| m.1).sum();
                     let mut all_segs: Vec<(Ymd, i64)> = moved_in_period.clone();
@@ -5672,18 +5900,18 @@ fn evaluate_servicing_loan_inner(
             } else {
                 vec!["FEES", "INTEREST", "PRINCIPAL"]
             };
-            let mut fee_left = if ledger.is_none() && ev_date > snapshot {
+            let mut fee_left = if ledger.is_none() && ev_date >= snapshot {
                 ctx.future_unpaid_dated_fees
             } else {
                 0
             };
             let mut open_int_left =
-                if ledger.is_none() && ev_date > snapshot && lr_buckets.contains(&"INTEREST") {
+                if ledger.is_none() && ev_date >= snapshot && lr_buckets.contains(&"INTEREST") {
                     ctx.future_opening_int
                 } else {
                     0
                 };
-            let mut int_credit_left = if ledger.is_none() && ev_date > snapshot {
+            let mut int_credit_left = if ledger.is_none() && ev_date >= snapshot {
                 ctx.future_int_credit
             } else {
                 0
@@ -8427,6 +8655,7 @@ fn evaluate_servicing_loan_inner(
         //    earlier unpaid interest/bill) pays that upcoming bill's full monthly interest.
         // 5. Skipped bills add $0 if `WAIVED`, defer to final bill if `AT_END`, or add 1 month otherwise (#51).
         let mut mob_next_bill_idx = onboarding_unpaid_count;
+        let mut mob_day_state: Option<(Ymd, bool)> = None;
         let mut mob_last_assessed_date = opening_charged_through.unwrap_or(schedule_start);
         while mob_next_bill_idx < bill_dates.len() && bill_dates[mob_next_bill_idx].1 <= mob_last_assessed_date {
             mob_next_bill_idx += 1;
@@ -8511,12 +8740,14 @@ fn evaluate_servicing_loan_inner(
             } else {
                 None
             };
-            // Issue #77, #107, #115: Only split across mid-period balance changes marked `split == true`.
+            // Issue #77, #107, #115, #141: Only split across mid-period balance changes marked `split == true`.
             // Include `d == to_d` so a same-day extra/late payment never lowers interest for prior days!
+            // After the last due date no whole month follows, so every change counts from its own date.
+            let past_last_due = final_due_date_mob.is_some_and(|last| from_d >= last);
             let mid_mods: Vec<(Ymd, i64)> = mod_hist
                 .iter()
                 .copied()
-                .filter(|&(d, a, split)| split && a != 0 && d > from_d && d <= to_d)
+                .filter(|&(d, a, split)| (split || past_last_due) && a != 0 && d > from_d && d <= to_d)
                 .map(|(d, a, _)| (d, a))
                 .collect();
             let eff_rates_for_stub: &[(Ymd, i64)] = &eff_rates_for_stub;
@@ -8641,14 +8872,12 @@ fn evaluate_servicing_loan_inner(
                     .get(bi)
                     .copied()
                     .unwrap_or(effective_first_anchor);
-                let is_whole_standard_period = if input.payment_frequency == PaymentFrequency::Monthly {
-                    period_start.add_months(1, Some(anchor_for_period)) == due_d
-                        || period_start.add_months(1, Some(period_start.day)) == due_d
-                } else if input.payment_frequency == PaymentFrequency::SemiMonthly {
-                    PaymentFrequency::next_semi_monthly_on_pair(period_start, mob_sm_cell.get(), false) == due_d
-                } else {
-                    input.payment_frequency.due_date_for_period(period_start, 1) == due_d
-                };
+                let is_whole_standard_period = input.payment_frequency.is_whole_period(
+                    period_start,
+                    due_d,
+                    anchor_for_period,
+                    mob_sm_cell.get(),
+                );
 
                 // Issue #77 & #107: honor `periodLength` independently of `extraPrincipal`, and always split on suspensions!
                 let use_by_days =
@@ -9400,9 +9629,23 @@ fn evaluate_servicing_loan_inner(
             };
             let is_principal_only = active_buckets.len() == 1 && active_buckets[0] == "PRINCIPAL";
 
-            // Issue #49, #56, #74: Always check payment against the day's payoff quote BEFORE early-window/regular logic!
+            // Issue #49, #56, #74, #141, #142: Always check payment against the day's payoff quote BEFORE early-window/regular logic!
+            let day_started_current = match mob_day_state {
+                Some((d, cur)) if d == mob_eff => cur,
+                _ => {
+                    let has_unpaid_past = bills
+                        .iter()
+                        .zip(bill_dates.iter())
+                        .any(|(b, &(_, dy))| dy <= mob_eff && b.remaining_due_cents > 0);
+                    let cur = dsi_unpaid_interest <= 0 && !has_unpaid_past;
+                    mob_day_state = Some((mob_eff, cur));
+                    cur
+                }
+            };
             let mut mob_unused_credit_applied_this_dep = 0i64;
-            if !is_principal_only && !mob_paid_off_early && dsi_principal > 0 {
+            // After the last due date no bill is left to charge the days since then on, so every payment charges them first.
+            let mob_after_last_due = mob_next_bill_idx >= bill_dates.len();
+            if (!is_principal_only || mob_after_last_due) && !mob_paid_off_early && dsi_principal > 0 {
                 // The payoff quote leaves out the fee of a bill that is open but not due yet (`preBillDays`); so does a payoff.
                 let fees_due_now = sum_unpaid_fees_at(mob_eff, &bills, &bill_dates, &dated_fees)?;
 
@@ -9451,8 +9694,18 @@ fn evaluate_servicing_loan_inner(
                     "mobPayoffNeed",
                 )?;
 
+                let pays = |part: &str| active_buckets.iter().any(|b| b == part);
+                let pays_all = pays("PRINCIPAL")
+                    && (pays("INTEREST") || quote_int_with_stub <= 0)
+                    && (pays("FEES") || fees_due_now == 0);
+                let clears_principal = cash_to_clear_principal(
+                    &active_buckets,
+                    fees_due_now,
+                    dsi_unpaid_interest,
+                    checked_add_i64(dsi_principal, set_aside_cents, "mobPayoffNeed")?,
+                );
                 let mut settled_as_payoff_or_near_payoff = false;
-                if net_cash >= full_payoff_needed {
+                if pays_all && net_cash >= full_payoff_needed {
                     if stub_preview > 0 {
                         let stub = compute_mob_partial_stub(
                             mob_last_assessed_date,
@@ -9485,8 +9738,8 @@ fn evaluate_servicing_loan_inner(
                     mob_last_assessed_date = mob_eff;
                     mob_paid_off_early = true;
                     settled_as_payoff_or_near_payoff = true;
-                } else if net_cash >= dsi_principal {
-                    // Issue #49 Rule 2 (near-payoff): covers principal but short of full quote ->
+                } else if mob_after_last_due || clears_principal.is_some_and(|need| net_cash >= need) {
+                    // Issue #49 Rule 2 (near-payoff) & #141 (post-maturity): pays all principal (or after last due) ->
                     // accrue stub interest to mob_eff and leave exact shortfall owed without closing!
                     if stub_preview > 0 {
                         let stub = compute_mob_partial_stub(
@@ -9505,7 +9758,14 @@ fn evaluate_servicing_loan_inner(
                 }
 
                 // Rule 3: regular payment arriving shortly before its due date pays that bill's interest in full
-                if !settled_as_payoff_or_near_payoff {
+                // (#145 Small #1: skip early assessment when the payment can't reach interest after fees)
+                let int_pos = active_buckets.iter().position(|b| b == "INTEREST");
+                let fees_before_int = int_pos.is_some_and(|ip| {
+                    active_buckets[..ip].iter().any(|b| b == "FEES")
+                });
+                let can_reach_interest =
+                    int_pos.is_some() && (!fees_before_int || net_cash > fees_due_now);
+                if !settled_as_payoff_or_near_payoff && can_reach_interest {
                     let dep_early_window = dep.early_payment_window_days.unwrap_or(early_window_days);
                     let next_due_opt = if mob_next_bill_idx < bills.len() {
                         Some(bill_dates[mob_next_bill_idx].1)
@@ -9522,7 +9782,7 @@ fn evaluate_servicing_loan_inner(
                             .iter()
                             .zip(bill_dates.iter())
                             .any(|(b, &(_, dy))| dy <= mob_eff && b.remaining_due_cents > 0);
-                        if dsi_unpaid_interest <= 0 && !has_unpaid_past_or_current_bill {
+                        if day_started_current && dsi_unpaid_interest <= 0 && !has_unpaid_past_or_current_bill {
                             let bi = mob_next_bill_idx;
                             mob_next_bill_idx += 1;
                             assess_mob_bill(
@@ -10046,16 +10306,12 @@ fn evaluate_servicing_loan_inner(
                     mob_period_by_days,
                     None,
                 );
-                let is_whole_std = match input.payment_frequency {
-                    PaymentFrequency::Monthly => {
-                        p_start.add_months(1, Some(p_anc)) == p_due
-                            || p_start.add_months(1, Some(p_start.day)) == p_due
-                    }
-                    PaymentFrequency::SemiMonthly => {
-                        PaymentFrequency::next_semi_monthly_on_pair(p_start, active_sm_pair, false) == p_due
-                    }
-                    _ => input.payment_frequency.due_date_for_period(p_start, 1) == p_due,
-                };
+                let is_whole_std = input.payment_frequency.is_whole_period(
+                    p_start,
+                    p_due,
+                    p_anc,
+                    active_sm_pair,
+                );
                 let has_split_bal = mob_bal_mod_history
                     .iter()
                     .any(|&(d, a, split)| split && a != 0 && d > p_start && d < p_due);
@@ -11361,7 +11617,17 @@ fn evaluate_servicing_loan_inner(
                 None,
             )?;
 
-            if !is_principal_only && payoff_on_eff.payoff_total > 0 && net_cash >= payoff_on_eff.payoff_total {
+            // A payment kept to some parts by `applyTo` pays the loan off only when nothing else is owed (#142).
+            let fees_owed = sum_unpaid_fees_at(*eff, &bills, &bill_dates, &dated_fees)?;
+            let pays = |part: &str| active_buckets.iter().any(|b| b == part);
+            let pays_all = pays("PRINCIPAL")
+                && (pays("INTEREST") || payoff_on_eff.total_unpaid_interest <= 0)
+                && (pays("FEES") || fees_owed == 0);
+            if !is_principal_only
+                && pays_all
+                && payoff_on_eff.payoff_total > 0
+                && net_cash >= payoff_on_eff.payoff_total
+            {
                 // Settle early payoff cleanly ON `eff`: record exact quote fees, quote interest (net of unearned credit #80), and full remaining principal + set-aside!
                 let mut dep_fees = 0i64;
                 let mut touched: Vec<u32> = Vec::new();
@@ -11424,6 +11690,64 @@ fn evaluate_servicing_loan_inner(
                 amort_np_waiting = 0;
                 drop_bill_fees_after_payoff(&mut bills, &bill_dates, *eff, input.fees_count_toward_delinquency);
 
+                // Issue #140: The closing payment goes on the bills it closes, oldest first, like every other payment.
+                let mut int_left = dep_int.max(0);
+                let mut cash_left = checked_add_i64(dep_int, dep_prin, "amortPayoffCashCents")?.max(0);
+                for b in &mut bills {
+                    let fee_in_total = if input.fees_count_toward_delinquency {
+                        b.scheduled_fees_cents
+                    } else {
+                        0
+                    };
+                    let room = (b.total_due_cents - fee_in_total - b.paid_interest_cents - b.paid_principal_cents)
+                        .clamp(0, b.remaining_due_cents);
+                    let spent = cash_left.min(room);
+                    if spent <= 0 {
+                        continue;
+                    }
+                    let pi = int_left.min(spent);
+                    let pp = spent - pi;
+                    int_left -= pi;
+                    cash_left -= spent;
+                    b.paid_interest_cents = checked_add_i64(b.paid_interest_cents, pi, "paidInterestCents")?;
+                    b.paid_principal_cents = checked_add_i64(b.paid_principal_cents, pp, "paidPrincipalCents")?;
+                    b.total_paid_cents = checked_add_i64(b.total_paid_cents, spent, "billTotalPaidCents")?;
+                    b.remaining_due_cents = (b.remaining_due_cents - spent).max(0);
+                    match bill_allocs.iter_mut().find(|a| a.bill_no == b.bill_no) {
+                        Some(a) => {
+                            a.allocated_interest_cents = pi;
+                            a.allocated_principal_cents = pp;
+                            a.total_cents = checked_add_i64(a.total_cents, spent, "billAllocTotalCents")?;
+                            a.bill_remaining_after_cents = b.remaining_due_cents;
+                        }
+                        None => {
+                            touched.push(b.bill_no);
+                            bill_allocs.push(DepositBillAllocation {
+                                bill_no: b.bill_no,
+                                due_date: b.due_date.clone(),
+                                allocated_fees_cents: 0,
+                                allocated_interest_cents: pi,
+                                allocated_principal_cents: pp,
+                                total_cents: spent,
+                                bill_remaining_after_cents: b.remaining_due_cents,
+                            });
+                        }
+                    }
+                }
+                for a in &bill_allocs {
+                    if let Some(b) = bills.iter_mut().find(|b| b.bill_no == a.bill_no) {
+                        b.payments.push(BillPaymentSlice {
+                            deposit_id: dep.id.clone(),
+                            effective_date: eff.to_iso(),
+                            allocated_fees_cents: a.allocated_fees_cents,
+                            allocated_interest_cents: a.allocated_interest_cents,
+                            allocated_principal_cents: a.allocated_principal_cents,
+                            total_cents: a.total_cents,
+                        });
+                        b.split_payment = b.payments.len() > 1;
+                    }
+                }
+
                 // Close bills due on or before payoff date without mutating scheduled principal
                 for (b, &(_, due_y)) in bills.iter_mut().zip(bill_dates.iter()) {
                     if due_y <= *eff {
@@ -11458,14 +11782,39 @@ fn evaluate_servicing_loan_inner(
                 continue;
             }
 
-            // Issue #49 Rule 2 (near-payoff on AMORTIZED): payment covers principal but is short of full payoff quote.
-            // Collect fees and interest accrued through `*eff` first, apply remainder to principal, and carry exact shortfall forward!
+            // Issue #49 Rule 2 (near-payoff on AMORTIZED) & #141/#142:
+            // After the last due date no bill is left for the days since then, so every payment settles them on its own day.
+            let near_payoff = pays("PRINCIPAL")
+                && net_cash
+                    >= checked_add_i64(payoff_on_eff.effective_rem_prin, set_aside_cents, "amortNearPayoffNeed")?;
+            let after_last_due = bill_dates.last().is_some_and(|&(_, last)| *eff > last)
+                && (pays("INTEREST") || pays("PRINCIPAL"));
             if !is_principal_only
                 && payoff_on_eff.effective_rem_prin > 0
-                && net_cash >= payoff_on_eff.effective_rem_prin + set_aside_cents
-                && net_cash < payoff_on_eff.payoff_total
+                && (near_payoff || after_last_due)
             {
-                let mut remaining = net_cash;
+                // `AT_END` interest waits until the principal is paid: it comes last, and bears no interest (#128).
+                let waiting = bill_dates
+                    .iter()
+                    .rposition(|&(_, d)| d <= *eff)
+                    .map_or(opening_at_end_int, |li| at_end_carried_after.get(li).copied().unwrap_or(0))
+                    .min(payoff_on_eff.total_unpaid_interest);
+                // A near payoff pays the fees and interest to this day first (#49); otherwise the payment's own order counts (#141).
+                let mut order: Vec<&str> = active_buckets.iter().map(String::as_str).collect();
+                if near_payoff {
+                    order.sort_unstable(); // FEES, INTEREST, PRINCIPAL
+                }
+                let (mut remaining, mut int_due, mut dep_prin) = (0i64, 0i64, 0i64);
+                let mut after_parts = net_cash;
+                for part in order {
+                    let (owed, cash) = match part {
+                        "FEES" => (fees_owed, &mut remaining),
+                        "INTEREST" => (payoff_on_eff.total_unpaid_interest - waiting, &mut int_due),
+                        _ => (payoff_on_eff.effective_rem_prin + set_aside_cents, &mut dep_prin),
+                    };
+                    *cash = after_parts.min(owed.max(0));
+                    after_parts -= *cash;
+                }
                 let mut dep_fees = 0i64;
                 let mut touched: Vec<u32> = Vec::new();
                 let mut bill_allocs: Vec<DepositBillAllocation> = Vec::new();
@@ -11510,17 +11859,8 @@ fn evaluate_servicing_loan_inner(
                         }
                     }
                 }
-                // `AT_END` interest waits until the principal is paid: it comes last, and bears no interest (#128).
-                let waiting = bill_dates
-                    .iter()
-                    .rposition(|&(_, d)| d <= *eff)
-                    .map_or(opening_at_end_int, |li| at_end_carried_after.get(li).copied().unwrap_or(0))
-                    .min(payoff_on_eff.total_unpaid_interest);
-                let int_due = remaining.min(payoff_on_eff.total_unpaid_interest - waiting);
-                remaining -= int_due;
-                let dep_prin = remaining.min(payoff_on_eff.effective_rem_prin + set_aside_cents);
-                remaining -= dep_prin;
-                let waiting_paid = remaining.min(waiting);
+                remaining = after_parts;
+                let waiting_paid = if pays("INTEREST") { remaining.min(waiting) } else { 0 };
                 remaining -= waiting_paid;
                 amort_np_waiting = waiting - waiting_paid;
                 let dep_int = checked_add_i64(int_due, waiting_paid, "depositInterestCents")?;
@@ -11681,8 +12021,11 @@ fn evaluate_servicing_loan_inner(
                         )?;
                     }
                 }
-                if dep_prin > 0 && running_loan_principal == 0 && set_aside_cents == 0 {
+                let principal_gone = running_loan_principal == 0 && set_aside_cents == 0;
+                let past_last_due = bill_dates.last().is_some_and(|&(_, last)| *eff > last);
+                if dep_prin > 0 && (principal_gone || past_last_due) {
                     // No balance is left to charge interest on, so no later bill may add any (#127).
+                    // After the last due date the interest to this day stays owed, on the balance there was until now (#141).
                     // Interest paid ahead for later bills is refunded to unallocated overpayment.
                     let int_left = checked_sub_i64(
                         payoff_on_eff.total_unpaid_interest,
@@ -11696,7 +12039,7 @@ fn evaluate_servicing_loan_inner(
                     amort_io_overpaid_credit = 0;
                     amort_unapplied_int_credit = 0;
                     let fees_left = sum_unpaid_fees_at(*eff, &bills, &bill_dates, &dated_fees)?;
-                    if int_left <= 0 && fees_left == 0 {
+                    if principal_gone && int_left <= 0 && fees_left == 0 {
                         amort_paid_off = true;
                         paid_off_date = Some(*eff);
                         amort_settled_on = Some(*eff);
@@ -11717,12 +12060,12 @@ fn evaluate_servicing_loan_inner(
                             .rposition(|&(_, d)| d <= *eff)
                             .map_or(opening_at_end_int, |li| at_end_carried_after.get(li).copied().unwrap_or(0))
                             .min(int_owed);
-                        amort_post_near_payoff = Some((*eff, 0, int_owed));
+                        amort_post_near_payoff = Some((*eff, running_loan_principal, int_owed));
                         accrual_lines.push(AccrualStretchLine {
                             from_date: eff.to_iso(),
                             to_date: eff.to_iso(),
                             days: 0,
-                            principal_cents: 0,
+                            principal_cents: running_loan_principal,
                             annual_rate_bps: (rate_timeline.effective_rate_at(*eff) + 50) / 100,
                             annual_rate_pct: Some((rate_timeline.effective_rate_at(*eff) as f64) / 10_000.0),
                             convention: input.convention,
@@ -12354,6 +12697,20 @@ fn evaluate_servicing_loan_inner(
                 active_sm_pair,
             )?;
             if !amort_paid_off && amort_post_near_payoff.is_none() {
+                let dated_fees_at_d: i64 = if d == snapshot
+                    && default_waterfall.first().is_some_and(|b| b == "FEES")
+                    && !input.fees_count_toward_delinquency
+                {
+                    dated_fees
+                        .iter()
+                        .filter(|df| {
+                            df.effective_date <= d && df.waived_date.is_none_or(|w| d < w)
+                        })
+                        .map(|df| (df.amount_cents - df.paid_cents).max(0))
+                        .sum()
+                } else {
+                    0
+                };
                 apply_live_recalc_up_to(
                     d,
                     false,
@@ -12365,9 +12722,17 @@ fn evaluate_servicing_loan_inner(
                         interest_to: None,
                         bal_mods_applied: am_mod_idx,
                         cur_set_aside: set_aside_cents,
-                        future_unpaid_dated_fees: 0,
-                        future_opening_int: 0,
-                        future_int_credit: 0,
+                        future_unpaid_dated_fees: dated_fees_at_d,
+                        future_opening_int: if d == snapshot {
+                            amort_opening_int_remaining.max(0)
+                        } else {
+                            0
+                        },
+                        future_int_credit: if d == snapshot {
+                            amort_unapplied_int_credit.max(0)
+                        } else {
+                            0
+                        },
                     },
                     &mut bills,
                     &bill_dates,
@@ -13827,7 +14192,13 @@ fn evaluate_servicing_loan_inner(
                     && pay_now > 0
                     && snapshot > proj_cursor
                     && proj_prin > 0
-                    && pay_now >= proj_prin
+                    && cash_to_clear_principal(
+                        &["FEES", "INTEREST", "PRINCIPAL"],
+                        proj_fees,
+                        proj_int,
+                        checked_add_i64(proj_prin, proj_set_aside, "projMobClearPrin")?,
+                    )
+                    .is_some_and(|need| pay_now >= need)
                 {
                     proj_int = checked_add_i64(
                         proj_int,
@@ -13865,6 +14236,14 @@ fn evaluate_servicing_loan_inner(
                     proj_cursor = orig_d;
                     proj_int = orig_ui;
                     proj_dsi_carry = None;
+                }
+            }
+            // Issue #145 Small #4 & #17: In AMORTIZED post-near-payoff mode, continue from `np_d`
+            // without splitting the stub at `snapshot` so projected due bills never drift by 1¢.
+            if input.billing_model == BillingModel::Amortized && !(due_paid && pay_now_initial > 0) {
+                if let Some((np_d, _, np_int)) = amort_post_near_payoff_final {
+                    proj_cursor = np_d;
+                    proj_int = (np_int - closing_at_end_int).max(0);
                 }
             }
             let mut proj_wbp_state = dsi_wbp_closing_state.clone();
@@ -13980,21 +14359,12 @@ fn evaluate_servicing_loan_inner(
                             mob_period_by_days_proj,
                             None,
                         );
-                        let is_whole_standard = match input.payment_frequency {
-                            PaymentFrequency::Monthly => {
-                                proj_cursor.add_months(1, Some(anc)) == due_d
-                                    || proj_cursor.add_months(1, Some(proj_cursor.day)) == due_d
-                            }
-                            PaymentFrequency::BiWeekly => proj_cursor.add_days(14) == due_d,
-                            PaymentFrequency::Weekly => proj_cursor.add_days(7) == due_d,
-                            PaymentFrequency::SemiMonthly => {
-                                PaymentFrequency::next_semi_monthly_on_pair(
-                                    proj_cursor,
-                                    active_sm_pair,
-                                    false,
-                                ) == due_d
-                            }
-                        };
+                        let is_whole_standard = input.payment_frequency.is_whole_period(
+                            proj_cursor,
+                            due_d,
+                            anc,
+                            active_sm_pair,
+                        );
                         let mut mob_i0_mods: Vec<(Ymd, i64)> = if i == 0 && snapshot > proj_cursor && snapshot < due_d {
                             let mut v: Vec<(Ymd, i64)> = principal_moves
                                 .borrow()
@@ -14396,6 +14766,59 @@ fn evaluate_servicing_loan_inner(
                             checked_add_i64(b.remaining_due_cents, shortfall, "maturityShortfallRem")?;
                     }
                 }
+                // Issue #145 Small #15: when principal was reduced by more than the zeroed later bills held,
+                // trim only the surplus scheduled principal above `expected_prin` from due bills without touching
+                // `scheduled_interest_cents` or past-maturity payments.
+                let base_sched_prin = input
+                    .opening
+                    .as_ref()
+                    .map(|o| {
+                        o.scheduled_principal_cents.unwrap_or_else(|| {
+                            let past_due_prin: i64 = o
+                                .unpaid_bills
+                                .iter()
+                                .map(|ub| match (ub.remaining_principal_cents, ub.remaining_interest_cents) {
+                                    (Some(rp), _) => rp,
+                                    (None, Some(ri)) => (ub.remaining_cents - ri).max(0),
+                                    (None, None) => ub.remaining_cents,
+                                })
+                                .fold(0i64, i64::saturating_add);
+                            (o.principal_cents - past_due_prin).max(0)
+                        })
+                    })
+                    .unwrap_or(input.principal_cents);
+                let mod_sum: i64 = bills
+                    .iter()
+                    .skip(onboarding_unpaid_count)
+                    .map(|b| b.balance_mod_cents)
+                    .fold(0i64, i64::saturating_add);
+                let expected_prin = base_sched_prin.saturating_add(mod_sum).max(0);
+                let sched_prin_sum: i64 = bills
+                    .iter()
+                    .skip(onboarding_unpaid_count)
+                    .map(|b| b.scheduled_principal_cents)
+                    .fold(0i64, i64::saturating_add);
+                let mut prin_surplus = (sched_prin_sum - expected_prin).max(0);
+                if prin_surplus > 0 {
+                    for (b, &(_, d)) in bills
+                        .iter_mut()
+                        .zip(bill_dates.iter())
+                        .skip(onboarding_unpaid_count)
+                        .rev()
+                    {
+                        if prin_surplus <= 0 {
+                            break;
+                        }
+                        if d <= snapshot {
+                            let p_rem = (b.scheduled_principal_cents - b.paid_principal_cents).max(0);
+                            let p_cut = prin_surplus.min(p_rem);
+                            if p_cut > 0 {
+                                b.scheduled_principal_cents -= p_cut;
+                                prin_surplus -= p_cut;
+                            }
+                        }
+                    }
+                }
             }
             // 2. Align the projected final open bill (`d == po_d`) to exact `list_final_cents` (up or down!)
             //    and zero any unpaid bills strictly after `po_d`.
@@ -14668,7 +15091,7 @@ fn evaluate_servicing_loan_inner(
                 pass_in.fees.retain(|f| f.kind != DatedFeeKind::Late);
                 pass_in
                     .per_term_fees
-                    .retain(|f| !f.label.to_ascii_lowercase().contains("late"));
+                    .retain(|f| !is_late_per_term_fee(f));
             }
             let mut hook = LateFeeCutoffHook {
                 items: cutoff_items,
@@ -14695,7 +15118,7 @@ fn evaluate_servicing_loan_inner(
                         probe.fees.retain(|f| f.kind != DatedFeeKind::Late);
                         probe
                             .per_term_fees
-                            .retain(|f| !f.label.to_ascii_lowercase().contains("late"));
+                            .retain(|f| !is_late_per_term_fee(f));
                     }
                     let probe_rep = evaluate_servicing_loan_with_opts(&probe, true)?;
                     let rem_on_grace = probe_rep
@@ -14816,7 +15239,7 @@ fn evaluate_servicing_loan_inner(
                 if rule.anti_pyramiding {
                     // Anti-pyramiding (#92): ignore prior LATE fees when deciding whether a bill is late!
                     probe.fees.retain(|f| f.kind != DatedFeeKind::Late);
-                    probe.per_term_fees.retain(|f| !f.label.to_ascii_lowercase().contains("late"));
+                    probe.per_term_fees.retain(|f| !is_late_per_term_fee(f));
                 }
                 let unpaid_on_grace = |p: &ServicingLoanInput| -> Result<i64, String> {
                     let rep = evaluate_servicing_loan_with_opts(p, true)?;
@@ -14923,6 +15346,10 @@ fn evaluate_servicing_loan_inner(
             return Ok(applied_rep);
         }
 
+        if input.billing_model != BillingModel::Amortized {
+            split_bill_lines_like_payments(&mut bills, &mut deposit_traces);
+        }
+
         let markdown_explanation = if wants_section(ServicingReportSection::Markdown) {
             format!(
                 "# Loan Servicing Summary — {} ({})\n\n\
@@ -14980,6 +15407,10 @@ fn evaluate_servicing_loan_inner(
         });
     }
 
+    if input.billing_model != BillingModel::Amortized {
+        split_bill_lines_like_payments(&mut bills, &mut deposit_traces);
+    }
+
     let markdown_explanation = if wants_section(ServicingReportSection::Markdown) {
         format!(
             "# Loan Servicing Summary — {} ({})\n\n\
@@ -15035,6 +15466,34 @@ fn evaluate_servicing_loan_inner(
         late_fees: Vec::new(),
         modifications: if wants_section(ServicingReportSection::Modifications) { modifications_records } else { Vec::new() },
     })
+}
+
+/// Rewrites each payment's bill lines with the interest and principal the payment really paid (#140).
+/// A payment's interest goes on the first bill it covers, then the next; what each bill received in total doesn't change.
+fn split_bill_lines_like_payments(bills: &mut [ServicingBill], traces: &mut [DepositAllocationTrace]) {
+    let index: HashMap<u32, usize> = bills.iter().enumerate().map(|(i, b)| (b.bill_no, i)).collect();
+    for t in traces.iter_mut() {
+        let mut int_left = t.allocated_interest_cents.max(0);
+        for a in &mut t.bill_allocations {
+            let cash = a.allocated_interest_cents + a.allocated_principal_cents;
+            let Some(b) = index.get(&a.bill_no).map(|&i| &mut bills[i]) else {
+                continue;
+            };
+            let Some(line) = b.payments.iter_mut().find(|p| p.deposit_id == t.deposit_id) else {
+                continue;
+            };
+            // Part of an interest-only bill's money may have moved to a later bill (#119): never move more than is there.
+            let moved = (int_left.min(cash) - a.allocated_interest_cents)
+                .clamp(-b.paid_interest_cents.max(0), b.paid_principal_cents.max(0));
+            a.allocated_interest_cents += moved;
+            a.allocated_principal_cents -= moved;
+            int_left = (int_left - a.allocated_interest_cents).max(0);
+            line.allocated_interest_cents += moved;
+            line.allocated_principal_cents -= moved;
+            b.paid_interest_cents += moved;
+            b.paid_principal_cents -= moved;
+        }
+    }
 }
 
 /// Generate an exact day-by-day payoff letter schedule from `from_iso` through `through_iso` (#40).

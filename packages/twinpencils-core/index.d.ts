@@ -953,6 +953,10 @@ export interface ServicingFeeItem {
   period: number;
   feeCents: number;
   label?: string;
+  /** Explicit Regulation Z finance-charge classification for TILA disclosures (#139, #145). When omitted, non-late per-term fees are treated as finance charges and a warning is emitted. */
+  financeCharge?: boolean;
+  /** Optional fee classification avoiding label-substring heuristics (#145). */
+  kind?: DatedFeeKind;
 }
 
 export interface ServicingInterestAdjustment {
@@ -1101,6 +1105,7 @@ export type ServicingChange =
       type: 'RE_AGE';
       id: string;
       effectiveDate: string;
+      /** Whether missed bills move to new trailing bills at the end of the schedule. @default true */
       moveMissedToEnd?: boolean;
       reason?: string;
       enteredDate?: string;

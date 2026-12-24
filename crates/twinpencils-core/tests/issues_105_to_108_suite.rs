@@ -1178,6 +1178,7 @@ fn issue_108_amortized_edge_regressions_f3_540_f8_dated_fee_and_f3_1184_maturity
             period: 1,
             fee_cents: 2_166,
             label: "Late Fee".into(),
+            ..Default::default()
         }],
         balance_modifications: vec![ServicingBalanceMod {
             id: "BM1".into(),
@@ -1255,6 +1256,7 @@ fn issue_108_amortized_edge_regressions_f3_540_f8_dated_fee_and_f3_1184_maturity
             period: 1,
             fee_cents: 4_704,
             label: "Late Fee".into(),
+            ..Default::default()
         }],
         deposits: vec![
             dep("D0", "2026-11-20", 161_285),
@@ -1289,6 +1291,7 @@ fn issue_108_amortized_edge_regressions_f3_540_f8_dated_fee_and_f3_1184_maturity
             period: 1,
             fee_cents: 3_652,
             label: "Late Fee".into(),
+            ..Default::default()
         }],
         balance_modifications: vec![ServicingBalanceMod {
             id: "BM1".into(),

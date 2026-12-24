@@ -3167,6 +3167,275 @@ for (const [label, amt, rate, term] of [
       assert.equal(core.certifyServicingLoan(l138C).status, 'CERTIFIED', `#138 C ${bm} cert`);
     }
     passed += 1;
+
+    // #139: TILA includes perTermFees & explicit financeCharge/kind classification
+    for (const bm of ['DAILY_SIMPLE_INTEREST', 'MONTHLY_ON_BALANCE', 'AMORTIZED']) {
+      for (const onTop of [true, false]) {
+        const l139 = {
+          ...base131,
+          billingModel: bm,
+          snapshotDate: '2026-01-01',
+          perTermFees: everyFee(2500),
+          feesCountTowardDelinquency: onTop,
+        };
+        const r139 = core.evaluateServicingLoan(l139);
+        const expFc = onTop ? 96_186 : bm === 'AMORTIZED' ? 96_186 : 97_892;
+        const expApr = onTop ? 17.3035 : bm === 'AMORTIZED' ? 16.9078 : 17.1783;
+        assert.equal(r139.tila.financeChargeCents, expFc, `#139 ${bm} onTop=${onTop} FC`);
+        assert.ok(
+          Math.abs(r139.tila.annualPercentageRatePct - expApr) <= 0.001,
+          `#139 ${bm} onTop=${onTop} APR ${r139.tila.annualPercentageRatePct} vs ${expApr}`,
+        );
+        assert.ok(
+          r139.warnings.some((w) => w.code === 'PER_TERM_FEE_FINANCE_CHARGE_ASSUMED'),
+          `#139 ${bm} onTop=${onTop} warning`,
+        );
+      }
+    }
+    const r139Explicit = core.evaluateServicingLoan({
+      ...base131,
+      billingModel: 'DAILY_SIMPLE_INTEREST',
+      snapshotDate: '2026-01-01',
+      perTermFees: Array.from({ length: 12 }, (_, i) => ({
+        period: i + 1,
+        feeCents: 2500,
+        label: 'Non-FC fee',
+        financeCharge: false,
+        kind: 'OTHER',
+      })),
+    });
+    assert.equal(r139Explicit.tila.financeChargeCents, 66_186, '#139 explicit financeCharge=false');
+    assert.ok(
+      !r139Explicit.warnings.some((w) => w.code === 'PER_TERM_FEE_FINANCE_CHARGE_ASSUMED'),
+      '#139 explicit financeCharge=false suppresses warning',
+    );
+    passed += 1;
+
+    // #140: Bill paidInterestCents / paidPrincipalCents match deposit traces across payoff, late, and double payments
+    for (const bm of ['DAILY_SIMPLE_INTEREST', 'MONTHLY_ON_BALANCE', 'AMORTIZED']) {
+      const l140Base = {
+        ...base131,
+        billingModel: bm,
+        snapshotDate: '2026-05-16',
+        deposits: [
+          ...paid3x,
+          { id: 'p4', effectiveDate: '2026-05-01', amountCents: 88_849 },
+        ],
+      };
+      const po140 = core.evaluateServicingLoan(l140Base).summary.payoffQuoteCents;
+      const l140 = { ...l140Base, deposits: [...l140Base.deposits, { id: 'po', effectiveDate: '2026-05-16', amountCents: po140 }] };
+      const r140 = core.evaluateServicingLoan(l140);
+      assert.equal(
+        r140.bills.reduce((a, b) => a + b.paidInterestCents, 0),
+        r140.summary.totalPaidInterestCents,
+        `#140 A ${bm} bill interest sum`,
+      );
+      assert.equal(
+        r140.bills.reduce((a, b) => a + b.totalPaidCents, 0),
+        r140.summary.totalPaidCents,
+        `#140 A ${bm} bill total paid sum`,
+      );
+      assert.equal(core.certifyServicingLoan(l140).status, 'CERTIFIED', `#140 A ${bm} cert`);
+    }
+    passed += 1;
+
+    // #141: Post-maturity part & applyTo payments across all 3 models
+    const paid11 = Array.from({ length: 11 }, (_, i) => ({
+      id: `p${i + 1}`,
+      effectiveDate: `2026-${String(i + 2).padStart(2, '0')}-01`,
+      amountCents: 88_849,
+    }));
+    for (const bm of ['DAILY_SIMPLE_INTEREST', 'MONTHLY_ON_BALANCE', 'AMORTIZED']) {
+      for (const [applyTo, exp0701, exp0901] of [
+        [undefined, 44_125, 45_008],
+        [['PRINCIPAL'], 44_125, 44_884],
+        [['INTEREST'], 87_967, 89_726],
+      ]) {
+        const l141 = {
+          ...base131,
+          billingModel: bm,
+          snapshotDate: '2027-07-01',
+          deposits: [...paid11, { id: 'x', effectiveDate: '2027-07-01', amountCents: 50_000, ...(applyTo ? { applyTo } : {}) }],
+        };
+        assert.equal(core.evaluateServicingLoan(l141).summary.payoffQuoteCents, exp0701, `#141 ${bm} ${applyTo ?? 'reg'} 07-01`);
+        assert.equal(core.evaluateServicingLoan({ ...l141, snapshotDate: '2027-09-01' }).summary.payoffQuoteCents, exp0901, `#141 ${bm} ${applyTo ?? 'reg'} 09-01`);
+        assert.equal(core.certifyServicingLoan(l141).status, 'CERTIFIED', `#141 ${bm} ${applyTo ?? 'reg'} cert`);
+      }
+    }
+    passed += 1;
+
+    // #142: applyTo ignored on payoff/near-payoff & MOB late payment near-payoff threshold
+    for (const bm of ['DAILY_SIMPLE_INTEREST', 'MONTHLY_ON_BALANCE', 'AMORTIZED']) {
+      const r7 = core.evaluateServicingLoan({
+        ...base131,
+        billingModel: bm,
+        snapshotDate: '2026-08-01',
+        deposits: [...paid3x, { id: 'x', effectiveDate: '2026-04-16', amountCents: 700_000, applyTo: ['INTEREST'] }],
+      });
+      const l8 = {
+        ...base131,
+        billingModel: bm,
+        snapshotDate: '2026-08-01',
+        deposits: [...paid3x, { id: 'x', effectiveDate: '2026-04-16', amountCents: 800_000, applyTo: ['INTEREST'] }],
+      };
+      const r8 = core.evaluateServicingLoan(l8);
+      assert.equal(r7.summary.payoffQuoteCents, r8.summary.payoffQuoteCents, `#142 T1 ${bm} 7k vs 8k`);
+      assert.equal(core.certifyServicingLoan(l8).status, 'CERTIFIED', `#142 T1 ${bm} cert`);
+    }
+    for (const [amts, exp] of [[[999_999], 101_001], [[1_000_000], 101_000], [[500_000, 500_000], 101_000]]) {
+      const l142b = {
+        ...base131,
+        billingModel: 'MONTHLY_ON_BALANCE',
+        snapshotDate: '2026-12-01',
+        deposits: amts.map((amountCents, i) => ({ id: `x${i}`, effectiveDate: '2026-11-16', amountCents })),
+      };
+      assert.equal(core.evaluateServicingLoan(l142b).summary.payoffQuoteCents, exp, `#142 T2 ${amts.join('+')}`);
+      assert.equal(core.certifyServicingLoan(l142b).status, 'CERTIFIED', `#142 T2 ${amts.join('+')} cert`);
+    }
+    passed += 1;
+
+    // #143: MOB BY_DAYS firstDueDate & semi-monthly certificate
+    for (const [startDate, firstDueDate, expInt, expFc] of [
+      ['2026-01-10', '2026-02-15', 11_667, 68_046],
+      ['2026-01-01', '2026-02-15', 14_667, 71_391],
+      ['2026-01-15', '2026-02-01', 5_333, 60_978],
+    ]) {
+      const l143 = {
+        ...base131,
+        startDate,
+        firstDueDate,
+        snapshotDate: firstDueDate,
+        billingModel: 'MONTHLY_ON_BALANCE',
+        partialMonths: 'BY_DAYS',
+      };
+      const r143 = core.evaluateServicingLoan(l143);
+      assert.equal(r143.bills[0].scheduledInterestCents, expInt, `#143 ${startDate}->${firstDueDate} int`);
+      assert.equal(r143.tila.financeChargeCents, expFc, `#143 ${startDate}->${firstDueDate} FC`);
+      assert.equal(core.certifyServicingLoan(l143).status, 'CERTIFIED', `#143 ${startDate}->${firstDueDate} cert`);
+    }
+    const l143Sm = {
+      ...base131,
+      startDate: '2026-01-10',
+      snapshotDate: '2026-03-15',
+      billingModel: 'MONTHLY_ON_BALANCE',
+      paymentFrequency: 'SEMI_MONTHLY',
+      dueDays: [1, 15],
+      partialMonths: 'BY_DAYS',
+    };
+    assert.equal(core.certifyServicingLoan(l143Sm).status, 'CERTIFIED', '#143 semi-monthly BY_DAYS cert');
+    passed += 1;
+
+    // #145 v0.10.0 Small #1/#4/#9/#10/#14/#15/#17 & payment-deferral recipe
+    const s1Base = {
+      ...base131,
+      billingModel: 'MONTHLY_ON_BALANCE',
+      snapshotDate: '2026-04-16',
+      deposits: paid3x,
+      fees: [{ id: 'f', effectiveDate: '2026-04-03', amountCents: 2_500, kind: 'OTHER' }],
+    };
+    assert.equal(core.evaluateServicingLoan(s1Base).summary.payoffQuoteCents, 767_385, '#145 #1 before');
+    assert.equal(
+      core.evaluateServicingLoan({
+        ...s1Base,
+        deposits: [...paid3x, { id: 'x', effectiveDate: '2026-04-16', amountCents: 2_500, applyTo: ['FEES'] }],
+      }).summary.payoffQuoteCents,
+      764_885,
+      '#145 #1 after',
+    );
+    assert.equal(
+      core.certifyServicingLoan({
+        ...base131,
+        billingModel: 'AMORTIZED',
+        snapshotDate: '2026-04-20',
+        deposits: [...paid3x, { id: 'x', effectiveDate: '2026-04-16', amountCents: 764_785 }],
+      }).status,
+      'CERTIFIED',
+      '#145 #4 cert',
+    );
+    const s9 = core.evaluateServicingLoan({
+      ...base131,
+      billingModel: 'AMORTIZED',
+      snapshotDate: '2026-04-01',
+      rateFloorBps: 800,
+      deposits: paid3x,
+      changes: [{ id: 'c', type: 'RATE', effectiveDate: '2026-04-01', annualRatePct: 6, payment: 'KEEP' }],
+    });
+    assert.ok(s9.warnings.some((w) => w.code === 'RATE_CLAMPED_TO_FLOOR'), '#145 #9 floor warning');
+    const s10Snap = core.evaluateServicingLoan({ ...base131, billingModel: 'AMORTIZED', snapshotDate: '2026-04-01', deposits: paid3x }).closingSnapshot;
+    const s10 = core.evaluateServicingLoan({
+      ...base131,
+      billingModel: 'AMORTIZED',
+      startDate: '2026-04-01',
+      snapshotDate: '2026-04-01',
+      annualRatePct: 9,
+      termMonths: 9,
+      opening: s10Snap,
+    });
+    assert.ok(s10.warnings.some((w) => w.code === 'OPENING_RATE_OVERRIDES_CONTRACT_RATE'), '#145 #10 warning');
+    const s14 = {
+      ...base131,
+      billingModel: 'AMORTIZED',
+      snapshotDate: '2026-03-15',
+      fees: [{ id: 'f', effectiveDate: '2026-02-18', amountCents: 1_500, kind: 'LATE' }],
+      changes: [{ id: 't', type: 'TERM', effectiveDate: '2026-03-15', addPayments: 6, payment: 'RECALCULATE' }],
+    };
+    assert.equal(core.certifyServicingLoan(s14).status, 'CERTIFIED', '#145 #14 cert');
+    const s15 = {
+      ...base131,
+      billingModel: 'AMORTIZED',
+      snapshotDate: '2026-12-15',
+      balanceModifications: [{ id: 'a', effectiveDate: '2026-12-10', amountCents: -300_000 }],
+    };
+    assert.equal(
+      core.evaluateServicingLoan(s15).bills.reduce((a, b) => a + b.scheduledPrincipalCents, 0),
+      700_000,
+      '#145 #15 scheduled principal sum',
+    );
+    assert.equal(core.certifyServicingLoan(s15).status, 'CERTIFIED', '#145 #15 cert');
+    const poMar17 = core.evaluateServicingLoan({
+      ...base131,
+      billingModel: 'AMORTIZED',
+      snapshotDate: '2026-03-01',
+      deposits: [paid3x[0]],
+    }).summary.payoffQuoteCents;
+    assert.equal(
+      core.certifyServicingLoan({
+        ...base131,
+        billingModel: 'AMORTIZED',
+        snapshotDate: '2026-05-16',
+        balanceModifications: [{ id: 'a', effectiveDate: '2026-04-01', amountCents: 50_000 }],
+        deposits: [
+          paid3x[0],
+          { id: 'po', effectiveDate: '2026-03-01', amountCents: poMar17 },
+          { id: 'y', effectiveDate: '2026-05-01', amountCents: 20_000 },
+        ],
+      }).status,
+      'CERTIFIED',
+      '#145 #17 cert',
+    );
+    for (const bm of ['DAILY_SIMPLE_INTEREST', 'MONTHLY_ON_BALANCE', 'AMORTIZED']) {
+      const defBase = { ...base131, billingModel: bm, snapshotDate: '2026-03-01', deposits: [paid3x[0]] };
+      const pre = core.evaluateServicingLoan(defBase);
+      const missed = pre.bills[1];
+      const defLoan = {
+        ...defBase,
+        changes: [
+          {
+            id: 'sa',
+            type: 'SET_ASIDE',
+            effectiveDate: '2026-03-01',
+            principalCents: missed.scheduledPrincipalCents,
+            interestCents: missed.scheduledInterestCents,
+          },
+          { id: 'ra', type: 'RE_AGE', effectiveDate: '2026-03-01', moveMissedToEnd: false },
+        ],
+      };
+      const post = core.evaluateServicingLoan(defLoan);
+      assert.equal(post.summary.payoffQuoteCents, pre.summary.payoffQuoteCents, `#145 deferral ${bm} payoff`);
+      assert.equal(post.bills[11].totalDueCents, 177_696, `#145 deferral ${bm} last bill`);
+      assert.equal(core.certifyServicingLoan(defLoan).status, 'CERTIFIED', `#145 deferral ${bm} cert`);
+    }
+    passed += 1;
   }
 }
 

@@ -296,6 +296,7 @@ fn issue_127_edge_matrix_paid_ahead_fees_and_combined_128() {
             period: 2,
             fee_cents: 2_500,
             label: "Monthly admin fee".into(),
+            ..Default::default()
         }];
         init_loan.deposits = vec![
             dep("p1", "2026-02-01", 88_849),

@@ -361,7 +361,7 @@ fn issue_29_30_31_32_33_servicing_bugs_all_resolved() {
         term_months: 12,
         billing_model: BillingModel::Amortized,
         convention: DayCountConvention::Thirty360,
-        per_term_fees: vec![ServicingFeeItem { period: 1, fee_cents: 1_500, label: "Legacy fee".into() }],
+        per_term_fees: vec![ServicingFeeItem { period: 1, fee_cents: 1_500, label: "Legacy fee".into(), ..Default::default() }],
         fees: vec![ServicingDatedFee {
             id: "F-LATE".into(),
             effective_date: "2026-02-10".into(),
