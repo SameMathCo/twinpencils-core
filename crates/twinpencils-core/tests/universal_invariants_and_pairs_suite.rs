@@ -92,7 +92,7 @@ fn dep(id: &str, date: &str, amount_cents: i64) -> ServicingDeposit {
 fn universal_12_lending_laws_across_all_three_models() {
     let scale = prop_scale();
     let per_model = 20 * scale;
-    let mut rng = Rng::from_env(0x12_00_0145_2026);
+    let mut rng = Rng::from_env(0x1200_0145_2026);
     let convs = [
         DayCountConvention::Thirty360,
         DayCountConvention::Actual365,
