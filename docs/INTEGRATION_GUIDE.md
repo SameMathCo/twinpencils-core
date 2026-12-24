@@ -142,7 +142,7 @@ const schedule = calculateLoanSchedule('2025-01-01', 1_200_000, 1200, 12);
 
 ---
 
-## Feature Recipes (`v0.11.1`)
+## Feature Recipes (`v0.12.0`)
 
 ### 1. Flexible Amortization (`MONTHLY_ON_BALANCE`), Early-Payment Windows & Partial-Month Payoffs
 Charge exact `1/12` of the annual rate on the real unpaid balance on each due date (day-of-payment invariant between due dates), with loan-wide or per-deposit `earlyPaymentWindowDays` (default `15`; set `0` to disable early billing), `partialMonths: 'WHOLE' | 'BY_DAYS'` (default `'WHOLE'`; set `'BY_DAYS'` to prorate uneven first/last periods and mid-month rate/principal changes using the contract `convention`), and optional `creditUnusedDaysOnPayoff`:
@@ -367,6 +367,14 @@ const withServiceFees = evaluateServicingLoan({
 });
 // Warning codes added in v0.10.0+: PER_TERM_FEE_FINANCE_CHARGE_ASSUMED, RATE_CLAMPED_TO_FLOOR,
 // RATE_CLAMPED_TO_CAP, OPENING_RATE_OVERRIDES_CONTRACT_RATE.
+// v0.12.0 options (#153, #154):
+// - Post-payoff refunds consume held unallocatedOverpaymentCents first across all applied deposits,
+//   honor paid-ahead (`convertExcessToPrincipal: false`) vs principal curtailment (`true`), and split
+//   MOB interest from `refund.effectiveDate`.
+// - `bills[].lateFeeCreditCents` & `summary.lateFeeCreditCents` reconcile FTC 16 CFR 444.4 fee-gap
+//   credits (`sum(bills.totalPaidCents) + totalPaidFeesCents + unallocatedOverpaymentCents - lateFeeCreditCents === totalPaidCents`).
+// - `amountsAsked?: [{ id?, date, dueDate?, amountCents }]` audits statements into `report.amountsAsked`
+//   (section `'AMOUNTS_ASKED'`), flagging `cause: 'LATE_FEE_COUNTED_ON_BILL'` when late-fee cash was double-counted.
 // v0.11.1 options (#147, #145): refunds[].mode ('CASH_REFUND' default | 'REVERSAL'), isAdhocRefund,
 // originationFeeRebateMethod ('NONE' | 'PRO_RATA_TIME' | 'RULE_OF_78'), ignoreFloor/ignoreCap,
 // lateFeeRule.{holidayCalendar, customHolidays}, changes: [{ type: 'FREQUENCY', ... }],

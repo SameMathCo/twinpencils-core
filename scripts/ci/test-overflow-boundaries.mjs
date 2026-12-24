@@ -3718,6 +3718,115 @@ for (const [label, amt, rate, term] of [
     assert.equal(core.certifyServicingLoan(everyday150).status, 'CERTIFIED', '#150 everyday refinance cert');
     passed += 1;
   }
+
+  // Issue #153 WASM regressions: post-payoff refunds across all 3 models (Parts A, B, C, D)
+  {
+    const MODELS = ['DAILY_SIMPLE_INTEREST', 'MONTHLY_ON_BALANCE', 'AMORTIZED'];
+    const base153 = {
+      id: 'iss153',
+      name: 'iss153',
+      startDate: '2026-01-01',
+      principalCents: 1_000_000,
+      annualRatePct: 12,
+      termMonths: 12,
+      allocationStrategy: 'FIFO',
+      convention: 'THIRTY_360',
+      roundingMode: 'ROUND_HALF_UP',
+    };
+    const bill153 = 88_849;
+    const four153 = ['2026-02-01', '2026-03-01', '2026-04-01', '2026-05-01'].map((d) => ({
+      id: d, effectiveDate: d, amountCents: bill153,
+    }));
+    for (const model of MODELS) {
+      const q = core.evaluateServicingLoan({ ...base153, billingModel: model, snapshotDate: '2026-05-15', deposits: four153 }).summary.payoffQuoteCents;
+      // Part A: extra AutoPay held, refund recorded on payoff -> loan stays paid off
+      const partA = core.evaluateServicingLoan({
+        ...base153,
+        billingModel: model,
+        snapshotDate: '2026-07-15',
+        deposits: [
+          ...four153,
+          { id: 'payoff', effectiveDate: '2026-05-15', amountCents: q, refunds: [{ id: 'back', effectiveDate: '2026-06-20', amountCents: bill153 }] },
+          { id: 'autopay', effectiveDate: '2026-06-01', amountCents: bill153 },
+        ],
+      });
+      assert.equal(partA.summary.payoffQuoteCents, 0, `#153 Part A ${model} payoff`);
+      assert.equal(partA.summary.unallocatedOverpaymentCents, 0, `#153 Part A ${model} held`);
+      assert.equal(partA.highlights.isPaidInFull, true, `#153 Part A ${model} paid in full`);
+      // Part C: $700 refunded on June 20 -> $702.57 on July 1 in every model
+      const partC = core.evaluateServicingLoan({
+        ...base153,
+        billingModel: model,
+        snapshotDate: '2026-07-01',
+        deposits: [
+          ...four153,
+          { id: 'payoff', effectiveDate: '2026-05-15', amountCents: q, refunds: [{ id: 'back', effectiveDate: '2026-06-20', amountCents: 70_000 }] },
+        ],
+      });
+      assert.equal(partC.summary.payoffQuoteCents, 70_257, `#153 Part C ${model}`);
+      // Part D: every bill obeys totalDueCents - totalPaidCents === remainingDueCents
+      const dTerms = { ...base153, billingModel: model, startDate: '2025-01-01', principalCents: 350_000, annualRatePct: 11, termMonths: 4, convention: 'ACTUAL_365', contractPaymentCents: 141_389 };
+      const dTwo = [{ id: 'feb', effectiveDate: '2025-02-04', amountCents: 97_558 }, { id: 'mar', effectiveDate: '2025-03-11', amountCents: 206_428 }];
+      const dQ = core.evaluateServicingLoan({ ...dTerms, snapshotDate: '2025-04-16', deposits: dTwo }).summary.payoffQuoteCents;
+      const dIn = { ...dTerms, snapshotDate: '2025-06-10', deposits: [...dTwo, { id: 'payoff', effectiveDate: '2025-04-16', amountCents: dQ, refunds: [{ id: 'back', effectiveDate: '2025-04-18', amountCents: 338 }] }] };
+      assert.equal(core.certifyServicingLoan(dIn).status, 'CERTIFIED', `#153 Part D ${model}`);
+    }
+    // Part B: small refund after payoff keeps borrower current under paid-ahead rule
+    const bTerms = { ...base153, billingModel: 'MONTHLY_ON_BALANCE', principalCents: 2_220_000, annualRatePct: 8, termMonths: 24 };
+    const bEach = core.evaluateServicingLoan({ ...bTerms, snapshotDate: '2026-01-01', deposits: [] }).bills[0].totalDueCents;
+    const bTwo = [{ id: 'feb', effectiveDate: '2026-02-01', amountCents: bEach }, { id: 'mar', effectiveDate: '2026-03-01', amountCents: bEach }];
+    const bQ = core.evaluateServicingLoan({ ...bTerms, snapshotDate: '2026-03-21', deposits: bTwo }).summary.payoffQuoteCents;
+    const bRep = core.evaluateServicingLoan({ ...bTerms, snapshotDate: '2026-05-11', deposits: [...bTwo, { id: 'payoff', effectiveDate: '2026-03-21', amountCents: bQ, refunds: [{ id: 'back', effectiveDate: '2026-03-25', amountCents: 49_078 }] }] });
+    assert.equal(bRep.highlights.daysPastDue, 0, '#153 Part B MOB daysPastDue');
+    passed += 1;
+  }
+
+  // Issue #154 WASM regressions: lateFeeCreditCents, LATE_FEE_COUNTED_ON_BILL warning, amountsAsked + dueDate + fail-closed validation
+  {
+    const days154 = ['2026-02-19', '2026-03-19', '2026-04-19', '2026-05-19', '2026-06-14'];
+    const base154 = {
+      id: 'iss154',
+      name: 'iss154',
+      startDate: '2026-01-05',
+      snapshotDate: '2026-06-17',
+      principalCents: 2_000_000,
+      annualRatePct: 11.5,
+      termMonths: 36,
+      billingModel: 'DAILY_SIMPLE_INTEREST',
+      convention: 'ACTUAL_365',
+      roundingMode: 'ROUND_HALF_UP',
+      allocationStrategy: 'FIFO',
+      fees: ['2026-02-16', '2026-03-16', '2026-04-16', '2026-05-16'].map((d, i) => ({
+        id: `F${i + 1}`, effectiveDate: d, amountCents: 1_500, kind: 'LATE',
+      })),
+    };
+    const bill154 = core.evaluateServicingLoan({ ...base154, fees: [], snapshotDate: '2026-01-05', deposits: [] }).bills[0].totalDueCents;
+    const asked154 = [];
+    days154.forEach((_, i) => asked154.push((i + 1) * bill154 - asked154.reduce((a, b) => a + b, 0) + (i < 4 ? 1_500 : 0)));
+    const rep154 = core.evaluateServicingLoan({
+      ...base154,
+      deposits: days154.map((d, i) => ({ id: `P${i + 1}`, effectiveDate: d, amountCents: asked154[i] })),
+      amountsAsked: [
+        ...days154.map((date, i) => ({ date, amountCents: asked154[i] })),
+        { date: '2026-02-25', dueDate: '2026-03-05', amountCents: bill154 - 1_500 },
+      ],
+    });
+    assert.equal(rep154.summary.lateFeeCreditCents, 4_500, '#154 summary.lateFeeCreditCents');
+    assert.deepEqual(rep154.bills.slice(0, 5).map((b) => b.lateFeeCreditCents), [0, 1_500, 1_500, 1_500, 0], '#154 bills[].lateFeeCreditCents');
+    assert.deepEqual(rep154.warnings.filter((w) => w.code === 'LATE_FEE_COUNTED_ON_BILL').map((w) => w.id), ['P2', 'P3', 'P4'], '#154 warning');
+    assert.equal(rep154.amountsAsked[0].status, 'MATCHES', '#154 amountsAsked[0]');
+    assert.equal(rep154.amountsAsked[1].cause, 'LATE_FEE_COUNTED_ON_BILL', '#154 amountsAsked[1]');
+    assert.equal(rep154.amountsAsked[5].cause, 'LATE_FEE_COUNTED_ON_BILL', '#154 statement dueDate');
+    assert.throws(
+      () => core.evaluateServicingLoan({
+        ...base154,
+        deposits: [],
+        amountsAsked: [{ date: '2026-01-01', amountCents: 100 }],
+      }),
+      /precedes loan start date/,
+    );
+    passed += 1;
+  }
 }
 
 // 4. Native release CLI boundary checks (if --cli-bin provided)

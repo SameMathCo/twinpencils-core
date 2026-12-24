@@ -99,7 +99,8 @@ export type ServicingReportSection =
   | 'MARKDOWN'
   | 'LATE_FEES'
   | 'MODIFICATIONS'
-  | 'WARNINGS';
+  | 'WARNINGS'
+  | 'AMOUNTS_ASKED';
 export type LateFeeCalcMode = 'FLAT_CENTS' | 'PERCENT_OF_INSTALLMENT' | 'PERCENT_OF_UNPAID';
 
 // --- fixed-monthly.v1 ---
@@ -1223,6 +1224,24 @@ export interface ServicingLateFeeCheck {
   status: 'MATCHES' | 'MISSING' | 'TOO_HIGH' | 'NOT_DUE';
 }
 
+export interface ServicingAmountAsked {
+  id?: string;
+  date: string;
+  dueDate?: string;
+  amountCents: number;
+}
+
+export interface ServicingAmountAskedCheck {
+  id?: string;
+  date: string;
+  dueDate?: string;
+  askedCents: number;
+  expectedCents: number;
+  differenceCents: number;
+  status: 'MATCHES' | 'TOO_LOW' | 'TOO_HIGH';
+  cause?: 'LATE_FEE_COUNTED_ON_BILL' | string;
+}
+
 export interface ServicingModificationRecord {
   id: string;
   effectiveDate: string;
@@ -1332,6 +1351,8 @@ export interface ServicingLoanInput {
   recalculateAfterInterestOnly?: boolean;
   /** Optional contract late-fee rule for automatic late-fee determination and/or charging (#92). */
   lateFeeRule?: ServicingLateFeeRule;
+  /** Optional amounts the servicing system asked the borrower for, checked into `report.amountsAsked` (#154). */
+  amountsAsked?: ServicingAmountAsked[];
   /** Optional subset of report sections to compute & return (#90). */
   include?: ServicingReportSection[];
 }
@@ -1391,6 +1412,8 @@ export interface ServicingBill {
   splitPayment: boolean;
   payments: BillPaymentSlice[];
   changeIds: string[];
+  /** Part of `totalPaidCents` that paid a late fee instead under `16 CFR § 444.4` (#154). */
+  lateFeeCreditCents: number;
 }
 
 export interface ServicingFeeRecord {
@@ -1502,6 +1525,8 @@ export interface ServicingSummary {
   setAsideCents: number;
   /** Unearned origination fee rebate credited on early payoff (when `originationFeeRebateMethod` is not `'NONE'`). */
   originationFeeRebateCents: number;
+  /** Late-fee money that was also counted toward bills under `16 CFR § 444.4` (equals `sum(bills[].lateFeeCreditCents)`, #154). */
+  lateFeeCreditCents: number;
 }
 
 /**
@@ -1528,6 +1553,8 @@ export interface ServicingEvaluationReport {
   warnings: ServicingWarning[];
   lateFees: ServicingLateFeeCheck[];
   modifications: ServicingModificationRecord[];
+  /** Checked `amountsAsked` rows when supplied or explicitly requested via `include: ['AMOUNTS_ASKED']` (#154). */
+  amountsAsked?: ServicingAmountAskedCheck[];
 }
 
 export interface PayoffScheduleDay {

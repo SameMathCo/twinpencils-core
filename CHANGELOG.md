@@ -4,6 +4,30 @@ All notable changes to `twinpencils-core`, `twinpencils-wasm`, `twinpencils-cli`
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.0] - 2026-12-24
+
+### Behavioral & Numeric Changes (Before vs. After per #95)
+
+| Area | Example Input | Prior (`v0.11.1`) Behavior | `v0.12.0` Behavior | Issue |
+| --- | --- | --- | --- | --- |
+| Post-payoff refund while another payment is held (all 3 models) | `$10,000 @ 12%`, 12m, payoff May 15, AutoPay `$888.49` Jun 1, refund `$888.49` Jun 20 recorded on payoff | Left `$888.49` held while reopening loan for `$888.49` (`$895.89` / `$901.52` Jul 15, 14d late, `CERTIFIED`) | Consumes held `unallocatedOverpaymentCents` first across target and all applied deposits; loan stays paid off (`$0.00` owed, `$0.00` held, `0d` late); `verify_forward_cash_refund_conservation` rejects held overpayment on open loans | #153 |
+| Small refund after payoff (all 3 models) | `$22,200 @ 8%`, 24m, payoff Mar 21, refund `$490.78` Mar 25, snapshot May 11 | Rebuilt remaining amount onto first due date after refund (`$491.43`, 40d late) | Under paid-ahead (`convertExcessToPrincipal: false`), kept cash continues covering subsequent bills (`$0.00` past due, `0d` late); under `convertExcessToPrincipal: true`, kept excess curtailed principal so the next bill stays open | #153 |
+| `MONTHLY_ON_BALANCE` post-payoff refund accrual | `$10,000 @ 12%`, 12m, payoff May 15, refund `$700.00` Jun 20, snapshot Jul 1 | Overwrote `mob_last_assessed_date = ref_d`, charging full month (`$707.00`) | Keeps period start date and splits by days at `ref_d`: `$702.57` (exact 11 days, matching DSI and `AMORTIZED`) | #153 |
+| Post-payoff refund taking cash from earlier bill (DSI & MOB) | `$3,500 @ 11%`, 4m, `contractPaymentCents: 141389`, payoff Apr 16, refund `$3.38` Apr 18 | Bill 3 showed `due $729.55, paid $726.17, left $0.00` (failed `INV_BILL_CONSERVATION`) | Earlier settled bills settle cleanly at actual paid totals (`due - paid == remaining`) | #153 |
+| Late-fee bill-gap credit transparency (`16 CFR § 444.4`) | `$20,000 @ 11.5%`, 36m, 4 late bills w/ `$15` late fees, paid bill-amount each month | `sum(bills.totalPaidCents) + totalPaidFeesCents` exceeded `totalPaidCents` by `$45.00` with no field or warning | Adds `bills[].lateFeeCreditCents` and `summary.lateFeeCreditCents` (always equal to sum of bill credits), emits `LATE_FEE_COUNTED_ON_BILL` warnings on open loans (suppressed once paid off), keeps bills closed per `16 CFR § 444.4` | #154 |
+
+### Added
+- **Statement audit (`amountsAsked`, `#154`):** Optional `input.amountsAsked?: ServicingAmountAsked[]` (`id?`, `date`, `dueDate?`, `amountCents`) produces `report.amountsAsked?: ServicingAmountAskedCheck[]` (`askedCents`, `expectedCents`, `differenceCents`, `status: 'MATCHES' | 'TOO_LOW' | 'TOO_HIGH'`, `cause?: 'LATE_FEE_COUNTED_ON_BILL'`). Rebuilds each date prior to same-day payments (honoring `lateFeeRule.applyToLoan`, `isPaidInFull` -> `0`, and payoff cap when `dueDate` is absent or equals `date`). Fails closed on invalid dates, `date < startDate/opening.asOf`, `dueDate < date`, or out-of-range amounts. Adds `ServicingReportSection::AmountsAsked` (`"AMOUNTS_ASKED"`) so `include: ['SUMMARY']` skips sub-replays cleanly.
+- **Late-fee bill-gap credit fields & warning (`#154`):** Adds `lateFeeCreditCents` to `ServicingBill` and `ServicingSummary`, emits `LATE_FEE_COUNTED_ON_BILL` warnings whenever a payment relies on `credit_dated_fee_gaps` on an open loan, and enforces `sum(bills[].lateFeeCreditCents) == summary.lateFeeCreditCents` in `INV_BILL_CONSERVATION`.
+
+### Fixed
+- **Post-payoff refund remediation (`#153`):**
+  - Part A: `apply_cash_refund_event` consumes held `unallocated_excess_cents` first (target deposit first, then other applied traces in reverse order) and deduplicates `traces[].refunds` entries. `verify_forward_cash_refund_conservation` rejects open loans holding unallocated overpayment when deposits can reach principal.
+  - Part B: `rebuild_reopened_bills_after_payoff` honors `paid_ahead_reopen` (respecting `convertExcessToPrincipal` and per-deposit `excessTo`), preserves unpaid interest carry `rem_int = (tot_i - int_c).max(0)`, consolidates `late_fee_credit_cents` from spilled bills, and keeps `project()` `future_sched` aligned on reopened `MONTHLY_ON_BALANCE` bills.
+  - Part C: Removes `mob_last_assessed_date = ref_d` overwrite in both MOB forward-refund handlers and checks `Ymd::parse(&b.period_start)` (instead of `open_date`) in `rebuild_reopened_bills_after_payoff`.
+  - Part D: Settles earlier bills (`bi < own_idx`) with `remaining_due_cents == 0 && total_paid_cents < total_due_cents` at their actual paid totals.
+  - Fixes `reopenWakeMobInt` for both `MONTHLY_ON_BALANCE` `WHOLE` (excludes `mob_closing_stub_interest` when past-due payment does not clear principal; checks `reopened_on_any <= period_start` rather than `snapshot <= period_start`) and `BY_DAYS` (excludes unpaid stub interest from earning interest over `[snapshot, due_y]`), verified **1,200 / 1,200 `CERTIFIED`** in `issue_153_suite`.
+
 ## [0.11.1] - 2026-12-24
 
 ### Behavioral & Numeric Changes (Before vs. After per #95)
