@@ -3645,6 +3645,78 @@ for (const [label, amt, rate, term] of [
     const rInf = core.inferRoundingPolicy(1_000_000, 1200, 12, [10_000], undefined, 88_849);
     assert.ok(rInf.exactMatches.length > 0, '#145 Missing #7 inferRoundingPolicy 6th arg');
     passed += 1;
+
+    // #150: Unused interest credit must count at payoff across all 3 models (interestAdjustments & FORGIVE),
+    // and AMORTIZED same-day interestAdjustments must apply before deposits per CALCULATION_SPEC steps 5 & 6.
+    const base150 = {
+      id: 'i150',
+      name: 'simple',
+      startDate: '2026-01-01',
+      principalCents: 1_000_000,
+      annualRatePct: 12,
+      termMonths: 12,
+      allocationStrategy: 'FIFO',
+      convention: 'THIRTY_360',
+      roundingMode: 'ROUND_HALF_UP',
+    };
+    for (const billingModel of ['DAILY_SIMPLE_INTEREST', 'MONTHLY_ON_BALANCE', 'AMORTIZED']) {
+      for (const [kind, extra] of [
+        ['interestAdjustments', { interestAdjustments: [{ id: 'cr', effectiveDate: '2026-01-20', amountCents: -15_000 }] }],
+        ['FORGIVE', { changes: [{ type: 'FORGIVE', id: 'fg', effectiveDate: '2026-01-20', interestCents: 15_000 }] }],
+      ]) {
+        const q150 = core.evaluateServicingLoan({ ...base150, billingModel, snapshotDate: '2026-01-25', ...extra });
+        assert.equal(q150.summary.payoffQuoteCents, 993_000, `#150 ${billingModel} ${kind} quote`);
+        assert.equal(q150.summary.unusedInterestCreditCents, 7_000, `#150 ${billingModel} ${kind} unused credit`);
+        assert.equal(core.certifyServicingLoan({ ...base150, billingModel, snapshotDate: '2026-01-25', ...extra }).status, 'CERTIFIED', `#150 ${billingModel} ${kind} quote cert`);
+        for (const [amt, over] of [[993_000, 0], [1_000_000, 7_000], [1_010_000, 17_000], [1_050_000, 57_000]]) {
+          const pLoan = { ...base150, billingModel, snapshotDate: '2026-01-26', deposits: [{ id: 'p', effectiveDate: '2026-01-25', amountCents: amt }], ...extra };
+          const pRep = core.evaluateServicingLoan(pLoan);
+          assert.equal(pRep.summary.payoffQuoteCents, 0, `#150 ${billingModel} ${kind} pay ${amt}`);
+          assert.equal(pRep.summary.unallocatedOverpaymentCents, over, `#150 ${billingModel} ${kind} over ${amt}`);
+          assert.equal(core.certifyServicingLoan(pLoan).status, 'CERTIFIED', `#150 ${billingModel} ${kind} pay ${amt} cert`);
+        }
+      }
+      for (const [day, dayBefore, amt] of [['2026-02-01', '2026-01-31', 88_849], ['2026-01-25', '2026-01-24', 1_000_000]]) {
+        const same = core.evaluateServicingLoan({
+          ...base150, billingModel, snapshotDate: day,
+          deposits: [{ id: 'p', effectiveDate: day, amountCents: amt }],
+          interestAdjustments: [{ id: 'cr', effectiveDate: day, amountCents: -15_000 }],
+        });
+        const before = core.evaluateServicingLoan({
+          ...base150, billingModel, snapshotDate: day,
+          deposits: [{ id: 'p', effectiveDate: day, amountCents: amt }],
+          interestAdjustments: [{ id: 'cr', effectiveDate: dayBefore, amountCents: -15_000 }],
+        });
+        assert.equal(same.summary.payoffQuoteCents, before.summary.payoffQuoteCents, `#150 same-day ${billingModel} ${day}`);
+      }
+      const post150 = core.evaluateServicingLoan({
+        ...base150, billingModel, snapshotDate: '2026-01-27',
+        deposits: [{ id: 'p', effectiveDate: '2026-01-25', amountCents: 1_008_000 }],
+        interestAdjustments: [{ id: 'cr', effectiveDate: '2026-01-26', amountCents: -15_000 }],
+      });
+      assert.deepEqual(post150.warnings.map((w) => w.code), ['POST_PAYOFF_INTEREST_CREDIT'], `#150 post-payoff warn ${billingModel}`);
+    }
+    const everyday150 = {
+      id: 'everyday',
+      name: 'everyday',
+      startDate: '2025-09-15',
+      snapshotDate: '2026-02-27',
+      principalCents: 1_420_000,
+      annualRatePct: 13.49,
+      termMonths: 48,
+      contractPaymentCents: 38_441,
+      billingModel: 'DAILY_SIMPLE_INTEREST',
+      allocationStrategy: 'FIFO',
+      convention: 'ACTUAL_365',
+      roundingMode: 'ROUND_HALF_UP',
+      deposits: ['2025-10-15', '2025-11-15', '2025-12-15', '2026-01-15', '2026-02-15'].map((effectiveDate, i) => ({
+        id: `p${i}`, effectiveDate, amountCents: 38_441,
+      })),
+      interestAdjustments: [{ id: 'cr', effectiveDate: '2026-02-20', amountCents: -15_744 }],
+    };
+    assert.equal(core.evaluateServicingLoan(everyday150).summary.payoffQuoteCents, 1_305_501 + 5_790 - 15_744, '#150 everyday refinance');
+    assert.equal(core.certifyServicingLoan(everyday150).status, 'CERTIFIED', '#150 everyday refinance cert');
+    passed += 1;
   }
 }
 

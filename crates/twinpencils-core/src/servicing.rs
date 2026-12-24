@@ -2091,6 +2091,10 @@ pub(crate) struct AmortizedPayoffQuote {
     pub total_unpaid_interest: i64,
     pub payoff_total: i64,
     pub prepaid_overpayment: i64,
+    /// Unapplied interest credit exceeding owed interest, applied against principal/set-aside at payoff (#150).
+    pub excess_int_credit: i64,
+    /// Any remaining interest credit exceeding even principal + set-aside + interest (#150).
+    pub unabsorbable_int_credit: i64,
 }
 
 /// A balance change and its date.
@@ -2394,9 +2398,10 @@ fn compute_amortized_payoff_as_of(
 
     let raw_total_unpaid_interest =
         checked_add_i64(unpaid_billed_interest, stub_gross, "accruedInterestToSnapshotCents")?;
-    let total_unpaid_interest =
-        checked_sub_i64(raw_total_unpaid_interest, unapplied_interest_credit, "accruedInterestToSnapshotCents")?
-            .max(0);
+    let net_unpaid_interest_signed =
+        checked_sub_i64(raw_total_unpaid_interest, unapplied_interest_credit, "accruedInterestToSnapshotCents")?;
+    let total_unpaid_interest = net_unpaid_interest_signed.max(0);
+    let raw_excess_int_credit = (-net_unpaid_interest_signed).max(0);
     let gross_owed = checked_add_i64(
         checked_add_i64(
             checked_add_i64(rem_prin, set_aside_cents, "payoffQuoteCents")?,
@@ -2406,9 +2411,13 @@ fn compute_amortized_payoff_as_of(
         unpaid_fees,
         "payoffQuoteCents",
     )?;
-    let payoff_signed = checked_sub_i64(gross_owed, excess_future_prepaid, "payoffQuoteCents")?;
+    let payoff_before_int_credit = checked_sub_i64(gross_owed, excess_future_prepaid, "payoffQuoteCents")?;
+    let excess_int_credit =
+        raw_excess_int_credit.min((payoff_before_int_credit - unpaid_fees).max(0));
+    let unabsorbable_int_credit = raw_excess_int_credit - excess_int_credit;
+    let payoff_signed = checked_sub_i64(payoff_before_int_credit, excess_int_credit, "payoffQuoteCents")?;
     let payoff_total = payoff_signed.max(0);
-    let prepaid_overpayment = (-payoff_signed).max(0);
+    let prepaid_overpayment = (-payoff_before_int_credit).max(0);
     let effective_rem_prin = (rem_prin - excess_future_prepaid).max(0);
 
     Ok(AmortizedPayoffQuote {
@@ -2418,6 +2427,8 @@ fn compute_amortized_payoff_as_of(
         total_unpaid_interest,
         payoff_total,
         prepaid_overpayment,
+        excess_int_credit,
+        unabsorbable_int_credit,
     })
 }
 
@@ -3091,6 +3102,8 @@ fn can_use_payoff_fast_path(input: &ServicingLoanInput, from: Ymd, through: Ymd)
         || input.late_fee_rule.is_some()
         || !input.changes.is_empty()
         || !input.rate_overrides.is_empty()
+        || !input.interest_adjustments.is_empty()
+        || input.opening.as_ref().is_some_and(|o| o.unpaid_interest_cents < 0)
         || (input.origination_fee_rebate_method != OriginationFeeRebateMethod::None
             && input.origination_fee_cents > 0)
     {
@@ -9386,21 +9399,21 @@ fn evaluate_servicing_loan_inner(
 
             // The payoff quote leaves out the fee of a bill that is open but not due yet (`preBillDays`); so does a payoff.
             let mut is_payoff = false;
-            // Issue #51 (AT_END): if this payment is a full payoff including at_end_deferred_int, release it now!
-            if !is_principal_only && dsi_principal > 0 {
+            // Issue #51 (AT_END) & #150 (unused interest credit): if this payment is a full payoff including at_end_deferred_int, release it now!
+            if !is_principal_only && (dsi_principal > 0 || set_aside_cents > 0) {
                 let fees_now = sum_unpaid_fees_at(*eff, &bills, &bill_dates, &dated_fees)?;
+                let net_int_for_payoff =
+                    checked_add_i64(dsi_unpaid_interest, dsi_at_end_deferred_int, "dsiPayoffNeed")?;
+                let prin_and_sa = checked_add_i64(dsi_principal, set_aside_cents, "dsiPayoffNeed")?;
+                let excess_int_credit = (-net_int_for_payoff).max(0).min(prin_and_sa);
                 let need_with_at_end = checked_add_i64(
-                    checked_add_i64(
-                        checked_add_i64(fees_now, dsi_unpaid_interest.max(0), "dsiPayoffNeed")?,
-                        dsi_at_end_deferred_int,
-                        "dsiPayoffNeed",
-                    )?,
-                    checked_add_i64(dsi_principal, set_aside_cents, "dsiPayoffNeed")?,
+                    checked_add_i64(fees_now, net_int_for_payoff.max(0), "dsiPayoffNeed")?,
+                    prin_and_sa - excess_int_credit,
                     "dsiPayoffNeed",
                 )?;
                 let pays_all_dsi = active_buckets.iter().any(|b| b == "PRINCIPAL")
                     && (active_buckets.iter().any(|b| b == "INTEREST")
-                        || dsi_unpaid_interest + dsi_at_end_deferred_int <= 0)
+                        || net_int_for_payoff <= 0)
                     && (active_buckets.iter().any(|b| b == "FEES") || fees_now == 0);
                 let reb_eff = if pays_all_dsi
                     && input.origination_fee_rebate_method != OriginationFeeRebateMethod::None
@@ -9420,19 +9433,47 @@ fn evaluate_servicing_loan_inner(
                 } else {
                     0
                 };
-                if net_cash >= need_with_at_end - reb_eff {
+                if pays_all_dsi && net_cash >= need_with_at_end - reb_eff {
                     is_payoff = true;
                     if dsi_at_end_deferred_int > 0 {
                         dsi_unpaid_interest = checked_add_i64(dsi_unpaid_interest, dsi_at_end_deferred_int, "dsiUnpaidInterestCents")?;
                         dsi_at_end_deferred_int = 0;
                         dsi_at_end_released = true;
                     }
+                    let raw_credit = (-dsi_unpaid_interest).max(0);
+                    let applied_credit = raw_credit.min(prin_and_sa);
+                    if raw_credit > applied_credit {
+                        warnings.push(ServicingWarning {
+                            code: "INTEREST_CREDIT_EXCEEDS_BALANCE".into(),
+                            id: Some(dep.id.clone()),
+                            date: Some(eff.to_iso()),
+                            message: format!(
+                                "Unapplied interest credit ({}¢) exceeds remaining principal and set-aside ({}¢) on payoff date {}; {}¢ could not be applied against principal (record a cash refund if due).",
+                                raw_credit,
+                                prin_and_sa,
+                                eff.to_iso(),
+                                raw_credit - applied_credit
+                            ),
+                        });
+                    }
+                    if applied_credit > 0 {
+                        unused_interest_credit_cents = checked_add_i64(
+                            unused_interest_credit_cents,
+                            applied_credit,
+                            "unusedInterestCreditCents",
+                        )?;
+                        dsi_unpaid_interest = 0;
+                        dep_int = checked_sub_i64(dep_int, applied_credit, "depositInterestCreditCents")?;
+                        remaining = checked_add_i64(remaining, applied_credit, "dsiPayoffCreditBudget")?;
+                    }
                     if reb_eff > 0 {
-                        let off_p = reb_eff.min(dsi_principal);
+                        let max_prin_reb = (dsi_principal + set_aside_cents - applied_credit).max(0);
+                        let off_p = reb_eff.min(dsi_principal).min(max_prin_reb);
                         dsi_principal -= off_p;
                         let mut r_left = reb_eff - off_p;
-                        if r_left > 0 && set_aside_cents > 0 {
-                            let off_s = r_left.min(set_aside_cents);
+                        let max_sa_reb = (max_prin_reb - off_p).max(0);
+                        if r_left > 0 && set_aside_cents > 0 && max_sa_reb > 0 {
+                            let off_s = r_left.min(set_aside_cents).min(max_sa_reb);
                             set_aside_cents -= off_s;
                             r_left -= off_s;
                         }
@@ -9566,7 +9607,7 @@ fn evaluate_servicing_loan_inner(
                 0i64
             } else {
                 // Issue #48: apply interest + principal cash to bills first; dated fees ONLY fill fee-created gaps!
-                checked_add_i64(dep_int, dep_prin, "dsiBillBudgetCents")?
+                checked_add_i64(dep_int, dep_prin, "dsiBillBudgetCents")?.max(0)
             };
 
             let paid_on = eff.to_iso();
@@ -10027,10 +10068,11 @@ fn evaluate_servicing_loan_inner(
                     if ae > 0 {
                         ui = checked_add_i64(ui, ae, "dsiPayoffAtEndInt")?;
                     }
+                    let excess_cr = (-ui).max(0).min(p);
                     let eff_i = ui.max(0);
                     let fees_d = sum_unpaid_fees_at(d, &bills, &bill_dates, &dated_fees)?;
                     let po = checked_add_i64(
-                        checked_add_i64(p, eff_i, "payoffQuoteCents")?,
+                        checked_add_i64(p - excess_cr, eff_i, "payoffQuoteCents")?,
                         fees_d,
                         "payoffQuoteCents",
                     )?;
@@ -11342,18 +11384,11 @@ fn evaluate_servicing_loan_inner(
                     stub_preview,
                     "mobPayoffNeed",
                 )?;
-                let effective_prin_for_payoff = if quote_int_with_stub < 0 && input.credit_unused_days_on_payoff && stub_preview < 0 {
-                    (dsi_principal + quote_int_with_stub).max(0)
-                } else {
-                    dsi_principal
-                };
+                let mob_prin_and_sa = checked_add_i64(dsi_principal, set_aside_cents, "mobPayoffNeed")?;
+                let excess_mob_credit = (-quote_int_with_stub).max(0).min(mob_prin_and_sa);
                 let full_payoff_needed = checked_add_i64(
-                    checked_add_i64(
-                        checked_add_i64(fees_due_now, quote_int_with_stub.max(0), "mobPayoffNeed")?,
-                        effective_prin_for_payoff,
-                        "mobPayoffNeed",
-                    )?,
-                    set_aside_cents,
+                    checked_add_i64(fees_due_now, quote_int_with_stub.max(0), "mobPayoffNeed")?,
+                    mob_prin_and_sa - excess_mob_credit,
                     "mobPayoffNeed",
                 )?;
 
@@ -11416,12 +11451,51 @@ fn evaluate_servicing_loan_inner(
                         mob_at_end_deferred_int = 0;
                         mob_at_end_released = true;
                     }
+                    // Issue #150: Apply remaining negative unpaid interest credit (from interestAdjustments,
+                    // FORGIVE, or negative opening) against payoff without discarding it at closing.
+                    if dsi_unpaid_interest < 0 {
+                        let raw_extra = -dsi_unpaid_interest;
+                        let avail_prin_sa =
+                            (mob_prin_and_sa - mob_unused_credit_applied_this_dep).max(0);
+                        let extra_credit = raw_extra.min(avail_prin_sa);
+                        if raw_extra > extra_credit {
+                            warnings.push(ServicingWarning {
+                                code: "INTEREST_CREDIT_EXCEEDS_BALANCE".into(),
+                                id: Some(dep.id.clone()),
+                                date: Some(mob_eff.to_iso()),
+                                message: format!(
+                                    "Unapplied interest credit ({}¢) exceeds remaining principal and set-aside ({}¢) on payoff date {}; {}¢ could not be applied against principal (record a cash refund if due).",
+                                    raw_extra,
+                                    avail_prin_sa,
+                                    mob_eff.to_iso(),
+                                    raw_extra - extra_credit
+                                ),
+                            });
+                        }
+                        if extra_credit > 0 {
+                            unused_interest_credit_cents = checked_add_i64(
+                                unused_interest_credit_cents,
+                                extra_credit,
+                                "unusedInterestCreditCents",
+                            )?;
+                            mob_unused_credit_applied_this_dep = checked_add_i64(
+                                mob_unused_credit_applied_this_dep,
+                                extra_credit,
+                                "unusedInterestCreditCents",
+                            )?;
+                        }
+                        dsi_unpaid_interest = 0;
+                    }
                     if mob_reb_eff > 0 {
-                        let off_p = mob_reb_eff.min(dsi_principal);
+                        let max_prin_sa_reb =
+                            (dsi_principal + set_aside_cents - mob_unused_credit_applied_this_dep)
+                                .max(0);
+                        let off_p = mob_reb_eff.min(dsi_principal).min(max_prin_sa_reb);
                         dsi_principal -= off_p;
                         let mut r_left = mob_reb_eff - off_p;
-                        if r_left > 0 && set_aside_cents > 0 {
-                            let off_s = r_left.min(set_aside_cents);
+                        let max_sa_reb = (max_prin_sa_reb - off_p).max(0);
+                        if r_left > 0 && set_aside_cents > 0 && max_sa_reb > 0 {
+                            let off_s = r_left.min(set_aside_cents).min(max_sa_reb);
                             set_aside_cents -= off_s;
                             r_left -= off_s;
                         }
@@ -11534,8 +11608,9 @@ fn evaluate_servicing_loan_inner(
                 .unwrap_or(mob_extra_by_days_default);
 
             if mob_unused_credit_applied_this_dep > 0 {
-                // Issue #74: credit refunded unused interest so principal gets full repayment while net cash balances!
-                let credit_for_prin = mob_unused_credit_applied_this_dep.min(dsi_principal);
+                // Issue #74 & #150: credit refunded unused interest so principal gets full repayment while net cash balances!
+                let credit_for_prin = mob_unused_credit_applied_this_dep
+                    .min(checked_add_i64(dsi_principal, set_aside_cents, "mobPrinSaCredit")?);
                 dep_int = checked_sub_i64(dep_int, credit_for_prin, "depositInterestCreditCents")?;
                 remaining = checked_add_i64(remaining, credit_for_prin, "mobPayoffCreditBudget")?;
             }
@@ -12283,10 +12358,11 @@ fn evaluate_servicing_loan_inner(
                     if pr_ae > 0 {
                         ui_d = checked_add_i64(ui_d, pr_ae, "mobPayoffAtEndCents")?;
                     }
+                    let excess_cr = (-ui_d).max(0).min(pr_prin);
                     let eff_i = ui_d.max(0);
                     let fees_d = sum_unpaid_fees_at(d, &pr_bills, &bill_dates, &dated_fees)?;
                     let po = checked_add_i64(
-                        checked_add_i64(pr_prin, eff_i, "payoffQuoteCents")?,
+                        checked_add_i64(pr_prin - excess_cr, eff_i, "payoffQuoteCents")?,
                         fees_d,
                         "payoffQuoteCents",
                     )?;
@@ -13410,22 +13486,45 @@ fn evaluate_servicing_loan_inner(
             }
             let eff = &am_eff;
 
-            // Issue #135: Reopen a settled AMORTIZED loan when a later dated fee, interest adjustment, or advance arrives.
-            if amort_paid_off {
-                apply_amort_int_adjs_up_to(
-                    *eff,
-                    &mut am_int_adj_idx,
-                    &mut amort_opening_int_remaining,
-                    &mut amort_unapplied_int_credit,
-                    &mut running_loan_principal,
-                    &mut amort_post_near_payoff,
+            // Issue #150 (CALCULATION_SPEC steps 5 & 6): dated interestAdjustments apply BEFORE same-day deposits in AMORTIZED too.
+            let prin_before_ia = running_loan_principal;
+            apply_amort_int_adjs_up_to(
+                *eff,
+                &mut am_int_adj_idx,
+                &mut amort_opening_int_remaining,
+                &mut amort_unapplied_int_credit,
+                &mut running_loan_principal,
+                &mut amort_post_near_payoff,
+            )?;
+            if running_loan_principal != prin_before_ia {
+                amort_prin_timeline.push((*eff, running_loan_principal));
+                let reclass_ia = refresh_io_bills(
+                    &amort_prin_timeline,
+                    Some(*eff),
+                    true,
+                    &mut bills,
+                    &bill_dates,
+                    &mut deferred_carried_after,
+                    &mut next_bill_carried_after,
+                    &mut at_end_carried_after,
+                    &is_io_bill,
+                    &period_anchor_days,
                 )?;
-                if sum_unpaid_fees_at(*eff, &bills, &bill_dates, &dated_fees)? > 0
-                    || amort_post_near_payoff.is_some_and(|(_, p, i)| p > 0 || i > 0)
-                {
-                    amort_paid_off = false;
-                    paid_off_date = None;
+                if reclass_ia > 0 {
+                    let off_fp = reclass_ia.min(amort_fee_pushed_int);
+                    amort_fee_pushed_int -= off_fp;
+                    amort_io_overpaid_credit =
+                        checked_add_i64(amort_io_overpaid_credit, reclass_ia - off_fp, "amortIoCredit")?;
                 }
+            }
+
+            // Issue #135: Reopen a settled AMORTIZED loan when a later dated fee, interest adjustment, or advance arrives.
+            if amort_paid_off
+                && (sum_unpaid_fees_at(*eff, &bills, &bill_dates, &dated_fees)? > 0
+                    || amort_post_near_payoff.is_some_and(|(_, p, i)| p > 0 || i > 0))
+            {
+                amort_paid_off = false;
+                paid_off_date = None;
             }
             // Issue #30: If already paid off, any later payment is a pure overpayment!
             if amort_paid_off {
@@ -13481,6 +13580,42 @@ fn evaluate_servicing_loan_inner(
                 let mut dep_prin = 0i64;
                 let mut touched: Vec<u32> = Vec::new();
                 let mut bill_allocs: Vec<DepositBillAllocation> = Vec::new();
+                // Issue #150: Apply negative post-near-payoff interest credit on closing payoff.
+                if !is_principal_only && (np_prin > 0 || set_aside_cents > 0) && np_int < 0 {
+                    let np_fees = sum_unpaid_fees_at(*eff, &bills, &bill_dates, &dated_fees)?;
+                    let np_prin_sa = checked_add_i64(np_prin, set_aside_cents, "amortNpPayoffNeed")?;
+                    let raw_cr = -np_int;
+                    let applied_cr = raw_cr.min(np_prin_sa);
+                    let np_payoff_need = checked_add_i64(np_fees, np_prin_sa - applied_cr, "amortNpPayoffNeed")?;
+                    let pays_all_np = active_buckets.iter().any(|b| b == "PRINCIPAL")
+                        && (active_buckets.iter().any(|b| b == "FEES") || np_fees == 0);
+                    if pays_all_np && net_cash >= np_payoff_need {
+                        if raw_cr > applied_cr {
+                            warnings.push(ServicingWarning {
+                                code: "INTEREST_CREDIT_EXCEEDS_BALANCE".into(),
+                                id: Some(dep.id.clone()),
+                                date: Some(eff.to_iso()),
+                                message: format!(
+                                    "Unapplied interest credit ({}¢) exceeds remaining principal and set-aside ({}¢) on payoff date {}; {}¢ could not be applied against principal (record a cash refund if due).",
+                                    raw_cr,
+                                    np_prin_sa,
+                                    eff.to_iso(),
+                                    raw_cr - applied_cr
+                                ),
+                            });
+                        }
+                        if applied_cr > 0 {
+                            unused_interest_credit_cents = checked_add_i64(
+                                unused_interest_credit_cents,
+                                applied_cr,
+                                "unusedInterestCreditCents",
+                            )?;
+                            dep_int = checked_sub_i64(dep_int, applied_cr, "depositInterestCreditCents")?;
+                            remaining = checked_add_i64(remaining, applied_cr, "amortNpCreditBudget")?;
+                        }
+                        np_int = 0;
+                    }
+                }
                 for bucket in &active_buckets {
                     if remaining <= 0 {
                         break;
@@ -13733,10 +13868,34 @@ fn evaluate_servicing_loan_inner(
                     }
                 }
                 let dep_int = checked_sub_i64(
-                    payoff_on_eff.total_unpaid_interest,
-                    payoff_on_eff.unearned_interest_paid,
+                    checked_sub_i64(
+                        payoff_on_eff.total_unpaid_interest,
+                        payoff_on_eff.unearned_interest_paid,
+                        "amortPayoffInterestCents",
+                    )?,
+                    payoff_on_eff.excess_int_credit,
                     "amortPayoffInterestCents",
                 )?;
+                if payoff_on_eff.unabsorbable_int_credit > 0 {
+                    warnings.push(ServicingWarning {
+                        code: "INTEREST_CREDIT_EXCEEDS_BALANCE".into(),
+                        id: Some(dep.id.clone()),
+                        date: Some(eff.to_iso()),
+                        message: format!(
+                            "Unapplied interest credit ({}¢) exceeds remaining principal and set-aside on payoff date {}; {}¢ could not be applied against principal (record a cash refund if due).",
+                            payoff_on_eff.excess_int_credit + payoff_on_eff.unabsorbable_int_credit,
+                            eff.to_iso(),
+                            payoff_on_eff.unabsorbable_int_credit
+                        ),
+                    });
+                }
+                if payoff_on_eff.excess_int_credit > 0 {
+                    unused_interest_credit_cents = checked_add_i64(
+                        unused_interest_credit_cents,
+                        payoff_on_eff.excess_int_credit,
+                        "unusedInterestCreditCents",
+                    )?;
+                }
                 let dep_prin_gross = checked_add_i64(
                     payoff_on_eff.real_rem_prin,
                     set_aside_cents,
@@ -13960,7 +14119,15 @@ fn evaluate_servicing_loan_inner(
                 remaining -= waiting_paid;
                 amort_np_waiting = waiting - waiting_paid;
                 let dep_int = checked_add_i64(int_due, waiting_paid, "depositInterestCents")?;
-                let rem_int_after = (payoff_on_eff.total_unpaid_interest - dep_int).max(0);
+                let rem_int_after = if payoff_on_eff.excess_int_credit > 0 && dep_int == 0 {
+                    -checked_add_i64(
+                        payoff_on_eff.excess_int_credit,
+                        payoff_on_eff.unabsorbable_int_credit,
+                        "amortNpInt",
+                    )?
+                } else {
+                    (payoff_on_eff.total_unpaid_interest - dep_int).max(0)
+                };
                 set_aside_cents -= (dep_prin - payoff_on_eff.effective_rem_prin).max(0);
                 let rem_prin_after = (payoff_on_eff.effective_rem_prin - dep_prin).max(0);
                 amort_opening_int_remaining = 0;
@@ -15399,11 +15566,34 @@ fn evaluate_servicing_loan_inner(
             unpaid_fees_now,
             "payoffQuoteCents",
         )?;
-        // Issue #74: Subtract unused-day payoff credit on open MONTHLY_ON_BALANCE loans when enabled!
-        let payoff_total = if input.billing_model == BillingModel::MonthlyOnBalance
-            && dsi_principal > 0
-            && unused_interest_credit_cents > 0
-        {
+        // Issue #74 & #150: Subtract unused-day payoff credit (MOB) and excess unapplied interest credit (DSI & MOB) on open loans!
+        if (dsi_principal > 0 || set_aside_cents > 0) && dsi_unpaid_interest < 0 {
+            let raw_cr = -dsi_unpaid_interest;
+            let prin_and_sa = checked_add_i64(dsi_principal, set_aside_cents, "unusedInterestCreditCents")?;
+            let applied_cr = raw_cr.min(prin_and_sa);
+            if raw_cr > applied_cr {
+                warnings.push(ServicingWarning {
+                    code: "INTEREST_CREDIT_EXCEEDS_BALANCE".into(),
+                    id: None,
+                    date: Some(snapshot.to_iso()),
+                    message: format!(
+                        "Unapplied interest credit ({}¢) exceeds remaining principal and set-aside ({}¢) on snapshot date {}; {}¢ could not be applied against principal (record a cash refund if due).",
+                        raw_cr,
+                        prin_and_sa,
+                        snapshot.to_iso(),
+                        raw_cr - applied_cr
+                    ),
+                });
+            }
+            if applied_cr > 0 {
+                unused_interest_credit_cents = checked_add_i64(
+                    unused_interest_credit_cents,
+                    applied_cr,
+                    "unusedInterestCreditCents",
+                )?;
+            }
+        }
+        let payoff_total = if (dsi_principal > 0 || set_aside_cents > 0) && unused_interest_credit_cents > 0 {
             (raw_payoff - unused_interest_credit_cents).max(unpaid_fees_now)
         } else {
             raw_payoff
@@ -15477,14 +15667,13 @@ fn evaluate_servicing_loan_inner(
                     } else {
                         0
                     };
-                    let eff_i_d = checked_add_i64(np_int, stub_d, "amortNpInt")?.max(0);
+                    let net_i_d = checked_add_i64(np_int, stub_d, "amortNpInt")?;
+                    let eff_i_d = net_i_d.max(0);
                     let fees_d = sum_unpaid_fees_at(d, &bills, &bill_dates, &dated_fees)?;
+                    let prin_sa_d = checked_add_i64(np_prin, set_aside_cents, "payoffQuoteCents")?;
+                    let ex_cr_d = (-net_i_d).max(0).min(prin_sa_d);
                     let po_d = checked_add_i64(
-                        checked_add_i64(
-                            checked_add_i64(np_prin, set_aside_cents, "payoffQuoteCents")?,
-                            eff_i_d,
-                            "payoffQuoteCents",
-                        )?,
+                        checked_add_i64(prin_sa_d - ex_cr_d, eff_i_d, "payoffQuoteCents")?,
                         fees_d,
                         "payoffQuoteCents",
                     )?;
@@ -15499,14 +15688,35 @@ fn evaluate_servicing_loan_inner(
                 **out_slot = Some(pr_days);
             }
         }
-        let eff_int = checked_add_i64(np_int, stub, "amortNpInt")?.max(0);
+        let net_int_signed = checked_add_i64(np_int, stub, "amortNpInt")?;
+        let eff_int = net_int_signed.max(0);
         let pd = calc_per_diem(np_prin)?;
+        let prin_sa_now = checked_add_i64(np_prin, set_aside_cents, "payoffQuoteCents")?;
+        let raw_cr_np = (-net_int_signed).max(0);
+        let applied_cr_np = raw_cr_np.min(prin_sa_now);
+        if raw_cr_np > applied_cr_np {
+            warnings.push(ServicingWarning {
+                code: "INTEREST_CREDIT_EXCEEDS_BALANCE".into(),
+                id: None,
+                date: Some(snapshot.to_iso()),
+                message: format!(
+                    "Unapplied interest credit ({}¢) exceeds remaining principal and set-aside ({}¢) on snapshot date {}; {}¢ could not be applied against principal (record a cash refund if due).",
+                    raw_cr_np,
+                    prin_sa_now,
+                    snapshot.to_iso(),
+                    raw_cr_np - applied_cr_np
+                ),
+            });
+        }
+        if applied_cr_np > 0 {
+            unused_interest_credit_cents = checked_add_i64(
+                unused_interest_credit_cents,
+                applied_cr_np,
+                "unusedInterestCreditCents",
+            )?;
+        }
         let payoff_total = checked_add_i64(
-            checked_add_i64(
-                checked_add_i64(np_prin, set_aside_cents, "payoffQuoteCents")?,
-                eff_int,
-                "payoffQuoteCents",
-            )?,
+            checked_add_i64(prin_sa_now - applied_cr_np, eff_int, "payoffQuoteCents")?,
             unpaid_fees_now,
             "payoffQuoteCents",
         )?;
@@ -15608,8 +15818,28 @@ fn evaluate_servicing_loan_inner(
             &amort_prin_timeline_final,
             Some(&mut accrual_lines),
         )?;
-        // Issue #80: Report REAL unpaid principal in `remainingPrincipalCents` and unearned future-bill
-        // interest separately in `unearnedInterestPaidCents`!
+        // Issue #80 & #150: Report REAL unpaid principal in `remainingPrincipalCents`, unearned future-bill
+        // interest separately in `unearnedInterestPaidCents`, and any excess unapplied interest credit in `unusedInterestCreditCents`.
+        if q.unabsorbable_int_credit > 0 {
+            warnings.push(ServicingWarning {
+                code: "INTEREST_CREDIT_EXCEEDS_BALANCE".into(),
+                id: None,
+                date: Some(snapshot.to_iso()),
+                message: format!(
+                    "Unapplied interest credit ({}¢) exceeds remaining principal and set-aside on snapshot date {}; {}¢ could not be applied against principal (record a cash refund if due).",
+                    q.excess_int_credit + q.unabsorbable_int_credit,
+                    snapshot.to_iso(),
+                    q.unabsorbable_int_credit
+                ),
+            });
+        }
+        if q.excess_int_credit > 0 {
+            unused_interest_credit_cents = checked_add_i64(
+                unused_interest_credit_cents,
+                q.excess_int_credit,
+                "unusedInterestCreditCents",
+            )?;
+        }
         let pd = calc_per_diem(q.real_rem_prin)?;
         (
             q.real_rem_prin,
@@ -16408,12 +16638,15 @@ fn evaluate_servicing_loan_inner(
                     }
                     let def_off = def_at_snap.min(unearned_after_snap);
                     let excess_prepaid = unearned_after_snap - def_off;
-                    let raw_int_all = (proj_int + proj_opening_int + proj_end + (def_at_snap - def_off)
-                        - proj_int_credit)
-                        .max(0);
+                    let raw_int_signed =
+                        proj_int + proj_opening_int + proj_end + (def_at_snap - def_off) - proj_int_credit;
+                    let raw_int_all = raw_int_signed.max(0);
+                    let excess_cr = (-raw_int_signed).max(0);
                     let all_fees_now = proj_dated_fees + proj_open_bill_fees + proj_closed_bill_fees;
                     let gross_owed = proj_prin + proj_set_aside + all_fees_now + raw_int_all;
-                    let amort_payoff_now = (gross_owed - excess_prepaid).max(0);
+                    let amort_payoff_pre = (gross_owed - excess_prepaid).max(0);
+                    let applied_cr = excess_cr.min((amort_payoff_pre - all_fees_now).max(0));
+                    let amort_payoff_now = (amort_payoff_pre - applied_cr).max(0);
                     let eff_rem_prin_now = (proj_prin - excess_prepaid).max(0);
                     if amort_payoff_now > 0 && amt >= amort_payoff_now {
                         proj_prin = 0;
@@ -16826,15 +17059,18 @@ fn evaluate_servicing_loan_inner(
                     let offset = def_at.min(unearned_after);
                     let def_rem = def_at - offset;
                     let excess_prepaid = unearned_after - offset;
-                    let raw_int_all = (proj_int + period_int + proj_opening_int + proj_end + def_rem
-                        - proj_int_credit)
-                        .max(0);
+                    let raw_int_signed =
+                        proj_int + period_int + proj_opening_int + proj_end + def_rem - proj_int_credit;
+                    let raw_int_all = raw_int_signed.max(0);
+                    let excess_cr = (-raw_int_signed).max(0);
                     let all_fees = proj_dated_fees
                         + proj_open_bill_fees
                         + proj_closed_bill_fees
                         + sched_rem_f;
                     let gross_needed = proj_prin + proj_set_aside + all_fees + raw_int_all;
-                    let total_needed = (gross_needed - excess_prepaid).max(0);
+                    let total_needed_pre = (gross_needed - excess_prepaid).max(0);
+                    let applied_cr = excess_cr.min((total_needed_pre - all_fees).max(0));
+                    let total_needed = (total_needed_pre - applied_cr).max(0);
                     let eff_rem_prin = (proj_prin - excess_prepaid).max(0);
                     // Pay each future open bill's exact listed `remaining_due_cents` (`pmt_c`): nothing on a bill already paid (#81, #108, #119).
                     let eff_pmt_c = pmt_c;
@@ -16899,9 +17135,11 @@ fn evaluate_servicing_loan_inner(
                 proj_int = checked_add_i64(proj_int, period_int, "projInt")?;
                 let total_prin_need = checked_add_i64(proj_prin, proj_set_aside, "projNeed")?;
                 let fees_needed = (proj_fees - fees_not_due).max(0);
+                let net_int_with_end = checked_add_i64(proj_int, proj_end, "projNeed")?;
+                let excess_cr = (-net_int_with_end).max(0).min(total_prin_need);
                 let total_needed = checked_add_i64(
-                    checked_add_i64(total_prin_need, proj_int.max(0), "projNeed")?,
-                    checked_add_i64(fees_needed, proj_end, "projNeed")?,
+                    checked_add_i64(total_prin_need - excess_cr, net_int_with_end.max(0), "projNeed")?,
+                    fees_needed,
                     "projNeed",
                 )?;
                 // Pay each future open bill's exact listed `remaining_due_cents` (`pmt_c`): nothing on a bill already paid (#81, #108, #119).
@@ -19525,8 +19763,16 @@ fn eval_month_end_snapshot_state(
         prin_refunded: s.total_refunded_cents,
         prin_corrected: bal_mod_sum,
         int_bal: checked_sub_i64(
-            s.accrued_interest_to_snapshot_cents,
-            s.unearned_interest_paid_cents,
+            checked_sub_i64(
+                s.accrued_interest_to_snapshot_cents,
+                s.unearned_interest_paid_cents,
+                "monthEndIntBal",
+            )?,
+            if rep.highlights.is_paid_in_full {
+                0
+            } else {
+                s.unused_interest_credit_cents
+            },
             "monthEndIntBal",
         )?,
         int_paid: s.total_paid_interest_cents,

@@ -4,6 +4,22 @@ All notable changes to `twinpencils-core`, `twinpencils-wasm`, `twinpencils-cli`
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.1] - 2026-12-24
+
+### Behavioral & Numeric Changes (Before vs. After per #95)
+
+| Area | Example Input | Prior (`v0.11.0`) Behavior | `v0.11.1` Behavior | Issue |
+| --- | --- | --- | --- | --- |
+| Excess interest credit at payoff (all 3 models, `interestAdjustments` & `FORGIVE`) | `$10,000 @ 12%`, 12m, 30/360, `-$150` interest credit `2026-01-20`, payoff `2026-01-25` (`$80` accrued) | Unused `$70` silently dropped at payoff (`$10,000.00` quote, `$0.00` overpaid on `$10,000`, no warning); refinance `$13,055.01` vs `$12,955.47` | Credited against payoff via `summary.unusedInterestCreditCents` (floored at `unpaidFeesCents`) while keeping open-loan accrual basis & signed `closingSnapshot` intact: `$9,930.00` quote, `$70.00` overpaid on `$10,000`, `$170.00` on `$10,100`, `$570.00` on `$10,500`, everyday refinance `$12,955.47` (`CERTIFIED`) | #150 |
+| `AMORTIZED` same-day `interestAdjustments` ordering | `$10,000 @ 12%`, 12m, 30/360, `-$150` credit and payment dated same day (`2026-02-01` `$888.49`, `2026-01-25` `$10,000`) | Applied `deposits` before `interestAdjustments`, contradicting `CALCULATION_SPEC.md` steps 5 & 6 (`$9,211.51` / `$80.00` left) | Applies `interestAdjustments` before same-day `deposits` matching DSI, MOB, and `CALCULATION_SPEC.md` (`$9,111.51` / `$0.00` left) | #150 |
+
+### Fixed
+- **Unused interest credit at payoff (`#150`):** While a loan remains open, `interestAdjustmentCreditToPrincipal: false` (default) continues to keep principal intact and carry negative unpaid interest forward for future interest (preserving exact distinction from `interestAdjustmentCreditToPrincipal: true`). When quoting or settling a payoff across **all three billing models** (`DAILY_SIMPLE_INTEREST`, `MONTHLY_ON_BALANCE`, `AMORTIZED`) — whether from negative `interestAdjustments`, `FORGIVE` interest, or negative `opening.unpaidInterestCents` — any remaining net credit is now applied against payoff (floored at `unpaidFeesCents`) and reported in `summary.unusedInterestCreditCents`, reusing the `#74` closing-credit accounting (`allocatedInterestCents = -credit`, `allocatedPrincipalCents` repays 100% of principal + set-aside). Emits `INTEREST_CREDIT_EXCEEDS_BALANCE` if credit exceeds even principal + set-aside + interest.
+- **`AMORTIZED` same-day `interestAdjustments` ordering (`#150`):** Applies `interestAdjustments` with `effectiveDate <= d` prior to evaluating payoff/near-payoff/regular cash `deposits` on `d`, matching `CALCULATION_SPEC.md` steps 5 & 6 and DSI/MOB.
+- **Payoff schedule & month-end rollforward parity (`#150`):** Disabled `can_use_payoff_fast_path` when `interestAdjustments` or negative opening interest exist, subtracted open `unusedInterestCreditCents` from `monthEndTotals` `int_bal` for telescoping rollforwards, and subtracted excess negative credits in `project()` open-bills-to-payoff alignment.
+- **Independent proof-certificate verification (`#150`):** Updated `verify_servicing_report_invariants` to bound `totalPaidInterestCents >= -(unusedInterestCreditCents + unearnedInterestPaidCents)`, apply `unusedInterestCreditCents` in the payoff identity across all 3 models, independently verify DSI/MOB closing and open credits (rejecting dropped-credit regressions), and independently verify `unusedInterestCreditCents` on simple open `AMORTIZED` loans with `interestAdjustments`.
+- **Release script (`release-all.mjs`):** Fixed pending `release` environment auto-approval to send integer `environment_ids` via JSON `--input -` (avoiding GitHub API HTTP 422), with `--self-test` coverage.
+
 ## [0.11.0] - 2026-12-24
 
 ### Behavioral & Numeric Changes (Before vs. After per #95)
