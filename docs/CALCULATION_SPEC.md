@@ -1,4 +1,4 @@
-# TwinPencils Core — Plain-Text Calculation Specification (`v0.12.0`)
+# TwinPencils Core — Plain-Text Calculation Specification (`v0.13.0`)
 
 This document states the exact mathematical rules behind every calculation in `twinpencils-core` in plain text, so an auditor, regulator, or independent implementer can reproduce every result to the cent without reading the Rust source.
 

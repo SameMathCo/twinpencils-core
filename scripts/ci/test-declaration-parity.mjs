@@ -447,11 +447,13 @@ assertObjectMatchesFields(cmpMethods.payments[0], ifaces.ComparedPaymentRow.fiel
 assertObjectMatchesFields(cmpMethods.payoff, ifaces.ComparedPayoffSummary.fields, 'compareInterestMethods.payoff');
 testedFunctions.add('compareInterestMethods');
 
-// Issue #57 CI gate: parse EVERY published string-literal enum from index.d.ts and send EVERY value to the live WASM engine,
+// Issue #57 & #159 CI gate: parse EVERY published string-literal enum from index.d.ts and send EVERY value to the live WASM engine,
 // plus verify omitted optional opening fields and positional TypeError guards!
+const testedEnumTypes = new Set();
 function parseStringEnum(src, typeName) {
   const m = src.match(new RegExp(`export type ${typeName} =([\\s\\S]*?);`));
   assert.ok(m, `Missing enum type ${typeName} in index.d.ts`);
+  testedEnumTypes.add(typeName);
   return [...m[1].matchAll(/'([^']+)'/g)].map((x) => x[1]);
 }
 let enumValuesVerified = 0;
@@ -542,6 +544,124 @@ for (const pastDueBills of parseStringEnum(dts, 'ModifyPastDueBillsRule')) {
   core.evaluateServicingLoan({ ...servIn, changes: [{ type: 'MODIFY', id: 'MOD', effectiveDate: '2025-02-15', firstDueDate: '2025-03-15', payments: 12, pastDueBills }] });
   enumValuesVerified += 1;
 }
+for (const originationFeeRebateMethod of parseStringEnum(dts, 'OriginationFeeRebateMethod')) {
+  core.evaluateServicingLoan({ ...servIn, originationFeeCents: 50_000, originationFeeRebateMethod });
+  enumValuesVerified += 1;
+}
+for (const mode of parseStringEnum(dts, 'RefundMode')) {
+  core.evaluateServicingLoan({
+    ...servIn,
+    deposits: [{ id: 'D1', effectiveDate: '2025-02-01', amountCents: 88_849, refunds: [{ id: 'R1', effectiveDate: '2025-02-15', amountCents: 1_000, mode }] }],
+  });
+  enumValuesVerified += 1;
+}
+for (const lateFeesTo of parseStringEnum(dts, 'OwnerSplitFeesRecipient')) {
+  core.splitBetweenOwners({
+    report: servOut,
+    owners: [{ id: 'O1', shareBps: 10000 }],
+    servicingFeeAnnualBps: 100,
+    servicingFeeConvention: 'THIRTY_360',
+    lateFeesTo,
+  });
+  enumValuesVerified += 1;
+}
+for (const residuePolicy of parseStringEnum(dts, 'ResiduePolicy')) {
+  core.simulateRoundingLifecycle({ principalCents: 100_000, annualRateBps: 777, termMonths: 6, mode: 'ROUND_HALF_EVEN', residuePolicy });
+  enumValuesVerified += 1;
+}
+const timingOutcomes = core.evaluatePaymentTiming(timingIn).outcomes.map((o) => o.rule);
+for (const effectiveDateRule of parseStringEnum(dts, 'EffectiveDateRule')) {
+  assert.ok(timingOutcomes.includes(effectiveDateRule), `EffectiveDateRule ${effectiveDateRule} missing from evaluatePaymentTiming().outcomes`);
+  enumValuesVerified += 1;
+}
+for (const accrualStart of parseStringEnum(dts, 'AccrualStartConvention')) {
+  core.evaluatePaymentTiming({ ...timingIn, accrualStart });
+  enumValuesVerified += 1;
+}
+for (const category of parseStringEnum(dts, 'FeeCategory')) {
+  const rule = {
+    code: 'TEST_FEE',
+    label: 'Test',
+    category,
+    policy: 'PERMIT',
+    calculation: { mode: 'FLAT_CENTS', flatCents: 500 },
+    capitalizesToPrincipal: false,
+    accruesInterest: false,
+  };
+  core.replayFeeLedger({
+    ...feeInput,
+    contract: { ...feeInput.contract, feeRules: [rule] },
+    events: [{ id: 'E1', sequence: 1, effectiveDate: '2025-02-20', period: 1, type: 'fee_assess', feeCode: 'TEST_FEE', amountCents: 500 }],
+  });
+  enumValuesVerified += 1;
+}
+for (const channel of parseStringEnum(dts, 'PaymentChannel')) {
+  core.replayFeeLedger({
+    ...feeInput,
+    events: [{ id: 'E1', sequence: 1, effectiveDate: '2025-02-21', period: 1, type: 'payment', amountCents: 1000, channel }],
+  });
+  enumValuesVerified += 1;
+}
+for (const waterfall of parseStringEnum(dts, 'WaterfallOrder')) {
+  core.replayFeeLedger({ ...feeInput, contract: { ...feeInput.contract, waterfall } });
+  enumValuesVerified += 1;
+}
+for (const mode of parseStringEnum(dts, 'FeeCalculationMode')) {
+  const calc = mode === 'TIERED_BY_BALANCE'
+    ? { mode, tiers: [{ upToBalanceCents: null, feeCents: 500 }] }
+    : { mode, flatCents: 500, rateBps: 500 };
+  const rule = {
+    code: 'TEST_FEE',
+    label: 'Test',
+    category: 'SERVICING',
+    policy: 'PERMIT',
+    calculation: calc,
+    capitalizesToPrincipal: false,
+    accruesInterest: false,
+  };
+  core.replayFeeLedger({ ...feeInput, contract: { ...feeInput.contract, feeRules: [rule] }, events: [] });
+  enumValuesVerified += 1;
+}
+for (const mode of parseStringEnum(dts, 'FeeRefundMode')) {
+  const r = core.replayFeeLedger({
+    ...feeInput,
+    events: [
+      { id: 'E1', sequence: 1, effectiveDate: '2025-02-20', period: 1, type: 'fee_assess', feeCode: 'LATE_FEE', amountCents: 1500 },
+      { id: 'E2', sequence: 2, effectiveDate: '2025-02-21', period: 1, type: 'payment', amountCents: 35_502 },
+      { id: 'E3', sequence: 3, effectiveDate: '2025-02-22', period: 1, type: 'fee_refund', feeId: 'E1', amountCents: 500, mode },
+    ],
+  });
+  assert.equal(r.status, 'CALCULATED', `FeeRefundMode ${mode}`);
+  enumValuesVerified += 1;
+}
+for (const reason of parseStringEnum(dts, 'InterestAdjustReason')) {
+  const r = core.replayFeeLedger({
+    ...feeInput,
+    events: [
+      { id: 'E1', sequence: 1, effectiveDate: '2025-02-22', period: 1, type: 'interest_adjust', amountCents: -100, reason },
+    ],
+  });
+  assert.equal(r.status, 'CALCULATED', `InterestAdjustReason ${reason}`);
+  enumValuesVerified += 1;
+}
+// Auto-audit (#159): ensure EVERY string-literal union enum type in index.d.ts is tested against live WASM.
+const outputOnlyEnums = new Set([
+  'FixedMonthlyErrorCode',
+  'TransactionLogFailureStatus',
+  'FeeFailureStatus',
+  'FeeFailureCode',
+  'PostingField',
+]);
+const discoveredStringEnums = [];
+for (const m of dts.matchAll(/^export type (\w+) =\s*([\s\S]*?);/gm)) {
+  const [, name, rhs] = m;
+  const trimmed = rhs.trim();
+  if (/^\|?\s*'[^']+'(\s*\|\s*'[^']+')*$/.test(trimmed)) {
+    discoveredStringEnums.push(name);
+  }
+}
+const untestedEnums = discoveredStringEnums.filter((n) => !testedEnumTypes.has(n) && !outputOnlyEnums.has(n));
+assert.deepEqual(untestedEnums, [], `Untested string-literal enum(s) in index.d.ts: ${untestedEnums.join(', ')}`);
 // Omitting optional opening.unpaidInterestCents must succeed (#57), and closingSnapshot + unpaidBills parity (#69)
 const openingMin = core.evaluateServicingLoan({
   ...servIn,

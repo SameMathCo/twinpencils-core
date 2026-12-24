@@ -4,7 +4,34 @@ All notable changes to `twinpencils-core`, `twinpencils-wasm`, `twinpencils-cli`
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.12.0] - 2026-12-24
+## [0.13.0] - 2026-12-24
+
+### Behavioral & Numeric Changes (Before vs. After per #95)
+
+| Area | Example Input | Prior (`v0.12.0`) Behavior | `v0.13.0` Behavior | Issue |
+| --- | --- | --- | --- | --- |
+| `AMORTIZED` `interestAdjustmentCreditToPrincipal: true` | `$10,000 @ 12%`, 12m, 30/360, `-$500` credit on `2026-02-01` (0 or 1 paid) | Dropped the credit while certificate passed | Applies credit to open interest first and spills excess to principal (`$9,600.00` 0-paid, `$8,711.51` 1-paid, `>= $500` overpaid on full payoff); `INV_PAYOFF_CONSERVATION` catches dropped credits | #156 |
+| Interest credit covering full remaining balance (all 3 models) | Loan owing `$25.21` (no unpaid fees), `-$40.00` credit | Left loan open and up to 90 days late on `$0.00` | Automatically closes the loan (`payoffQuoteCents: 0`, `daysPastDue: 0`, `isPaidInFull: true`); `INV_PAYOFF_CONSERVATION` rejects open loans owing `$0.00` | #157 |
+| Mid-month `closingSnapshot -> opening` handoffs (all 3 models) | Refund, `SET_ASIDE`, extra-principal-by-days, or missed bill before handoff (incl. `ACTUAL_360` / `ACTUAL_ACTUAL`) | Lost `pastDueSince` (5→55 DPD), exceeded `remainingCents` on bill parts, refused own snapshot, or drifted payoff/projection | Preserves exact DPD, clamps bill parts to `remainingCents`, carries optional split/regular-payment/scheduled-interest handoff fields (`0¢` drift, `CERTIFIED`) | #158 |
+| Certificate false failures & documented option aliases | `RULE_OF_78` rebate, `REVERSAL` refund mode, open `AMORTIZED` origination rebate, daily accrual sanity check | Rejected `RULE_OF_78` & `REVERSAL`; false-failed two valid certificates | Accepts `RULE_OF_78` (with `RULE_OF78` alias) and `REVERSAL` alias for `BACKDATED_REVERSAL`; fixes both verifier false positives (`CERTIFIED`) | #159 |
+| Two same-day post-payoff refunds (regression from `#153`) | Paid-off loan with two refunds on the same day across multiple deposits | Dropped/created cash across refunds while certificate passed (`0.12.0` P0 regression) | Iterates target + all other deposits with clamped remaining refund, removes `linked_dep_id.is_none()` overflow gate, and adds input-vs-totals penny conservation in `INV_CASH_CONSERVATION` | #160 |
+
+### Added
+- **Optional `closingSnapshot -> opening` handoff fields (`#158`):**
+  - `ServicingOpeningUnpaidBill.pastDueSince?: string` — reopened-bill delinquency anchor date (emitted when `floor > due`).
+  - `ServicingOpeningState.{currentPeriodSplitDate?, currentPeriodPreSplitInterestCents?, currentPeriodStubPrincipalCents?, regularPaymentCents?, currentPeriodScheduledInterestCents?}` — exact mid-period balance-split state, active regular payment, and rebuilt single-period `AMORTIZED` scheduled interest (all validated to `0..=MAX_MONETARY_CENTS` and omitted when unneeded).
+- **Documented serde aliases (`#159`):** `RefundMode` accepts `'REVERSAL'` (alias for `'BACKDATED_REVERSAL'`); `OriginationFeeRebateMethod` keeps canonical `'RULE_OF_78'` with `'RULE_OF78'` alias.
+- **Full live TypeScript enum parity audit:** `scripts/ci/test-declaration-parity.mjs` verifies every string-literal union enum type in `packages/twinpencils-core/index.d.ts` automatically.
+
+### Fixed
+- **Same-day post-payoff multi-refund conservation (`#160`):** `apply_cash_refund_event` processes `target_indices.into_iter().chain(others)` with `from_here = rem.min((gross - refunded).max(0))` and removes the `linked_dep_id.is_none()` gate on overflow fallback. `INV_CASH_CONSERVATION` now enforces independent input-vs-totals penny conservation (`received - refunded == paid + held + overpay - prepaid_overpay_credit`).
+- **`AMORTIZED` principal-spill interest credit (`#156`):** `apply_amort_int_adjs_up_to` applies negative adjustments to open interest first and spills excess into `int_credit_to_prin` + `amort_refund_moves`. `formal_proofs.rs` recovers `credit_shifted_on_bills` and computes direct stub interest on mid-period payoffs while keeping tamper killers failing closed.
+- **Credit auto-closure (`#157`):** Adds `try_close_{dsi,mob,amort}_by_credit_on` across all 3 billing models (including negative `int_adj` and fee-waive dates in lifecycle dates). `formal_proofs.rs` enforces global zero-payoff open-loan rejection and keeps post-payoff `advance_mob`/`int_adjs` verification intact (`#135`).
+- **Mid-month handoff parity (`#158`):** Fixes `AMORTIZED` `accrual_anchor` (`due.max(through)`), non-IO `use_opening_stub` preservation, MOB `opening_mob_split` in both the initial bill builder and `project()` (fixing an 80¢ latent final-bill projection drift on `ACTUAL_ACTUAL`), `closing_regular_pmt` capture prior to post-snapshot `live_recalc`, and `bill_period_accrued_by_due` tracking across initial/tail/modify/frequency builders.
+- **Verifier false positives (`#159`):** Subtracts `origination_fee_rebate_cents` in open `AMORTIZED` verifier and caps `verify_daily_accrual_sanity` per bill using lowest held principal.
+- **Regression suites:** Added `issue_156_suite.rs` (7 tests incl. 500-loan sweep + 3 tamper killers), `issue_157_suite.rs` (9 tests incl. 450-loan sweep + tamper killer), `issue_158_suite.rs` (8 tests incl. 96-case multi-convention matrix + 450-loan sweep), `issue_159_suite.rs` (4 tests), and `issue_160_suite.rs` (7 tests incl. 300-loan sweep + 2 tamper killers), plus live WASM assertions for `#156`–`#160` in `scripts/ci/test-overflow-boundaries.mjs`. Total workspace tests: **245/245**.
+
+## [0.12.0] - 2026-12-24 *(Superseded by 0.13.0)*
 
 ### Behavioral & Numeric Changes (Before vs. After per #95)
 
