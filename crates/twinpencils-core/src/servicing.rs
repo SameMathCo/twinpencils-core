@@ -11003,24 +11003,22 @@ fn evaluate_servicing_loan_inner(
             let mut pre_tail_total = total_stub;
             let mut lines_mut = lines_opt;
             for (md, amt) in mid_mods {
-                if md > seg_cur {
-                    if seg_prin > 0 {
-                        let (acc, _) = accrue_across_rates_and_anchors(
-                            seg_prin,
-                            seg_cur,
-                            md,
-                            eff_base_for_stub,
-                            eff_rates_for_stub,
-                            input.convention,
-                            input.rounding_mode,
-                            effective_anchor_opt,
-                            &anchor_schedule,
-                            ppy_u32,
-                            lines_mut.as_deref_mut(),
-                            Some(note),
-                        )?;
-                        total_stub = checked_add_i64(total_stub, acc, "mobPartialStubCents")?;
-                    }
+                if md > seg_cur && seg_prin > 0 {
+                    let (acc, _) = accrue_across_rates_and_anchors(
+                        seg_prin,
+                        seg_cur,
+                        md,
+                        eff_base_for_stub,
+                        eff_rates_for_stub,
+                        input.convention,
+                        input.rounding_mode,
+                        effective_anchor_opt,
+                        &anchor_schedule,
+                        ppy_u32,
+                        lines_mut.as_deref_mut(),
+                        Some(note),
+                    )?;
+                    total_stub = checked_add_i64(total_stub, acc, "mobPartialStubCents")?;
                 }
                 seg_cur = md;
                 seg_prin = checked_add_i64(seg_prin, amt, "mobPartialSegPrinCents")?.max(0);
