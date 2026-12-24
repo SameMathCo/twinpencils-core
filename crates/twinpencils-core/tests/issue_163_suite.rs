@@ -180,7 +180,7 @@ fn issue_163_amortized_early_payment_or_extra_principal_back_leaves_payoff_uncha
     let extra_ex = sent_back(pay("extra", "2026-02-05", 50_000), "2026-02-10", 50_000);
 
     for day in ["2026-02-10", "2026-02-25", "2026-03-01"] {
-        let base = look(AMORTIZED, day, &[february.clone()], json!({})).owed;
+        let base = look(AMORTIZED, day, std::slice::from_ref(&february), json!({})).owed;
         if day == "2026-02-25" {
             assert_eq!(base, 928_520);
         }
@@ -253,7 +253,7 @@ fn issue_163_rate_change_absorbed_principal_earns_interest_again_when_refunded()
     let mut extra = sent_back(pay("extra", "2026-02-03", 50_000), "2026-02-10", 50_000);
     extra["applyTo"] = json!(["PRINCIPAL"]);
     for day in ["2026-02-10", "2026-02-25", "2026-03-01"] {
-        let without = look(AMORTIZED, day, &[february.clone()], more.clone()).owed;
+        let without = look(AMORTIZED, day, std::slice::from_ref(&february), more.clone()).owed;
         let with_extra = look(AMORTIZED, day, &[february.clone(), extra.clone()], more.clone()).owed;
         assert_eq!(without - with_extra, 158, "{day}");
         let input = build_input(AMORTIZED, day, &[february.clone(), extra.clone()], more.clone());
@@ -264,7 +264,7 @@ fn issue_163_rate_change_absorbed_principal_earns_interest_again_when_refunded()
     }
     // On 2026-03-15 (unpaid bill #2), Feb saved 158¢ minus 33¢ extra 14-day accrual on the higher
     // b2 opening balance (847_750 vs 842_949) resulting from the smaller recalculated payment.
-    let without_mar15 = look(AMORTIZED, "2026-03-15", &[february.clone()], more.clone()).owed;
+    let without_mar15 = look(AMORTIZED, "2026-03-15", std::slice::from_ref(&february), more.clone()).owed;
     let with_extra_mar15 = look(AMORTIZED, "2026-03-15", &[february.clone(), extra.clone()], more.clone()).owed;
     assert_eq!(without_mar15 - with_extra_mar15, 125, "2026-03-15");
     let mar15_in = build_input(AMORTIZED, "2026-03-15", &[february.clone(), extra.clone()], more.clone());
@@ -274,7 +274,7 @@ fn issue_163_rate_change_absorbed_principal_earns_interest_again_when_refunded()
     // has already adjusted bill #2's payment based on the reduced balance.
     let pre_refund_in = build_input(AMORTIZED, "2026-02-06", &[february.clone(), extra.clone()], more.clone());
     let pre_refund_rep = evaluate_servicing_loan(&pre_refund_in).unwrap();
-    let without_pre_rep = evaluate_servicing_loan(&build_input(AMORTIZED, "2026-02-06", &[february.clone()], more.clone())).unwrap();
+    let without_pre_rep = evaluate_servicing_loan(&build_input(AMORTIZED, "2026-02-06", std::slice::from_ref(&february), more.clone())).unwrap();
     assert!(
         pre_refund_rep.bills[1].total_due_cents < without_pre_rep.bills[1].total_due_cents,
         "pre-refund recalc should reflect absorbed extra principal"
