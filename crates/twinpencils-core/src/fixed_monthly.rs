@@ -11,6 +11,19 @@ pub const FIXED_MONTHLY_VERSION: &str = "fixed-monthly.v1";
 const MONTHLY_DIVISOR: u64 = 120_000;
 const MONTHLY_DIVISOR_MILLIONTHS: u64 = 12_000_000;
 
+macro_rules! kani_safe_format {
+    ($($arg:tt)*) => {{
+        #[cfg(kani)]
+        {
+            String::new()
+        }
+        #[cfg(not(kani))]
+        {
+            format!($($arg)*)
+        }
+    }};
+}
+
 pub fn monthly_interest_cents(opening_cents: i64, annual_rate_bps: i64) -> i64 {
     if opening_cents <= 0 || annual_rate_bps <= 0 {
         return 0;
@@ -50,7 +63,7 @@ pub fn try_level_payment_cents_millionths(
     term_months: u32,
 ) -> Result<i64, String> {
     if !(0..=crate::MAX_MONETARY_CENTS).contains(&principal_cents) {
-        return Err(format!(
+        return Err(kani_safe_format!(
             "principalCents must be 0..={}",
             crate::MAX_MONETARY_CENTS
         ));
@@ -119,7 +132,7 @@ pub fn try_level_payment_cents(
     term_months: u32,
 ) -> Result<i64, String> {
     if !(0..=crate::MAX_MONETARY_CENTS).contains(&principal_cents) {
-        return Err(format!(
+        return Err(kani_safe_format!(
             "principalCents must be 0..={}",
             crate::MAX_MONETARY_CENTS
         ));
@@ -292,7 +305,7 @@ pub fn try_build_fixed_monthly_schedule_with_rate_pct(
     }
     let rate_m = crate::calendar::resolve_rate_millionths(annual_rate_bps, annual_rate_pct)?;
     if !(1..=crate::MAX_MONETARY_CENTS).contains(&principal_cents) || !(0..=1_000_000).contains(&rate_m) {
-        return Err(format!(
+        return Err(kani_safe_format!(
             "principalCents must be 1..={} and annual rate 0..=100% (10000 bps)",
             crate::MAX_MONETARY_CENTS
         ));
@@ -313,7 +326,7 @@ pub fn try_build_fixed_monthly_schedule_with_rate_pct(
         let due = start
             .try_add_months(period as i32, Some(start.day))
             .filter(|d| (0..=9999).contains(&d.year))
-            .ok_or_else(|| format!("Schedule due date at period {} exceeds supported 4-digit ISO year range 0000..=9999", period))?;
+            .ok_or_else(|| kani_safe_format!("Schedule due date at period {} exceeds supported 4-digit ISO year range 0000..=9999", period))?;
         let closing = balance - principal;
         total_interest_cents = crate::checked_add_i64(total_interest_cents, interest_cents, "totalInterestCents")?;
         schedule.push(FixedMonthlyPeriod {
@@ -351,7 +364,7 @@ pub(crate) fn try_build_fixed_monthly_schedule_with_max_rate(
         return Err("termMonths must be 1..360".into());
     }
     if !(1..=crate::MAX_MONETARY_CENTS).contains(&principal_cents) || !(0..=max_rate_bps).contains(&annual_rate_bps) {
-        return Err(format!(
+        return Err(kani_safe_format!(
             "principalCents must be 1..={} and annualRateBps 0..{}",
             crate::MAX_MONETARY_CENTS, max_rate_bps
         ));
@@ -379,7 +392,7 @@ pub(crate) fn try_build_fixed_monthly_schedule_with_max_rate(
         let due = start
             .try_add_months(period as i32, Some(start.day))
             .filter(|d| (0..=9999).contains(&d.year))
-            .ok_or_else(|| format!("Schedule due date for period {} exceeds supported 4-digit ISO year range (0000..=9999)", period))?;
+            .ok_or_else(|| kani_safe_format!("Schedule due date for period {} exceeds supported 4-digit ISO year range (0000..=9999)", period))?;
         schedule.push(FixedMonthlyPeriod {
             period,
             due_date: due.to_iso(),

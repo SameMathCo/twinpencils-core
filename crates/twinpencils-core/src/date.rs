@@ -58,7 +58,14 @@ impl Ymd {
             s.push((b'0' + (d % 10)) as char);
             return s;
         }
-        format!("{:04}-{:02}-{:02}", self.year, self.month, self.day)
+        #[cfg(kani)]
+        {
+            String::new()
+        }
+        #[cfg(not(kani))]
+        {
+            format!("{:04}-{:02}-{:02}", self.year, self.month, self.day)
+        }
     }
 
     /// Days since 1970-01-01 (Howard Hinnant's `days_from_civil`).
