@@ -71,6 +71,24 @@ pub fn try_level_payment_cents_millionths(
             .to_i64()
             .ok_or_else(|| "regularPaymentCents overflowed i64".to_string());
     }
+    let rd = MONTHLY_DIVISOR_MILLIONTHS as i128;
+    let rn = rate_millionths as i128;
+    if term_months == 1 {
+        let num = (principal_cents as i128) * (rd + rn);
+        return crate::i128_to_i64_checked(
+            round_rational(num, rd, RoundingMode::RoundHalfEven),
+            "regularPaymentCents",
+        );
+    }
+    if term_months == 2 {
+        let g = rd + rn;
+        let num = (principal_cents as i128) * g * g;
+        let den = rd * (2 * rd + rn);
+        return crate::i128_to_i64_checked(
+            round_rational(num, den, RoundingMode::RoundHalfEven),
+            "regularPaymentCents",
+        );
+    }
     // Reduce r = rate_millionths / 12_000_000 by gcd for faster BigUint powers
     let mut a = rate_millionths as u64;
     let mut b = MONTHLY_DIVISOR_MILLIONTHS;
