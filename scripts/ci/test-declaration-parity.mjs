@@ -644,6 +644,15 @@ for (const reason of parseStringEnum(dts, 'InterestAdjustReason')) {
   assert.equal(r.status, 'CALCULATED', `InterestAdjustReason ${reason}`);
   enumValuesVerified += 1;
 }
+for (const rule of parseStringEnum(dts, 'RegularPaymentCountRule')) {
+  const r = core.evaluateServicingLoan({
+    ...servIn,
+    billingModel: 'MONTHLY_ON_BALANCE',
+    regularPaymentsCountFrom: rule,
+  });
+  assert.ok(r.summary.payoffQuoteCents > 0, `RegularPaymentCountRule ${rule}`);
+  enumValuesVerified += 1;
+}
 // Auto-audit (#159): ensure EVERY string-literal union enum type in index.d.ts is tested against live WASM.
 const outputOnlyEnums = new Set([
   'FixedMonthlyErrorCode',

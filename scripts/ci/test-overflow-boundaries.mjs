@@ -4232,6 +4232,138 @@ for (const [label, amt, rate, term] of [
     assert.equal(core.certifyServicingLoan(inp167).status, 'CERTIFIED', '#167 cert');
     passed += 1;
   }
+
+  // Issues #168, #169, #178: new opening-state fields & regularPaymentsCountFrom fail-closed guards
+  {
+    const base178 = {
+      id: 'L178-BND',
+      name: 'L178-BND',
+      startDate: '2026-01-01',
+      snapshotDate: '2026-04-01',
+      principalCents: 1_000_000,
+      annualRatePct: 12,
+      termMonths: 12,
+      contractPaymentCents: 88_849,
+      convention: 'THIRTY_360',
+      roundingMode: 'ROUND_HALF_UP',
+      allocationStrategy: 'FIFO',
+      deposits: [],
+    };
+    for (const badModel of ['DAILY_SIMPLE_INTEREST', 'AMORTIZED']) {
+      assert.throws(
+        () => core.evaluateServicingLoan({ ...base178, billingModel: badModel, regularPaymentsCountFrom: 'DUE_DATE' }),
+        /DUE_DATE|MONTHLY_ON_BALANCE/i,
+        `evaluateServicingLoan ${badModel} must reject DUE_DATE`,
+      );
+      assert.throws(
+        () =>
+          core.verifyLoan(
+            {
+              loan: {
+                id: 'V178-BND',
+                loanAmount: 10000,
+                annualRatePct: 12,
+                term: 12,
+                startDate: '2026-01-01',
+                billingModel: badModel,
+                regularPaymentsCountFrom: 'DUE_DATE',
+                convention: 'THIRTY_360',
+                roundingMode: 'ROUND_HALF_UP',
+                payments: [],
+              },
+              reported: {},
+            },
+            '2026-04-01',
+          ),
+        /DUE_DATE|MONTHLY_ON_BALANCE/i,
+        `verifyLoan ${badModel} must reject DUE_DATE`,
+      );
+    }
+    const okMob178 = core.evaluateServicingLoan({
+      ...base178,
+      billingModel: 'MONTHLY_ON_BALANCE',
+      regularPaymentsCountFrom: 'DUE_DATE',
+      snapshotDate: '2026-04-20',
+      deposits: [{ id: 'p1', effectiveDate: '2026-02-01', amountCents: 88_849 }],
+    });
+    assert.ok(okMob178.closingSnapshot.openBilledPrincipalCents > 0, '#178 openBilledPrincipalCents emitted');
+    assert.throws(
+      () =>
+        core.evaluateServicingLoan({
+          ...base178,
+          billingModel: 'MONTHLY_ON_BALANCE',
+          startDate: '2026-03-15',
+          opening: {
+            asOf: '2026-03-15',
+            principalCents: 800_000,
+            paymentsLeft: 10,
+            nextDueDate: '2026-04-01',
+            currentPeriodAnnualRatePct: -1,
+          },
+        }),
+      /rate|negative/i,
+      '#168 bad currentPeriodAnnualRatePct rejected',
+    );
+    assert.throws(
+      () =>
+        core.evaluateServicingLoan({
+          ...base178,
+          billingModel: 'DAILY_SIMPLE_INTEREST',
+          startDate: '2026-03-15',
+          opening: {
+            asOf: '2026-03-15',
+            principalCents: 800_000,
+            paymentsLeft: 10,
+            nextDueDate: '2026-04-01',
+            currentPeriodUnpaidInterestCents: -5,
+          },
+        }),
+      /currentPeriodUnpaidInterest|negative/i,
+      '#168 negative currentPeriodUnpaidInterestCents rejected',
+    );
+    assert.throws(
+      () =>
+        core.evaluateServicingLoan({
+          ...base178,
+          billingModel: 'AMORTIZED',
+          startDate: '2026-03-15',
+          opening: {
+            asOf: '2026-03-15',
+            principalCents: 800_000,
+            paymentsLeft: 10,
+            nextDueDate: '2026-04-01',
+            prepaidFuturePeriods: [
+              { periodStart: '2026-05-01', dueDate: '2026-04-01', openingBalanceCents: 1000, paidInterestCents: 10 },
+            ],
+          },
+        }),
+      /prepaidFuturePeriods|periodStart/i,
+      '#168 invalid prepaidFuturePeriods rejected',
+    );
+    assert.throws(
+      () =>
+        core.evaluateServicingLoan({
+          ...base178,
+          billingModel: 'AMORTIZED',
+          startDate: '2026-03-15',
+          opening: {
+            asOf: '2026-03-15',
+            principalCents: 800_000,
+            paymentsLeft: 10,
+            nextDueDate: '2026-04-01',
+            pendingChanges: Array.from({ length: 501 }, (_, i) => ({
+              type: 'SKIP',
+              id: `s${i}`,
+              effectiveDate: '2026-03-14',
+              dueDate: '2026-04-01',
+            })),
+          },
+        }),
+      /pendingChanges|500/i,
+      '#169 pendingChanges > 500 rejected',
+    );
+    passed += 1;
+  }
 }
 
 // 4. Native release CLI boundary checks (if --cli-bin provided)

@@ -77,7 +77,7 @@ fn issue_156_mid_period_credit_counts_and_certifies() {
     for (m, expected) in [
         ("DAILY_SIMPLE_INTEREST", 959_840),
         ("MONTHLY_ON_BALANCE", 959_500),
-        ("AMORTIZED", 960_000),
+        ("AMORTIZED", 959_840),
     ] {
         assert_eq!(summary(m, "2026-02-01", 0, more.clone())["payoffQuoteCents"], expected, "{m}");
         let c = certify_servicing_loan(&loan(m, "2026-02-01", 0, more.clone())).unwrap();

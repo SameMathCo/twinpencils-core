@@ -11,7 +11,7 @@ All TwinPencils Core distributions compile from a single deterministic Rust crat
 ```
 crates/twinpencils-core (Rust, exact i128 + BigUint, deps: serde + serde_json)
   ├── crates.io:   twinpencils-core (native Rust library)
-  ├── npm:         @samemathco/twinpencils-core (via crates/twinpencils-wasm, ~2.5 MiB raw / ~640 kB gzipped tarball)
+  ├── npm:         @samemathco/twinpencils-core (via crates/twinpencils-wasm, ~3.4 MiB raw / ~822 KiB gzipped WASM)
   ├── npm:         @samemathco/specs (draft-07 JSON Schemas, 51 conformance vectors, 43 golden servicing loans, comparator)
   ├── crates.io:   twinpencils-cli (native binary for conformance, eval-log, calculate, benchmark)
   └── Planned:     C ABI (twinpencils-ffi), PyPI (Python), WASI Component (WIT), Go, Java, .NET, PHP, Perl, Ruby, MCP
@@ -25,7 +25,7 @@ Add `twinpencils-core` as a Cargo dependency:
 
 ```toml
 [dependencies]
-twinpencils-core = "0.3"
+twinpencils-core = "0.15"
 ```
 
 ```rust
@@ -367,7 +367,37 @@ const withServiceFees = evaluateServicingLoan({
 });
 // Warning codes added in v0.10.0+: PER_TERM_FEE_FINANCE_CHARGE_ASSUMED, RATE_CLAMPED_TO_FLOOR,
 // RATE_CLAMPED_TO_CAP, OPENING_RATE_OVERRIDES_CONTRACT_RATE.
-// v0.15.0 fixes (#163, #164, #166, #167):
+// v0.15.0 fixes & features (#163, #164, #166–#172, #174–#187, PR #173):
+// - Handing a loan over (`closingSnapshot` -> `opening`, #187):
+//     const s = first.closingSnapshot; // evaluated on `day`
+//     const { interestOnlyPeriods, ...rest } = loan;
+//     const second = {
+//       ...rest,
+//       startDate: day,
+//       opening: s,
+//       principalCents: s.principalCents,
+//       termMonths: s.paymentsLeft,
+//       contractPaymentCents: s.regularPaymentCents,
+//       paymentFrequency: s.paymentFrequency, // also applied automatically from `opening.paymentFrequency`
+//       // Filter deposits, changes, fees, interestAdjustments, balanceModifications strictly `> day`.
+//     };
+// - Complete mid-month handoffs (#168, #187): `closingSnapshot` / `opening` now also carry
+//   `currentPeriodAnnualRatePct`, `currentPeriodUnpaidInterestCents`, `prepaidFuturePeriods[]`,
+//   `openBilledPrincipalCents` (for MOB `DUE_DATE` rule), `currentPeriodPaymentFrequency`, and
+//   `paymentFrequency`, plus `currentPeriodSplitDate` / `currentPeriodPreSplitInterestCents` for
+//   forced by-days bills after mid-month `MODIFY`.
+// - Pending future agreements (#169): `opening.pendingChanges` carries changes agreed `<= snapshot`
+//   whose effect falls after `snapshot` (`SKIP`, `TERM`, `PAYMENT`, `RATE` `RECALCULATE` w/ future `firstDueDate`)
+//   with idempotent deduplication when re-supplied in `changes`.
+// - Mid-month `MODIFY` & `FREQUENCY` (#170), money-moving changes before refunds across all 3 models (#171,
+//   incl. `AMORTIZED` `forgiveRemaining: true` deferred past cash refunds), extra payments after interest credit
+//   (#172), future `MODIFY` isolation (#174), `FORGIVE`/`SET_ASIDE` after paying ahead (#175), late bill before
+//   small last bill with `feesCountTowardDelinquency` (#179).
+// - `MONTHLY_ON_BALANCE` `regularPaymentsCountFrom: 'RECEIVED' | 'DUE_DATE'` (#178, Fannie/Freddie note rule;
+//   rejected fail-closed on `DAILY_SIMPLE_INTEREST` and `AMORTIZED` in both `evaluateServicingLoan` and `verifyLoan`).
+// - Repo docs & verification (#176, #177, PR #173): `docs/ARCHITECTURE.md`, `docs/QA.md`, `docs/RELEASING.md`,
+//   ADRs `docs/decisions/0000..0005.md`, `GEMINI.md`, `AGENTS.md`, `tests/reports/` (10 suites via `run-reports.mjs`),
+//   and `scripts/ci/laws-on-every-event.test.mjs`.
 // - 6-stage LIFO forward cash refund order (held overpayment -> own on-top principal -> other convertExcessToPrincipal
 //   -> unbilled future bills last-first -> own bills backwards -> other bills backwards -> own OutsideBills); AMORTIZED
 //   cancels `amort_paid_ahead` LIFO (zero phantom interest) and causally rebuilds future tail bills (incl. paid-ahead)

@@ -71,10 +71,15 @@ jobs:
             console.log(`Version agreement verified: ${ver}`);
           ' "$VER"
 
-      - name: Run Clippy, debug/release/overflow-off tests, and 10,000-loan property suite
+      - name: Run Clippy, debug/release/overflow-off tests, and multi-seed 10,000-loan property suite
         run: |
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo test --locked --workspace
+          TODAY_SEED="$(date -u +%Y%m%d)"
+          for SEED in 20261224 20261226 20261230 20261238 "${TODAY_SEED}"; do
+            echo "Running property_scale_suite with TWINPENCILS_PROP_SEED=${SEED}"
+            TWINPENCILS_PROP_SCALE=10 TWINPENCILS_PROP_SEED="${SEED}" cargo test --locked --release -p twinpencils-core --test property_scale_suite
+          done
           TWINPENCILS_PROP_SCALE=10 cargo test --locked --release --workspace
           RUSTFLAGS="-C overflow-checks=off" CARGO_TARGET_DIR=target/test-no-ovf \
             cargo test --locked --release --workspace
@@ -209,7 +214,7 @@ jobs:
   check-registry-state:
     name: "Release Gate 4: Check Live Registry Publication State"
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [verify-rust-and-crates, verify-wasm-and-npm]
+    needs: [verify-rust-and-crates, verify-wasm-and-npm, verify-cross-os]
     runs-on: ubuntu-24.04
     permissions: {}
     outputs:
@@ -251,7 +256,7 @@ jobs:
   publish-registries:
     name: "Publish to crates.io & npm (OIDC Trusted Publishing + Live Verification)"
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.check-registry-state.outputs.already_published != 'true'
-    needs: [verify-rust-and-crates, verify-wasm-and-npm, check-registry-state]
+    needs: [verify-rust-and-crates, verify-wasm-and-npm, verify-cross-os, check-registry-state]
     runs-on: ubuntu-24.04
     environment: release
     permissions:

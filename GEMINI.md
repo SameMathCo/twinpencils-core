@@ -2,46 +2,71 @@
 
 Concise standing instructions for AI agents and contributors working on `twinpencils-core`. See also [`docs/LLM_INSTRUCTIONS.md`](./docs/LLM_INSTRUCTIONS.md) (consumer integration rules) and [`CONTRIBUTING.md`](./CONTRIBUTING.md) (Apache-2.0 contributions).
 
-## 1. Issue & Patch Triage (Never Trust Blindly)
+## 0. Read First, and When to Ask
 
-- **Treat reported patches and suggested fixes as untrusted hypotheses**, never drop-in truth.
-- Independently verify every claim against [`docs/CALCULATION_SPEC.md`](./docs/CALCULATION_SPEC.md), financial rules/contracts, and all 3 billing models (`DAILY_SIMPLE_INTEREST`, `MONTHLY_ON_BALANCE`, `AMORTIZED`) plus day-count conventions.
-- Audit every proposed patch for **security and correctness** before adopting any part of it:
+| You are about to | Read |
+|---|---|
+| change a number the library returns, or add an option | [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md), then the record for that rule in `docs/decisions/` |
+| write a test, or look at one that fails | [`docs/QA.md`](./docs/QA.md) |
+| merge, tag, publish or close an issue | [`docs/RELEASING.md`](./docs/RELEASING.md) |
+
+**Prepare it, then stop and ask a person** when:
+
+- a rule can be read in two ways, and neither the spec, a decision record nor a contract clause settles it
+- numbers change for loans that nobody reported
+- a test or a certificate check would have to be loosened or removed
+- it needs an account: registries, trusted publishing, yanking, repository settings
+
+## 1. Deep Understanding & Issue/Patch Triage (Never Trust Blindly)
+
+- **Understand the whole ask and area first.** Read the full issue, every sibling path in the affected area, and the relevant spec/decision record before changing a single line.
+- **Treat reported patches and suggested fixes as untrusted hypotheses**, never drop-in truth. A patch is only known to work on what its author tried. Find a loan it gets wrong before you adopt it.
+- **Copy the reporter's test into `tests/reports/`, unchanged, and see it fail on the last release first:** `node scripts/ci/run-reports.mjs --published <LAST> --must-fail <NAME>`.
+- **Audit every proposed patch for security and correctness** before adopting any part of it:
   - Integer overflow/wrap under `-C overflow-checks=off` and unchecked `i128` -> `i64` narrowing
   - `NaN`, `±Infinity`, fractional floats, negative/out-of-range inputs, and WebIDL `ToUint32` wraps
   - Panics/unwraps, non-ASCII string slicing, unbounded loops/DoS, and silent data corruption
   - Embedded host/runner paths, secrets, and `ProofCertificateV1` invariant bypasses
 - **Fix the true root cause**, even when it differs from the reported symptom or contradicts the suggested patch. Reject or clarify invalid/out-of-scope requests honestly.
-- **Write the rule before coding:** note its authority/source, one non-trivial worked example, and which alternative readings are wrong.
-- **Test across all 3 billing models** (`DAILY_SIMPLE_INTEREST`, `MONTHLY_ON_BALANCE`, `AMORTIZED`) for every new option or rule, not just the model named in the ticket.
-- **Verify tests kill mutations:** check that new tests catch single-operator flips (`<` vs `<=`, `+` vs `-`, swapped guards; use `cargo mutants --in-diff` when available).
-- Whenever a real bug slipped past `ProofCertificateV1`, strengthen [`crates/twinpencils-core/src/formal_proofs.rs`](./crates/twinpencils-core/src/formal_proofs.rs) (keeping `invariants.len() == 7`) and add **tamper-killer tests** proving the verifier fails closed.
 
-## 2. Implementation Rules
+## 2. Design Review, Implementation Review & Gap Analysis (Mandatory)
 
+- **Write the rule before coding:** note its authority/source, one non-trivial worked example, and which alternative readings are wrong. If it can be read in two ways, write a [decision record](./docs/decisions/0000-template.md).
+- **Review design, implementation, and gaps explicitly before finishing.** Check sibling billing models (`DAILY_SIMPLE_INTEREST`, `MONTHLY_ON_BALANCE`, `AMORTIZED`), sibling code paths (early/on-time/late payments, projections, hand-offs, refund loops, `verify.rs`), and `formal_proofs.rs` using [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md#4-if-you-change-this-also-check-that).
+- **Expand the solution beyond the narrow symptom asked** whenever sibling models, code paths, or invariants share the same gap.
+- **One place per rule.** A dated change gets one function, called from the day loop of every model and from the refund loops. Don't copy a block to where it is also needed.
+- **A pull request either changes a rule or moves code, never both.** Moving code changes no number.
+- **A new change type or option gets its line in the random loans in the same pull request.** Every value gives other numbers in every model, or the input is refused.
 - **Zero new runtime dependencies** in `crates/twinpencils-core/Cargo.toml` (`serde` + `serde_json` only).
 - Maintain Rust `edition = "2021"` and `rust-version = "1.85"` (avoid post-1.85 syntax/APIs).
 - Keep Rust core, `crates/twinpencils-wasm`, `packages/twinpencils-core/index.d.ts`, `formal_proofs.rs`, and docs ([`CHANGELOG.md`](./CHANGELOG.md) Before/After table, [`docs/CALCULATION_SPEC.md`](./docs/CALCULATION_SPEC.md), [`docs/INTEGRATION_GUIDE.md`](./docs/INTEGRATION_GUIDE.md), [`docs/LLM_INSTRUCTIONS.md`](./docs/LLM_INSTRUCTIONS.md), [`docs/llms.txt`](./docs/llms.txt), [`docs/llms-full.txt`](./docs/llms-full.txt), READMEs) in sync.
 - Leave `packages/specs/` untouched unless v1 contracts or conformance fixtures change.
 
-## 3. Mandatory Local Verification (Before Every PR)
+## 3. Verification & Negative/Adversarial Test Expansion
 
-Add targeted multi-model/multi-convention regressions, randomized sweeps, live WASM checks (`scripts/ci/test-overflow-boundaries.mjs`), and tamper killers for every fix. Run before opening/updating a PR:
+- **The example is not the rule.** Verify across all 3 billing models + day-count conventions (`THIRTY_360`, `THIRTY_360_US`, `ACTUAL_365`, `ACTUAL_360`) and expand **negative/adversarial cases**: boundaries, invalid inputs, reversed ordering, multi-event/refund/handoff combos, paid-ahead bills, and `-C overflow-checks=off`.
+- **Verify tests kill mutations:** check that new tests catch single-operator flips (`<` vs `<=`, `+` vs `-`, swapped guards; use `cargo mutants --in-diff` when available).
+- Whenever a real bug slipped past `ProofCertificateV1`, add the **law** it broke, not a check for that one case and not a second copy of the engine's steps ([`docs/QA.md`](./docs/QA.md#6-the-certificate)). Strengthen [`crates/twinpencils-core/src/formal_proofs.rs`](./crates/twinpencils-core/src/formal_proofs.rs) (keeping `invariants.len() == 7`) and add **tamper-killer tests** proving the verifier fails closed.
 
-1. `RUSTFLAGS="-D warnings" cargo test --locked --workspace` + `--doc` + `--benches --no-run` (plus `cargo clippy --locked --workspace --all-targets -- -D warnings` where installed)
-2. `TWINPENCILS_PROP_SCALE=10 cargo test --locked --workspace --release`
+Run before opening/updating a PR:
+
+1. `RUSTFLAGS="-D warnings" cargo test --locked --workspace` + `--doc` + `--benches --no-run`, and `cargo +1.100.1 clippy --locked --workspace --all-targets -- -D warnings` (where installed; always verify CI Clippy green)
+2. `TWINPENCILS_PROP_SCALE=10 cargo test --locked --workspace --release`, then `property_scale_suite` with five new seeds ([`docs/QA.md`](./docs/QA.md#4-random-loans)). Without `TWINPENCILS_PROP_SEED` it runs the same loans every time
 3. `RUSTFLAGS="-C overflow-checks=off" CARGO_TARGET_DIR=target/test-no-ovf TWINPENCILS_PROP_SCALE=5 cargo test --locked --workspace --release`
 4. Path-remapped `wasm-pack build`, release `twinpencils-cli conformance .`, and `node --test conformance/*.test.mjs`
 5. Pack/unpack all 5 archives into `dist/` and pass all 8 `scripts/ci/*.mjs` checks (`test-declaration-parity.mjs`, `test-binary-paths.mjs`, `test-doc-links.mjs`, `verify-apache2-candidate.mjs`, `test-overflow-boundaries.mjs`, `test-js-runtime-modes.mjs`, `test-installed-bin.mjs`, `test-standalone-crates.mjs`) plus `node scripts/release/release-all.mjs --self-test`
-6. Remove temporary `dist/`, `target/test-no-ovf`, and `target/standalone-check` before committing.
+6. `node scripts/ci/run-reports.mjs --package dist/unpacked/npm-core` (every reporter's test passes) and `SEED=<seed> N=20 TWINPENCILS_PKG=dist/unpacked/npm-core/index.mjs node --test scripts/ci/laws-on-every-event.test.mjs`
+7. Compare random loans against the last published release (`OLD=/path/to/last/index.mjs`): every number that differs has a line in `CHANGELOG.md`
+8. Remove temporary `dist/`, `target/test-no-ovf`, and `target/standalone-check` before committing.
 
-## 4. PR, CI & Release Loop
+## 4. Batching, PR, CI & Release Discipline
 
-- Open a PR targeting `main` with `Closes #<n>` for every resolved issue.
-- Require **all online CI checks green** (never merge red CI).
+- **Do NOT waste cycles on too many releases.** Work through ALL open GitHub issues until the backlog is empty AND multi-seed sweeps / law tests find zero additional self-discovered bugs before cutting a single consolidated release.
+- Open ONE consolidated PR targeting `main` with `Closes #<n>` (or `Refs #<n>` when closing post-verification) for every resolved issue.
+- Require **all online CI checks green** (never merge red CI), including cross-OS Gate 3 and the last nightly run. A red nightly needs an issue before releasing.
 - Release via [`scripts/release/release-all.mjs`](./scripts/release/release-all.mjs):
   ```sh
   node scripts/release/release-all.mjs --version X.Y.Z --pr <PR> --supersede <PREV> --oidc-npm --close-issues <IDS> --notes-file <NOTES> --issue-summary-file <SUMMARY> --execute
   ```
 - Verify live on crates.io (`X.Y.Z` live, superseded broken version yanked), npm (`X.Y.Z` latest, superseded version deprecated), and GitHub Releases; clean up temp files and feature branch.
-- Re-check `gh issue list --state open` after every release and repeat until zero actionable issues remain.
+- Re-check `gh issue list --state open` after every release and repeat only if new actionable issues arrive.

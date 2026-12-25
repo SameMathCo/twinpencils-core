@@ -510,7 +510,9 @@ fn issue_120_exact_four_examples_all_models() {
                 assert_eq!((t3.payments, t3.achieved_payment_cents), (12, 68_960));
             }
             BillingModel::Amortized => {
-                assert_eq!((t3.payments, t3.achieved_payment_cents), (12, 68_688));
+                // #170: Pre-modify stub Jun 1 -> Jun 10 ($17.93 on scheduled balance $5,977.91)
+                // is now preserved instead of dropped (+$1.58/mo: 68_688 -> 68_846).
+                assert_eq!((t3.payments, t3.achieved_payment_cents), (12, 68_846));
             }
         }
 
@@ -533,8 +535,13 @@ fn issue_120_exact_four_examples_all_models() {
         .unwrap();
         assert_eq!(t4.reached_target, t4.achieved_payment_cents <= 70_000);
         assert!(t4.reached_target);
+        // #170: With mid-month MODIFY pre-stub accrued and partial first period counted by days,
+        // MONTHLY_ON_BALANCE now matches DSI and AMORTIZED at (10, 63_744) instead of dropping Jun 1->10.
         if bm == BillingModel::MonthlyOnBalance {
-            assert_eq!((t4.payments, t4.achieved_payment_cents), (9, 69_786));
+            assert_eq!((t4.payments, t4.achieved_payment_cents), (10, 63_744));
+        } else {
+            assert_eq!(t4.payments, 10);
+            assert!((t4.achieved_payment_cents - 63_744).abs() <= 5);
         }
     }
 }

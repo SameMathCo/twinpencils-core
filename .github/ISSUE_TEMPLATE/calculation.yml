@@ -1,0 +1,57 @@
+name: Wrong number
+description: The library returns an amount, a date or a status that isn't right
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: And since which version, if you know
+      placeholder: 0.14.0, right in 0.10.0
+    validations:
+      required: true
+  - type: checkboxes
+    id: models
+    attributes:
+      label: Billing models that are wrong
+      options:
+        - label: DAILY_SIMPLE_INTEREST
+        - label: MONTHLY_ON_BALANCE
+        - label: AMORTIZED
+  - type: textarea
+    id: story
+    attributes:
+      label: What happens to the loan
+      description: In words, with dates and amounts, like you would tell a colleague. Made-up loans only.
+      placeholder: $10,000.00 at 12% for 12 months from January 1. The borrower pays twice on February 1 and gets one payment back on February 10.
+    validations:
+      required: true
+  - type: textarea
+    id: numbers
+    attributes:
+      label: What it should be, and what it is
+      value: |
+        | Seen on | Field | Should be | Is |
+        |---|---|---|---|
+        |  |  |  |  |
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why it should be that
+      description: The rule in one sentence, and where it comes from (law, contract clause, the spec, or a calculation by hand)
+    validations:
+      required: true
+  - type: textarea
+    id: test
+    attributes:
+      label: Input or test
+      description: The input as JSON, or best a `node:test` file that fails today. It goes into `tests/reports/` unchanged.
+      render: js
+    validations:
+      required: true
+  - type: textarea
+    id: tried
+    attributes:
+      label: What else you tried
+      description: Other models, day counts and dates, a patch and what it doesn't cover
