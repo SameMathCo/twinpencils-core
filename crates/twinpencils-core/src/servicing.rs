@@ -6417,15 +6417,14 @@ fn evaluate_servicing_loan_inner(
     let mut current_rate_m = effective_base_rate_m;
     let mut balance = bill_build_start_balance;
     let mut prev_due = if let Some(po) = &opening_parsed {
-        let prev_due_val = if input.billing_model != BillingModel::DailySimpleInterest {
+        if input.billing_model != BillingModel::DailySimpleInterest {
             opening_charged_through
                 .filter(|&ct| po.next_due.is_none_or(|nd| ct < nd))
                 .or(po.current_period_start)
                 .unwrap_or(schedule_start)
         } else {
             po.current_period_start.unwrap_or(schedule_start)
-        };
-        prev_due_val
+        }
     } else {
         schedule_start
     };
