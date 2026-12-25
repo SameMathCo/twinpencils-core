@@ -261,7 +261,17 @@ fn issue_196_small_4_six_handovers_and_large_forgive_excess() {
     let mut paid_plus_500 = paid_feb_mar();
     paid_plus_500.push(json!({"id": "EX", "effectiveDate": "2026-03-12", "amountCents": 50_000}));
 
-    let cases: Vec<(&str, &str, Vec<Value>, Vec<Value>, &str, bool, &str, i64)> = vec![
+    type HandoverCase = (
+        &'static str,
+        &'static str,
+        Vec<Value>,
+        Vec<Value>,
+        &'static str,
+        bool,
+        &'static str,
+        i64,
+    );
+    let cases: Vec<HandoverCase> = vec![
         (
             "DAILY_SIMPLE_INTEREST",
             "skip NEXT_BILL + suspend",
@@ -653,7 +663,16 @@ fn bug_c1_c2_extra_payment_then_modify_certifies_and_handover_exact() {
 
 #[test]
 fn bug_d_temp_scra_until_bound_and_carried_handoff_parity() {
-    let cases: [(&str, &str, Value, &str, &str, Option<i64>, &[&str]); 6] = [
+    type TempScraCase = (
+        &'static str,
+        &'static str,
+        Value,
+        &'static str,
+        &'static str,
+        Option<i64>,
+        &'static [&'static str],
+    );
+    let cases: [TempScraCase; 6] = [
         (
             "AMORTIZED",
             "ACTUAL_365",
