@@ -6900,12 +6900,11 @@ mod kani_proofs {
     fn kani_prove_fixed_monthly_principal_conservation() {
         let principal: i64 = kani::any();
         let bps: i64 = kani::any();
-        let term: u32 = kani::any();
         kani::assume((100..=1_000).contains(&principal));
         kani::assume((0..=1200).contains(&bps));
-        kani::assume((1..=2).contains(&term));
 
-        let ok = verify_fixed_schedule_conservation(Ymd::new(2025, 1, 1).unwrap(), principal, bps, term);
-        assert!(ok);
+        let start = Ymd::new(2025, 1, 1).unwrap();
+        assert!(verify_fixed_schedule_conservation(start, principal, bps, 1));
+        assert!(verify_fixed_schedule_conservation(start, principal, bps, 2));
     }
 }

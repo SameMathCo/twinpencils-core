@@ -305,7 +305,7 @@ jobs:
           node scripts/ci/test-js-runtime-modes.mjs --npm-core dist/unpacked/npm-core
 
   # ---------------------------------------------------------------------------
-  # G7: Cross-OS Native Rust & CLI Matrix (macOS ARM64 + Windows x64)
+  # G7: Cross-OS Native Rust & CLI Matrix (macOS x64 (macos-15-intel) + Windows x64)
   # Runs on main pushes & manual dispatch so PRs complete in <5m without
   # blocking on GitHub's hosted macOS runner queue (Issue #8).
   # ---------------------------------------------------------------------------
@@ -318,7 +318,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: [macos-15-intel, windows-latest]
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

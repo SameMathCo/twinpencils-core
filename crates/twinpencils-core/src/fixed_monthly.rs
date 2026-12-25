@@ -64,12 +64,15 @@ pub fn try_level_payment_cents_millionths(
     if principal_cents == 0 {
         return Ok(0);
     }
-    let p = BigUint::from_u64(principal_cents as u64);
-    let n = BigUint::from_u64(term_months as u64);
     if rate_millionths == 0 {
-        return half_even_big(&p, &n)
-            .to_i64()
-            .ok_or_else(|| "regularPaymentCents overflowed i64".to_string());
+        return crate::i128_to_i64_checked(
+            round_rational(
+                principal_cents as i128,
+                term_months as i128,
+                RoundingMode::RoundHalfEven,
+            ),
+            "regularPaymentCents",
+        );
     }
     let rd = MONTHLY_DIVISOR_MILLIONTHS as i128;
     let rn = rate_millionths as i128;
@@ -89,6 +92,7 @@ pub fn try_level_payment_cents_millionths(
             "regularPaymentCents",
         );
     }
+    let p = BigUint::from_u64(principal_cents as u64);
     // Reduce r = rate_millionths / 12_000_000 by gcd for faster BigUint powers
     let mut a = rate_millionths as u64;
     let mut b = MONTHLY_DIVISOR_MILLIONTHS;
