@@ -1018,14 +1018,17 @@ export interface ServicingOpeningPrepaidPeriod {
 export interface ServicingOpeningState {
   asOf: string;
   principalCents: number;
+  /** Signed unpaid interest in cents; may be negative when interest credit exceeds owed interest or when waiting skip interest is carried in full across a handoff with `paidAheadCents` (#193). */
   unpaidInterestCents?: number;
   accruedSinceDueDateCents?: number;
   interestChargedThrough?: string;
+  /** Cash already applied to bills from `nextDueDate` onward. With a pending `SKIP`, holds all money on bills from the skipped bill onward (#193). */
   paidAheadCents?: number;
   unpaidFeesCents?: number;
   unpaidBills?: ServicingOpeningUnpaidBill[];
-  /** Next upcoming scheduled due date (empty string `""` when `paymentsLeft === 0`, e.g. past maturity). */
+  /** Next upcoming scheduled due date (empty string `""` when `paymentsLeft === 0`, e.g. past maturity). With a pending `SKIP`, this is the skipped bill at the latest (#193). */
   nextDueDate?: string;
+  /** Remaining scheduled payments. With a pending `SKIP` with `extendTerm: true`, omits the payment added at the end by that skip (#193). */
   paymentsLeft: number;
   currentAnnualRatePct?: number;
   permanentAnnualRatePct?: number;
@@ -1053,7 +1056,7 @@ export interface ServicingOpeningState {
   currentPeriodStubPrincipalCents?: number;
   /** Active regular payment as of `asOf` carried across `closingSnapshot -> opening` handoffs (#158). */
   regularPaymentCents?: number;
-  /** Pure single-period scheduled interest of the first future `AMORTIZED` bill when a mid-period balance/rate change rebuilt it before handoff (#158). */
+  /** Pure single-period scheduled interest of the first future bill when a mid-period balance/rate/modification change rebuilt it before handoff (all 3 billing models; #158, #193). */
   currentPeriodScheduledInterestCents?: number;
   /** `MONTHLY_ON_BALANCE` (#168): the rate the open month counts at when the contract rate changed inside that month. */
   currentPeriodAnnualRatePct?: number;
@@ -1061,7 +1064,7 @@ export interface ServicingOpeningState {
   currentPeriodUnpaidInterestCents?: number;
   /** `AMORTIZED` (#168 Case 8): future bills fully paid ahead of their due date before handoff. */
   prepaidFuturePeriods?: ServicingOpeningPrepaidPeriod[];
-  /** Changes agreed before the handoff for a bill after it (#169). */
+  /** Changes agreed before the handoff for a bill after it (#169). Carries pending `SKIP`, `TERM`, `PAYMENT`, `RATE` (`RECALCULATE` with future `firstDueDate`), active temporary `RATE` (`until > asOf`), deferred permanent `RATE`, and `DUE_DATE` for bills strictly after `nextDueDate` (#195). With a pending `SKIP`, `nextDueDate` stops at the skipped bill at the latest, `paidAheadCents` holds all money from there on, `paymentsLeft` omits extending skips' end bills, and non-`TERM`-created pending skips stay active alongside pending `TERM`/`RATE` (#193). */
   pendingChanges?: ServicingChange[];
   /** `MONTHLY_ON_BALANCE` with `regularPaymentsCountFrom: 'DUE_DATE'` (#178): billed principal already stepped out of the interest basis. */
   openBilledPrincipalCents?: number;

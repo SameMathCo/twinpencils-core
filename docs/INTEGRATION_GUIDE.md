@@ -366,7 +366,17 @@ const withServiceFees = evaluateServicingLoan({
   })),
 });
 // Warning codes added in v0.10.0+: PER_TERM_FEE_FINANCE_CHARGE_ASSUMED, RATE_CLAMPED_TO_FLOOR,
-// RATE_CLAMPED_TO_CAP, OPENING_RATE_OVERRIDES_CONTRACT_RATE.
+// RATE_CLAMPED_TO_CAP, OPENING_RATE_OVERRIDES_CONTRACT_RATE, PER_TERM_FEES_NOT_CARRIED_AFTER_AGREEMENT (#196).
+// v0.15.1 highlights (#189–#196):
+// - Skipped bills assess $0 `perTermFees` across all 3 models; `MODIFY`/`FREQUENCY` replacing future bills with
+//   `perTermFees` emit `PER_TERM_FEES_NOT_CARRIED_AFTER_AGREEMENT` (use dated `fees` if ongoing fees continue).
+// - Same-day change + `MODIFY`/`FREQUENCY`: changes dated `<=` the agreement apply to the pre-agreement state;
+//   changes strictly `>` apply chronologically to the new schedule (#191).
+// - `SKIP` with `WAIVED` on an already paid-ahead bill emits `SKIP_ALREADY_PAID` (use `interestAdjustments` or a
+//   refund to credit already-paid interest).
+// - `AMORTIZED` extra principal stays scoped to rebuilt bills only; `opening.paidAheadCents` reconciles cleanly
+//   across `MODIFY`/`FREQUENCY`/`FORGIVE`; `INV_PAYOFF_CONSERVATION` accounts for fee-trimmed principal; reopened
+//   post-payoff bills trim fee-displaced `scheduledPrincipalCents`.
 // v0.15.0 fixes & features (#163, #164, #166–#172, #174–#187, PR #173):
 // - Handing a loan over (`closingSnapshot` -> `opening`, #187):
 //     const s = first.closingSnapshot; // evaluated on `day`
@@ -386,9 +396,13 @@ const withServiceFees = evaluateServicingLoan({
 //   `openBilledPrincipalCents` (for MOB `DUE_DATE` rule), `currentPeriodPaymentFrequency`, and
 //   `paymentFrequency`, plus `currentPeriodSplitDate` / `currentPeriodPreSplitInterestCents` for
 //   forced by-days bills after mid-month `MODIFY`.
-// - Pending future agreements (#169): `opening.pendingChanges` carries changes agreed `<= snapshot`
-//   whose effect falls after `snapshot` (`SKIP`, `TERM`, `PAYMENT`, `RATE` `RECALCULATE` w/ future `firstDueDate`)
-//   with idempotent deduplication when re-supplied in `changes`.
+// - Pending future agreements (#169, #193, #195): `opening.pendingChanges` carries changes agreed `<= snapshot`
+//   whose effect falls after `snapshot` (`SKIP`, `TERM`, `PAYMENT`, `RATE` `RECALCULATE` w/ future `firstDueDate`,
+//   active temporary `RATE` w/ `until > snapshot`, deferred permanent `RATE`, and `DUE_DATE` for bills after
+//   `nextDueDate`) with idempotent deduplication when re-supplied in `changes`.
+// - Advances without `contractPaymentCents` (#194): recalculated payments exclude IO and already-agreed skipped bills,
+//   persist across later changes and `closingSnapshot.regularPaymentCents`, and count each advance once in
+//   `closingSnapshot.scheduledPrincipalCents`.
 // - Mid-month `MODIFY` & `FREQUENCY` (#170), money-moving changes before refunds across all 3 models (#171,
 //   incl. `AMORTIZED` `forgiveRemaining: true` deferred past cash refunds), extra payments after interest credit
 //   (#172), future `MODIFY` isolation (#174), `FORGIVE`/`SET_ASIDE` after paying ahead (#175), late bill before

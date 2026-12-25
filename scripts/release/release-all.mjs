@@ -55,6 +55,8 @@ Options:
   --skip-npm                   Skip npm publish/deprecate steps
   --oidc-npm                   Approve release.yml OIDC deployment for npm --provenance (falls back to local npm publish if Trusted Publisher is not configured)
   --skip-github-release        Skip GitHub Release creation/upload
+  --skip-nightly-check         Allow releasing even if the latest nightly-formal.yml run on main is red (use when the release fixes it)
+  --skip-main-ci-wait          Push the release tag immediately after merge instead of waiting for main ci-verify.yml
 
 Examples:
   # Preview plan & verify manifests + green PR CI (read-only):
@@ -86,6 +88,8 @@ function parseArgs(argv) {
     skipNpm: false,
     oidcNpm: false,
     skipGithubRelease: false,
+    skipNightlyCheck: false,
+    skipMainCiWait: false,
   };
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -160,6 +164,12 @@ function parseArgs(argv) {
         break;
       case '--skip-github-release':
         opts.skipGithubRelease = true;
+        break;
+      case '--skip-nightly-check':
+        opts.skipNightlyCheck = true;
+        break;
+      case '--skip-main-ci-wait':
+        opts.skipMainCiWait = true;
         break;
       default:
         throw new Error(`Unknown option: ${a}`);
@@ -238,14 +248,17 @@ function evaluateReleaseGateJobs(jobs, { waitForPublishJob = false, runCompleted
   const list = Array.isArray(jobs) ? jobs : [];
   const gate1 = list.find((j) => typeof j?.name === 'string' && j.name.startsWith('Release Gate 1:'));
   const gate2 = list.find((j) => typeof j?.name === 'string' && j.name.startsWith('Release Gate 2:'));
+  const gate3Jobs = list.filter((j) => typeof j?.name === 'string' && j.name.startsWith('Release Gate 3:'));
   const publishJob = list.find(
     (j) => typeof j?.name === 'string' && j.name.startsWith('Publish to crates.io & npm'),
   );
 
-  for (const [label, job] of [
+  const requiredGates = [
     ['Release Gate 1', gate1],
     ['Release Gate 2', gate2],
-  ]) {
+    ...gate3Jobs.map((j) => [j.name, j]),
+  ];
+  for (const [label, job] of requiredGates) {
     if (job && job.status === 'completed' && job.conclusion !== 'success') {
       return {
         state: 'abort',
@@ -255,18 +268,22 @@ function evaluateReleaseGateJobs(jobs, { waitForPublishJob = false, runCompleted
     }
   }
 
+  const gate3Passed =
+    gate3Jobs.length >= 2 &&
+    gate3Jobs.every((j) => j.status === 'completed' && j.conclusion === 'success');
   const gatesPassed =
     Boolean(gate1 && gate1.status === 'completed' && gate1.conclusion === 'success') &&
-    Boolean(gate2 && gate2.status === 'completed' && gate2.conclusion === 'success');
+    Boolean(gate2 && gate2.status === 'completed' && gate2.conclusion === 'success') &&
+    gate3Passed;
   if (!gatesPassed) {
     if (runCompleted) {
       return {
         state: 'abort',
-        reason: 'release.yml completed before Release Gate 1 and Release Gate 2 both succeeded',
+        reason: 'release.yml completed before Release Gate 1, Gate 2, and all Release Gate 3 cross-OS jobs succeeded',
         publishConclusion: publishJob?.conclusion ?? null,
       };
     }
-    return { state: 'wait', reason: 'waiting for Release Gate 1 and Release Gate 2', publishConclusion: null };
+    return { state: 'wait', reason: 'waiting for Release Gate 1, Gate 2, and Gate 3 (cross-OS)', publishConclusion: null };
   }
 
   if (waitForPublishJob) {
@@ -276,22 +293,111 @@ function evaluateReleaseGateJobs(jobs, { waitForPublishJob = false, runCompleted
     ) {
       return {
         state: 'ready',
-        reason: 'gates passed and publish job finished',
+        reason: 'gates 1, 2, and 3 passed and publish job finished',
         publishConclusion: publishJob?.conclusion ?? null,
       };
     }
     return {
       state: 'wait',
-      reason: 'gates passed; waiting for OIDC publish job',
+      reason: 'gates 1, 2, and 3 passed; waiting for OIDC publish job',
       publishConclusion: null,
     };
   }
 
   return {
     state: 'ready',
-    reason: 'Release Gate 1 and Release Gate 2 succeeded',
+    reason: 'Release Gate 1, Gate 2, and Gate 3 succeeded',
     publishConclusion: publishJob?.conclusion ?? null,
   };
+}
+
+function checkLatestNightlyFormal(opts) {
+  const raw = run('gh', [
+    'run', 'list',
+    '--repo', opts.repo,
+    '--workflow', 'nightly-formal.yml',
+    '--branch', 'main',
+    '--status', 'completed',
+    '--limit', '1',
+    '--json', 'databaseId,conclusion,headSha,createdAt',
+  ], { allowFail: true });
+  if (!raw.ok) {
+    if (opts.skipNightlyCheck) {
+      console.warn(`WARN: Could not query nightly-formal.yml (--skip-nightly-check set): ${raw.stderr}`);
+      return;
+    }
+    throw new Error(`Could not query latest nightly-formal.yml run on main: ${raw.stderr}`);
+  }
+  const runs = JSON.parse(raw.stdout);
+  if (!Array.isArray(runs) || runs.length === 0) {
+    console.warn('WARN: No completed nightly-formal.yml run found on main yet.');
+    return;
+  }
+  const latest = runs[0];
+  if (latest.conclusion !== 'success') {
+    const msg = `Latest nightly-formal.yml run ${latest.databaseId} (${latest.createdAt}, head ${String(latest.headSha).slice(0, 7)}) ended with conclusion=${latest.conclusion}.`;
+    if (opts.skipNightlyCheck) {
+      console.warn(`WARN: ${msg} Proceeding because --skip-nightly-check was explicitly passed.`);
+      return;
+    }
+    throw new Error(`${msg} Fix the nightly failure or pass --skip-nightly-check when this release itself fixes it.`);
+  }
+  console.log(`Verified latest nightly-formal.yml run ${latest.databaseId} on main is green.`);
+}
+
+function waitForMainCiRun(opts, mainSha) {
+  console.log(`  Waiting for ci-verify.yml push run on main (${mainSha.slice(0, 7)}) before tagging...`);
+  let runId = null;
+  for (let i = 0; i < 36; i += 1) {
+    const raw = run('gh', [
+      'run', 'list',
+      '--repo', opts.repo,
+      '--workflow', 'ci-verify.yml',
+      '--branch', 'main',
+      '--limit', '10',
+      '--json', 'databaseId,headBranch,headSha,status,conclusion,event',
+    ], { allowFail: true });
+    if (raw.ok) {
+      const runs = JSON.parse(raw.stdout);
+      const match = (Array.isArray(runs) ? runs : []).find(
+        (r) => r.event === 'push' && r.headBranch === 'main' && r.headSha === mainSha,
+      );
+      if (match) {
+        runId = String(match.databaseId);
+        if (match.status === 'completed') {
+          if (match.conclusion !== 'success') {
+            throw new Error(`Aborting before tag: main ci-verify.yml run ${runId} ended with conclusion=${match.conclusion}.`);
+          }
+          console.log(`  main ci-verify.yml run ${runId} is green.`);
+          return runId;
+        }
+        break;
+      }
+    }
+    sleepMs(5000);
+  }
+  if (!runId) {
+    throw new Error(`Could not locate ci-verify.yml push run for main ${mainSha.slice(0, 7)}; pass --skip-main-ci-wait to override.`);
+  }
+  for (let i = 0; i < 180; i += 1) {
+    const raw = run('gh', [
+      'run', 'view', runId,
+      '--repo', opts.repo,
+      '--json', 'status,conclusion',
+    ], { allowFail: true });
+    if (raw.ok) {
+      const info = JSON.parse(raw.stdout);
+      if (info.status === 'completed') {
+        if (info.conclusion !== 'success') {
+          throw new Error(`Aborting before tag: main ci-verify.yml run ${runId} ended with conclusion=${info.conclusion}.`);
+        }
+        console.log(`  main ci-verify.yml run ${runId} is green.`);
+        return runId;
+      }
+    }
+    sleepMs(10000);
+  }
+  throw new Error(`Timed out waiting for main ci-verify.yml run ${runId}.`);
 }
 
 function sleepMs(ms) {
@@ -432,8 +538,17 @@ function waitForNpmTarballUrl(pkg, version, npmCache, maxAttempts = 60, delayMs 
   throw new Error(`Timed out waiting for ${pkg}@${version} on registry.npmjs.org`);
 }
 
-function waitForReleaseWorkflowAndOidc(opts, tag, ciTgzPath, workDir, npmCacheDir, ciNpmSha, prRunId) {
-  console.log(`  Waiting for tag ${tag} release.yml workflow to appear...`);
+function findMatchingReleaseRun(runs, tag, mainSha) {
+  return (Array.isArray(runs) ? runs : []).find(
+    (r) =>
+      r.event === 'push' &&
+      r.headBranch === tag &&
+      (!mainSha || r.headSha === mainSha),
+  );
+}
+
+function waitForReleaseWorkflowAndOidc(opts, tag, mainSha, ciTgzPath, workDir, npmCacheDir, ciNpmSha, prRunId) {
+  console.log(`  Waiting for tag ${tag} (commit ${mainSha.slice(0, 7)}) release.yml workflow to appear...`);
   let runId = null;
   for (let i = 0; i < 36; i += 1) {
     const raw = run('gh', [
@@ -441,11 +556,11 @@ function waitForReleaseWorkflowAndOidc(opts, tag, ciTgzPath, workDir, npmCacheDi
       '--repo', opts.repo,
       '--workflow', 'release.yml',
       '--limit', '10',
-      '--json', 'databaseId,headBranch,status,conclusion,event',
+      '--json', 'databaseId,headBranch,headSha,status,conclusion,event',
     ], { allowFail: true });
     if (raw.ok) {
       const runs = JSON.parse(raw.stdout);
-      const match = runs.find((r) => r.event === 'push' && r.headBranch === tag);
+      const match = findMatchingReleaseRun(runs, tag, mainSha);
       if (match) {
         runId = String(match.databaseId);
         break;
@@ -456,7 +571,7 @@ function waitForReleaseWorkflowAndOidc(opts, tag, ciTgzPath, workDir, npmCacheDi
   if (!runId) {
     throw new Error(`Could not locate tag ${tag} release.yml push run; refusing to publish before verification gates run.`);
   }
-  console.log(`  Found release.yml run ${runId}; waiting for Release Gate 1 & Gate 2 before any registry publish...`);
+  console.log(`  Found release.yml run ${runId}; waiting for Release Gate 1, Gate 2 & Gate 3 (cross-OS) before any registry publish...`);
   let approved = false;
   for (let i = 0; i < 180; i += 1) {
     const infoRaw = run('gh', [
@@ -542,9 +657,11 @@ function runSelfTest() {
     '--supersede', '0.1.2',
     '--close-issues', '20,21',
     '--oidc-npm',
+    '--skip-nightly-check',
+    '--skip-main-ci-wait',
     '--dry-run',
   ]);
-  if (!parsed.dryRun || parsed.execute || !parsed.oidcNpm || parsed.closeIssues.length !== 2) {
+  if (!parsed.dryRun || parsed.execute || !parsed.oidcNpm || !parsed.skipNightlyCheck || !parsed.skipMainCiWait || parsed.closeIssues.length !== 2) {
     throw new Error('Self-test failed: parseArgs produced unexpected result');
   }
   let threw = false;
@@ -571,20 +688,47 @@ function runSelfTest() {
   ) {
     throw new Error(`Self-test failed: approval payload must use integer environment_ids (got ${approvalJson})`);
   }
-  // #161: Verify gate-first release workflow evaluator across all states.
+  // #161 & #196: Verify gate-first release workflow evaluator across Gates 1, 2, and 3 (cross-OS).
   const g1 = { name: 'Release Gate 1: Rust Clippy, 10k Properties, CLI & Standalone Crates', status: 'completed', conclusion: 'success' };
   const g2 = { name: 'Release Gate 2: WASM Build, npm Pack, Schema, TypeScript & Runtime Checks', status: 'completed', conclusion: 'success' };
+  const g3Win = { name: 'Release Gate 3: Cross-OS Rust & CLI (windows-latest)', status: 'completed', conclusion: 'success' };
+  const g3Mac = { name: 'Release Gate 3: Cross-OS Rust & CLI (macos-latest)', status: 'completed', conclusion: 'success' };
+  const g3MacPend = { ...g3Mac, status: 'queued', conclusion: null };
+  const g3MacFail = { ...g3Mac, conclusion: 'failure' };
   const g1Fail = { ...g1, conclusion: 'failure' };
   const g2Fail = { ...g2, conclusion: 'failure' };
   const g2Pend = { ...g2, status: 'in_progress', conclusion: null };
   const pubPend = { name: 'Publish to crates.io & npm (OIDC Trusted Publishing + Live Verification)', status: 'waiting', conclusion: null };
   const pubDone = { ...pubPend, status: 'completed', conclusion: 'failure' };
-  if (evaluateReleaseGateJobs([g1Fail, g2]).state !== 'abort') throw new Error('Self-test failed: gate1 fail must abort');
-  if (evaluateReleaseGateJobs([g1, g2Fail]).state !== 'abort') throw new Error('Self-test failed: gate2 fail must abort');
-  if (evaluateReleaseGateJobs([g1, g2Pend]).state !== 'wait') throw new Error('Self-test failed: pending gate2 must wait');
-  if (evaluateReleaseGateJobs([g1, g2, pubPend], { waitForPublishJob: true }).state !== 'wait') throw new Error('Self-test failed: pending publish job must wait under --oidc-npm');
-  if (evaluateReleaseGateJobs([g1, g2, pubDone], { waitForPublishJob: true }).state !== 'ready') throw new Error('Self-test failed: completed publish job must be ready under --oidc-npm');
-  if (evaluateReleaseGateJobs([g1, g2, pubPend], { waitForPublishJob: false }).state !== 'ready') throw new Error('Self-test failed: non-OIDC mode must proceed once gates pass');
+  if (evaluateReleaseGateJobs([g1Fail, g2, g3Win, g3Mac]).state !== 'abort') throw new Error('Self-test failed: gate1 fail must abort');
+  if (evaluateReleaseGateJobs([g1, g2Fail, g3Win, g3Mac]).state !== 'abort') throw new Error('Self-test failed: gate2 fail must abort');
+  if (evaluateReleaseGateJobs([g1, g2Pend, g3Win, g3Mac]).state !== 'wait') throw new Error('Self-test failed: pending gate2 must wait');
+  if (evaluateReleaseGateJobs([g1, g2, g3Win, g3MacPend]).state !== 'wait') throw new Error('Self-test failed: pending gate3 macOS must wait');
+  if (evaluateReleaseGateJobs([g1, g2, g3Win, g3MacFail]).state !== 'abort') throw new Error('Self-test failed: failed gate3 macOS must abort');
+  if (evaluateReleaseGateJobs([g1, g2, g3Win]).state !== 'wait') throw new Error('Self-test failed: missing second gate3 OS must wait');
+  if (evaluateReleaseGateJobs([g1, g2, g3Win, g3Mac, pubPend], { waitForPublishJob: true }).state !== 'wait') throw new Error('Self-test failed: pending publish job must wait under --oidc-npm');
+  if (evaluateReleaseGateJobs([g1, g2, g3Win, g3Mac, pubDone], { waitForPublishJob: true }).state !== 'ready') throw new Error('Self-test failed: completed publish job must be ready under --oidc-npm');
+  if (evaluateReleaseGateJobs([g1, g2, g3Win, g3Mac, pubPend], { waitForPublishJob: false }).state !== 'ready') throw new Error('Self-test failed: non-OIDC mode must proceed once gates 1, 2, and 3 pass');
+  // #189 follow-up: stale release.yml runs for the same tag with a different headSha must be ignored.
+  const matched = findMatchingReleaseRun(
+    [
+      { databaseId: 100, event: 'push', headBranch: 'v0.15.0', headSha: 'aaaaaaa' },
+      { databaseId: 101, event: 'push', headBranch: 'v0.15.0', headSha: 'bbbbbbb' },
+    ],
+    'v0.15.0',
+    'bbbbbbb',
+  );
+  if (!matched || matched.databaseId !== 101) {
+    throw new Error('Self-test failed: findMatchingReleaseRun must filter by headSha');
+  }
+  const noMatch = findMatchingReleaseRun(
+    [{ databaseId: 100, event: 'push', headBranch: 'v0.15.0', headSha: 'aaaaaaa' }],
+    'v0.15.0',
+    'bbbbbbb',
+  );
+  if (noMatch) {
+    throw new Error('Self-test failed: findMatchingReleaseRun must ignore mismatched headSha');
+  }
   console.log(
     JSON.stringify(
       {
@@ -622,6 +766,7 @@ function main() {
   }
   const ci = resolveGreenCiRun(opts);
   console.log(`Verified green CI run: ${ci.runId} (head ${ci.headSha}, branch ${ci.headBranch})`);
+  checkLatestNightlyFormal(opts);
 
   // Verify version agreement on current checkout if already on target branch/main
   const currentHead = run('git', ['rev-parse', 'HEAD']).stdout;
@@ -638,8 +783,8 @@ function main() {
     if (opts.pr) {
       console.log(`  2. Squash-merge PR #${opts.pr} (currently ${ci.prState}) and fast-forward local main`);
     }
-    console.log(`  3. Verify version agreement (${opts.version}), create & push annotated tag ${tag}`);
-    console.log(`  4. Wait for release.yml Release Gate 1 & Gate 2 to succeed BEFORE any registry publish${opts.oidcNpm ? ' (approving OIDC release environment when pending)' : ''}`);
+    console.log(`  3. Verify version agreement (${opts.version})${opts.skipMainCiWait ? '' : ', wait for main ci-verify.yml'}, create & push annotated tag ${tag}`);
+    console.log(`  4. Wait for release.yml Release Gate 1, Gate 2 & Gate 3 (cross-OS) to succeed BEFORE any registry publish${opts.oidcNpm ? ' (approving OIDC release environment when pending)' : ''}`);
     if (!opts.skipCrates) {
       console.log(`  5. Publish crates.io in order: ${CRATES_IN_ORDER.join(' -> ')} (${opts.version}) if not already published by OIDC`);
       if (opts.supersede) {
@@ -702,6 +847,9 @@ function main() {
   verifyRepoVersionAgreement(REPO_ROOT, opts.version);
   const mainSha = run('git', ['rev-parse', 'HEAD']).stdout;
   console.log(`main HEAD verified at ${mainSha} (version ${opts.version})`);
+  if (!opts.skipMainCiWait) {
+    waitForMainCiRun(opts, mainSha);
+  }
 
   const tagExistsLocal = run('git', ['rev-parse', '--verify', '--quiet', `refs/tags/${tag}`], {
     allowFail: true,
@@ -713,7 +861,7 @@ function main() {
 
   // 5. Wait for tag release.yml verification gates (and optional OIDC publish) BEFORE publishing from local (#161)
   console.log(`\n[3/8] Waiting for release.yml verification gates for ${tag}...`);
-  const rel = waitForReleaseWorkflowAndOidc(opts, tag, ciTgzPath, workDir, npmCacheDir, ciNpmSha, ci.runId);
+  const rel = waitForReleaseWorkflowAndOidc(opts, tag, mainSha, ciTgzPath, workDir, npmCacheDir, ciNpmSha, ci.runId);
   const effectiveTgzPath = rel.tgzPath;
   const expectedNpmSha = rel.expectedNpmSha;
   const npmRunId = rel.npmRunId;

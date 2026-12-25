@@ -174,6 +174,11 @@ jobs:
           node scripts/ci/verify-apache2-candidate.mjs --repo . --unpacked dist/unpacked --allow-publish-enabled
           node scripts/ci/test-overflow-boundaries.mjs --npm-core dist/unpacked/npm-core --cli-bin "$CLI_BIN"
           node scripts/ci/test-js-runtime-modes.mjs --npm-core dist/unpacked/npm-core
+          node scripts/ci/run-reports.mjs --package dist/unpacked/npm-core
+          TODAY_SEED="$(date -u +%Y%m%d)"
+          echo "Running laws-on-every-event.test.mjs with SEED=${TODAY_SEED} N=20"
+          SEED="${TODAY_SEED}" N=20 TWINPENCILS_PKG="${PWD}/dist/unpacked/npm-core/index.mjs" \
+            node --test scripts/ci/laws-on-every-event.test.mjs
 
       - name: Upload verified npm release artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -185,7 +190,7 @@ jobs:
   verify-cross-os:
     name: "Release Gate 3: Cross-OS Rust & CLI (${{ matrix.os }})"
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 40
     permissions:
       contents: read
     strategy:
@@ -207,9 +212,10 @@ jobs:
         shell: bash
         run: |
           cargo test --locked --release --workspace
+          cargo build --locked --release -p twinpencils-cli
+          ./target/release/twinpencils-cli conformance .
           RUSTFLAGS="-C overflow-checks=off" CARGO_TARGET_DIR=target/test-no-ovf \
             cargo test --locked --release --workspace
-          cargo run --locked --release -p twinpencils-cli -- conformance .
 
   check-registry-state:
     name: "Release Gate 4: Check Live Registry Publication State"

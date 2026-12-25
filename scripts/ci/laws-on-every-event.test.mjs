@@ -39,10 +39,15 @@ const EVENTS = {
   'rate change, KEEP': d => change('RATE', plus(d[2], between(0, 20)), { annualRatePct: between(5, 20), payment: 'KEEP' }),
   'rate change, RECALCULATE': d => change('RATE', plus(d[2], between(0, 20)), { annualRatePct: between(5, 20), payment: 'RECALCULATE' }),
   'rate change, later firstDueDate': d => change('RATE', plus(d[2], between(0, 20)), { annualRatePct: between(5, 20), payment: 'RECALCULATE', firstDueDate: d[4] }),
+  'temporary rate, RECALCULATE': d => change('RATE', plus(d[2], between(0, 15)), { annualRatePct: 6, until: d[5], payment: 'RECALCULATE' }),
   'skip, AT_END': d => change('SKIP', plus(d[3], -5), { dueDate: d[3], interest: 'AT_END' }),
   'skip, NEXT_BILL': d => change('SKIP', plus(d[3], -5), { dueDate: d[3], interest: 'NEXT_BILL' }),
   'skip, NEXT_PAYMENTS': d => change('SKIP', plus(d[3], -5), { dueDate: d[3], interest: 'NEXT_PAYMENTS' }),
   'skip, WAIVED': d => change('SKIP', plus(d[3], -5), { dueDate: d[3], interest: 'WAIVED' }),
+  'skip with extra money': (d, p) => ({
+    changes: [{ type: 'SKIP', id: 'sk', effectiveDate: plus(d[2], -5), dueDate: d[3], interest: pick(['NEXT_PAYMENTS', 'NEXT_BILL', 'AT_END', 'WAIVED']) }],
+    deposits: [{ id: 'ex', effectiveDate: plus(d[2], between(2, 12)), amountCents: pick([50000, p, Math.round(p * 1.5)]) }],
+  }),
   'due date moved': d => change('DUE_DATE', plus(d[2], 1), { dueDate: d[3], newDueDate: plus(d[3], 10) }),
   'lower payment, 3 bills': (d, p) => change('PAYMENT', plus(d[1], 1), { paymentCents: Math.round(p * 0.7), firstDueDate: d[2], lastDueDate: d[4] }),
   'more payments': d => change('TERM', plus(d[2], 1), { addPayments: between(1, 6), payment: 'RECALCULATE' }),
@@ -55,6 +60,23 @@ const EVENTS = {
   'new agreement, interest kept': d => change('MODIFY', plus(d[2], between(1, 20)), { firstDueDate: d[3], payments: 10, unpaidInterest: 'KEEP' }),
   'new agreement, interest forgiven': d => change('MODIFY', plus(d[2], between(1, 20)), { firstDueDate: d[3], payments: 10, unpaidInterest: 'FORGIVE' }),
   'new agreement, interest to principal': d => change('MODIFY', plus(d[2], between(1, 20)), { firstDueDate: d[3], payments: 10, unpaidInterest: 'ADD_TO_PRINCIPAL' }),
+  'new agreement, then another change': d => {
+    const mod = { type: 'MODIFY', id: 'm1', effectiveDate: plus(d[2], between(5, 12)), firstDueDate: d[3], payments: 10 };
+    const laterDay = plus(mod.effectiveDate, between(2, 6));
+    const pickLater = pick([
+      [{ type: 'RATE', id: 'c2', effectiveDate: laterDay, annualRatePct: between(3, 15), payment: 'KEEP' }],
+      [{ type: 'RATE', id: 'c2', effectiveDate: laterDay, annualRatePct: between(3, 15), payment: 'RECALCULATE' }],
+      [{ type: 'FORGIVE', id: 'c2', effectiveDate: laterDay, principalCents: between(50, 400) * 100 }],
+      [{ type: 'ACCRUAL_SUSPEND', id: 's', effectiveDate: laterDay }, { type: 'ACCRUAL_RESUME', id: 'r', effectiveDate: plus(laterDay, between(5, 10)) }],
+      [{ type: 'FREQUENCY', id: 'c2', effectiveDate: laterDay, paymentFrequency: 'SEMI_MONTHLY', firstDueDate: d[3] }],
+      [{ type: 'SKIP', id: 'c2', effectiveDate: laterDay, dueDate: d[3], interest: 'AT_END' }],
+      [{ type: 'SKIP', id: 'c2', effectiveDate: laterDay, dueDate: d[3], interest: 'WAIVED' }],
+      [{ type: 'DUE_DATE', id: 'c2', effectiveDate: laterDay, dueDate: d[3], newDueDate: plus(d[3], 10) }],
+      [{ type: 'PAYMENT', id: 'c2', effectiveDate: laterDay, paymentCents: 50000, firstDueDate: d[3], lastDueDate: d[4] }],
+      [{ type: 'TERM', id: 'c2', effectiveDate: laterDay, addPayments: 3, payment: 'RECALCULATE' }],
+    ]);
+    return { changes: [mod, ...pickLater] };
+  },
   'every two weeks from then on': d => change('FREQUENCY', plus(d[2], between(0, 20)), { paymentFrequency: 'BI_WEEKLY', firstDueDate: d[3] }),
   'twice a month from then on': d => change('FREQUENCY', plus(d[2], between(0, 20)), { paymentFrequency: 'SEMI_MONTHLY', firstDueDate: d[3] }),
   'interest to principal': d => change('ADD_TO_PRINCIPAL', plus(d[2], between(1, 20)), { interestCents: 'ALL' }),
@@ -62,6 +84,32 @@ const EVENTS = {
   'late fee': d => ({ fees: [{ id: 'f', effectiveDate: plus(d[between(1, 3)], 15), amountCents: 1500, kind: 'LATE' }] }),
   'interest-only months': () => ({ interestOnlyPeriods: 3 }),
   'regularPaymentsCountFrom DUE_DATE': (_d, _p, model) => (model === 'MONTHLY_ON_BALANCE' ? { regularPaymentsCountFrom: 'DUE_DATE' } : {}),
+  'advance without contractPaymentCents': d => ({ omitContractPayment: true, balanceModifications: [{ id: 'b', effectiveDate: plus(d[between(1, 3)], between(0, 20)), amountCents: between(50, 500) * 100 }] }),
+  'skip with per-term fees': d => ({
+    perTermFees: d.map((_, i) => ({ period: i + 1, feeCents: 500, label: 'Fee' })),
+    changes: [{ id: 'sk', type: 'SKIP', effectiveDate: plus(d[2], -5), dueDate: d[3], interest: 'NEXT_PAYMENTS' }],
+  }),
+  'extra principal then rate change': d => ({
+    deposits: [{ id: 'xp', effectiveDate: plus(d[1], between(2, 15)), amountCents: between(50, 400) * 100, applyTo: ['PRINCIPAL'] }],
+    changes: [{ id: 'rc', type: 'RATE', effectiveDate: d[2], annualRatePct: between(5, 16), payment: 'RECALCULATE' }],
+  }),
+  'skip then rate or term change': d => ({
+    changes: [
+      { id: 'sk', type: 'SKIP', effectiveDate: plus(d[2], -5), dueDate: d[3], interest: 'NEXT_BILL' },
+      pick([
+        { id: 'rc', type: 'RATE', effectiveDate: plus(d[2], between(10, 20)), annualRatePct: between(4, 15), payment: 'RECALCULATE' },
+        { id: 'tc', type: 'TERM', effectiveDate: plus(d[2], between(10, 20)), addPayments: between(1, 4), payment: 'RECALCULATE' },
+      ]),
+    ],
+  }),
+  'due date moved for later bill': d => change('DUE_DATE', plus(d[2], 1), { dueDate: d[4], newDueDate: plus(d[4], 12) }),
+  'extra payment then modify or forgive': d => ({
+    deposits: [{ id: 'ep', effectiveDate: plus(d[1], between(5, 18)), amountCents: 50000 }],
+    changes: [pick([
+      { id: 'md', type: 'MODIFY', effectiveDate: plus(d[2], between(10, 20)), firstDueDate: d[4], payments: 9 },
+      { id: 'fg', type: 'FORGIVE', effectiveDate: plus(d[2], between(10, 20)), principalCents: 100000 },
+    ])],
+  }),
 };
 
 // ---- one random loan with that event -----------------------------------------------------------------------------------
@@ -75,8 +123,8 @@ function randomLoan(billingModel, event) {
     billingModel, convention: pick(CONVENTIONS), roundingMode: 'ROUND_HALF_UP', allocationStrategy: 'FIFO',
   };
   const plan = seen(plain, startDate), payment = plan.summary.regularPaymentCents, due = plan.bills.map(b => b.dueDate);
-  const { deposits = [], ...more } = EVENTS[event](due, payment, billingModel);
-  return { loan: { ...plain, ...(!more.interestOnlyPeriods && { contractPaymentCents: payment }), ...more }, due, extra: deposits };
+  const { deposits = [], omitContractPayment = false, ...more } = EVENTS[event](due, payment, billingModel);
+  return { loan: { ...plain, ...(!more.interestOnlyPeriods && !omitContractPayment && { contractPaymentCents: payment }), ...more }, due, extra: deposits };
 }
 
 // The borrower pays what each bill asks, on its due date, up to `until`. Past due the day after is noted.
@@ -113,10 +161,17 @@ const LAWS = {
   'A loan handed over in the middle of a month goes on as in one piece': x => {
     const handOver = plus(x.due[between(2, 4)], between(0, 27)), day = plus(handOver, between(1, 70));
     const whole = { ...x.loan, deposits: payAsAsked(x, day).deposits };
-    const opening = seen(whole, handOver).closingSnapshot;
+    const wholeRep = seen(whole, handOver);
+    const opening = wholeRep.closingSnapshot;
     const after = Object.fromEntries(['deposits', 'changes', 'interestAdjustments', 'balanceModifications', 'fees'].filter(k => whole[k]).map(k => [k, whole[k].filter(e => e.effectiveDate > handOver)]));
     // The snapshot carries what is left of the interest-only months, and the payment as it is now.
     const { interestOnlyPeriods, ...rest } = whole, second = { ...rest, ...after, startDate: handOver, opening };
+    if (whole.perTermFees) {
+      const keptBills = wholeRep.bills.filter(b => b.dueDate > handOver || b.remainingDueCents > 0);
+      second.perTermFees = keptBills
+        .flatMap((b, i) => whole.perTermFees.filter(f => f.period === b.billNo).map(f => ({ ...f, period: i + 1 })))
+        .filter(f => f.feeCents > 0);
+    }
     if (whole.contractPaymentCents) second.contractPaymentCents = opening.regularPaymentCents;
     const switched = (whole.changes ?? []).find(c => c.type === 'FREQUENCY' && c.effectiveDate <= handOver);
     if (switched) second.paymentFrequency = switched.paymentFrequency;
@@ -143,11 +198,13 @@ const LAWS = {
     return up > 1 ? [`$1.00 paid on ${on} raises the payoff on ${day} by ${usd(up)}`] : [];
   },
   'Without a payment the payoff goes up by a day of interest a day: it never falls and never jumps': x => {
-    if (x.loan.changes?.[0]?.interest === 'WAIVED' || x.loan.changes?.[0]?.unpaidInterest === 'FORGIVE' || x.loan.changes?.[0]?.forgiveRemaining) return []; // here interest/balance is forgiven
+    if (x.loan.changes?.[0]?.unpaidInterest === 'FORGIVE' || x.loan.changes?.[0]?.forgiveRemaining) return []; // here balance/interest is forgiven
     const from = plus(x.due[between(1, 3)], between(-5, 5)), deposits = payAsAsked(x, from).deposits, wrong = [];
     // Money that is added or taken off on a day by the event itself.
-    const booked = day => [...(x.loan.interestAdjustments ?? []), ...(x.loan.balanceModifications ?? []), ...(x.loan.fees ?? [])].filter(e => e.effectiveDate === day).reduce((s, e) => s + e.amountCents, 0)
+    const booked = (day, rep) => [...(x.loan.interestAdjustments ?? []), ...(x.loan.balanceModifications ?? []), ...(x.loan.fees ?? [])].filter(e => e.effectiveDate === day).reduce((s, e) => s + e.amountCents, 0)
+      + (rep?.bills ?? []).filter(b => b.dueDate === day).reduce((s, b) => s + Math.max(0, b.scheduledFeesCents - b.paidFeesCents), 0)
       - (x.loan.changes ?? []).filter(c => c.type === 'FORGIVE' && c.effectiveDate === day).reduce((s, c) => s + c.principalCents, 0) - x.extra.filter(p => p.effectiveDate === day).reduce((s, p) => s + p.amountCents, 0);
+    const waivedAgreed = day => (x.loan.changes ?? []).some(c => c.type === 'SKIP' && c.interest === 'WAIVED' && c.effectiveDate === day);
     const monthly = x.loan.billingModel === 'MONTHLY_ON_BALANCE', rate = Math.max(x.loan.annualRatePct, ...(x.loan.changes ?? []).map(c => c.annualRatePct ?? 0));
     let beforeRep = seen({ ...x.loan, deposits: byDay([...deposits, ...x.extra.filter(p => !deposits.includes(p))].filter(p => p.effectiveDate <= from)) }, from);
     let before = beforeRep.summary;
@@ -156,10 +213,11 @@ const LAWS = {
       const nextOpen = x.loan.billingModel === 'AMORTIZED'
         ? (beforeRep.bills.find(b => b.dueDate >= day)?.openingBalanceCents ?? 0)
         : 0;
-      const dayOfInterest = Math.max(before.remainingPrincipalCents, nextOpen) * rate / 100 / 360, up = now.payoffQuoteCents - before.payoffQuoteCents - booked(day);
+      const bookedToday = booked(day, nowRep);
+      const dayOfInterest = Math.max(before.remainingPrincipalCents, nextOpen) * rate / 100 / 360, up = now.payoffQuoteCents - before.payoffQuoteCents - bookedToday;
       // 30/360 counts February 28 to March 1 as three days. MONTHLY counts days up to the due date and then one twelfth of a year, up to 3.4 days more or 0.6 days less.
-      const least = monthly ? -Math.ceil(dayOfInterest) - 2 : -2, most = Math.ceil(dayOfInterest * (monthly ? 5 : 3)) + 2;
-      if ((up < least || up > most) && !(monthly && booked(day))) wrong.push(`payoff ${usd(before.payoffQuoteCents)} on ${plus(day, -1)} and ${usd(now.payoffQuoteCents)} on ${day}`);
+      const least = waivedAgreed(day) ? -Infinity : (monthly ? -Math.ceil(dayOfInterest) - 2 : -2), most = Math.ceil(dayOfInterest * (monthly ? 5 : 3)) + 2;
+      if ((up < least || up > most) && !(monthly && bookedToday)) wrong.push(`payoff ${usd(before.payoffQuoteCents)} on ${plus(day, -1)} and ${usd(now.payoffQuoteCents)} on ${day}`);
       beforeRep = nowRep;
       before = now;
     }
@@ -169,6 +227,88 @@ const LAWS = {
     const day = plus(x.due[between(0, 6)], between(0, 30));
     const c = tp.certifyServicingLoan({ ...x.loan, snapshotDate: day, deposits: payAsAsked(x, day).deposits });
     return c.status === 'CERTIFIED' ? [] : [c.invariants.filter(i => !i.passed).map(i => i.id).join(', ')];
+  },
+  'A bill that is paid on its due date takes the interest it showed': x => {
+    const chs = x.loan.changes ?? [];
+    if (
+      (x.loan.interestAdjustments ?? []).length > 0
+      || (x.loan.balanceModifications ?? []).length > 0
+      || (x.loan.fees ?? []).length > 0
+      || (x.extra ?? []).length > 0
+      || x.loan.regularPaymentsCountFrom === 'DUE_DATE'
+      || chs.some(c => ['SKIP', 'FORGIVE', 'SET_ASIDE', 'ADD_TO_PRINCIPAL', 'DUE_DATE'].includes(c.type))
+    ) return [];
+    const lastEv = chs.reduce((m, c) => (c.effectiveDate > m ? c.effectiveDate : m), x.loan.startDate);
+    const startDay = plus(lastEv, 1);
+    const deposits = payAsAsked(x, startDay).deposits;
+    const loan = { ...x.loan, deposits: [...deposits] };
+    const shown = seen(loan, startDay).bills.filter(b => b.dueDate > startDay).slice(0, 6);
+    const wrong = [];
+    for (const b of shown) {
+      const before = seen(loan, b.dueDate);
+      const dueBill = before.bills.find(bb => bb.dueDate === b.dueDate);
+      if (!dueBill || dueBill.remainingDueCents <= 0) continue;
+      loan.deposits.push({ id: `S${b.billNo}`, effectiveDate: b.dueDate, amountCents: dueBill.remainingDueCents });
+      const took = seen(loan, b.dueDate).summary.totalPaidInterestCents - before.summary.totalPaidInterestCents;
+      if (Math.abs(took - b.scheduledInterestCents) > 2) {
+        wrong.push(`bill ${b.dueDate} showed ${usd(b.scheduledInterestCents)} but took ${usd(took)}`);
+      }
+    }
+    return wrong.slice(0, 2);
+  },
+  'If every bill is paid on its due date, AMORTIZED and DAILY_SIMPLE_INTEREST cost the same': x => {
+    if (x.loan.billingModel !== 'AMORTIZED') return [];
+    const chs = x.loan.changes ?? [];
+    if (
+      (x.loan.interestAdjustments ?? []).length > 0
+      || (x.loan.balanceModifications ?? []).length > 0
+      || (x.loan.fees ?? []).length > 0
+      || (x.extra ?? []).length > 0
+      || x.loan.interestOnlyPeriods > 0
+      || chs.some(c => ['SKIP', 'DUE_DATE', 'PAYMENT', 'TERM', 'SET_ASIDE', 'ADD_TO_PRINCIPAL'].includes(c.type) || c.forgiveRemaining)
+    ) return [];
+    const total = billingModel => {
+      const loan = { ...x.loan, billingModel, deposits: [] };
+      for (let day = loan.startDate, k = 0; k < 60; k++) {
+        const next = seen(loan, day).bills.find(b => b.dueDate > day && b.remainingDueCents > 0);
+        if (!next) break;
+        day = next.dueDate;
+        const asks = seen(loan, day).bills.find(b => b.dueDate === day)?.remainingDueCents ?? 0;
+        if (asks > 0) loan.deposits.push({ id: `Q${k}`, effectiveDate: day, amountCents: asks });
+      }
+      return loan.deposits.reduce((s, d) => s + d.amountCents, 0);
+    };
+    const amortTotal = total('AMORTIZED');
+    const dsiTotal = total('DAILY_SIMPLE_INTEREST');
+    return Math.abs(amortTotal - dsiTotal) > 5
+      ? [`AMORTIZED ${usd(amortTotal)} vs DAILY_SIMPLE_INTEREST ${usd(dsiTotal)}`]
+      : [];
+  },
+  'On the day a payment goes back, the payoff rises by what goes back': x => {
+    if (x.loan.billingModel === 'AMORTIZED') return [];
+    if ((x.loan.fees ?? []).length > 0 || x.loan.earlyInstallments === 'ON_DUE_DATE') return [];
+    const chs = x.loan.changes ?? [];
+    if (chs.some(c => c.forgiveRemaining || c.type === 'CANCEL')) return [];
+    if (
+      x.loan.billingModel === 'MONTHLY_ON_BALANCE'
+      && (x.loan.convention !== 'THIRTY_360' || chs.some(c => c.type === 'DUE_DATE' || c.type === 'FREQUENCY'))
+    ) return [];
+    const paidOn = x.due[between(1, 3)], backOn = plus(paidOn, between(1, 65));
+    const without = payAsAsked(x, backOn).deposits, bill = without.find(p => p.effectiveDate === paidOn && p.id[0] === 'P');
+    if (!bill) return [];
+    const backAmt = rnd(2) === 0 ? bill.amountCents : Math.max(100, Math.round(bill.amountCents * 0.4));
+    const twice = { ...bill, id: 'again' }, back = [{ id: 'R', effectiveDate: backOn, amountCents: backAmt }];
+    const withIt = byDay([...without, twice]);
+    const withBack = byDay([...without, { ...twice, refunds: back }]);
+    const kept = seen({ ...x.loan, deposits: withIt }, backOn);
+    const given = seen({ ...x.loan, deposits: withBack }, backOn);
+    if (kept.highlights.isPaidInFull || kept.summary.unallocatedOverpaymentCents > 0 || given.summary.unallocatedOverpaymentCents > 0) return [];
+    const skipDropped = r => r.warnings.some(w => w.code === 'SKIP_ALREADY_PAID');
+    if (skipDropped(kept) !== skipDropped(given)) return [];
+    const jump = given.summary.payoffQuoteCents - kept.summary.payoffQuoteCents;
+    return Math.abs(jump - backAmt) > 2
+      ? [`${usd(backAmt)} back on ${backOn}: payoff ${usd(kept.summary.payoffQuoteCents)} -> ${usd(given.summary.payoffQuoteCents)} (jump ${usd(jump)})`]
+      : [];
   },
 };
 if (old) LAWS['The same numbers as in the release before'] = x => {

@@ -39,7 +39,7 @@ jobs:
             TWINPENCILS_PROP_SCALE=10 TWINPENCILS_PROP_SEED="${SEED}" cargo test --locked --release --workspace
 
   nightly-kani-proofs:
-    name: "Nightly Kani Formal Proofs (--harness-timeout 120s)"
+    name: "Nightly Kani Formal Proofs (--harness-timeout 240s)"
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -56,7 +56,7 @@ jobs:
         run: |
           cargo install --locked kani-verifier --version 0.68.0
           cargo kani setup
-          cargo kani -Z unstable-options -p twinpencils-core --harness-timeout 120s
+          cargo kani -Z unstable-options -p twinpencils-core --harness-timeout 240s
 
   nightly-laws-on-every-event:
     name: "Nightly Laws on Every Event (WASM)"
