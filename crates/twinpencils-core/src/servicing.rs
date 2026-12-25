@@ -10970,8 +10970,8 @@ fn evaluate_servicing_loan_inner(
                         &mut dsi_wbp_state, &mut dsi_stretch_carry, &bill_dates, &mut bills, &mut dsi_prin_timeline,
                         &mut dated_fees, &mut accrual_lines,
                     )?;
-                    for mi in modify_idx..modify_events.len() {
-                        if modify_events[mi].eff > d {
+                    for (mi, mev) in modify_events.iter().enumerate().skip(modify_idx) {
+                        if mev.eff > d {
                             break;
                         }
                         if d >= dsi_cursor {
@@ -11980,8 +11980,8 @@ fn evaluate_servicing_loan_inner(
                     &mut dsi_wbp_state, &mut dsi_stretch_carry, &bill_dates, &mut bills, &mut dsi_prin_timeline,
                     &mut dated_fees, &mut accrual_lines,
                 )?;
-                for mi in modify_idx..modify_events.len() {
-                    if modify_events[mi].eff > d {
+                for (mi, mev) in modify_events.iter().enumerate().skip(modify_idx) {
+                    if mev.eff > d {
                         break;
                     }
                     if d >= dsi_cursor {
@@ -12477,7 +12477,8 @@ fn evaluate_servicing_loan_inner(
         // #187 Small #12: Track bills pre-assessed early inside `early_payment_window_days` so a full refund
         // before the bill's due date unwinds the premature whole-month interest assessment cleanly.
         // Tuple: (bi, prev_last_assessed, delta_ui, delta_ae, delta_ob, lines_start, lines_end, cap_idx, sa_idx, forgive_idx)
-        let mut mob_early_assessed: Vec<(usize, Ymd, i64, i64, i64, usize, usize, usize, usize, usize)> = Vec::new();
+        type MobEarlyAssessedEntry = (usize, Ymd, i64, i64, i64, usize, usize, usize, usize, usize);
+        let mut mob_early_assessed: Vec<MobEarlyAssessedEntry> = Vec::new();
         let mut mob_at_end_deferred_int = opening_at_end_int;
         let mut mob_at_end_released = false;
         if opening_next_bill_int > 0 {
@@ -13759,8 +13760,8 @@ fn evaluate_servicing_loan_inner(
                         &mut mob_bal_mod_history, &mut mob_paid_off_early, &mut dated_fees, &mut bills,
                         &bill_dates, &period_anchor_days, &is_io_bill, &mut accrual_lines,
                     )?;
-                    for mi in modify_idx..modify_events.len() {
-                        if modify_events[mi].eff > d {
+                    for (mi, mev) in modify_events.iter().enumerate().skip(modify_idx) {
+                        if mev.eff > d {
                             break;
                         }
                         advance_mob_to(
@@ -15072,8 +15073,8 @@ fn evaluate_servicing_loan_inner(
                     &mut mob_bal_mod_history, &mut mob_paid_off_early, &mut dated_fees, &mut bills,
                     &bill_dates, &period_anchor_days, &is_io_bill, &mut accrual_lines,
                 )?;
-                for mi in modify_idx..modify_events.len() {
-                    if modify_events[mi].eff > d {
+                for (mi, mev) in modify_events.iter().enumerate().skip(modify_idx) {
+                    if mev.eff > d {
                         break;
                     }
                     advance_mob_to(
@@ -16655,14 +16656,14 @@ fn evaluate_servicing_loan_inner(
                 // `ON_DUE_DATE` (#183), keep the refund's own day so waiting deposits settle cleanly.
                 let own_day = amort_paid_off || amort_post_near_payoff.is_some();
                 let counts_on = |i: usize| {
-                    if own_day || refund_counts_on[i] == forward_refunds[i].eff {
-                        forward_refunds[i].eff
-                    } else if input.early_installments == EarlyInstallmentRule::OnDueDate
-                        && forward_refunds[i].linked_dep_id.as_deref().is_some_and(|lid| {
-                            !deposit_traces
-                                .iter()
-                                .any(|t| t.deposit_id == lid && t.applied_as_of_snapshot)
-                        })
+                    if own_day
+                        || refund_counts_on[i] == forward_refunds[i].eff
+                        || (input.early_installments == EarlyInstallmentRule::OnDueDate
+                            && forward_refunds[i].linked_dep_id.as_deref().is_some_and(|lid| {
+                                !deposit_traces
+                                    .iter()
+                                    .any(|t| t.deposit_id == lid && t.applied_as_of_snapshot)
+                            }))
                     {
                         forward_refunds[i].eff
                     } else {
@@ -19146,14 +19147,14 @@ fn evaluate_servicing_loan_inner(
         loop {
             let own_day = amort_paid_off || amort_post_near_payoff.is_some();
             let counts_on = |i: usize| {
-                if own_day || refund_counts_on[i] == forward_refunds[i].eff {
-                    forward_refunds[i].eff
-                } else if input.early_installments == EarlyInstallmentRule::OnDueDate
-                    && forward_refunds[i].linked_dep_id.as_deref().is_some_and(|lid| {
-                        !deposit_traces
-                            .iter()
-                            .any(|t| t.deposit_id == lid && t.applied_as_of_snapshot)
-                    })
+                if own_day
+                    || refund_counts_on[i] == forward_refunds[i].eff
+                    || (input.early_installments == EarlyInstallmentRule::OnDueDate
+                        && forward_refunds[i].linked_dep_id.as_deref().is_some_and(|lid| {
+                            !deposit_traces
+                                .iter()
+                                .any(|t| t.deposit_id == lid && t.applied_as_of_snapshot)
+                        }))
                 {
                     forward_refunds[i].eff
                 } else {
@@ -24455,6 +24456,7 @@ fn release_payments_on_replaced_bills(
 /// `ADD_TO_PRINCIPAL`, or negative balance modification) rebuilds them (#175).
 /// Shifts cash between interest and principal on each affected bill, cascades freed excess onto later
 /// open bills first, and puts only leftover cash into `unallocated_excess_cents`.
+#[allow(clippy::too_many_arguments)]
 fn reconcile_amort_paid_ahead_after_prin_move(
     ev_date: Ymd,
     paid_before: &[(i64, i64, i64, i64, i64)],
