@@ -57,3 +57,34 @@ jobs:
           cargo install --locked kani-verifier --version 0.68.0
           cargo kani setup
           cargo kani -Z unstable-options -p twinpencils-core --harness-timeout 120s
+
+  nightly-laws-on-every-event:
+    name: "Nightly Laws on Every Event (WASM)"
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup pinned Rust toolchain (1.100.1 + wasm32)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.100.1"
+          targets: wasm32-unknown-unknown
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+
+      - name: Build path-remapped WASM and run laws-on-every-event
+        run: |
+          cargo install --locked wasm-bindgen-cli --version 0.2.130
+          cargo install --locked wasm-pack --version 0.15.2
+          RUSTFLAGS="--remap-path-prefix=${HOME}=/home-redacted --remap-path-prefix=${GITHUB_WORKSPACE}=/src --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/registry/src=/cargo-registry" \
+            CARGO_TARGET_DIR=target/wasm-dist \
+            wasm-pack build crates/twinpencils-wasm --release --target web --no-opt --mode no-install --out-dir ../../dist/wasm-pkg-out
+          node scripts/stage-npm-packages.mjs --wasm-dir dist/wasm-pkg-out
+          SEED="$(date -u +%Y%m%d)" N=20 TWINPENCILS_PKG="${PWD}/packages/twinpencils-core/index.mjs" \
+            node --test scripts/ci/laws-on-every-event.test.mjs

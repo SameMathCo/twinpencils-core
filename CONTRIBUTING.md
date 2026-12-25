@@ -20,7 +20,9 @@ We welcome bug reports, calculation edge cases, conformance vectors, documentati
    cargo build --release -p twinpencils-cli
    ./target/release/twinpencils-cli conformance
    node --test conformance/comparator.test.mjs conformance/references.test.mjs
+   node scripts/ci/run-reports.mjs --package <your unpacked npm package>
    ```
+   Maintainers and agents run the full list in [`GEMINI.md`](https://github.com/SameMathCo/twinpencils-core/blob/main/GEMINI.md#3-verification--negativeadversarial-test-expansion). What to test is in [`docs/QA.md`](https://github.com/SameMathCo/twinpencils-core/blob/main/docs/QA.md).
 3. **Wire-contract stability:** Never silently alter `fixed-monthly.v1`, `transaction-log.v1`, `validation-result.v1`, `fee-ledger.v1`, or `proof-certificate.v1` semantics, failure precedence, or schema `$id` URIs. Breaking contract changes require a new version identifier.
 4. **Keep private/app layers out of scope:** This repository covers the core engine, thin bindings, CLI, specifications, conformance tests, and formal proof specs only.
 

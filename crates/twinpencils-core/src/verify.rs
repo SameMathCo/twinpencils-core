@@ -87,6 +87,9 @@ pub struct Loan {
     /// Optional early-payment window in days for `MONTHLY_ON_BALANCE` (#44; defaults to 15 when omitted).
     #[serde(default)]
     pub early_payment_window_days: Option<u32>,
+    /// `MONTHLY_ON_BALANCE` only: `'RECEIVED'` (default) or `'DUE_DATE'` (#178).
+    #[serde(default)]
+    pub regular_payments_count_from: Option<crate::servicing::RegularPaymentCountRule>,
 }
 
 impl Default for Loan {
@@ -112,6 +115,7 @@ impl Default for Loan {
             rate_changes: Vec::new(),
             fees: Vec::new(),
             early_payment_window_days: None,
+            regular_payments_count_from: None,
         }
     }
 }
@@ -338,15 +342,25 @@ fn loan_rate_millionths(loan: &Loan) -> Result<i64, String> {
 }
 
 fn parse_rate_changes(segments: &[DsiRateSegment]) -> Result<Vec<(Ymd, i64)>, String> {
-    let mut out = Vec::with_capacity(segments.len());
-    for seg in segments {
+    let mut out: Vec<(Ymd, usize, i64)> = Vec::with_capacity(segments.len());
+    for (idx, seg) in segments.iter().enumerate() {
         let d = Ymd::parse(&seg.effective_date)
             .ok_or_else(|| format!("Invalid rateChange effectiveDate: {}", seg.effective_date))?;
         let rm = resolve_rate_millionths(seg.annual_rate_bps, seg.annual_rate_pct)?;
-        out.push((d, rm));
+        out.push((d, idx, rm));
     }
-    out.sort_by_key(|(d, _)| *d);
-    Ok(out)
+    out.sort_by_key(|&(d, idx, _)| (d, idx));
+    let mut dedup: Vec<(Ymd, i64)> = Vec::with_capacity(out.len());
+    for (d, _, rm) in out {
+        if let Some(last) = dedup.last_mut() {
+            if last.0 == d {
+                last.1 = rm;
+                continue;
+            }
+        }
+        dedup.push((d, rm));
+    }
+    Ok(dedup)
 }
 
 #[derive(Clone)]
@@ -425,6 +439,13 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
 
     let billing_model = loan.billing_model.unwrap_or(BillingModel::Amortized);
     let rounding_mode = loan.rounding_mode.unwrap_or(RoundingMode::RoundHalfEven);
+    if loan.regular_payments_count_from == Some(crate::servicing::RegularPaymentCountRule::DueDate)
+        && billing_model != BillingModel::MonthlyOnBalance
+    {
+        return Err(
+            "regularPaymentsCountFrom: 'DUE_DATE' is only supported for MONTHLY_ON_BALANCE".into(),
+        );
+    }
     let mut fee_states = parse_verify_fees(&loan.fees)?;
 
     if billing_model == BillingModel::DailySimpleInterest {
@@ -632,10 +653,22 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
         let mut last_assessed = start_date;
         let mut paid_early = false;
         let mut out = Vec::with_capacity(deposits.len());
+        let mob_due_date_mode =
+            loan.regular_payments_count_from == Some(crate::servicing::RegularPaymentCountRule::DueDate);
+        let mut open_billed_prin = 0i64;
+        let mob_basis = |b: i64, ob: i64, nbi: usize| -> i64 {
+            if !mob_due_date_mode || nbi >= due_dates.len() {
+                b
+            } else {
+                (b - ob).max(0)
+            }
+        };
 
-        let assess_one = |due_d: Ymd, p: i64, ui: &mut i64, last_a: &mut Ymd| -> Result<(), String> {
+        let assess_one = |bi: usize, due_d: Ymd, p: i64, bill_rem_bi: i64, ui: &mut i64, last_a: &mut Ymd, ob: &mut i64| -> Result<(), String> {
             let period_start = *last_a;
-            if p > 0 {
+            let basis = if mob_due_date_mode { (p - *ob).max(0) } else { p };
+            let mut assessed = 0i64;
+            if basis > 0 {
                 // Issue #56: use rate active at period start (never reach back over prior month)
                 let rate_m = rate_changes
                     .iter()
@@ -643,14 +676,20 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
                     .find(|(d, _)| *d <= period_start)
                     .map(|(_, r)| *r)
                     .unwrap_or(base_rate_m);
-                let num = (p as i128)
+                let num = (basis as i128)
                     .checked_mul(rate_m as i128)
                     .ok_or_else(|| "verify MONTHLY_ON_BALANCE interest overflow".to_string())?;
                 let monthly_int = crate::i128_to_i64_checked(
                     round_rational(num, 12_000_000i128, rounding_mode),
                     "verifyMobMonthlyInt",
                 )?;
+                assessed = monthly_int;
                 *ui = checked_add_i64(*ui, monthly_int, "verifyMobUnpaidInt")?;
+            }
+            if mob_due_date_mode && bi + 1 < due_dates.len() {
+                let open_bill_pi = bill_rem_bi.max(0);
+                let bill_prin_part = (open_bill_pi - assessed).max(0).min(basis);
+                *ob = checked_add_i64(*ob, bill_prin_part, "verifyMobOpenBilledPrin")?.min(p);
             }
             *last_a = due_d;
             Ok(())
@@ -658,15 +697,17 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
 
         for (eff, p, amt_cents) in deposits {
             while !paid_early && next_bi < due_dates.len() && due_dates[next_bi] <= eff {
-                let due_d = due_dates[next_bi];
+                let bi = next_bi;
+                let due_d = due_dates[bi];
                 next_bi += 1;
-                assess_one(due_d, bal, &mut unpaid_int, &mut last_assessed)?;
+                assess_one(bi, due_d, bal, bill_rem[bi], &mut unpaid_int, &mut last_assessed, &mut open_billed_prin)?;
             }
 
             // Issue #63: principal-only payment skips payoff/early-window & fee/interest allocation
             if p.principal_only {
                 let alloc_prin = amt_cents.min(bal);
                 bal -= alloc_prin;
+                open_billed_prin = open_billed_prin.min(bal);
                 if bal == 0 && unpaid_int <= 0 {
                     paid_early = true;
                 }
@@ -695,7 +736,8 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
             let mut overdue_part = 0i64;
             // Issue #49 & #55: Compare against payoff quote BEFORE early-window/regular logic!
             if !paid_early && bal > 0 {
-                let stub = if eff > last_assessed {
+                let stub_basis = mob_basis(bal, open_billed_prin, next_bi);
+                let stub = if eff > last_assessed && stub_basis > 0 {
                     let sr = rate_changes
                         .iter()
                         .rev()
@@ -703,7 +745,7 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
                         .map(|(_, r)| *r)
                         .unwrap_or(base_rate_m);
                     accrue_across_rates_exact(
-                        bal,
+                        stub_basis,
                         last_assessed,
                         eff,
                         sr,
@@ -745,9 +787,10 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
                         .map(|(&r, _)| r.max(0))
                         .sum();
                     if in_early_win && unpaid_int <= 0 && overdue_bills == 0 {
-                        let due_d = due_dates[next_bi];
+                        let bi = next_bi;
+                        let due_d = due_dates[bi];
                         next_bi += 1;
-                        assess_one(due_d, bal, &mut unpaid_int, &mut last_assessed)?;
+                        assess_one(bi, due_d, bal, bill_rem[bi], &mut unpaid_int, &mut last_assessed, &mut open_billed_prin)?;
                     } else if in_early_win {
                         let need = (fees_due_now + unpaid_int.max(0)).max(overdue_bills);
                         if amt_cents > need {
@@ -765,9 +808,10 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
                         break;
                     }
                     rem += amt_cents - overdue_part;
-                    let due_d = due_dates[next_bi];
+                    let bi = next_bi;
+                    let due_d = due_dates[bi];
                     next_bi += 1;
-                    assess_one(due_d, bal, &mut unpaid_int, &mut last_assessed)?;
+                    assess_one(bi, due_d, bal, bill_rem[bi], &mut unpaid_int, &mut last_assessed, &mut open_billed_prin)?;
                 }
                 for f in &mut fee_states {
                     if rem <= 0 {
@@ -788,6 +832,7 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
 
                 let pp = rem.min(bal);
                 bal -= pp;
+                open_billed_prin = (open_billed_prin - pp).max(0).min(bal);
                 alloc_prin += pp;
                 rem -= pp;
             }
@@ -2637,6 +2682,7 @@ pub fn verify_servicing_loan_case(
         rate_changes: Vec::new(),
         fees: loan_in.fees.clone(),
         early_payment_window_days: loan_in.early_payment_window_days,
+        regular_payments_count_from: Some(loan_in.regular_payments_count_from),
     };
 
     Ok(VerifiedLoan {

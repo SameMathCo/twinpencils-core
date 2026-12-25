@@ -54,10 +54,12 @@ jobs:
       - name: Lint workspace with Clippy (-D warnings)
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
-      - name: Run workspace Rust unit tests (debug, release, and overflow-checks=off)
+      - name: Run workspace Rust unit tests (debug, release, extra seed, and overflow-checks=off)
         run: |
           cargo test --locked --workspace
           cargo test --locked --release --workspace
+          TWINPENCILS_PROP_SCALE=10 TWINPENCILS_PROP_SEED="$(date -u +%Y%m%d)" \
+            cargo test --locked --release -p twinpencils-core --test property_scale_suite
           RUSTFLAGS="-C overflow-checks=off" CARGO_TARGET_DIR=target/test-no-ovf \
             cargo test --locked --release --workspace
 
@@ -265,6 +267,8 @@ jobs:
           node scripts/ci/test-doc-links.mjs --repo . --unpacked dist/unpacked
           node scripts/ci/verify-apache2-candidate.mjs --repo . --unpacked dist/unpacked --allow-publish-enabled
           node scripts/ci/test-overflow-boundaries.mjs --npm-core dist/unpacked/npm-core --cli-bin "$CLI_BIN"
+          node scripts/ci/run-reports.mjs --package dist/unpacked/npm-core
+          SEED=20261224 N=3 TWINPENCILS_PKG="${PWD}/dist/unpacked/npm-core/index.mjs" node --test scripts/ci/laws-on-every-event.test.mjs
 
   # ---------------------------------------------------------------------------
   # G6: Node 20/22/24 Runtime Modes & Worker Threads

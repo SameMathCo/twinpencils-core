@@ -172,6 +172,37 @@ pub struct DsiReport {
     pub steps: Vec<DsiStep>,
 }
 
+/// Normalize rate changes: stable-sort by date (last entry wins on same day) and strip no-op
+/// entries whose rate equals the active rate immediately before that date so rounding stretches
+/// are never split unnecessarily (prevents ±1¢ `round(a)+round(b) != round(a+b)` drift).
+pub(crate) fn normalize_rate_changes(base_rate_m: i64, rates: &[(Ymd, i64)]) -> Vec<(Ymd, i64)> {
+    let mut sorted: Vec<(Ymd, usize, i64)> = rates
+        .iter()
+        .enumerate()
+        .map(|(i, &(d, r))| (d, i, r))
+        .collect();
+    sorted.sort_by_key(|&(d, i, _)| (d, i));
+    let mut deduped: Vec<(Ymd, i64)> = Vec::with_capacity(sorted.len());
+    for (d, _, r) in sorted {
+        if let Some(last) = deduped.last_mut() {
+            if last.0 == d {
+                last.1 = r;
+                continue;
+            }
+        }
+        deduped.push((d, r));
+    }
+    let mut out: Vec<(Ymd, i64)> = Vec::with_capacity(deduped.len());
+    let mut prev_r = base_rate_m;
+    for (d, r) in deduped {
+        if r != prev_r || (out.is_empty() && r != base_rate_m) {
+            out.push((d, r));
+            prev_r = r;
+        }
+    }
+    out
+}
+
 /// Accrue exact interest over `[from, to)` honoring any mid-interval rate changes,
 /// exact rate millionths (sub-basis-point rates), optional ICMA anchor day & frequency,
 /// and optional accrual-stretch trace recording.
@@ -230,6 +261,9 @@ pub(crate) fn accrue_across_rates_exact(
 
     for &(rc_date, rc_rate) in rate_changes_millionths {
         if rc_date > cursor && rc_date < to {
+            if rc_rate == active_rate {
+                continue;
+            }
             let seg = try_interest_cents_exact(
                 principal_cents,
                 active_rate,
@@ -379,14 +413,32 @@ pub(crate) fn accrue_across_rates_and_anchors_with_carry(
             .unwrap_or(base_rate_millionths)
     };
 
-    // Outer splits: ONLY rate changes (preserves split-period rounding spec without due-date splits, #71!)
-    let mut rate_cuts: Vec<Ymd> = rate_changes_millionths
+    // Outer splits: ONLY real rate changes (skip no-op entries matching the active rate to avoid ±1¢ split drift).
+    let mut rate_cuts: Vec<Ymd> = Vec::new();
+    let mut cur_r_scan = rate_at(from);
+    let mut rc_sorted: Vec<(Ymd, usize, i64)> = rate_changes_millionths
         .iter()
-        .map(|&(d, _)| d)
-        .filter(|&d| d > from && d < to)
+        .enumerate()
+        .filter(|(_, &(d, _))| d > from && d < to)
+        .map(|(i, &(d, r))| (d, i, r))
         .collect();
-    rate_cuts.sort();
-    rate_cuts.dedup();
+    rc_sorted.sort_by_key(|&(d, i, _)| (d, i));
+    let mut rc_dedup: Vec<(Ymd, i64)> = Vec::with_capacity(rc_sorted.len());
+    for (d, _, r) in rc_sorted {
+        if let Some(last) = rc_dedup.last_mut() {
+            if last.0 == d {
+                last.1 = r;
+                continue;
+            }
+        }
+        rc_dedup.push((d, r));
+    }
+    for (d, r) in rc_dedup {
+        if r != cur_r_scan {
+            rate_cuts.push(d);
+            cur_r_scan = r;
+        }
+    }
     rate_cuts.push(to);
 
     let mut cur = from;
@@ -997,7 +1049,7 @@ pub fn replay_dsi_loan(input: &DsiInput) -> Result<DsiReport, String> {
         let rm = resolve_rate_millionths(rc.annual_rate_bps, rc.annual_rate_pct)?;
         rates.push((d, rm));
     }
-    rates.sort_by_key(|(d, _)| *d);
+    rates = normalize_rate_changes(base_rate_m, &rates);
 
     let mut payments: Vec<(Ymd, usize, &DsiReceipt)> = Vec::with_capacity(input.payments.len());
     for (idx, p) in input.payments.iter().enumerate() {
@@ -1301,7 +1353,7 @@ pub fn evaluate_dsi_three_view(input: &DsiReamortInput) -> Result<DsiReamortRepo
         let rm = resolve_rate_millionths(rc.annual_rate_bps, rc.annual_rate_pct)?;
         rates_m.push((d, rm));
     }
-    rates_m.sort_by_key(|(d, _)| *d);
+    rates_m = normalize_rate_changes(base_rate_m, &rates_m);
 
     let mut receipts: Vec<(Ymd, usize, &DsiReceipt)> = Vec::new();
     for (idx, p) in input.payments.iter().enumerate() {

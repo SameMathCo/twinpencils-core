@@ -118,7 +118,7 @@ fn issue_161_q1_mid_period_credit_lowers_principal_immediately_and_hands_off() {
             957_916,
             959_816,
         ),
-        ("AMORTIZED", json!({}), 956_333, 956_333, 957_927, 960_000),
+        ("AMORTIZED", json!({}), 956_333, 956_333, 957_927, 959_840),
     ];
 
     for (model, opts, p_20, po_20, po_25, po_01) in cases {

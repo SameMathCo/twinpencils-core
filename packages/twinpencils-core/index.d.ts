@@ -63,6 +63,7 @@ export type AccrualStartConvention =
   | 'BOTH_ENDPOINTS_EXCLUSIVE';
 
 export type BillingModel = 'AMORTIZED' | 'DAILY_SIMPLE_INTEREST' | 'MONTHLY_ON_BALANCE';
+export type RegularPaymentCountRule = 'RECEIVED' | 'DUE_DATE';
 export type AllocationStrategy = 'FIFO' | 'LIFO' | 'CUSTOM_ORDER' | 'EQUAL_DISTRIBUTION';
 export type PaymentFrequency = 'MONTHLY' | 'SEMI_MONTHLY' | 'BI_WEEKLY' | 'WEEKLY';
 export type DsiInterestRoundingRule = 'PER_PAYMENT' | 'WITHIN_BILLING_PERIOD' | 'KEEP_FRACTION';
@@ -220,6 +221,8 @@ export interface Loan {
   startDate: string;
   payments: LoanPayment[];
   billingModel?: BillingModel;
+  /** `MONTHLY_ON_BALANCE` only (#178): `'RECEIVED'` (default) or `'DUE_DATE'` (scheduled principal leaves interest basis on its due date). */
+  regularPaymentsCountFrom?: RegularPaymentCountRule;
   convention?: DayCountConvention;
   roundingMode?: RoundingMode;
   contractPaymentCents?: number;
@@ -1005,6 +1008,13 @@ export interface ServicingOpeningUnpaidBill {
   pastDueSince?: string;
 }
 
+export interface ServicingOpeningPrepaidPeriod {
+  periodStart: string;
+  dueDate: string;
+  openingBalanceCents: number;
+  paidInterestCents: number;
+}
+
 export interface ServicingOpeningState {
   asOf: string;
   principalCents: number;
@@ -1045,6 +1055,23 @@ export interface ServicingOpeningState {
   regularPaymentCents?: number;
   /** Pure single-period scheduled interest of the first future `AMORTIZED` bill when a mid-period balance/rate change rebuilt it before handoff (#158). */
   currentPeriodScheduledInterestCents?: number;
+  /** `MONTHLY_ON_BALANCE` (#168): the rate the open month counts at when the contract rate changed inside that month. */
+  currentPeriodAnnualRatePct?: number;
+  /** `DAILY_SIMPLE_INTEREST` (#168): part of `unpaidInterestCents` earned since the last due date. */
+  currentPeriodUnpaidInterestCents?: number;
+  /** `AMORTIZED` (#168 Case 8): future bills fully paid ahead of their due date before handoff. */
+  prepaidFuturePeriods?: ServicingOpeningPrepaidPeriod[];
+  /** Changes agreed before the handoff for a bill after it (#169). */
+  pendingChanges?: ServicingChange[];
+  /** `MONTHLY_ON_BALANCE` with `regularPaymentsCountFrom: 'DUE_DATE'` (#178): billed principal already stepped out of the interest basis. */
+  openBilledPrincipalCents?: number;
+  addedInterestCents?: number;
+  /** `MONTHLY_ON_BALANCE`: billing frequency of the open transition period when a `FREQUENCY` change took effect mid-period. */
+  currentPeriodPaymentFrequency?: PaymentFrequency;
+  /** Active payment frequency in force as of `asOf` (e.g. after a `FREQUENCY` change), carried across handoffs (#187). */
+  paymentFrequency?: PaymentFrequency;
+  /** `MONTHLY_ON_BALANCE`: true when the open transition period (e.g. after mid-month `MODIFY`/`FREQUENCY`) is billed by days without a whole-period cap. */
+  currentPeriodForcedByDays?: boolean;
 }
 
 export type ServicingChange =
@@ -1320,6 +1347,8 @@ export interface ServicingLoanInput {
   originationFeeRebateMethod?: OriginationFeeRebateMethod;
   contractPaymentCents?: number | null;
   billingModel: BillingModel;
+  /** `MONTHLY_ON_BALANCE` only (#178): when regular payments leave the interest-bearing balance (`'RECEIVED'` default, or `'DUE_DATE'`). */
+  regularPaymentsCountFrom?: RegularPaymentCountRule;
   allocationStrategy: AllocationStrategy;
   convention: DayCountConvention;
   roundingMode: RoundingMode;
@@ -1476,6 +1505,8 @@ export interface DepositAllocationTrace {
 
 export interface ServicingHighlights {
   billingModel: BillingModel;
+  /** `MONTHLY_ON_BALANCE` only (#178): when regular payments leave the interest-bearing balance (`'RECEIVED'` default, or `'DUE_DATE'`). */
+  regularPaymentsCountFrom?: RegularPaymentCountRule;
   allocationStrategy: AllocationStrategy;
   isPaidInFull: boolean;
   paidOffDate?: string;
@@ -1689,6 +1720,8 @@ export declare function generatePayoffSchedule(input: ServicingLoanInput, fromDa
 export interface CompareInterestMethodRule {
   label?: string;
   billingModel?: BillingModel;
+  /** `MONTHLY_ON_BALANCE` only (#178): `'RECEIVED'` (default) or `'DUE_DATE'` (scheduled principal leaves interest basis on its due date). */
+  regularPaymentsCountFrom?: RegularPaymentCountRule;
   convention?: DayCountConvention;
   roundingMode?: RoundingMode;
   earlyPaymentWindowDays?: number;

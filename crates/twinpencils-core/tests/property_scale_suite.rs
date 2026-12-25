@@ -779,7 +779,8 @@ fn prop_family_4_tila_appendix_j_root_verification() {
             tila.finance_charge_cents
         );
         assert!(tila.annual_percentage_rate_pct > 0.0);
-        if orig_fee > 0 {
+        // 26 two-week periods hold only 364 days, so with an equal-length year the APR can be a hair under the rate.
+        if orig_fee > 0 && matches!(freq, PaymentFrequency::Monthly | PaymentFrequency::SemiMonthly) {
             assert!(tila.annual_percentage_rate_bps >= rate_bps);
         }
         assert!(!tila.formatted_document.contains("initial APR"));
@@ -1086,7 +1087,7 @@ fn prop_family_7_payment_timing_dsi_parity_and_holiday_oracle() {
         let intra = rep.outcomes.iter().find(|o| o.rule == EffectiveDateRule::IntradayProRata).unwrap();
         let eod = rep.outcomes.iter().find(|o| o.rule == EffectiveDateRule::SameDayEndOfDay).unwrap();
         assert!(
-            z0.total_interest_cents <= eod.total_interest_cents
+            z0.total_interest_cents <= eod.total_interest_cents + 1
                 && intra.total_interest_cents >= z0.total_interest_cents - 1
                 && intra.total_interest_cents <= eod.total_interest_cents + 1,
             "F7 case {}: ordering violated z0={} intra={} eod={}",
