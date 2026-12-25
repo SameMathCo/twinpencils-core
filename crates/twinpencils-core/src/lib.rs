@@ -27,18 +27,29 @@ pub mod verify;
 /// use raw JSON / `BigInt` parsing or lower principals when exact micro-cent JS integers are required.
 pub const MAX_MONETARY_CENTS: i64 = 100_000_000_000_000;
 
+#[inline]
+fn overflow_err(label: &str) -> String {
+    #[cfg(kani)]
+    {
+        let _ = label;
+        String::new()
+    }
+    #[cfg(not(kani))]
+    {
+        format!("{label} overflows signed 64-bit integer bounds")
+    }
+}
+
 pub(crate) fn i128_to_i64_checked(value: i128, label: &str) -> Result<i64, String> {
-    i64::try_from(value).map_err(|_| format!("{label} overflows signed 64-bit integer bounds"))
+    i64::try_from(value).map_err(|_| overflow_err(label))
 }
 
 pub(crate) fn checked_add_i64(a: i64, b: i64, label: &str) -> Result<i64, String> {
-    a.checked_add(b)
-        .ok_or_else(|| format!("{label} overflows signed 64-bit integer bounds"))
+    a.checked_add(b).ok_or_else(|| overflow_err(label))
 }
 
 pub(crate) fn checked_sub_i64(a: i64, b: i64, label: &str) -> Result<i64, String> {
-    a.checked_sub(b)
-        .ok_or_else(|| format!("{label} overflows signed 64-bit integer bounds"))
+    a.checked_sub(b).ok_or_else(|| overflow_err(label))
 }
 
 #[cfg(test)]
