@@ -41,6 +41,23 @@ impl Ymd {
     }
 
     pub fn to_iso(self) -> String {
+        if (0..=9999).contains(&self.year) && self.month <= 99 && self.day <= 99 {
+            let y = self.year as u32;
+            let m = self.month;
+            let d = self.day;
+            let mut s = String::with_capacity(10);
+            s.push((b'0' + ((y / 1000) % 10) as u8) as char);
+            s.push((b'0' + ((y / 100) % 10) as u8) as char);
+            s.push((b'0' + ((y / 10) % 10) as u8) as char);
+            s.push((b'0' + (y % 10) as u8) as char);
+            s.push('-');
+            s.push((b'0' + (m / 10)) as char);
+            s.push((b'0' + (m % 10)) as char);
+            s.push('-');
+            s.push((b'0' + (d / 10)) as char);
+            s.push((b'0' + (d % 10)) as char);
+            return s;
+        }
         format!("{:04}-{:02}-{:02}", self.year, self.month, self.day)
     }
 

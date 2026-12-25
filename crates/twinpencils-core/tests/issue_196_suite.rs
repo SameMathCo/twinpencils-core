@@ -4,10 +4,13 @@
 
 use serde_json::{json, Value};
 use twinpencils_core::bigint::{half_even_big, BigUint};
+use twinpencils_core::date::Ymd;
 use twinpencils_core::fixed_monthly::{
     try_level_payment_cents_millionths,
 };
-use twinpencils_core::formal_proofs::{certify_servicing_loan, verify_servicing_report_invariants};
+use twinpencils_core::formal_proofs::{
+    certify_servicing_loan, verify_fixed_schedule_conservation, verify_servicing_report_invariants,
+};
 use twinpencils_core::servicing::{evaluate_servicing_loan, ServicingLoanInput};
 use twinpencils_core::MAX_MONETARY_CENTS;
 
@@ -796,5 +799,70 @@ fn bug_d_temp_scra_until_bound_and_carried_handoff_parity() {
                 "{model}/{conv} DPD mismatch on {d}"
             );
         }
+    }
+}
+
+#[test]
+fn fixed_monthly_zero_rate_and_date_to_iso_fast_path_parity() {
+    // 1. Zero-rate i128 fast path matches BigUint half-even division across edge principals and terms.
+    let zero_principals = [1i64, 2, 3, 5, 7, 100, 101, 100_001, 999_999, MAX_MONETARY_CENTS];
+    let zero_terms = [1u32, 2, 3, 4, 6, 7, 12, 360, 480];
+    for p in zero_principals {
+        for n in zero_terms {
+            let fast = try_level_payment_cents_millionths(p, 0, n).expect("zero-rate fast path ok");
+            let exact = half_even_big(&BigUint::from_u64(p as u64), &BigUint::from_u64(n as u64))
+                .to_i64()
+                .expect("BigUint fits i64");
+            assert_eq!(fast, exact, "zero-rate mismatch for p={p}, n={n}");
+        }
+    }
+
+    // 2. Term 1 and 2 closed-form i128 fast paths match exact BigUint annuity formula.
+    let rates = [1i64, 100, 119_870, 1_200_000, 10_000_000];
+    for p in [1i64, 100, 101, 500, 1_000, 1_000_000] {
+        for r in rates {
+            for t in [1u32, 2] {
+                let fast = try_level_payment_cents_millionths(p, r, t).expect("term 1/2 fast path ok");
+                let pb = BigUint::from_u64(p as u64);
+                let rn = BigUint::from_u64(r as u64);
+                let rd = BigUint::from_u64(12_000_000);
+                let growth = rd.add(&rn).pow(t);
+                let base_pow = rd.pow(t);
+                let num = pb.mul(&rn).mul(&growth);
+                let den = rd.mul(&growth.sub(&base_pow));
+                let exact = half_even_big(&num, &den).to_i64().expect("BigUint fits i64");
+                assert_eq!(fast, exact, "term={t} annuity mismatch for p={p}, r={r}");
+            }
+        }
+    }
+
+    // 3. Conservation check across symbolic Kani corner values.
+    let start = Ymd::new(2025, 1, 1).unwrap();
+    for p in [100i64, 101, 500, 1_000] {
+        for bps in [0i64, 1, 599, 1_200] {
+            for term in [1u32, 2] {
+                assert!(
+                    verify_fixed_schedule_conservation(start, p, bps, term),
+                    "conservation failed for p={p}, bps={bps}, term={term}"
+                );
+            }
+        }
+    }
+
+    // 4. Loop-free Ymd::to_iso fast path (and fallback outside 0..=9999) matches format!().
+    let dates = [
+        (0, 1, 1),
+        (9, 9, 9),
+        (99, 12, 31),
+        (999, 2, 28),
+        (2000, 2, 29),
+        (2025, 1, 1),
+        (9999, 12, 31),
+        (-1, 1, 1),
+        (10000, 1, 1),
+    ];
+    for (y, m, d) in dates {
+        let ymd = Ymd { year: y, month: m, day: d };
+        assert_eq!(ymd.to_iso(), format!("{:04}-{:02}-{:02}", y, m, d));
     }
 }
