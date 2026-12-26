@@ -59,9 +59,47 @@ fn measuring_day(payment: Ymd, series: &[Ymd]) -> u8 {
     }
 }
 
-/// Compute Regulation Z Appendix J `(b)(5)` full unit periods `t` and fractional unit period `f in [0, 1)`
-/// from consummation `start` to `payment` across the full payment `series`.
-fn unit_periods_appendix_j(start: Ymd, payment: Ymd, series: &[Ymd], periods_per_year: f64) -> (u32, f64) {
+/// True when `series` pays regularly on the same two days of every month, about half a month apart
+/// (e.g. 1st and 16th, 15th and last day, or 12th and 28th across February). Rejects length < 2,
+/// duplicate or non-increasing dates, and moved due dates such as 28 -> 31 or 31 -> 30.
+fn is_twice_a_month(series: &[Ymd]) -> bool {
+    if series.len() < 2 || !series.windows(2).all(|w| w[0] < w[1]) {
+        return false;
+    }
+    let is_last = |d: Ymd| d.day == days_in_month(d.year, d.month);
+    let months = |a: Ymd, b: Ymd| 12 * (b.year - a.year) + b.month as i32 - a.month as i32;
+    let parity_target_range = |sub: &[Ymd]| -> Option<(i32, i32)> {
+        if !sub.windows(2).all(|w| months(w[0], w[1]) == 1) {
+            return None;
+        }
+        let max_d = sub.iter().map(|d| d.day).max()?;
+        if !sub.iter().all(|d| d.day == max_d.min(days_in_month(d.year, d.month))) {
+            return None;
+        }
+        if sub.len() == 1 && sub[0].month == 2 && is_last(sub[0]) {
+            Some((sub[0].day as i32, 30))
+        } else {
+            let t = max_d.min(30) as i32;
+            Some((t, t))
+        }
+    };
+    let even: Vec<Ymd> = series.iter().copied().step_by(2).collect();
+    let odd: Vec<Ymd> = series.iter().copied().skip(1).step_by(2).collect();
+    let (Some((e_lo, e_hi)), Some((o_lo, o_hi))) = (parity_target_range(&even), parity_target_range(&odd)) else {
+        return false;
+    };
+    (e_lo..=e_hi).any(|te| {
+        (o_lo..=o_hi).any(|to| {
+            series.windows(2).enumerate().all(|(i, w)| {
+                let (ta, tb) = if i % 2 == 0 { (te, to) } else { (to, te) };
+                (13..=17).contains(&(30 * months(w[0], w[1]) + tb - ta))
+            })
+        })
+    })
+}
+
+/// Non-recursive Appendix J `(b)(5)` unit-period measurement directly from `start` to `payment`.
+fn unit_periods_from_start(start: Ymd, payment: Ymd, series: &[Ymd], periods_per_year: f64) -> (u32, f64) {
     if payment <= start {
         return (0, 0.0);
     }
@@ -105,6 +143,29 @@ fn unit_periods_appendix_j(start: Ymd, payment: Ymd, series: &[Ymd], periods_per
     }
     let units = days as f64 * periods_per_year / 365.0;
     (units.floor() as u32, units.fract().clamp(0.0, 1.0 - 1e-12))
+}
+
+/// Compute Regulation Z Appendix J `(b)(5)` full unit periods `t` and fractional unit period `f in [0, 1)`
+/// from consummation `start` to `payment` across the full payment `series`.
+fn unit_periods_appendix_j(start: Ymd, payment: Ymd, series: &[Ymd], periods_per_year: f64) -> (u32, f64) {
+    if payment <= start {
+        return (0, 0.0);
+    }
+    // Appendix J (c)(1): for regular twice-a-month payments, measure the first payment from `start`
+    // using its even-parity measuring day, and place every payment k (including k=0) at (t0 + k, f0).
+    // Requires series[0] >= start so pre-advance payments aren't shifted by clamping.
+    if (periods_per_year - 24.0).abs() < 1e-9
+        && series.len() >= 2
+        && series[0] >= start
+        && is_twice_a_month(series)
+    {
+        if let Some(k) = series.iter().position(|&d| d == payment) {
+            let same_day: Vec<Ymd> = series.iter().copied().step_by(2).collect();
+            let (t0, f0) = unit_periods_from_start(start, series[0], &same_day, periods_per_year);
+            return (t0 + k as u32, f0);
+        }
+    }
+    unit_periods_from_start(start, payment, series, periods_per_year)
 }
 
 /// Appendix J (b)(4)(ii) and (b)(5)(v) to (vii): one advance repaid by one payment. The unit-period is the term of

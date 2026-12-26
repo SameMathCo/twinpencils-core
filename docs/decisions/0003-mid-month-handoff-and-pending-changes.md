@@ -23,7 +23,7 @@ Handing a loan off on any `snapshotDate` via `closingSnapshot` → `opening` mus
 
 ## Where it comes from
 
-Law 2 in [`docs/QA.md`](../QA.md#1-the-laws-every-loan-has-to-keep) (handoff invariance).
+Our decision (SameMathCo), enforcing Law 2 in [`docs/QA.md`](../QA.md#1-the-laws-every-loan-has-to-keep) (handoff invariance). We found no public source specifying mid-month servicing hand-off snapshots for unsecured consumer loans.
 
 ## Example, worked by hand
 

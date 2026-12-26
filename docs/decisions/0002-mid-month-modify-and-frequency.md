@@ -10,7 +10,7 @@ When a `MODIFY` or `FREQUENCY` change takes effect on a date `eff` inside a bill
 
 ## Where it comes from
 
-Conservation of accrued interest (Law 5 in [`docs/QA.md`](../QA.md#1-the-laws-every-loan-has-to-keep)) and option distinctness (Law 10: every choice of `MODIFY.unpaidInterest` changes the numbers in every model).
+Our decision (SameMathCo), enforcing conservation of accrued interest (Law 5 in [`docs/QA.md`](../QA.md#1-the-laws-every-loan-has-to-keep)) and option distinctness (Law 10: every choice of `MODIFY.unpaidInterest` changes the numbers in every model). We found no single public source governing unsecured consumer-loan mid-month modifications directly; the closest state refinancing rules are Illinois ([38 IAC 110.80(d)](https://www.law.cornell.edu/regulations/illinois/Ill-Admin-Code-tit-38-SS-110.80)) and Florida ([Fla. Stat. § 516.031(5)](https://m.flsenate.gov/Statutes/516.031), at most 60 days of unpaid interest).
 
 ## Example, worked by hand
 

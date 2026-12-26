@@ -1,5 +1,5 @@
 //! Canonical day-count calendars (ACTUAL/ACTUAL ISDA cross-year, ACTUAL/ACTUAL ICMA,
-//! ACTUAL/360, ACTUAL/365, 30E/360, 30U/360 US/NASD with Feb EOM, 30/ACTUAL additive)
+//! ACTUAL/360, ACTUAL/365, 30E/360, 30/360 (SIA) with Feb EOM, 30/ACTUAL additive)
 //! and exact rational interest accrual.
 
 use crate::date::{days_in_month, days_in_year, is_leap_year, Ymd};
@@ -53,7 +53,7 @@ pub enum DayCountConvention {
     #[serde(rename = "THIRTY_360")]
     Thirty360,     // 30E/360 (Eurobond)
     #[serde(rename = "THIRTY_360_US")]
-    Thirty360Us,   // 30U/360 (US / NASD Bond Basis with Feb EOM)
+    Thirty360Us,   // 30/360 (SIA, FIX code 2, with Feb EOM; Bond Basis/FIX 1 has no Feb rule)
     ThirtyActual,  // 30E/360 numerator / Actual year denominator
 }
 
@@ -75,7 +75,7 @@ impl DayCountConvention {
             Self::Actual360 => "ACTUAL/360 (Money Market)",
             Self::Actual365 => "ACTUAL/365 (Fixed)",
             Self::Thirty360 => "30E/360 (Eurobond)",
-            Self::Thirty360Us => "30U/360 (US / NASD + Feb EOM)",
+            Self::Thirty360Us => "30/360 (SIA + Feb EOM)",
             Self::ThirtyActual => "30/ACTUAL (30E numerator / Actual year)",
         }
     }
@@ -90,7 +90,8 @@ pub fn days_30e_360(start: Ymd, end: Ymd) -> i64 {
         + (d2 - d1)
 }
 
-/// 30U/360 US / NASD (Bond Basis) day count including the end-of-February rule.
+/// 30/360 (SIA, FIX code 2) day count including the end-of-February rule.
+/// Note: 30/360 Bond Basis (FIX code 1 / ISDA 4.16(f) / MSRB G-33) has no February rule.
 pub fn days_30u_360(start: Ymd, end: Ymd) -> i64 {
     let mut d1 = start.day as i64;
     let mut d2 = end.day as i64;
@@ -324,7 +325,7 @@ pub(crate) fn us30_rest_clamps_31st(before: Option<u8>, eff: Ymd, due: Ymd, due_
     }
 }
 
-/// Additive anchored 30U/360 count (#42, #54, #166):
+/// Additive anchored 30/360 (SIA) count (#42, #54, #166):
 /// Assigns every date a single monotonically non-decreasing position
 /// `P(x) = 360*y + 30*m + d_eff(x)` where:
 /// - Feb EOM becomes `feb_anchor_day.min(30)` when `feb_anchor_day > x.day` (#42; pass `0` to disable for Weekly/BiWeekly, #87);
@@ -347,7 +348,7 @@ pub(crate) fn days_30u_360_with_rules(start: Ymd, end: Ymd, feb_anchor_day: u8, 
     eff_pos(end) - eff_pos(start)
 }
 
-/// Due-day-aware 30U/360 US (NASD Bond Basis) count (#42 + #54 + #166):
+/// Due-day-aware 30/360 (SIA) count (#42 + #54 + #166):
 /// Uses a single date position per anchor so splitting a month on the 31st is strictly additive
 /// (no phantom extra day when a payment falls on the 31st). Plain `anchor_day` values `1..=31`
 /// clamp the 31st to 30 iff `anchor_day >= 30`; internal packed codes may override `feb_anchor_day`

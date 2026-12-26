@@ -6,7 +6,7 @@
 
 ## The rule
 
-For a scheduled loan on `THIRTY_360` or `THIRTY_360_US`, a due date at the end of a month (the 31st, or the last day of February) counts as day 30, and a boundary date between two consecutive periods has one day number in both periods: loans due on the 31st follow **30E3/360** (FIX code 22, ISO `A013`), and loans due on the 29th or 30th follow **30E2/360** (FIX code 21, ISO `A012`). Standalone two-date quotes (`calculatePayoffQuote`, `compareCalendars`) and payments, changes, or payoffs on a 31st inside a period not ending on a 31st keep the US/NASD two-date rule.
+For a scheduled loan on `THIRTY_360` or `THIRTY_360_US`, a due date at the end of a month (the 31st, or the last day of February) counts as day 30, and a boundary date between two consecutive periods has one day number in both periods: loans due on the 31st follow **30E3/360** (FIX code 22, ISO `A013`), and loans due on the 29th or 30th follow **30E2/360** (FIX code 21, ISO `A012`). Standalone two-date quotes (`calculatePayoffQuote`, `compareCalendars`) and payments, changes, or payoffs on a 31st inside a period not ending on a 31st keep the **30/360 (SIA)** two-date rule (FIX code 2, which includes the February end-of-month rule — unlike US/NASD Bond Basis / FIX code 1, which has no February rule).
 
 ## Where it comes from
 
@@ -30,7 +30,7 @@ For a `MODIFY` or `FREQUENCY` signed on May 31, the rest of the split period inh
 |---|---|---|
 | Apply MSRB G-33 two-date rule to scheduled due dates | Jan 10 -> Jan 31 = 21 days (`$70.00`), next period starts at day 30 -> 361-day year (`$1,203.33`) | Overcharges 1 day every year on month-end loans |
 | Key `us30_rest_clamps_31st` off `due_day != 31` in addition to `due.day != 31` | `MODIFY`/`FREQUENCY` on May 31 with `firstDueDate: Jun 15` and `dueDays: [15, 31]` switches clamping mid-day on May 31 | Double-counts May 31 when the first new due date isn't a 31st |
-| Drop the US/NASD 31st rule for standalone two-date quotes | Changes `calculatePayoffQuote` / `compareCalendars` away from ISDA/MSRB G-33 | Two dates without a payment schedule legitimately follow the US bond basis |
+| Drop the 30/360 (SIA) 31st rule for standalone two-date quotes | Changes `calculatePayoffQuote` / `compareCalendars` away from 30/360 (SIA) / FIX code 2 | Two dates without a payment schedule keep 30/360 (SIA) with Feb EOM (note: pure Bond Basis / FIX code 1 has no February rule) |
 
 ## What changes for existing loans
 

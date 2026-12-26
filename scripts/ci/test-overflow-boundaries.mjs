@@ -4497,6 +4497,57 @@ for (const [label, amt, rate, term] of [
     });
     assert.equal(v16Planned.tila.annualPercentageRatePct.toFixed(2), '10.08', '#211 #4 plannedAtOrigination paymentOverride');
     passed += 1;
+
+    // #213: Twice-a-month Appendix J (c)(1) APR independent of month-end length + $250 fee
+    for (const [startDate, firstDueDate] of [
+      ['2027-02-02', '2027-02-16'],
+      ['2028-02-02', '2028-02-16'],
+      ['2027-04-02', '2027-04-16'],
+      ['2027-03-05', '2027-03-16'],
+    ]) {
+      const semi213 = {
+        id: 'V16-213',
+        name: 'V16-213',
+        startDate,
+        firstDueDate,
+        snapshotDate: startDate,
+        principalCents: 500_000,
+        annualRateBps: 3000,
+        termMonths: 12,
+        paymentFrequency: 'SEMI_MONTHLY',
+        dueDays: [1, 16],
+        billingModel: 'DAILY_SIMPLE_INTEREST',
+        convention: 'THIRTY_360',
+        roundingMode: 'ROUND_HALF_UP',
+        allocationStrategy: 'FIFO',
+        deposits: [],
+      };
+      const rep213 = core.evaluateServicingLoan(semi213);
+      assert.equal(rep213.tila.annualPercentageRatePct.toFixed(2), '30.00', `#213 ${startDate} APR`);
+      assert.equal(core.certifyServicingLoan(semi213).status, 'CERTIFIED', `#213 ${startDate} cert`);
+      passed += 1;
+    }
+    const semi213Fee = {
+      id: 'V16-213-FEE',
+      name: 'V16-213-FEE',
+      startDate: '2027-03-05',
+      firstDueDate: '2027-03-16',
+      snapshotDate: '2027-03-05',
+      principalCents: 500_000,
+      originationFeeCents: 25_000,
+      annualRateBps: 3000,
+      termMonths: 12,
+      paymentFrequency: 'SEMI_MONTHLY',
+      dueDays: [1, 16],
+      billingModel: 'DAILY_SIMPLE_INTEREST',
+      convention: 'THIRTY_360',
+      roundingMode: 'ROUND_HALF_UP',
+      allocationStrategy: 'FIFO',
+      deposits: [],
+    };
+    assert.equal(core.evaluateServicingLoan(semi213Fee).tila.annualPercentageRatePct.toFixed(2), '50.73', '#213 fee APR');
+    assert.equal(core.certifyServicingLoan(semi213Fee).status, 'CERTIFIED', '#213 fee cert');
+    passed += 1;
   }
 }
 

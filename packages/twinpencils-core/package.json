@@ -34,6 +34,7 @@
     "./wasm/twinpencils_wasm_bg.wasm": "./wasm/twinpencils_wasm_bg.wasm",
     "./llms.txt": "./llms.txt",
     "./CALCULATION_SPEC.md": "./CALCULATION_SPEC.md",
+    "./STANDARDS.md": "./STANDARDS.md",
     "./CHANGELOG.md": "./CHANGELOG.md",
     "./package.json": "./package.json"
   },
@@ -49,6 +50,7 @@
     "README.md",
     "llms.txt",
     "CALCULATION_SPEC.md",
+    "STANDARDS.md",
     "CHANGELOG.md",
     "LICENSE",
     "NOTICE",

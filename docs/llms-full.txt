@@ -41,9 +41,9 @@
 All Rust enums serialize as `SCREAMING_SNAKE_CASE` JSON strings:
 
 - **`DayCountConvention`** (`calendar.rs`):
-  `ACTUAL_ACTUAL`, `ACTUAL_ACTUAL_ICMA` (period-anchored ICMA), `ACTUAL_360`, `ACTUAL_365`, `THIRTY_360` (30E/360 with due-day-aware Feb-EOM rule), `THIRTY_360_US` (US / NASD 30U/360 Bond Basis with Feb-EOM rule), `THIRTY_ACTUAL`
+  `ACTUAL_ACTUAL`, `ACTUAL_ACTUAL_ICMA` (period-anchored ICMA), `ACTUAL_360`, `ACTUAL_365`, `THIRTY_360` (30E/360 with due-day-aware Feb-EOM rule; 30E2/360 / 30E3/360), `THIRTY_360_US` (30/360 (SIA) with Feb-EOM rule; Bond Basis has no Feb rule), `THIRTY_ACTUAL` (library-defined)
 - **`RoundingMode`** (`rounding.rs`):
-  `ROUND_UP`, `ROUND_DOWN`, `ROUND_CEIL`, `ROUND_FLOOR`, `ROUND_HALF_UP`, `ROUND_HALF_DOWN`, `ROUND_HALF_EVEN`, `ROUND_HALF_ODD`, `ROUND_HALF_CEIL`, `ROUND_HALF_FLOOR`, `ROUND_TO_EVEN`, `ROUND_TO_ODD`
+  `ROUND_UP`, `ROUND_DOWN`, `ROUND_CEIL`, `ROUND_FLOOR`, `ROUND_HALF_UP`, `ROUND_HALF_DOWN`, `ROUND_HALF_EVEN` (banker's rounding), `ROUND_HALF_ODD`, `ROUND_HALF_CEIL`, `ROUND_HALF_FLOOR`, `ROUND_TO_EVEN` (not banker's rounding: `3.1 -> 4`), `ROUND_TO_ODD`
 - **`ResiduePolicy`** (`rounding.rs`):
   `SWALLOWED`, `FLUSH_AT_THRESHOLD`, `FLUSH_AT_MATURITY`, `COMPOUND_IN_BALANCE`
 - **`EffectiveDateRule`** (`timing.rs`):
@@ -384,8 +384,8 @@ assert_eq!(quote.total_payoff_cents, 3_693_500);
    - `DAILY_SIMPLE_INTEREST` accrues interest daily on actual unpaid principal between event dates.
    - `MONTHLY_ON_BALANCE` bills exact `1/12` monthly interest on the real unpaid principal on each due date; payment day between two due dates never changes interest, and `earlyPaymentWindowDays` (default `15`, `0` disables) controls early payments right before a due date.
 3. **Do not mix up `THIRTY_360` vs `THIRTY_360_US` vs `ACTUAL_ACTUAL_ICMA`:**
-   - `THIRTY_360` is European 30E/360 (with due-day-aware Feb-EOM rule for due days 29th–31st in servicing schedules).
-   - `THIRTY_360_US` is US / NASD 30U/360 Bond Basis (Feb EOM rule: Feb 28 in non-leap year or Feb 29 in leap year maps to 30, while Feb 28 in leap year 2024 stays 28).
+   - `THIRTY_360` is European 30E/360 (with due-day-aware Feb-EOM rule for due days 29th–31st in servicing schedules; 30E2/360 / 30E3/360).
+   - `THIRTY_360_US` is 30/360 (SIA, FIX code 2, with Feb EOM rule: Feb 28 in non-leap year or Feb 29 in leap year maps to 30, while Feb 28 in leap year 2024 stays 28; pure Bond Basis / FIX code 1 has no February rule). See `docs/STANDARDS.md`.
    - `ACTUAL_ACTUAL_ICMA` counts whole payment months as exact `k/12` and partial months by actual days divided by days in that payment period.
 4. **Fee delinquency default (`feesCountTowardDelinquency: false`):**
    - By default (per FTC `16 CFR § 444.4`), an unpaid late fee is included in `summary.unpaidFeesCents` and `payoffQuoteCents`, NOT in `totalPastDueCents` or `daysPastDue`. Set `feesCountTowardDelinquency: true` only when a contract explicitly counts unpaid fees as installment delinquency.

@@ -17,6 +17,7 @@ const pkgSpecs = path.join(repoRoot, 'packages/specs');
 if (cleanOnly) {
   fs.rmSync(path.join(pkgCore, 'wasm'), { recursive: true, force: true });
   fs.rmSync(path.join(pkgCore, 'CALCULATION_SPEC.md'), { force: true });
+  fs.rmSync(path.join(pkgCore, 'STANDARDS.md'), { force: true });
   fs.rmSync(path.join(pkgCore, 'CHANGELOG.md'), { force: true });
   for (const rel of ['contracts', 'products', 'reference-data', 'conformance']) {
     fs.rmSync(path.join(pkgSpecs, rel), { recursive: true, force: true });
@@ -48,6 +49,11 @@ fs.copyFileSync(path.join(repoRoot, 'THIRD_PARTY_NOTICES.md'), path.join(pkgCore
 // Issue #60: Bundle CALCULATION_SPEC.md and CHANGELOG.md in @samemathco/twinpencils-core
 fs.copyFileSync(path.join(repoRoot, 'docs/CALCULATION_SPEC.md'), path.join(pkgCore, 'CALCULATION_SPEC.md'));
 fs.copyFileSync(path.join(repoRoot, 'CHANGELOG.md'), path.join(pkgCore, 'CHANGELOG.md'));
+// Issue #212: Bundle STANDARDS.md with flat-package-safe GitHub links for ./decisions/*.md
+const standardsText = fs
+  .readFileSync(path.join(repoRoot, 'docs/STANDARDS.md'), 'utf8')
+  .replace(/\]\(\.\/decisions\/([^)#]+)\)/g, '](https://github.com/SameMathCo/twinpencils-core/blob/main/docs/decisions/$1)');
+fs.writeFileSync(path.join(pkgCore, 'STANDARDS.md'), standardsText);
 
 // 2. Stage WASM artifacts into packages/twinpencils-core/wasm/ if --wasm-dir is provided
 if (wasmDir) {

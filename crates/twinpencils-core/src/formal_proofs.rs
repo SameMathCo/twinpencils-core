@@ -2458,18 +2458,18 @@ pub fn verify_servicing_report_invariants(
         let us_detail = if !eom_spec_ok || !non_eom_ok || !spans_nonneg || !anchored_31st_ok || !line_days_ok {
             us_ok = false;
             format!(
-                "US/NASD 30U/360 check failed: eom_spec_ok={}, non_eom_ok={}, spans_nonneg={}, anchored_31st_ok={}, line_days_ok={}.",
+                "30/360 (SIA) with Feb EOM check failed: eom_spec_ok={}, non_eom_ok={}, spans_nonneg={}, anchored_31st_ok={}, line_days_ok={}.",
                 eom_spec_ok, non_eom_ok, spans_nonneg, anchored_31st_ok, line_days_ok
             )
         } else {
             format!(
-                "Verified US/NASD 30U/360 non-negativity across {} bill spans, anchored 31st additivity, accrual-line days parity, and Feb-EOM rule.",
+                "Verified 30/360 (SIA) with Feb EOM non-negativity across {} bill spans, anchored 31st additivity, accrual-line days parity, and Feb-EOM rule.",
                 report.bills.len()
             )
         };
         invariants.push(FormalInvariantCheck {
             id: "INV_CALENDAR_ISDA_30U360".into(),
-            law: "US/NASD 30U/360 non-negativity, non-EOM additivity, and Feb-EOM rule (strict additivity N/A)".into(),
+            law: "30/360 (SIA) with Feb EOM non-negativity, non-EOM additivity, and Feb-EOM rule (strict additivity N/A)".into(),
             passed: us_ok,
             verifier: "rust-core-runtime".into(),
             detail: us_detail,
@@ -6926,7 +6926,8 @@ fn verify_tila_appendix_j(
         let (y, m) = (total.div_euclid(12), (total.rem_euclid(12) + 1) as u8);
         Ymd::new(y, m, day.min(crate::date::days_in_month(y, m))).unwrap()
     };
-    let (adv_tf, pmt_tf, ppy): (Vec<(u32, f64, i64)>, Vec<(u32, f64, i64)>, f64) =
+    type DatedFlow = (u32, f64, i64);
+    let (adv_tf, pmt_tf, ppy): (Vec<DatedFlow>, Vec<DatedFlow>, f64) =
         if advances.len() == 1 && payments.len() == 1 && payments[0].0 > start {
             // Appendix J (b)(4)(ii) and (b)(5)(v)-(vii) written independently
             let due = payments[0].0;
@@ -6957,7 +6958,7 @@ fn verify_tila_appendix_j(
         } else {
             let per_y = input.payment_frequency.periods_per_year();
             let is_last = |d: &Ymd| d.day == crate::date::days_in_month(d.year, d.month);
-            let units_for = |d: Ymd| -> (u32, f64) {
+            let units_from_start = |d: Ymd, series_ref: &[Ymd]| -> (u32, f64) {
                 if d <= start {
                     return (0, 0.0);
                 }
@@ -6965,10 +6966,10 @@ fn verify_tila_appendix_j(
                 let mpu = 12.0 / per_y;
                 let whole_m = (mpu - mpu.round()).abs() < 1e-9 && (1.0..=12.0).contains(&mpu.round());
                 if whole_m || (per_y - 24.0).abs() < 1e-9 {
-                    let day = if all_dates.len() > 1 && all_dates.iter().all(is_last) {
+                    let day = if series_ref.len() > 1 && series_ref.iter().all(is_last) {
                         31
                     } else {
-                        let usual = all_dates.iter().map(|x| x.day).max().unwrap_or(d.day);
+                        let usual = series_ref.iter().map(|x| x.day).max().unwrap_or(d.day);
                         if d.month == 2 && is_last(&d) && (usual == 29 || usual == 30) {
                             usual
                         } else {
@@ -7012,6 +7013,57 @@ fn verify_tila_appendix_j(
                         }
                     }
                 }
+            };
+            // Appendix J (c)(1) independent check for regular twice-a-month schedules (#213):
+            // equal unit-period spacing (t0 + k, f0) from the first payment's even-parity measuring day.
+            let months_apart = |a: Ymd, b: Ymd| 12 * (b.year - a.year) + b.month as i32 - a.month as i32;
+            let parity_range = |sub: &[Ymd]| -> Option<(i32, i32)> {
+                if !sub.windows(2).all(|w| months_apart(w[0], w[1]) == 1) {
+                    return None;
+                }
+                let max_d = sub.iter().map(|x| x.day).max()?;
+                if !sub.iter().all(|x| x.day == max_d.min(crate::date::days_in_month(x.year, x.month))) {
+                    return None;
+                }
+                if sub.len() == 1 && sub[0].month == 2 && is_last(&sub[0]) {
+                    Some((sub[0].day as i32, 30))
+                } else {
+                    let tgt = max_d.min(30) as i32;
+                    Some((tgt, tgt))
+                }
+            };
+            let even_dates: Vec<Ymd> = all_dates.iter().copied().step_by(2).collect();
+            let odd_dates: Vec<Ymd> = all_dates.iter().copied().skip(1).step_by(2).collect();
+            let is_reg_semi = (per_y - 24.0).abs() < 1e-9
+                && all_dates.len() >= 2
+                && all_dates[0] >= start
+                && all_dates.windows(2).all(|w| w[0] < w[1])
+                && match (parity_range(&even_dates), parity_range(&odd_dates)) {
+                    (Some((e_lo, e_hi)), Some((o_lo, o_hi))) => (e_lo..=e_hi).any(|te| {
+                        (o_lo..=o_hi).any(|to| {
+                            all_dates.windows(2).enumerate().all(|(i, w)| {
+                                let (ta, tb) = if i % 2 == 0 { (te, to) } else { (to, te) };
+                                (13..=17).contains(&(30 * months_apart(w[0], w[1]) + tb - ta))
+                            })
+                        })
+                    }),
+                    _ => false,
+                };
+            let semi_t0 = if is_reg_semi {
+                Some(units_from_start(all_dates[0], &even_dates))
+            } else {
+                None
+            };
+            let units_for = |d: Ymd| -> (u32, f64) {
+                if d <= start {
+                    return (0, 0.0);
+                }
+                if let Some((t0, f0)) = semi_t0 {
+                    if let Some(k) = all_dates.iter().position(|&x| x == d) {
+                        return (t0 + k as u32, f0);
+                    }
+                }
+                units_from_start(d, &all_dates)
             };
             let a_tf = advances
                 .iter()
