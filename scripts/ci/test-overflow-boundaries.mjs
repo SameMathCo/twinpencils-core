@@ -4548,6 +4548,39 @@ for (const [label, amt, rate, term] of [
     assert.equal(core.evaluateServicingLoan(semi213Fee).tila.annualPercentageRatePct.toFixed(2), '50.73', '#213 fee APR');
     assert.equal(core.certifyServicingLoan(semi213Fee).status, 'CERTIFIED', '#213 fee cert');
     passed += 1;
+
+    // #215: ACTUAL_ACTUAL_ICMA due date moved to Feb 28 counts from the previous due day ($175.00, not $167.74)
+    const icma215 = {
+      id: 'ICMA-215', name: 'ICMA-215', startDate: '2026-12-07', firstDueDate: '2027-01-07', snapshotDate: '2027-06-28',
+      principalCents: 1_000_000, annualRatePct: 12, termMonths: 24, interestOnlyPeriods: 23,
+      billingModel: 'DAILY_SIMPLE_INTEREST', convention: 'ACTUAL_ACTUAL_ICMA', roundingMode: 'ROUND_HALF_UP', allocationStrategy: 'FIFO', deposits: [],
+      changes: [{ type: 'DUE_DATE', id: 'c', effectiveDate: '2027-01-07', dueDate: '2027-02-07', newDueDate: '2027-02-28' }],
+    };
+    assert.equal(core.evaluateServicingLoan(icma215).bills.find((b) => b.dueDate === '2027-02-28').scheduledInterestCents, 17_500, '#215 Feb 28 ICMA');
+    assert.equal(core.certifyServicingLoan(icma215).status, 'CERTIFIED', '#215 cert');
+    passed += 1;
+
+    // #216: MONTHLY_ON_BALANCE incomplete mid-month payoff uses contract day count (ACTUAL_360 $33.33 vs ACTUAL_365 $32.88)
+    const mob216 = (convention) => ({
+      id: `MOB-216-${convention}`, name: 'MOB-216', startDate: '2026-01-10', firstDueDate: '2026-02-10', snapshotDate: '2026-01-20',
+      principalCents: 1_000_000, annualRatePct: 12, termMonths: 12, billingModel: 'MONTHLY_ON_BALANCE', convention,
+      roundingMode: 'ROUND_HALF_UP', allocationStrategy: 'FIFO', deposits: [],
+    });
+    assert.equal(core.evaluateServicingLoan(mob216('ACTUAL_360')).summary.accruedInterestToSnapshotCents, 3_333, '#216 ACTUAL_360 Jan 20');
+    assert.equal(core.evaluateServicingLoan(mob216('ACTUAL_365')).summary.accruedInterestToSnapshotCents, 3_288, '#216 ACTUAL_365 Jan 20');
+    expectThrows('#216 negative currentPeriodPreSplitWholeShareInterestCents rejected', () =>
+      core.evaluateServicingLoan({
+        ...mob216('ACTUAL_365'),
+        startDate: '2026-02-20',
+        snapshotDate: '2026-03-01',
+        opening: {
+          asOf: '2026-02-20', principalCents: 1_000_000, nextDueDate: '2026-03-01', paymentsLeft: 12,
+          currentPeriodSplitDate: '2026-02-20', currentPeriodPreSplitInterestCents: 1_000,
+          currentPeriodPreSplitWholeShareInterestCents: -1,
+        },
+      }),
+    );
+    passed += 1;
   }
 }
 

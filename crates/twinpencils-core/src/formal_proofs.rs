@@ -14,8 +14,8 @@
 
 use crate::calendar::{
     days_30u_360_anchored, days_across_anchors, days_between_convention, encode_us30_anchor,
-    resolve_rate_millionths, us30_period_clamps_31st, us30_rest_clamps_31st, year_fraction,
-    year_fraction_icma, DayCountConvention,
+    moved_period_takes_new_due_day, resolve_rate_millionths, us30_period_clamps_31st,
+    us30_rest_clamps_31st, year_fraction, year_fraction_icma, DayCountConvention,
 };
 use crate::date::Ymd;
 use crate::dsi::{
@@ -124,8 +124,8 @@ fn period_due_days(
         } else if let Some(&day) = moved.get(&due) {
             pair = PaymentFrequency::default_semi_monthly_pair(day);
             own = month_end(day, pair);
-            // A due date moved to the end of February ends this period on the same day number the next one starts from (#201, #210).
-            days.push(if due.is_end_of_february() { own } else { cur });
+            // A due date moved to the end of February ends this period on the same day number the next one starts from (#201, #210, #215).
+            days.push(if moved_period_takes_new_due_day(input.convention, due) { own } else { cur });
             cur = own;
         } else if overridden.contains(&due) {
             days.push(cur);
@@ -4013,12 +4013,12 @@ fn verify_payoff_invariant(
                     .and_then(|s| Ymd::parse(s))
                     .unwrap_or(schedule_start);
                 let opening_mob_anchor = last_assessed;
-                let opening_mob_split: Option<(Ymd, i64)> = input.opening.as_ref().and_then(|op| {
+                let opening_mob_split: Option<(Ymd, i64, Option<i64>)> = input.opening.as_ref().and_then(|op| {
                     let sd_str = op.current_period_split_date.as_deref()?;
                     let sd = Ymd::parse(sd_str)?;
                     let pre = op.current_period_pre_split_interest_cents?;
                     if sd >= opening_mob_anchor && sd <= schedule_start {
-                        Some((sd, pre))
+                        Some((sd, pre, op.current_period_pre_split_whole_share_interest_cents))
                     } else {
                         None
                     }
@@ -4259,6 +4259,8 @@ fn verify_payoff_invariant(
                         }
                     }
                 }
+                // #192: Days inside a waived month cost nothing; days before and after are charged as usual.
+                let in_waived_month = |from: Ymd, to: Ymd| waived_months.iter().any(|&(a, b)| a < to && b > from);
                 let wps_for_bi = |from_d: Ymd, to_d: Ymd, bi: usize| -> Option<(Ymd, Ymd, u32)> {
                     let b = report.bills.get(bi)?;
                     let p_due = *bill_due_dates.get(bi)?;
@@ -4274,7 +4276,8 @@ fn verify_payoff_invariant(
                         pf,
                         anc,
                         pair,
-                        freq_forced_by_days.contains(&bi),
+                        freq_forced_by_days.contains(&bi) || in_waived_month(p_start, p_due),
+                        rate_timeline.has_suspension_in(p_start, p_due),
                     )
                 };
                 let stub_by_days = |from_d: Ymd, to_d: Ymd, p_at_to: i64, mh: &[(Ymd, i64, bool)], cap_whole: bool, whole_period_share: Option<(Ymd, Ymd, u32)>| -> Result<i64, String> {
@@ -4297,7 +4300,11 @@ fn verify_payoff_invariant(
                         .and_then(|i| bill_freqs.get(i).copied())
                         .unwrap_or(input.payment_frequency)
                         .periods_per_year_u32();
-                    let active_open_split = opening_mob_split.filter(|&(sd, _)| from_d == opening_mob_anchor && to_d >= sd);
+                    let active_open_split = opening_mob_split
+                        .filter(|&(sd, _, _)| from_d == opening_mob_anchor && to_d >= sd)
+                        .map(|(sd, pre_dc, pre_wps)| {
+                            (sd, if whole_period_share.is_some() { pre_wps.unwrap_or(pre_dc) } else { pre_dc })
+                        });
                     let whole_cap = if !mob_period_by_days && !has_mid_split && active_open_split.is_none() && cap_whole {
                         let num = (p_at_to as i128)
                             .checked_mul(sr as i128)
@@ -4416,8 +4423,6 @@ fn verify_payoff_invariant(
                     Ok(tot)
                 };
 
-                // #192: Days inside a waived month cost nothing; days before and after are charged as usual.
-                let in_waived_month = |from: Ymd, to: Ymd| waived_months.iter().any(|&(a, b)| a < to && b > from);
                 let calc_stub = |from_d: Ymd, to_d: Ymd, p_at_to: i64, mh: &[(Ymd, i64, bool)], cap_whole: bool, whole_period_share: Option<(Ymd, Ymd, u32)>| -> Result<i64, String> {
                     if !in_waived_month(from_d, to_d) {
                         return stub_by_days(from_d, to_d, p_at_to, mh, cap_whole, whole_period_share);

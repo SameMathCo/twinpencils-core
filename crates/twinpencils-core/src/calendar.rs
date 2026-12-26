@@ -325,6 +325,16 @@ pub(crate) fn us30_rest_clamps_31st(before: Option<u8>, eff: Ymd, due: Ymd, due_
     }
 }
 
+/// Whether the period that ends on a due date moved to `new_due` counts from the new due day.
+/// Only with 30/360 (`THIRTY_360` / `THIRTY_360_US`), where the end of February stands for the
+/// due day and the periods before and after it must use the same day number (#201, #210, #215).
+/// `ACTUAL_ACTUAL_ICMA` measures the transition period from the previous due day so a later date
+/// never costs less.
+pub(crate) fn moved_period_takes_new_due_day(conv: DayCountConvention, new_due: Ymd) -> bool {
+    matches!(conv, DayCountConvention::Thirty360 | DayCountConvention::Thirty360Us)
+        && new_due.is_end_of_february()
+}
+
 /// Additive anchored 30/360 (SIA) count (#42, #54, #166):
 /// Assigns every date a single monotonically non-decreasing position
 /// `P(x) = 360*y + 30*m + d_eff(x)` where:

@@ -31,4 +31,4 @@ This document tracks post-`v0.1.x` features (including items raised in [Issue #1
 2. **Versioned `v2` JSON Schemas:** Formal JSON Schemas (`servicing.v2`, `dsi.v2`) published in `@samemathco/specs`.
 3. **Cross-Language C ABI (Wave 2):** Native C ABI (`twinpencils-ffi`) unlocking Python, .NET, Java, Go, PHP, Perl, and Ruby bindings.
 4. **OIDC Trusted Publishing & External Reference CI:** Automated npm provenance via GitHub Actions OIDC release workflow plus optional external QuantLib/ACTUS cross-checks.
-5. **Source-Observed Optional Rules (`docs/STANDARDS.md`):** Optional `1/30` odd-day partial-month convention (New York, Illinois, Minnesota; rules `M-2`/`M-3`) and percentage-based delinquency threshold (e.g. `90%` bank policy under `65 FR 36903`; rule `L-1`).
+5. **Source-Observed Optional Rules (`docs/STANDARDS.md`):** Optional odd-day placement rule (`M-3`, New York before full months vs Minnesota after) and percentage-based delinquency threshold (e.g. `90%` bank policy under `65 FR 36903`; rule `L-1`). (Note: `1/30` per calendar day for `M-2` is already offered on `MONTHLY_ON_BALANCE` with `ACTUAL_360` and `partialMonths: 'BY_DAYS'`.)

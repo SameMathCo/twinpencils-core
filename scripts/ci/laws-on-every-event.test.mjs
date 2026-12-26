@@ -409,3 +409,61 @@ test('Every choice of an option changes something, in every model', () => {
   assert.deepEqual(same, []);
 });
 test('No loan is refused', () => assert.deepEqual(refused, {}, `SEED=${SEED} N=${N}`));
+test('Moving a due date one day later around a month end never lowers that bill\'s interest', () => {
+  const ALL_CONVENTIONS = ['THIRTY_360', 'THIRTY_360_US', 'ACTUAL_365', 'ACTUAL_360', 'ACTUAL_ACTUAL', 'ACTUAL_ACTUAL_ICMA', 'THIRTY_ACTUAL'];
+  const WINDOWS = [
+    { startYear: 2026, firstYear: 2027, month: '02', dates: ['2027-02-27', '2027-02-28', '2027-03-01'], allowDueDay31: true },
+    { startYear: 2027, firstYear: 2028, month: '02', dates: ['2028-02-28', '2028-02-29', '2028-03-01'], allowDueDay31: true },
+    { startYear: 2026, firstYear: 2027, month: '03', dates: ['2027-03-30', '2027-03-31', '2027-04-01'], allowDueDay31: false },
+    { startYear: 2026, firstYear: 2027, month: '04', dates: ['2027-04-29', '2027-04-30', '2027-05-01'], allowDueDay31: false },
+  ];
+  const lastDay = (y, m) => new Date(Date.UTC(y, m, 0)).getUTCDate();
+  const clampYmd = (y, m, d) => `${y}-${String(m).padStart(2, '0')}-${String(Math.min(d, lastDay(y, m))).padStart(2, '0')}`;
+  const isFebEnd = (iso) => {
+    const [y, m, d] = iso.split('-').map(Number);
+    return m === 2 && d === lastDay(y, 2);
+  };
+  const wrong = [];
+  for (const billingModel of MODELS) for (const convention of ALL_CONVENTIONS) for (const win of WINDOWS) {
+    for (const dueDay of [1, 7, 15, 20, 28, 29, 30, 31]) {
+      const mNum = Number(win.month);
+      const isLateDueDay = dueDay >= 28;
+      // For due days 28..=31, move the prior month's bill across the month-end window.
+      const targetM = isLateDueDay ? mNum - 1 : mNum;
+      const startDate = targetM === 1 ? clampYmd(win.startYear, 11, dueDay) : clampYmd(win.startYear, 12, dueDay);
+      const firstDueDate = targetM === 1 ? clampYmd(win.startYear, 12, dueDay) : clampYmd(win.firstYear, 1, dueDay);
+      const targetDueDate = clampYmd(win.firstYear, targetM, dueDay);
+      const effDate = firstDueDate;
+      const extraDueDays = win.allowDueDay31 && dueDay < 28 ? [undefined, 31] : [undefined];
+      for (const chDueDay of extraDueDays) {
+        let prev = -1;
+        let prevDate = '';
+        for (const newDueDate of win.dates) {
+          if (newDueDate <= effDate || newDueDate <= targetDueDate) continue;
+          const effChDueDay = chDueDay === 31 && isFebEnd(newDueDate) ? 31 : undefined;
+          const loan = {
+            id: 'ME', name: 'ME', startDate, firstDueDate, snapshotDate: newDueDate,
+            principalCents: 1000000, annualRatePct: 12, termMonths: 24, interestOnlyPeriods: 23,
+            billingModel, convention, roundingMode: 'ROUND_HALF_UP', allocationStrategy: 'FIFO', deposits: [],
+            ...(billingModel === 'MONTHLY_ON_BALANCE' && { partialMonths: 'BY_DAYS' }),
+            changes: [{ type: 'DUE_DATE', id: 'c', effectiveDate: effDate, dueDate: targetDueDate, newDueDate, ...(effChDueDay ? { dueDay: effChDueDay } : {}) }],
+          };
+          const rep = tp.evaluateServicingLoan(loan);
+          const bill = rep.bills.find(b => b.dueDate === newDueDate);
+          if (!bill) { wrong.push(`${billingModel} ${convention} d=${dueDay} chDueDay=${effChDueDay} -> ${newDueDate}: bill missing`); continue; }
+          const cost = bill.scheduledInterestCents;
+          if (prev >= 0 && cost < prev) {
+            wrong.push(`${billingModel} ${convention} d=${dueDay} chDueDay=${effChDueDay}: ${prevDate} ${usd(prev)} > ${newDueDate} ${usd(cost)}`);
+          }
+          const cert = tp.certifyServicingLoan(loan);
+          if (cert.status !== 'CERTIFIED') {
+            wrong.push(`${billingModel} ${convention} d=${dueDay} chDueDay=${effChDueDay} -> ${newDueDate}: cert ${cert.invariants.filter(i => !i.passed).map(i => i.id).join(',')}`);
+          }
+          prev = cost;
+          prevDate = newDueDate;
+        }
+      }
+    }
+  }
+  assert.deepEqual(wrong, []);
+});

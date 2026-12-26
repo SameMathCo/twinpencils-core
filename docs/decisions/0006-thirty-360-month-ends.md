@@ -1,12 +1,12 @@
 # 0006: 30/360 month-end due dates count as day 30
 
 - **Status:** accepted
-- **Issues:** #201, #210
+- **Issues:** #201, #210, #215
 - **Models:** all three (`DAILY_SIMPLE_INTEREST`, `MONTHLY_ON_BALANCE`, `AMORTIZED`) for `THIRTY_360` and `THIRTY_360_US`
 
 ## The rule
 
-For a scheduled loan on `THIRTY_360` or `THIRTY_360_US`, a due date at the end of a month (the 31st, or the last day of February) counts as day 30, and a boundary date between two consecutive periods has one day number in both periods: loans due on the 31st follow **30E3/360** (FIX code 22, ISO `A013`), and loans due on the 29th or 30th follow **30E2/360** (FIX code 21, ISO `A012`). Standalone two-date quotes (`calculatePayoffQuote`, `compareCalendars`) and payments, changes, or payoffs on a 31st inside a period not ending on a 31st keep the **30/360 (SIA)** two-date rule (FIX code 2, which includes the February end-of-month rule — unlike US/NASD Bond Basis / FIX code 1, which has no February rule).
+For a scheduled loan on `THIRTY_360` or `THIRTY_360_US`, a due date on the 31st counts as day 30. The last day of February counts as the loan's usual due day: day 30 for a loan due on the 30th or 31st, day 29 for the 29th, and day 28 for the 28th. A boundary date between two consecutive periods has one day number in both periods: loans due on the 31st follow **30E3/360** (FIX code 22, ISO `A013`), and loans due on the 29th or 30th follow **30E2/360** (FIX code 21, ISO `A012`). The rule that a due date moved to the last day of February switches the ending period to the new due day (`moved_period_takes_new_due_day`) applies **only** to `THIRTY_360` and `THIRTY_360_US`; `ACTUAL_ACTUAL_ICMA` continues measuring the transition period from the previous due day so a later date never costs less (`#215`). Standalone two-date quotes (`calculatePayoffQuote`, `compareCalendars`) and payments, changes, or payoffs on a 31st inside a period not ending on a 31st keep the **30/360 (SIA)** two-date rule (FIX code 2, which includes the February end-of-month rule — unlike US/NASD Bond Basis / FIX code 1, which has no February rule).
 
 ## Where it comes from
 
@@ -38,4 +38,4 @@ Scheduled `THIRTY_360` and `THIRTY_360_US` loans with a due date on the 31st, a 
 
 ## Tests
 
-`tests/reports/end-of-month-is-day-30.test.mjs`, `tests/reports/twice-a-month-due-on-the-31st.test.mjs`, `crates/twinpencils-core/tests/issues_209_210_211_suite.rs`, `scripts/ci/laws-on-every-event.test.mjs`, and `ProofCertificateV1`.
+`tests/reports/end-of-month-is-day-30.test.mjs`, `tests/reports/twice-a-month-due-on-the-31st.test.mjs`, `tests/reports/moved-to-february-28.test.mjs`, `crates/twinpencils-core/tests/issues_209_210_211_suite.rs`, `scripts/ci/laws-on-every-event.test.mjs`, and `ProofCertificateV1`.
