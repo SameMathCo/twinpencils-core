@@ -90,7 +90,7 @@ pub(super) struct LiveRecalcContext {
     pub(super) dsi_carry: Option<DsiExactCarry>,
 }
 
-pub(super) struct ScheduleState<'a> {
+pub(super) struct ScheduleState<'a, 'b> {
     // Read-only setup references
     pub(super) input: &'a ServicingLoanInput,
     pub(super) start: Ymd,
@@ -109,25 +109,25 @@ pub(super) struct ScheduleState<'a> {
     pub(super) active_io_periods: u32,
     pub(super) initial_balance: i64,
     pub(super) opening_at_end_int: i64,
-    pub(super) pay_override_map: &'a HashMap<u32, i64>,
+    pub(super) pay_override_map: &'b HashMap<u32, i64>,
     pub(super) onboarding_unpaid_count: usize,
     pub(super) opening_next_bill_int: i64,
-    pub(super) opening_parsed: &'a Option<ParsedOpening<'a>>,
-    pub(super) rate_timeline: &'a EffectiveRateTimeline,
-    pub(super) rate_overrides_m: &'a [(Ymd, i64)],
-    pub(super) bal_mods_as_of_snapshot: &'a [(Ymd, i64)],
-    pub(super) agreement_days: &'a [Ymd],
-    pub(super) later_changes: &'a [(Ymd, &'a ServicingChange)],
-    pub(super) modify_events: &'a [ModifyEvent],
-    pub(super) frequency_events: &'a [FrequencyEvent],
-    pub(super) re_age_events: &'a [ReAgeEvent],
-    pub(super) forgive_events: &'a [ForgiveEvent],
-    pub(super) add_to_principal_events: &'a [AddToPrincipalEvent],
-    pub(super) set_aside_events: &'a [SetAsideEvent],
-    pub(super) live_recalc_batches: &'a [LiveRecalcBatch],
-    pub(super) term_recalc_after: &'a [TermRecalcAfter],
-    pub(super) dated_payment_changes: &'a [DatedPaymentChange],
-    pub(super) rate_first_due_by_eff: &'a HashMap<Ymd, Ymd>,
+    pub(super) opening_parsed: &'b Option<ParsedOpening<'a>>,
+    pub(super) rate_timeline: &'b EffectiveRateTimeline,
+    pub(super) rate_overrides_m: &'b [(Ymd, i64)],
+    pub(super) bal_mods_as_of_snapshot: &'b [(Ymd, i64)],
+    pub(super) agreement_days: &'b [Ymd],
+    pub(super) later_changes: &'b [(Ymd, &'a ServicingChange)],
+    pub(super) modify_events: &'b [ModifyEvent],
+    pub(super) frequency_events: &'b [FrequencyEvent],
+    pub(super) re_age_events: &'b [ReAgeEvent],
+    pub(super) forgive_events: &'b [ForgiveEvent],
+    pub(super) add_to_principal_events: &'b [AddToPrincipalEvent],
+    pub(super) set_aside_events: &'b [SetAsideEvent],
+    pub(super) live_recalc_batches: &'b [LiveRecalcBatch],
+    pub(super) term_recalc_after: &'b [TermRecalcAfter],
+    pub(super) dated_payment_changes: &'b [DatedPaymentChange],
+    pub(super) rate_first_due_by_eff: &'b HashMap<Ymd, Ymd>,
     pub(super) fees_last_outside_io: bool,
     pub(super) allow_io_pull_back: bool,
 
@@ -169,7 +169,7 @@ pub(super) struct ScheduleState<'a> {
     pub(super) opening_prepaid_periods: Vec<PrepaidPeriodTuple>,
 }
 
-impl<'a> ScheduleState<'a> {
+impl<'a, 'b> ScheduleState<'a, 'b> {
     pub(super) fn non_slice_credits_for(&self, b_list: &[ServicingBill]) -> Vec<i64> {
         non_slice_credits_for(b_list, &self.bill_gap_credits)
     }
