@@ -8,7 +8,7 @@ For people and agents who change the engine. Users of the library need [`INTEGRA
 
 | File in `crates/twinpencils-core/src` | What it holds |
 |---|---|
-| `servicing/` | A loan over its whole life: `mod.rs` (re-exports), `types.rs`, `helpers.rs`, `rate_timeline.rs`, `late_fees.rs` (cutoffs + contract late-fee eval), `engine.rs` (setup & 3 model loops), `post_loop.rs` (boundary structs & markdown), `handoff.rs`, `projection.rs` (classify/payoff & forecast/summary), `refunds_and_reopen.rs`, `analytics.rs` |
+| `servicing/` | A loan over its whole life: `mod.rs` (re-exports), `types.rs`, `helpers.rs`, `rate_timeline.rs`, `late_fees.rs` (cutoffs + contract late-fee eval), `schedule_state.rs` (typed `ScheduleState` & tail/modification methods), `engine.rs` (setup & 3 model loops), `post_loop.rs` (boundary structs & markdown), `handoff.rs`, `projection.rs` (classify/payoff & forecast/summary), `refunds_and_reopen.rs`, `analytics.rs` |
 | `formal_proofs.rs` | The certificate (`certifyServicingLoan`) and the Kani harnesses |
 | `dsi.rs` | A second, separate daily-interest calculator (`replayDsiLoan`) |
 | `calendar.rs`, `date.rs` | Day counts and dates |
@@ -29,7 +29,7 @@ One function in `servicing/engine.rs`. Search for the text below; line numbers m
 | Due dates, then the regular payment | ``Pre-build initial origination due-date schedule``, ``Solve origination regular payment`` |
 | TILA, from the original terms only | ``Build TILA disclosure strictly from origination terms`` |
 | Changes to the schedule | ``Apply structural dated changes`` |
-| First version of the bills | ``1. Build scheduled bills``, ``Interest-only bills are written again from the real balance``, ``Shared tail-rebuilder`` |
+| First version of the bills | ``1. Build scheduled bills``, ``Interest-only bills are written again from the real balance``, `servicing/schedule_state.rs` (`run_tail_bills`) |
 | **Money and changes, day by day, one part per model** | ``2. Apply deposits chronologically`` |
 | Status and payoff | `servicing/projection.rs` (`classify_bills_and_payoff`) |
 | Hand-off | `servicing/handoff.rs` (`build_closing_handoff`) |
