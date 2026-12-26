@@ -1,4 +1,5 @@
-// 30/360: the end of a month is day 30, whether it's the 28th, 29th, 30th or 31st, and a date where one period ends and the next one begins has one day number.
+// 30/360: a loan due at the end of the month is due on day 30, whether that's the 28th, 29th, 30th or 31st. A loan due on the 28th keeps day 28.
+// A date where one period ends and the next one begins has one day number.
 // Run:  node --test end-of-month-is-day-30.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -122,4 +123,11 @@ test('the payoff on January 31, a due date, is the one of January 30', () => {
 test('keep: a payoff on the 31st inside a period that ends on another day follows the US rule, 16 days from January 15', () => {
   const day16 = COUNTS.map(convention => { const l = make('DAILY_SIMPLE_INTEREST', convention, { startDate: '2027-01-15', dueDay: 15 }); return [interest(l, '2027-01-30'), interest(l, '2027-01-31'), interest(l, '2027-02-15')]; });
   assert.deepEqual(day16, [['$50.00', '$50.00', '$100.00'], ['$50.00', '$53.33', '$100.00']]);
+});
+test('keep: a loan due on the 28th has day 28 in February too, so every month costs $100.00', () => {
+  for (const billingModel of MODELS) for (const convention of COUNTS) for (const year of [2027, 2028]) {
+    const l = make(billingModel, convention, { startDate: `${year - 1}-12-28`, dueDay: 28 }), at = `${billingModel}, ${convention}, ${year}`;
+    assert.deepEqual(new Set(bills(l, `${year}-01-28`, `${year}-12-28`).map(b => b.slice(6))), new Set(['$100.00']), at);
+    assert.equal(interest(l, `${year}-12-28`), '$1200.00', at);
+  }
 });

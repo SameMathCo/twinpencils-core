@@ -1057,6 +1057,8 @@ export interface ServicingOpeningState {
   currentPeriodSplitDate?: string;
   /** Pre-split accrued interest (`>= 0`, cents) through `currentPeriodSplitDate` for exact mid-month handoff (#158). */
   currentPeriodPreSplitInterestCents?: number;
+  /** `MONTHLY_ON_BALANCE` (#216): pre-split accrued interest (`>= 0`, cents) through `currentPeriodSplitDate` under the whole-period day share (`segDays / (periodDays * periodsPerYear)`), emitted only when a split non-suspended whole period is handed off mid-period and it differs from `currentPeriodPreSplitInterestCents`. */
+  currentPeriodPreSplitWholeShareInterestCents?: number;
   /** Principal earning interest from `currentPeriodSplitDate` forward on `AMORTIZED` mid-period handoffs (#158). */
   currentPeriodStubPrincipalCents?: number;
   /** Active regular payment as of `asOf` carried across `closingSnapshot -> opening` handoffs (#158). */

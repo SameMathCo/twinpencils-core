@@ -754,26 +754,7 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
                         .find(|(d, _)| *d <= last_assessed)
                         .map(|(_, r)| *r)
                         .unwrap_or(base_rate_m);
-                    let wps = if next_bi < due_dates.len() {
-                        let p_start = if next_bi == 0 {
-                            start_date
-                        } else {
-                            due_dates[next_bi - 1]
-                        };
-                        let p_due = due_dates[next_bi];
-                        crate::servicing::mob_whole_period_share_at(
-                            last_assessed,
-                            eff,
-                            p_start,
-                            p_due,
-                            crate::servicing::PaymentFrequency::Monthly,
-                            anchor_day,
-                            crate::servicing::PaymentFrequency::default_semi_monthly_pair(anchor_day),
-                            false,
-                        )
-                    } else {
-                        None
-                    };
+                    let wps = None;
                     crate::servicing::mob_accrue_across_rates_and_anchors(
                         stub_basis,
                         last_assessed,

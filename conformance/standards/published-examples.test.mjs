@@ -153,6 +153,13 @@ test('M-1 RFC 7529, SKIP=BACKWARD: monthly on the 31st is January 31, February 2
   const { bills } = report({ startDate: '2026-12-31', dueDay: 31, principalCents: 1000000, annualRateBps: 1200, termMonths: 12 });
   assert.deepEqual(bills.slice(0, 5).map(b => b.dueDate), ['2027-01-31', '2027-02-28', '2027-03-31', '2027-04-30', '2027-05-31']);
 });
+test('M-2 Illinois 38 IAC 110.80(c): MONTHLY_ON_BALANCE charges 1/30 of a month with ACTUAL_360 ($33.33) and 1/365 of the year with ACTUAL_365 ($32.88) for both a short first bill and a 10-day payoff', () => {
+  const shortBill = convention => usd(report({ startDate: '2026-01-22', firstDueDate: '2026-02-01', principalCents: 1000000, annualRateBps: 1200, termMonths: 12, convention, partialMonths: 'BY_DAYS', snapshotDate: '2026-02-01' }).bills[0].scheduledInterestCents);
+  const payoff10d = convention => usd(report({ startDate: '2026-01-10', firstDueDate: '2026-02-10', principalCents: 1000000, annualRateBps: 1200, termMonths: 12, convention, snapshotDate: '2026-01-20' }).summary.accruedInterestToSnapshotCents);
+  const wholeMonth = convention => usd(report({ startDate: '2026-01-10', firstDueDate: '2026-02-10', principalCents: 1000000, annualRateBps: 1200, termMonths: 12, convention, snapshotDate: '2026-02-10' }).summary.accruedInterestToSnapshotCents);
+  assert.deepEqual([shortBill('ACTUAL_360'), payoff10d('ACTUAL_360'), wholeMonth('ACTUAL_360')], ['33.33', '33.33', '100.00']);
+  assert.deepEqual([shortBill('ACTUAL_365'), payoff10d('ACTUAL_365'), wholeMonth('ACTUAL_365')], ['32.88', '32.88', '100.00']);
+});
 test('D-1 5 CFR 1315.17(b)(2): $1,500.00 at 6.5%, 10 days late, a year of 360 days: $2.71', () => assert.equal(interest(1500, 6.5, '2026-04-01', '2026-04-11', 'ACTUAL_360'), '2.71'));
 // Line 8 of the printed table is a cent low (2,144.01 x 10% / 12 = 17.8668, printed as 17.86), and so are the balances after it, so only lines 1 to 7 are compared.
 test('I-2 Wisconsin DFI, actuarial method: $5,000.00 at 10%, 12 months, lines 1 to 7 of the printed schedule', () => {

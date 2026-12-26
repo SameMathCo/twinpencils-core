@@ -914,3 +914,475 @@ fn issue_213_verifier_rejects_old_buggy_semi_monthly_apr() {
         "INV_SCHEDULE_CONSERVATION must reject old 30.32% semi-monthly APR"
     );
 }
+
+#[test]
+fn issue_215_actual_actual_icma_moved_to_feb_end_and_tamper_killer() {
+    for model in [
+        BillingModel::DailySimpleInterest,
+        BillingModel::Amortized,
+        BillingModel::MonthlyOnBalance,
+    ] {
+        // 2027 common year, due on 7th, moved to Feb 27 / Feb 28 / Mar 1
+        let row_2027: Vec<i64> = ["2027-02-27", "2027-02-28", "2027-03-01"]
+            .iter()
+            .map(|&new_due| {
+                let mut l = base_loan(model);
+                l.id = format!("I215-{model:?}-2027-{new_due}");
+                l.start_date = "2026-12-07".into();
+                l.first_due_date = Some("2027-01-07".into());
+                l.snapshot_date = "2027-01-07".into();
+                l.term_months = 24;
+                l.interest_only_periods = 23;
+                l.contract_payment_cents = None;
+                l.convention = DayCountConvention::ActualActualIcma;
+                l.partial_months = PartialMonthRule::ByDays;
+                l.changes = vec![ServicingChange::DueDate {
+                    id: "c".into(),
+                    effective_date: "2027-01-07".into(),
+                    entered_date: None,
+                    due_date: "2027-02-07".into(),
+                    new_due_date: new_due.into(),
+                    due_day: None,
+                }];
+                assert_certified(&l);
+                evaluate_servicing_loan(&l)
+                    .unwrap()
+                    .bills
+                    .iter()
+                    .find(|b| b.due_date == new_due)
+                    .unwrap()
+                    .scheduled_interest_cents
+            })
+            .collect();
+        assert_eq!(row_2027, vec![17_143, 17_500, 17_857], "model={model:?}");
+
+        // 2028 leap year, due on 7th, moved to Feb 28 / Feb 29 / Mar 1
+        let row_2028: Vec<i64> = ["2028-02-28", "2028-02-29", "2028-03-01"]
+            .iter()
+            .map(|&new_due| {
+                let mut l = base_loan(model);
+                l.id = format!("I215-{model:?}-2028-{new_due}");
+                l.start_date = "2027-12-07".into();
+                l.first_due_date = Some("2028-01-07".into());
+                l.snapshot_date = "2028-01-07".into();
+                l.term_months = 24;
+                l.interest_only_periods = 23;
+                l.contract_payment_cents = None;
+                l.convention = DayCountConvention::ActualActualIcma;
+                l.partial_months = PartialMonthRule::ByDays;
+                l.changes = vec![ServicingChange::DueDate {
+                    id: "c".into(),
+                    effective_date: "2028-01-07".into(),
+                    entered_date: None,
+                    due_date: "2028-02-07".into(),
+                    new_due_date: new_due.into(),
+                    due_day: None,
+                }];
+                assert_certified(&l);
+                evaluate_servicing_loan(&l)
+                    .unwrap()
+                    .bills
+                    .iter()
+                    .find(|b| b.due_date == new_due)
+                    .unwrap()
+                    .scheduled_interest_cents
+            })
+            .collect();
+        assert_eq!(row_2028, vec![17_241, 17_586, 17_931], "model={model:?}");
+
+        // Due on 15th and 20th moved to Feb 28, 2027
+        let others: Vec<i64> = [(15, "15"), (20, "20")]
+            .iter()
+            .map(|(_, dd)| {
+                let mut l = base_loan(model);
+                l.start_date = format!("2026-12-{dd}");
+                l.first_due_date = Some(format!("2027-01-{dd}"));
+                l.snapshot_date = format!("2027-01-{dd}");
+                l.term_months = 24;
+                l.interest_only_periods = 23;
+                l.contract_payment_cents = None;
+                l.convention = DayCountConvention::ActualActualIcma;
+                l.partial_months = PartialMonthRule::ByDays;
+                l.changes = vec![ServicingChange::DueDate {
+                    id: "c".into(),
+                    effective_date: format!("2027-01-{dd}"),
+                    entered_date: None,
+                    due_date: format!("2027-02-{dd}"),
+                    new_due_date: "2027-02-28".into(),
+                    due_day: None,
+                }];
+                evaluate_servicing_loan(&l)
+                    .unwrap()
+                    .bills
+                    .iter()
+                    .find(|b| b.due_date == "2027-02-28")
+                    .unwrap()
+                    .scheduled_interest_cents
+            })
+            .collect();
+        assert_eq!(others, vec![14_643, 12_857], "model={model:?}");
+
+        // Keep #210 behavior for 30/360 and 30U/360
+        for conv in [DayCountConvention::Thirty360, DayCountConvention::Thirty360Us] {
+            for (due_day_opt, snap, exp_first) in [(None, "2027-04-28", 17_000), (Some(31), "2027-04-30", 17_667)] {
+                let mut l = base_loan(model);
+                l.start_date = "2026-12-07".into();
+                l.first_due_date = Some("2027-01-07".into());
+                l.snapshot_date = snap.into();
+                l.term_months = 24;
+                l.interest_only_periods = 23;
+                l.contract_payment_cents = None;
+                l.convention = conv;
+                l.partial_months = PartialMonthRule::ByDays;
+                l.changes = vec![ServicingChange::DueDate {
+                    id: "c".into(),
+                    effective_date: "2027-01-07".into(),
+                    entered_date: None,
+                    due_date: "2027-02-07".into(),
+                    new_due_date: "2027-02-28".into(),
+                    due_day: due_day_opt,
+                }];
+                let rep = evaluate_servicing_loan(&l).unwrap();
+                let slice: Vec<i64> = rep.bills[1..4].iter().map(|b| b.scheduled_interest_cents).collect();
+                assert_eq!(slice, vec![exp_first, 10_000, 10_000], "{model:?} {conv:?} {due_day_opt:?}");
+                assert_certified(&l);
+            }
+        }
+    }
+
+    // Tamper killer: old buggy $167.74 on ACTUAL_ACTUAL_ICMA Feb 28 MUST fail ProofCertificateV1
+    let mut l = base_loan(BillingModel::DailySimpleInterest);
+    l.start_date = "2026-12-07".into();
+    l.first_due_date = Some("2027-01-07".into());
+    l.snapshot_date = "2027-06-28".into();
+    l.term_months = 24;
+    l.interest_only_periods = 23;
+    l.contract_payment_cents = None;
+    l.convention = DayCountConvention::ActualActualIcma;
+    l.changes = vec![ServicingChange::DueDate {
+        id: "c".into(),
+        effective_date: "2027-01-07".into(),
+        entered_date: None,
+        due_date: "2027-02-07".into(),
+        new_due_date: "2027-02-28".into(),
+        due_day: None,
+    }];
+    let mut report = evaluate_servicing_loan(&l).unwrap();
+    assert_eq!(report.summary.accrued_interest_to_snapshot_cents, 67_500);
+    assert_eq!(verify_servicing_report_invariants(&l, &report).unwrap().status, "CERTIFIED");
+    report.bills[1].scheduled_interest_cents = 16_774;
+    report.bills[1].total_due_cents = 16_774;
+    report.bills[1].remaining_due_cents = 16_774;
+    report.summary.accrued_interest_to_snapshot_cents = 66_774;
+    report.summary.payoff_quote_cents -= 726;
+    let bad = verify_servicing_report_invariants(&l, &report).unwrap();
+    assert_eq!(bad.invariants.len(), 7);
+    assert_eq!(bad.status, "INVARIANT_FAILED", "tampered $167.74 Feb 28 ICMA bill must fail");
+}
+
+#[test]
+fn issue_216_mob_incomplete_month_day_count_handoff_and_suspension() {
+    let base_mob = |conv: DayCountConvention, snap: &str| {
+        let mut l = base_loan(BillingModel::MonthlyOnBalance);
+        l.start_date = "2026-01-10".into();
+        l.first_due_date = Some("2026-02-10".into());
+        l.snapshot_date = snap.into();
+        l.contract_payment_cents = None;
+        l.convention = conv;
+        l
+    };
+    let days = [
+        "2026-01-20",
+        "2026-02-10",
+        "2026-02-20",
+        "2026-03-09",
+        "2026-03-10",
+        "2026-04-09",
+    ];
+    let accrued = |conv: DayCountConvention| -> Vec<i64> {
+        days.iter()
+            .map(|&d| {
+                let l = base_mob(conv, d);
+                assert_certified(&l);
+                evaluate_servicing_loan(&l).unwrap().summary.accrued_interest_to_snapshot_cents
+            })
+            .collect()
+    };
+    assert_eq!(accrued(DayCountConvention::Actual360), vec![3_333, 10_000, 13_333, 19_000, 20_000, 30_000]);
+    assert_eq!(accrued(DayCountConvention::Actual365), vec![3_288, 10_000, 13_288, 18_877, 20_000, 29_863]);
+    assert_eq!(accrued(DayCountConvention::ActualActual), vec![3_288, 10_000, 13_288, 18_877, 20_000, 29_863]);
+    assert_eq!(accrued(DayCountConvention::ActualActualIcma), vec![3_226, 10_000, 13_571, 19_643, 20_000, 29_677]);
+    assert_eq!(accrued(DayCountConvention::Thirty360), vec![3_333, 10_000, 13_333, 19_667, 20_000, 29_667]);
+
+    // Tamper killer: old ICMA value ($32.26) on ACTUAL_360 Jan 20 MUST fail ProofCertificateV1
+    let l360 = base_mob(DayCountConvention::Actual360, "2026-01-20");
+    let mut r360 = evaluate_servicing_loan(&l360).unwrap();
+    r360.summary.accrued_interest_to_snapshot_cents = 3_226;
+    r360.summary.payoff_quote_cents = 1_003_226;
+    let bad = verify_servicing_report_invariants(&l360, &r360).unwrap();
+    assert_eq!(bad.invariants.len(), 7);
+    assert_eq!(bad.status, "INVARIANT_FAILED", "tampered $32.26 on ACTUAL_360 MOB payoff must fail");
+
+    // #211 #3 still holds: $1.00 extra inside a month saves $1.01 on the next due date
+    for conv in [
+        DayCountConvention::Actual360,
+        DayCountConvention::Actual365,
+        DayCountConvention::ActualActual,
+        DayCountConvention::ActualActualIcma,
+        DayCountConvention::ThirtyActual,
+        DayCountConvention::Thirty360,
+        DayCountConvention::Thirty360Us,
+    ] {
+        let mut l0 = base_mob(conv, "2026-03-10");
+        l0.partial_months = PartialMonthRule::ByDays;
+        let mut l1 = l0.clone();
+        l1.deposits = vec![ServicingDeposit {
+            id: "x".into(),
+            effective_date: "2026-02-20".into(),
+            amount_cents: 100,
+            apply_to: vec!["PRINCIPAL".into()],
+            ..Default::default()
+        }];
+        let p0 = evaluate_servicing_loan(&l0).unwrap().summary.payoff_quote_cents;
+        let p1 = evaluate_servicing_loan(&l1).unwrap().summary.payoff_quote_cents;
+        assert_eq!(p0 - p1, 101, "conv={conv:?}");
+        assert_certified(&l1);
+    }
+
+    // Helper for exact 0c mid-month hand-off parity (single and double hand-off)
+    let handoff = |whole: &ServicingLoanInput, over: &str| -> ServicingLoanInput {
+        let mut w = whole.clone();
+        w.snapshot_date = over.into();
+        let over_y = Ymd::parse(over).unwrap();
+        fn ch_eff(c: &ServicingChange) -> &str {
+            match c {
+                ServicingChange::Rate { effective_date, .. }
+                | ServicingChange::AccrualSuspend { effective_date, .. }
+                | ServicingChange::AccrualResume { effective_date, .. } => effective_date.as_str(),
+                _ => unreachable!("unexpected change in test"),
+            }
+        }
+        w.deposits.retain(|d| Ymd::parse(&d.effective_date).unwrap() <= over_y);
+        w.changes.retain(|c| Ymd::parse(ch_eff(c)).unwrap() <= over_y);
+        let rep = evaluate_servicing_loan(&w).unwrap();
+        let op = rep.closing_snapshot;
+        let mut s = whole.clone();
+        s.start_date = over.into();
+        s.principal_cents = op.principal_cents;
+        s.term_months = op.payments_left;
+        s.contract_payment_cents = op.regular_payment_cents;
+        s.payment_frequency = op.payment_frequency.unwrap_or(whole.payment_frequency);
+        s.interest_only_periods = 0;
+        s.deposits.retain(|d| Ymd::parse(&d.effective_date).unwrap() > over_y);
+        s.changes.retain(|c| Ymd::parse(ch_eff(c)).unwrap() > over_y);
+        s.opening = Some(op);
+        s
+    };
+
+    let check_handoff = |name: &str, conv: DayCountConvention, start: &str, first: &str, over: &str, checks: &[&str], extra_deps: Vec<ServicingDeposit>, extra_changes: Vec<ServicingChange>| {
+        for &day in checks {
+            let mut whole = base_loan(BillingModel::MonthlyOnBalance);
+            whole.id = format!("HO-{name}-{day}");
+            whole.start_date = start.into();
+            whole.first_due_date = Some(first.into());
+            whole.snapshot_date = day.into();
+            whole.contract_payment_cents = None;
+            whole.convention = conv;
+            whole.partial_months = PartialMonthRule::ByDays;
+            whole.deposits = extra_deps.clone();
+            whole.changes = extra_changes.clone();
+            let second = handoff(&whole, over);
+            let rw = evaluate_servicing_loan(&whole).unwrap();
+            let rs = evaluate_servicing_loan(&second).unwrap();
+            assert_eq!(rs.summary.payoff_quote_cents, rw.summary.payoff_quote_cents, "{name} payoff on {day} (over {over})");
+            assert_eq!(rs.summary.accrued_interest_to_snapshot_cents, rw.summary.accrued_interest_to_snapshot_cents, "{name} accrued on {day} (over {over})");
+            assert_certified(&whole);
+            assert_certified(&second);
+        }
+    };
+
+    // (a) BY_DAYS extra principal on Feb 10 (28d Feb, ACTUAL_365) -> hand-off Feb 20 -> check Feb 25 (incomplete) and Mar 1 / Mar 15 (complete)
+    let feb_extra = vec![ServicingDeposit {
+        id: "xp".into(),
+        effective_date: "2026-02-10".into(),
+        amount_cents: 50_000,
+        apply_to: vec!["PRINCIPAL".into()],
+        ..Default::default()
+    }];
+    check_handoff(
+        "feb-extra-365",
+        DayCountConvention::Actual365,
+        "2026-02-01",
+        "2026-03-01",
+        "2026-02-20",
+        &["2026-02-25", "2026-03-01", "2026-03-15"],
+        feb_extra.clone(),
+        vec![],
+    );
+    // Double hand-off: Feb 12 -> Feb 20 -> Feb 25 / Mar 15
+    for day in ["2026-02-25", "2026-03-01", "2026-03-15"] {
+        let mut whole = base_loan(BillingModel::MonthlyOnBalance);
+        whole.start_date = "2026-02-01".into();
+        whole.first_due_date = Some("2026-03-01".into());
+        whole.snapshot_date = day.into();
+        whole.contract_payment_cents = None;
+        whole.convention = DayCountConvention::Actual365;
+        whole.partial_months = PartialMonthRule::ByDays;
+        whole.deposits = feb_extra.clone();
+        let h1 = handoff(&whole, "2026-02-12");
+        let h2 = handoff(&h1, "2026-02-20");
+        assert_eq!(
+            evaluate_servicing_loan(&h2).unwrap().summary.payoff_quote_cents,
+            evaluate_servicing_loan(&whole).unwrap().summary.payoff_quote_cents,
+            "double handoff payoff on {day}"
+        );
+        assert_certified(&h2);
+    }
+    // Post-handoff ACCRUAL_SUSPEND on Feb 25 inside a split non-suspended hand-off
+    check_handoff(
+        "feb-extra-post-susp",
+        DayCountConvention::Actual365,
+        "2026-02-01",
+        "2026-03-01",
+        "2026-02-20",
+        &["2026-02-26", "2026-03-01", "2026-03-15"],
+        feb_extra,
+        vec![ServicingChange::AccrualSuspend {
+            id: "s".into(),
+            effective_date: "2026-02-25".into(),
+            entered_date: None,
+            reason: String::new(),
+        }],
+    );
+
+    // (a2) 31-day March, ACTUAL_360
+    check_handoff(
+        "mar-extra-360",
+        DayCountConvention::Actual360,
+        "2026-03-01",
+        "2026-04-01",
+        "2026-03-20",
+        &["2026-03-25", "2026-04-01", "2026-04-15"],
+        vec![ServicingDeposit {
+            id: "xp".into(),
+            effective_date: "2026-03-10".into(),
+            amount_cents: 50_000,
+            apply_to: vec!["PRINCIPAL".into()],
+            ..Default::default()
+        }],
+        vec![],
+    );
+
+    // (b) Mid-month RATE change (BY_DAYS) on Feb 10 -> hand-off Feb 20 -> check Feb 25 and Mar 15
+    check_handoff(
+        "feb-rate-365",
+        DayCountConvention::Actual365,
+        "2026-02-01",
+        "2026-03-01",
+        "2026-02-20",
+        &["2026-02-25", "2026-03-01", "2026-03-15"],
+        vec![],
+        vec![ServicingChange::Rate {
+            id: "rc".into(),
+            effective_date: "2026-02-10".into(),
+            entered_date: None,
+            annual_rate_bps: 1800,
+            annual_rate_pct: Some(18.0),
+            until: None,
+            payment: twinpencils_core::servicing::RateChangePaymentRule::Keep,
+            first_due_date: None,
+            ignore_floor: false,
+            ignore_cap: false,
+        }],
+    );
+
+    // (c1) ACCRUAL_SUSPEND Feb 5 -> Mar 5 (still suspended at hand-off Feb 20)
+    check_handoff(
+        "feb-susp-across",
+        DayCountConvention::Actual365,
+        "2026-02-01",
+        "2026-03-01",
+        "2026-02-20",
+        &["2026-02-25", "2026-03-01", "2026-03-15"],
+        vec![],
+        vec![
+            ServicingChange::AccrualSuspend { id: "s".into(), effective_date: "2026-02-05".into(), entered_date: None, reason: String::new() },
+            ServicingChange::AccrualResume { id: "r".into(), effective_date: "2026-03-05".into(), entered_date: None, reason: String::new() },
+        ],
+    );
+
+    // (c2) ACCRUAL_SUSPEND Feb 5 -> Feb 15 (already resumed before hand-off Feb 20)
+    check_handoff(
+        "feb-susp-resumed",
+        DayCountConvention::Actual365,
+        "2026-02-01",
+        "2026-03-01",
+        "2026-02-20",
+        &["2026-02-25", "2026-03-01", "2026-03-15"],
+        vec![],
+        vec![
+            ServicingChange::AccrualSuspend { id: "s".into(), effective_date: "2026-02-05".into(), entered_date: None, reason: String::new() },
+            ServicingChange::AccrualResume { id: "r".into(), effective_date: "2026-02-15".into(), entered_date: None, reason: String::new() },
+        ],
+    );
+
+    // Negative validation test for opening.currentPeriodPreSplitWholeShareInterestCents
+    for bad_val in [-1i64, twinpencils_core::MAX_MONETARY_CENTS + 1] {
+        let mut l = base_mob(DayCountConvention::Actual365, "2026-03-01");
+        l.start_date = "2026-02-20".into();
+        l.opening = Some(twinpencils_core::servicing::ServicingOpeningState {
+            as_of: "2026-02-20".into(),
+            principal_cents: 1_000_000,
+            next_due_date: "2026-03-01".into(),
+            payments_left: 12,
+            current_period_split_date: Some("2026-02-20".into()),
+            current_period_pre_split_interest_cents: Some(1_000),
+            current_period_pre_split_whole_share_interest_cents: Some(bad_val),
+            ..Default::default()
+        });
+        assert!(
+            evaluate_servicing_loan(&l).is_err(),
+            "expected error for currentPeriodPreSplitWholeShareInterestCents={bad_val}"
+        );
+    }
+
+    // (d) Mid-month RATE change dated ON the hand-off date itself (2026-02-20)
+    check_handoff(
+        "feb-rate-on-handoff",
+        DayCountConvention::Actual365,
+        "2026-02-01",
+        "2026-03-01",
+        "2026-02-20",
+        &["2026-02-25", "2026-03-01", "2026-03-15"],
+        vec![],
+        vec![ServicingChange::Rate {
+            id: "rc_on".into(),
+            effective_date: "2026-02-20".into(),
+            entered_date: None,
+            annual_rate_bps: 1800,
+            annual_rate_pct: Some(18.0),
+            until: None,
+            payment: twinpencils_core::servicing::RateChangePaymentRule::Keep,
+            first_due_date: None,
+            ignore_floor: false,
+            ignore_cap: false,
+        }],
+    );
+
+    // (e) Post-payoff MOB reopen regressions (issue_153_suite shapes: same-month 976, cross-month 30d 739, cross-month 31d 874)
+    let reopen_976: ServicingLoanInput = serde_json::from_str(
+        r#"{"id":"reopen-976","name":"reopen-976","description":"","startDate":"2025-01-01","snapshotDate":"2025-04-10","asKnownOnDate":null,"principalCents":973222,"annualRateBps":1329,"annualRatePct":13.29,"termMonths":12,"termExtensionMonths":0,"originationFeeCents":0,"originationFeeRebateMethod":"NONE","contractPaymentCents":null,"billingModel":"MONTHLY_ON_BALANCE","allocationStrategy":"FIFO","convention":"ACTUAL_ACTUAL","roundingMode":"ROUND_HALF_UP","customWaterfall":[],"waterfallScope":null,"earlyInstallments":"ON_RECEIPT","smallBalanceCents":0,"delinquencyThresholdCents":0,"feesCountTowardDelinquency":false,"rateOverrides":[],"paymentOverrides":[],"balanceModifications":[],"perTermFees":[],"fees":[],"interestAdjustments":[],"interestAdjustmentCreditToPrincipal":false,"changes":[],"opening":null,"deposits":[{"id":"P0","effectiveDate":"2025-02-07","enteredDate":null,"clearingDate":null,"returnedDate":null,"returnEnteredDate":null,"amountCents":88084,"channel":"","active":true,"isAdhocRefund":false,"refunds":[],"note":"","applyTo":[],"excessTo":null,"earlyPaymentWindowDays":null,"extraPrincipalRule":null},{"id":"payoff","effectiveDate":"2025-03-15","enteredDate":null,"clearingDate":null,"returnedDate":null,"returnEnteredDate":null,"amountCents":910589,"channel":"","active":true,"isAdhocRefund":false,"refunds":[{"id":"back","effectiveDate":"2025-03-16","enteredDate":null,"amountCents":83356,"reason":"","mode":"CASH_REFUND"}],"note":"","applyTo":[],"excessTo":null,"earlyPaymentWindowDays":null,"extraPrincipalRule":null}],"paymentFrequency":"MONTHLY","interestOnlyPeriods":0,"balloonPaymentCents":null,"rateFloorBps":null,"rateCapBps":null,"skippedPeriods":[],"dueDateOverrides":[],"convertExcessToPrincipal":true,"preBillDays":0,"earlyPaymentWindowDays":null,"partialMonths":"BY_DAYS","creditUnusedDaysOnPayoff":false,"interestRoundingRule":"PER_PAYMENT","firstDueDate":null,"dueDay":null,"dueDays":null,"recalculateAfterInterestOnly":false,"lateFeeRule":null,"amountsAsked":[],"include":null,"regularPaymentsCountFrom":"RECEIVED"}"#,
+    )
+    .unwrap();
+    let reopen_739: ServicingLoanInput = serde_json::from_str(
+        r#"{"id":"reopen-739","name":"reopen-739","description":"","startDate":"2026-01-05","snapshotDate":"2026-06-15","asKnownOnDate":null,"principalCents":945437,"annualRateBps":2214,"annualRatePct":22.14,"termMonths":16,"termExtensionMonths":0,"originationFeeCents":0,"originationFeeRebateMethod":"NONE","contractPaymentCents":null,"billingModel":"MONTHLY_ON_BALANCE","allocationStrategy":"FIFO","convention":"ACTUAL_365","roundingMode":"ROUND_HALF_UP","customWaterfall":[],"waterfallScope":null,"earlyInstallments":"ON_RECEIPT","smallBalanceCents":0,"delinquencyThresholdCents":0,"feesCountTowardDelinquency":false,"rateOverrides":[],"paymentOverrides":[],"balanceModifications":[],"perTermFees":[],"fees":[],"interestAdjustments":[],"interestAdjustmentCreditToPrincipal":false,"changes":[],"opening":null,"deposits":[{"id":"P0","effectiveDate":"2026-02-11","enteredDate":null,"clearingDate":null,"returnedDate":null,"returnEnteredDate":null,"amountCents":70563,"channel":"","active":true,"isAdhocRefund":false,"refunds":[],"note":"","applyTo":[],"excessTo":null,"earlyPaymentWindowDays":null,"extraPrincipalRule":null},{"id":"payoff","effectiveDate":"2026-03-27","enteredDate":null,"clearingDate":null,"returnedDate":null,"returnEnteredDate":null,"amountCents":920898,"channel":"","active":true,"isAdhocRefund":false,"refunds":[{"id":"back","effectiveDate":"2026-05-04","enteredDate":null,"amountCents":90844,"reason":"","mode":"CASH_REFUND"}],"note":"","applyTo":[],"excessTo":null,"earlyPaymentWindowDays":null,"extraPrincipalRule":null},{"id":"autopay","effectiveDate":"2026-04-09","enteredDate":null,"clearingDate":null,"returnedDate":null,"returnEnteredDate":null,"amountCents":59983,"channel":"","active":true,"isAdhocRefund":false,"refunds":[],"note":"","applyTo":[],"excessTo":null,"earlyPaymentWindowDays":null,"extraPrincipalRule":null}],"paymentFrequency":"MONTHLY","interestOnlyPeriods":0,"balloonPaymentCents":null,"rateFloorBps":null,"rateCapBps":null,"skippedPeriods":[],"dueDateOverrides":[],"convertExcessToPrincipal":true,"preBillDays":0,"earlyPaymentWindowDays":null,"partialMonths":"BY_DAYS","creditUnusedDaysOnPayoff":false,"interestRoundingRule":"PER_PAYMENT","firstDueDate":null,"dueDay":null,"dueDays":null,"recalculateAfterInterestOnly":false,"lateFeeRule":null,"amountsAsked":[],"include":null,"regularPaymentsCountFrom":"RECEIVED"}"#,
+    )
+    .unwrap();
+    let reopen_874: ServicingLoanInput = serde_json::from_str(
+        r#"{"id":"reopen-874","name":"reopen-874","description":"","startDate":"2026-01-05","snapshotDate":"2026-08-10","asKnownOnDate":null,"principalCents":2344439,"annualRateBps":937,"annualRatePct":9.37,"termMonths":10,"termExtensionMonths":0,"originationFeeCents":0,"originationFeeRebateMethod":"NONE","contractPaymentCents":267755,"billingModel":"MONTHLY_ON_BALANCE","allocationStrategy":"FIFO","convention":"ACTUAL_365","roundingMode":"ROUND_HALF_UP","customWaterfall":[],"waterfallScope":null,"earlyInstallments":"ON_RECEIPT","smallBalanceCents":0,"delinquencyThresholdCents":0,"feesCountTowardDelinquency":false,"rateOverrides":[],"paymentOverrides":[],"balanceModifications":[],"perTermFees":[],"fees":[],"interestAdjustments":[],"interestAdjustmentCreditToPrincipal":false,"changes":[],"opening":null,"deposits":[{"id":"P0","effectiveDate":"2026-02-11","enteredDate":null,"clearingDate":null,"returnedDate":null,"returnEnteredDate":null,"amountCents":239652,"channel":"","active":true,"isAdhocRefund":false,"refunds":[],"note":"","applyTo":[],"excessTo":null,"earlyPaymentWindowDays":null,"extraPrincipalRule":null},{"id":"P1","effectiveDate":"2026-03-06","enteredDate":null,"clearingDate":null,"returnedDate":null,"returnEnteredDate":null,"amountCents":242899,"channel":"","active":true,"isAdhocRefund":false,"refunds":[],"note":"","applyTo":[],"excessTo":null,"earlyPaymentWindowDays":null,"extraPrincipalRule":null},{"id":"P2","effectiveDate":"2026-04-05","enteredDate":null,"clearingDate":null,"returnedDate":null,"returnEnteredDate":null,"amountCents":245327,"channel":"","active":true,"isAdhocRefund":false,"refunds":[],"note":"","applyTo":[],"excessTo":null,"earlyPaymentWindowDays":null,"extraPrincipalRule":null},{"id":"payoff","effectiveDate":"2026-05-10","enteredDate":null,"clearingDate":null,"returnedDate":null,"returnEnteredDate":null,"amountCents":1681839,"channel":"","active":true,"isAdhocRefund":false,"refunds":[{"id":"back","effectiveDate":"2026-06-30","enteredDate":null,"amountCents":149571,"reason":"","mode":"CASH_REFUND"}],"note":"","applyTo":[],"excessTo":null,"earlyPaymentWindowDays":null,"extraPrincipalRule":null}],"paymentFrequency":"MONTHLY","interestOnlyPeriods":0,"balloonPaymentCents":null,"rateFloorBps":null,"rateCapBps":null,"skippedPeriods":[],"dueDateOverrides":[],"convertExcessToPrincipal":true,"preBillDays":0,"earlyPaymentWindowDays":null,"partialMonths":"BY_DAYS","creditUnusedDaysOnPayoff":false,"interestRoundingRule":"PER_PAYMENT","firstDueDate":null,"dueDay":null,"dueDays":null,"recalculateAfterInterestOnly":false,"lateFeeRule":null,"amountsAsked":[],"include":null,"regularPaymentsCountFrom":"RECEIVED"}"#,
+    )
+    .unwrap();
+    for reopen_loan in [reopen_976, reopen_739, reopen_874] {
+        assert_certified(&reopen_loan);
+    }
+}

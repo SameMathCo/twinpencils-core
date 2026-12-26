@@ -1,12 +1,16 @@
 # 0007: `MONTHLY_ON_BALANCE` split whole periods share `1 / period_ppy`
 
 - **Status:** accepted
-- **Issues:** #211 (Small #3)
+- **Issues:** #211 (Small #3), #216
 - **Models:** `MONTHLY_ON_BALANCE` only, for `ACTUAL_365`, `ACTUAL_ACTUAL`, `ACTUAL_360`, and `THIRTY_ACTUAL`
 
 ## The rule
 
-When a whole standard `MONTHLY_ON_BALANCE` period `[p_start, p_due)` is split by days (due to a mid-period `BY_DAYS` extra principal payment, balance modification, rate change, suspension, refund, or hand-over), each sub-stretch `[a, b)` under `ACTUAL_365`, `ACTUAL_ACTUAL`, `ACTUAL_360`, or `THIRTY_ACTUAL` receives its exact day share of `1 / period_ppy`: `actual_days(a, b) / (actual_days(p_start, p_due) * period_ppy)`. Odd-length periods, `forced_by_days` transition periods, and post-maturity accruals continue using the loan's day-count `convention` directly.
+When a **complete, non-suspended, non-waived** whole standard `MONTHLY_ON_BALANCE` period `[p_start, p_due]` is split by days (due to a mid-period `BY_DAYS` extra principal payment, balance modification, rate change, refund, or hand-over), each sub-stretch `[a, b)` under `ACTUAL_365`, `ACTUAL_ACTUAL`, `ACTUAL_360`, or `THIRTY_ACTUAL` receives its exact day share of `1 / period_ppy`: `actual_days(a, b) / (actual_days(p_start, p_due) * period_ppy)`.
+
+**Incomplete months** — mid-month payoffs, accrued-to-snapshot queries before `p_due`, unused-day payoff credits, pre-modify stubs, charge-offs, and any period containing an `ACCRUAL_SUSPEND` interval or `WAIVED` skip — use the loan's day-count `convention` directly (`1/30` of a month under `ACTUAL_360`, `1/365` of the year under `ACTUAL_365`, matching `docs/STANDARDS.md` `M-2` and `v0.15.1`). Odd-length periods, `forced_by_days` transition periods, and post-maturity accruals also continue using `convention` directly.
+
+For lossless mid-month hand-off continuity when a split non-suspended whole period is handed off before `p_due`, `closingSnapshot` emits `currentPeriodPreSplitWholeShareInterestCents` whenever the whole-period day-share pre-split interest differs from `currentPeriodPreSplitInterestCents` (contract day count): post-handoff mid-month payoffs and newly suspended periods consume `currentPeriodPreSplitInterestCents`, while completing the non-suspended whole period consumes `currentPeriodPreSplitWholeShareInterestCents`.
 
 ## Where it comes from
 
@@ -38,8 +42,8 @@ Consistency with `MONTHLY_ON_BALANCE` whole-period billing (`1 / period_ppy` per
 
 ## What changes for existing loans
 
-`MONTHLY_ON_BALANCE` loans using `ACTUAL_365`, `ACTUAL_ACTUAL`, `ACTUAL_360`, or `THIRTY_ACTUAL` when a whole standard period is split by days (extra principal `BY_DAYS`, mid-period rate/suspension change, balance mod, refund, or `creditUnusedDaysOnPayoff`). One synthetic test updates: `crates/twinpencils-core/tests/issues_47_to_60_suite.rs` (`MOB-PO` 15d of 28d Feb 15 -> Mar 15: `2271 -> 2467`, `462_847 -> 463_043`).
+`MONTHLY_ON_BALANCE` loans using `ACTUAL_365`, `ACTUAL_ACTUAL`, `ACTUAL_360`, or `THIRTY_ACTUAL` when a **complete, non-suspended** whole standard period is split by days (extra principal `BY_DAYS`, mid-period rate change, balance mod, or refund). Plain mid-month payoffs and accrued-to-snapshot queries where nothing else happens stay identical to `v0.15.1` (`#216`, `issues_47_to_60_suite.rs` `MOB-PO` remains `2_271¢` / `462_847¢`).
 
 ## Tests
 
-`tests/reports/running-list-9.test.mjs`, `crates/twinpencils-core/tests/issues_209_210_211_suite.rs`, `scripts/ci/laws-on-every-event.test.mjs` (Laws 3 and 9 across all 5 conventions), and `ProofCertificateV1`.
+`tests/reports/running-list-9.test.mjs`, `tests/reports/payoff-inside-a-month.test.mjs`, `conformance/standards/published-examples.test.mjs` (`M-2`), `crates/twinpencils-core/tests/issues_209_210_211_suite.rs`, `scripts/ci/laws-on-every-event.test.mjs` (Laws 2, 3, and 9 across all 5 conventions), and `ProofCertificateV1`.

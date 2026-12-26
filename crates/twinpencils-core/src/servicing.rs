@@ -7,8 +7,9 @@
 
 use crate::calendar::{
     calculate_payoff_quote, days_across_anchors, days_between_convention, encode_icma_anchor,
-    encode_us30_anchor, resolve_rate_millionths, try_interest_cents_exact, us30_period_clamps_31st,
-    us30_rest_clamps_31st, year_fraction_with_anchor, DayCountConvention,
+    encode_us30_anchor, moved_period_takes_new_due_day, resolve_rate_millionths,
+    try_interest_cents_exact, us30_period_clamps_31st, us30_rest_clamps_31st,
+    year_fraction_with_anchor, DayCountConvention,
 };
 use crate::date::{days_in_month, days_in_year, Ymd};
 use crate::dsi::{
@@ -1077,6 +1078,12 @@ pub struct ServicingOpeningState {
     /// Pre-split accrued interest (`>= 0`, cents) through `currentPeriodSplitDate` for exact mid-month handoff (#158).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_period_pre_split_interest_cents: Option<i64>,
+    /// `MONTHLY_ON_BALANCE`: pre-split accrued interest (`>= 0`, cents) through `currentPeriodSplitDate`
+    /// under the whole-period day share (`segDays / (periodDays * periodsPerYear)`), emitted only when
+    /// a split non-suspended whole period is handed off mid-period and it differs from
+    /// `currentPeriodPreSplitInterestCents` (#216).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_period_pre_split_whole_share_interest_cents: Option<i64>,
     /// Principal earning interest from `currentPeriodSplitDate` forward on `AMORTIZED` mid-period handoffs (#158).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_period_stub_principal_cents: Option<i64>,
@@ -3207,6 +3214,42 @@ impl EffectiveRateTimeline {
         best.map(|(_, _, s)| s).unwrap_or(false)
     }
 
+    /// True iff accrual is suspended on any day in `[from, to)` (optionally ignoring events after `agreed_cutoff`).
+    pub(crate) fn has_suspension_in_cutoff(&self, from: Ymd, to: Ymd, agreed_cutoff: Option<Ymd>) -> bool {
+        if to <= from {
+            return false;
+        }
+        let is_susp_at = |d: Ymd| -> bool {
+            let mut best: Option<(Ymd, bool, bool)> = None;
+            for &(eff, explicit, susp) in &self.suspensions {
+                if eff <= d && agreed_cutoff.is_none_or(|c| eff <= c) {
+                    match best {
+                        None => best = Some((eff, explicit, susp)),
+                        Some((be, bex, bs)) => {
+                            if (eff, explicit) > (be, bex)
+                                || ((eff, explicit) == (be, bex) && susp && !bs)
+                            {
+                                best = Some((eff, explicit, susp));
+                            }
+                        }
+                    }
+                }
+            }
+            best.is_some_and(|(_, _, s)| s)
+        };
+        if is_susp_at(from) {
+            return true;
+        }
+        self.suspensions.iter().any(|&(eff, _, _)| {
+            eff > from && eff < to && agreed_cutoff.is_none_or(|c| eff <= c) && is_susp_at(eff)
+        })
+    }
+
+    /// True iff accrual is suspended on any day in `[from, to)`.
+    pub(crate) fn has_suspension_in(&self, from: Ymd, to: Ymd) -> bool {
+        self.has_suspension_in_cutoff(from, to, None)
+    }
+
     /// Effective rate on date `d`: `0` if accrual is suspended, otherwise `contract_rate_at(d)`.
     pub(crate) fn effective_rate_at(&self, d: Ymd) -> i64 {
         if self.is_suspended_at(d) {
@@ -3463,8 +3506,14 @@ pub(crate) fn mob_whole_period_share_at(
     anchor: u8,
     sm_pair: [u8; 2],
     forced: bool,
+    suspended_in_period: bool,
 ) -> Option<(Ymd, Ymd, u32)> {
-    if forced || to_d <= from_d || from_d < p_start || to_d > p_due {
+    if forced
+        || suspended_in_period
+        || to_d <= from_d
+        || from_d != p_start
+        || to_d != p_due
+    {
         return None;
     }
     if freq.is_whole_period(p_start, p_due, anchor, sm_pair) {
@@ -4769,6 +4818,11 @@ fn evaluate_servicing_loan_inner(
                 return Err("opening.currentPeriodPreSplitInterestCents out of supported range".into());
             }
         }
+        if let Some(psi) = op.current_period_pre_split_whole_share_interest_cents {
+            if !(0..=MAX_MONETARY_CENTS).contains(&psi) {
+                return Err("opening.currentPeriodPreSplitWholeShareInterestCents out of supported range".into());
+            }
+        }
         if let Some(sp) = op.current_period_stub_principal_cents {
             if !(0..=MAX_MONETARY_CENTS).contains(&sp) {
                 return Err("opening.currentPeriodStubPrincipalCents out of supported range".into());
@@ -5779,13 +5833,14 @@ fn evaluate_servicing_loan_inner(
                     };
                     if is_sub_seg || has_planned_mid_rate || (input.partial_months.period_length_is_by_days() && !is_whole_std) {
                         let wps = mob_whole_period_share_at(
-                            from_d,
-                            to_d,
+                            p_orig_prev,
+                            p_due,
                             p_orig_prev,
                             p_due,
                             input.payment_frequency,
                             orig_monthly_due_day,
                             orig_sm_pair,
+                            false,
                             false,
                         );
                         let (eff_base_m, eff_rates_slice): (i64, &[(Ymd, i64)]) =
@@ -6472,8 +6527,13 @@ fn evaluate_servicing_loan_inner(
                 }
                 post_last_bill_anchor =
                     input.payment_frequency.month_end_due_day(input.convention, target_anchor, active_sm_pair);
-                // A due date moved to the end of February ends this period on the same day number the next one starts from (#201, #210).
-                period_anchor_days[pos] = if new_due.is_end_of_february() { post_last_bill_anchor } else { prev_anchor };
+                // A due date moved to the end of February ends this period on the same day number the next one starts from (#201, #210, #215).
+                period_anchor_days[pos] =
+                    if moved_period_takes_new_due_day(input.convention, new_due) {
+                        post_last_bill_anchor
+                    } else {
+                        prev_anchor
+                    };
                 let mut prev_shifted = new_due;
                 for k in (pos + 1)..active_due_dates.len() {
                     let step = (k - pos) as u32;
@@ -7043,13 +7103,14 @@ fn evaluate_servicing_loan_inner(
                     let sd = Ymd::parse(po.op.current_period_split_date.as_deref()?)?;
                     let pre_int = po.op.current_period_pre_split_interest_cents?;
                     let anchor = opening_charged_through.or(po.current_period_start).unwrap_or(schedule_start);
-                    (period_start == anchor && sd >= period_start && sd <= due).then_some((sd, pre_int))
+                    (period_start == anchor && sd >= period_start && sd <= due)
+                        .then_some((sd, pre_int, po.op.current_period_pre_split_whole_share_interest_cents))
                 })
             } else {
                 None
             };
             let bal_at_due = checked_add_i64(opening_before_mod, mod_delta, "openingBalanceCents")?.max(0);
-            if let Some((sd, pre_int)) = open_mob_split {
+            if let Some((sd, pre_int, pre_wps)) = open_mob_split {
                 let (_, eff_mob_base, eff_mob_rates) = mob_period_rate_plan(
                     &rate_timeline,
                     &rate_overrides_m,
@@ -7071,10 +7132,11 @@ fn evaluate_servicing_loan_inner(
                         && opening_parsed
                             .as_ref()
                             .is_some_and(|po| po.op.current_period_forced_by_days),
+                    rate_timeline.has_suspension_in(period_start, due),
                 );
                 let mut seg_bal = opening_before_mod;
                 let mut seg_cursor = sd;
-                period_accrued = pre_int;
+                period_accrued = if wps.is_some() { pre_wps.unwrap_or(pre_int) } else { pre_int };
                 for &(md, amt) in &period_mods {
                     if md > seg_cursor {
                         if seg_bal > 0 {
@@ -7143,6 +7205,7 @@ fn evaluate_servicing_loan_inner(
                         anchor_d,
                         period_sm_pairs.get(idx).copied().unwrap_or(active_sm_pair),
                         false,
+                        rate_timeline.has_suspension_in(period_start, due),
                     );
                     let mut seg_bal = opening_before_mod;
                     let mut seg_cursor = period_start;
@@ -7178,6 +7241,7 @@ fn evaluate_servicing_loan_inner(
                         anchor_d,
                         period_sm_pairs.get(idx).copied().unwrap_or(active_sm_pair),
                         false,
+                        rate_timeline.has_suspension_in(period_start, due),
                     );
                     let (acc, _) = mob_accrue_across_rates_and_anchors(
                         bal_at_due,
@@ -8288,6 +8352,7 @@ fn evaluate_servicing_loan_inner(
                     anchor_d,
                     period_sm_pairs_cell.borrow().get(idx).copied().unwrap_or(sm_pair_cell.get()),
                     cut_by_agreement,
+                    rate_timeline.has_suspension_in_cutoff(p_start, due, if trial { Some(ev_date) } else { None }),
                 );
                 if !moved_in_period.is_empty() || (!period_mods.is_empty() && mob_extra_by_days_sched) {
                     let moved_sum: i64 = moved_in_period.iter().map(|m| m.1).sum();
@@ -9561,8 +9626,8 @@ fn evaluate_servicing_loan_inner(
                     move_due_dates(&mut dues, pos, new_due, freq, anchor, *sm_pair);
                     for (k, id_vec) in ids.iter_mut().enumerate().skip(pos) {
                         id_vec.push(id.clone());
-                        // The month up to the moved date still counts from the old due day / pair, unless it moved to the end of February (#201, #210).
-                        if k > pos || new_due.is_end_of_february() {
+                        // The month up to the moved date still counts from the old due day / pair, unless it moved to the end of February (#201, #210, #215).
+                        if k > pos || moved_period_takes_new_due_day(input.convention, new_due) {
                             pa_list[k] = *post_anc;
                         }
                         if k > pos {
@@ -10309,6 +10374,7 @@ fn evaluate_servicing_loan_inner(
                             mod_anchor,
                             *sm_pair,
                             j == 0 && mob_first_mod_by_days,
+                            rate_timeline.has_suspension_in(prev, due_d),
                         );
                         mob_accrue_across_rates_and_anchors(
                             sb,
@@ -11120,6 +11186,7 @@ fn evaluate_servicing_loan_inner(
                             p_anc,
                             p_pair,
                             j == 0 && mob_first_freq_by_days,
+                            rate_timeline.has_suspension_in(prev, due_d),
                         );
                         mob_accrue_across_rates_and_anchors(
                             sb,
@@ -12040,6 +12107,7 @@ fn evaluate_servicing_loan_inner(
     let mut closing_at_end_int_for_snap: i64 = 0;
     let mut mob_closing_stub_interest: i64 = 0;
     let mut mob_closing_split: Option<(Ymd, i64, Option<i64>)> = None;
+    let mut mob_closing_split_wps: Option<(Ymd, i64, Option<i64>)> = None;
     let mut amort_closing_split: Option<(Ymd, i64, Option<i64>)> = None;
     let mut amort_closing_stub_earned: Option<i64> = None;
     let mut closing_regular_pmt: i64 = active_regular_pmt;
@@ -13059,7 +13127,7 @@ fn evaluate_servicing_loan_inner(
                             effective_base_rate_m, &rate_overrides_m, &anchor_schedule.borrow(),
                             &period_anchor_days, &period_freqs_cell.borrow(), &period_sm_pairs_cell.borrow(), active_freq_cell.get(),
                             active_sm_pair, false, &mut bills, &bill_dates,
-                            &mut deposit_traces, &mut bill_reopen_due_floor,
+                            &mut deposit_traces, &mut bill_reopen_due_floor, &rate_timeline,
                         )?;
                     }
                 }
@@ -13110,7 +13178,7 @@ fn evaluate_servicing_loan_inner(
                             effective_base_rate_m, &rate_overrides_m, &anchor_schedule.borrow(),
                             &period_anchor_days, &period_freqs_cell.borrow(), &period_sm_pairs_cell.borrow(), active_freq_cell.get(),
                             active_sm_pair, false, &mut bills, &bill_dates,
-                            &mut deposit_traces, &mut bill_reopen_due_floor,
+                            &mut deposit_traces, &mut bill_reopen_due_floor, &rate_timeline,
                         )?;
                     } else if rev_prin > 0 {
                         refresh_dsi_io_bills(&dsi_prin_timeline, &mut bills, &bill_dates, &is_io_bill, &period_anchor_days)?;
@@ -13531,7 +13599,7 @@ fn evaluate_servicing_loan_inner(
                         effective_base_rate_m, &rate_overrides_m, &anchor_schedule.borrow(),
                         &period_anchor_days, &period_freqs_cell.borrow(), &period_sm_pairs_cell.borrow(), active_freq_cell.get(),
                         active_sm_pair, false, &mut bills, &bill_dates,
-                        &mut deposit_traces, &mut bill_reopen_due_floor,
+                        &mut deposit_traces, &mut bill_reopen_due_floor, &rate_timeline,
                     )?;
                 }
             }
@@ -14225,7 +14293,7 @@ fn evaluate_servicing_loan_inner(
                         effective_base_rate_m, &rate_overrides_m, &anchor_schedule.borrow(),
                         &period_anchor_days, &period_freqs_cell.borrow(), &period_sm_pairs_cell.borrow(), active_freq_cell.get(),
                         active_sm_pair, false, &mut bills, &bill_dates,
-                        &mut deposit_traces, &mut bill_reopen_due_floor,
+                        &mut deposit_traces, &mut bill_reopen_due_floor, &rate_timeline,
                     )?;
                 }
             }
@@ -14276,7 +14344,7 @@ fn evaluate_servicing_loan_inner(
                         effective_base_rate_m, &rate_overrides_m, &anchor_schedule.borrow(),
                         &period_anchor_days, &period_freqs_cell.borrow(), &period_sm_pairs_cell.borrow(), active_freq_cell.get(),
                         active_sm_pair, false, &mut bills, &bill_dates,
-                        &mut deposit_traces, &mut bill_reopen_due_floor,
+                        &mut deposit_traces, &mut bill_reopen_due_floor, &rate_timeline,
                     )?;
                 } else if rev_prin > 0 {
                     refresh_dsi_io_bills(&dsi_prin_timeline, &mut bills, &bill_dates, &is_io_bill, &period_anchor_days)?;
@@ -14611,7 +14679,7 @@ fn evaluate_servicing_loan_inner(
                     effective_base_rate_m, &rate_overrides_m, &anchor_schedule.borrow(),
                     &period_anchor_days, &period_freqs_cell.borrow(), &period_sm_pairs_cell.borrow(), active_freq_cell.get(),
                     active_sm_pair, false, &mut bills, &bill_dates,
-                    &mut deposit_traces, &mut bill_reopen_due_floor,
+                    &mut deposit_traces, &mut bill_reopen_due_floor, &rate_timeline,
                 )?;
             }
         }
@@ -14731,12 +14799,12 @@ fn evaluate_servicing_loan_inner(
         let mut mob_next_bill_idx = onboarding_unpaid_count;
         let mut mob_last_assessed_date = opening_charged_through.unwrap_or(schedule_start);
         let opening_mob_anchor = mob_last_assessed_date;
-        let opening_mob_split: Option<(Ymd, i64)> = opening_parsed.as_ref().and_then(|po| {
+        let opening_mob_split: Option<(Ymd, i64, Option<i64>)> = opening_parsed.as_ref().and_then(|po| {
             let sd_str = po.op.current_period_split_date.as_deref()?;
             let sd = Ymd::parse(sd_str)?;
             let pre = po.op.current_period_pre_split_interest_cents?;
             if sd >= opening_mob_anchor && sd <= po.as_of {
-                Some((sd, pre))
+                Some((sd, pre, po.op.current_period_pre_split_whole_share_interest_cents))
             } else {
                 None
             }
@@ -14879,6 +14947,14 @@ fn evaluate_servicing_loan_inner(
                 .periods_per_year_u32()
         };
         let mob_sm_cell = std::cell::Cell::new(active_sm_pair);
+        // #192: A month skipped with `WAIVED` costs nothing from its first day on, including quotes,
+        // payoffs, and changes before its due date.
+        let in_waived_month = |from: Ymd, to: Ymd| {
+            waived_skip_intervals
+                .borrow()
+                .iter()
+                .any(|&(a, b)| a < to && b > from)
+        };
         let wps_for_bill = |from_d: Ymd,
                             to_d: Ymd,
                             bi: usize,
@@ -14900,7 +14976,8 @@ fn evaluate_servicing_loan_inner(
                 pf,
                 p_anc,
                 p_pair,
-                mob_forced_by_days.borrow().contains(&b.bill_no),
+                mob_forced_by_days.borrow().contains(&b.bill_no) || in_waived_month(p_start, p_due),
+                rate_timeline.has_suspension_in(p_start, p_due),
             )
         };
         let mob_interest_by_days = |from_d: Ymd,
@@ -14934,7 +15011,11 @@ fn evaluate_servicing_loan_inner(
                     .unwrap_or(active_freq_cell.get())
                     .periods_per_year_u32()
             });
-            let active_open_split = opening_mob_split.filter(|&(sd, _)| from_d == opening_mob_anchor && to_d >= sd);
+            let active_open_split: Option<(Ymd, i64)> = opening_mob_split
+                .filter(|&(sd, _, _)| from_d == opening_mob_anchor && to_d >= sd)
+                .map(|(sd, pre_dc, pre_wps)| {
+                    (sd, if whole_period_share.is_some() { pre_wps.unwrap_or(pre_dc) } else { pre_dc })
+                });
             let whole_month_cap = if !mob_period_by_days && !has_mid_split && active_open_split.is_none() && cap_whole_period_ppy.is_some() {
                 let num = (prin_at_to as i128)
                     .checked_mul(start_rate_m as i128)
@@ -15006,9 +15087,53 @@ fn evaluate_servicing_loan_inner(
                         .iter()
                         .any(|&(ad, a)| ad > from_d && ad <= to_d && Some(a) != start_anc)
                 };
-                if has_mid_split || has_anchor_in_span {
+                let rate_changed_on_to = mob_period_by_days
+                    && rate_overrides_m.iter().any(|&(rd, _)| rd == to_d);
+                let has_temp_across_to = rate_timeline
+                    .temporary
+                    .iter()
+                    .any(|&(te, tu, _, _)| te <= to_d && to_d < tu);
+                let non_by_days_rate_flip = !mob_period_by_days
+                    && rate_timeline.contract_rate_at(from_d).0
+                        != rate_timeline.contract_rate_at(to_d).0;
+                if has_mid_split || has_anchor_in_span || rate_changed_on_to {
                     if let Some(out) = split_out {
-                        *out = Some((to_d, acc, None));
+                        let last_split_d = if !rate_changed_on_to
+                            && !has_temp_across_to
+                            && !non_by_days_rate_flip
+                            && !has_anchor_in_span
+                        {
+                            eff_rates_for_stub
+                                .iter()
+                                .map(|&(rd, _)| rd)
+                                .filter(|&d| d > from_d && d < to_d)
+                                .max()
+                        } else {
+                            None
+                        };
+                        if let Some(lsd) = last_split_d {
+                            let (mut pre_acc, _) = mob_accrue_across_rates_and_anchors(
+                                prin_at_to,
+                                from_d,
+                                lsd,
+                                eff_base_for_stub,
+                                eff_rates_for_stub,
+                                input.convention,
+                                input.rounding_mode,
+                                effective_anchor_opt,
+                                &anchor_schedule.borrow(),
+                                mob_ppy,
+                                whole_period_share,
+                                None,
+                                None,
+                            )?;
+                            if let Some(cap) = whole_month_cap {
+                                pre_acc = pre_acc.min(cap);
+                            }
+                            *out = Some((lsd, pre_acc, None));
+                        } else {
+                            *out = Some((to_d, acc, None));
+                        }
                     }
                 }
                 if let Some(lines) = lines_opt {
@@ -15113,28 +15238,70 @@ fn evaluate_servicing_loan_inner(
                 }
             }
             if let Some(out) = split_out {
-                let has_rate_or_anchor_in_tail = eff_rates_for_stub
+                let rate_changed_on_to = mob_period_by_days
+                    && rate_overrides_m.iter().any(|&(rd, _)| rd == to_d);
+                let has_temp_across_to = rate_timeline
+                    .temporary
                     .iter()
-                    .any(|&(rd, _)| rd > tail_start_d && rd <= to_d)
-                    || anchor_schedule.borrow()
+                    .any(|&(te, tu, _, _)| te <= to_d && to_d < tu);
+                let non_by_days_rate_flip = !mob_period_by_days
+                    && rate_timeline.contract_rate_at(from_d).0
+                        != rate_timeline.contract_rate_at(to_d).0;
+                let has_anchor_in_tail = anchor_schedule
+                    .borrow()
+                    .iter()
+                    .any(|&(ad, _)| ad > tail_start_d && ad <= to_d);
+                let has_rate_or_anchor_in_tail = rate_changed_on_to
+                    || eff_rates_for_stub
                         .iter()
-                        .any(|&(ad, _)| ad > tail_start_d && ad <= to_d);
+                        .any(|&(rd, _)| rd > tail_start_d && rd <= to_d)
+                    || has_anchor_in_tail;
                 let stub_prin_opt = (max_seg_prin > prin_at_to).then_some(max_seg_prin);
                 if has_rate_or_anchor_in_tail {
-                    *out = Some((to_d, total_stub, stub_prin_opt));
+                    let last_split_d = if !rate_changed_on_to
+                        && !has_temp_across_to
+                        && !non_by_days_rate_flip
+                        && !has_anchor_in_tail
+                    {
+                        eff_rates_for_stub
+                            .iter()
+                            .map(|&(rd, _)| rd)
+                            .filter(|&d| d > tail_start_d && d < to_d)
+                            .max()
+                    } else {
+                        None
+                    };
+                    if let Some(lsd) = last_split_d {
+                        let (tail_pre, _) = mob_accrue_across_rates_and_anchors(
+                            seg_prin,
+                            tail_start_d,
+                            lsd,
+                            eff_base_for_stub,
+                            eff_rates_for_stub,
+                            input.convention,
+                            input.rounding_mode,
+                            effective_anchor_opt,
+                            &anchor_schedule.borrow(),
+                            ppy_u32,
+                            whole_period_share,
+                            None,
+                            None,
+                        )?;
+                        let pre_lsd = checked_add_i64(
+                            pre_tail_total,
+                            tail_pre,
+                            "mobPartialStubCents",
+                        )?
+                        .min(total_stub);
+                        *out = Some((lsd, pre_lsd, stub_prin_opt));
+                    } else {
+                        *out = Some((to_d, total_stub, stub_prin_opt));
+                    }
                 } else {
                     *out = Some((tail_start_d, pre_tail_total, stub_prin_opt));
                 }
             }
             Ok(total_stub)
-        };
-        // #192: A month skipped with `WAIVED` costs nothing from its first day on, including quotes,
-        // payoffs, and changes before its due date.
-        let in_waived_month = |from: Ymd, to: Ymd| {
-            waived_skip_intervals
-                .borrow()
-                .iter()
-                .any(|&(a, b)| a < to && b > from)
         };
         let compute_mob_partial_stub_with_split = |from_d: Ymd,
                                                    to_d: Ymd,
@@ -15310,15 +15477,17 @@ fn evaluate_servicing_loan_inner(
                             .fold(0i64, i64::saturating_add)
                     };
                     let by_days_basis = basis.saturating_sub(moved_today_non_split).max(0);
+                    let b_p_start = Ymd::parse(&b_list[bi].period_start).unwrap_or(period_start);
                     let wps = mob_whole_period_share_at(
                         period_start,
                         due_d,
-                        period_start,
+                        b_p_start,
                         due_d,
                         period_freq,
                         anchor_for_period,
                         period_sm_pairs_cell.borrow().get(bi).copied().unwrap_or(mob_sm_cell.get()),
-                        mob_forced_by_days.borrow().contains(&sched_period),
+                        mob_forced_by_days.borrow().contains(&sched_period) || in_waived_month(period_start, due_d),
+                        rate_timeline.has_suspension_in(period_start, due_d),
                     );
                     compute_mob_partial_stub(
                         period_start,
@@ -16245,7 +16414,7 @@ fn evaluate_servicing_loan_inner(
                             effective_base_rate_m, &rate_overrides_m, &anchor_schedule.borrow(),
                             &period_anchor_days, &period_freqs_cell.borrow(), &period_sm_pairs_cell.borrow(), active_freq_cell.get(),
                             active_sm_pair, mob_period_by_days, &mut bills, &bill_dates,
-                            &mut deposit_traces, &mut bill_reopen_due_floor,
+                            &mut deposit_traces, &mut bill_reopen_due_floor, &rate_timeline,
                         )?;
                     }
                 }
@@ -16364,7 +16533,7 @@ fn evaluate_servicing_loan_inner(
                             effective_base_rate_m, &rate_overrides_m, &anchor_schedule.borrow(),
                             &period_anchor_days, &period_freqs_cell.borrow(), &period_sm_pairs_cell.borrow(), active_freq_cell.get(),
                             active_sm_pair, mob_period_by_days, &mut bills, &bill_dates,
-                            &mut deposit_traces, &mut bill_reopen_due_floor,
+                            &mut deposit_traces, &mut bill_reopen_due_floor, &rate_timeline,
                         )?;
                     }
                 }
@@ -17728,7 +17897,7 @@ fn evaluate_servicing_loan_inner(
                         effective_base_rate_m, &rate_overrides_m, &anchor_schedule.borrow(),
                         &period_anchor_days, &period_freqs_cell.borrow(), &period_sm_pairs_cell.borrow(), active_freq_cell.get(),
                         active_sm_pair, mob_period_by_days, &mut bills, &bill_dates,
-                        &mut deposit_traces, &mut bill_reopen_due_floor,
+                        &mut deposit_traces, &mut bill_reopen_due_floor, &rate_timeline,
                     )?;
                 }
             }
@@ -17847,7 +18016,7 @@ fn evaluate_servicing_loan_inner(
                         effective_base_rate_m, &rate_overrides_m, &anchor_schedule.borrow(),
                         &period_anchor_days, &period_freqs_cell.borrow(), &period_sm_pairs_cell.borrow(), active_freq_cell.get(),
                         active_sm_pair, mob_period_by_days, &mut bills, &bill_dates,
-                        &mut deposit_traces, &mut bill_reopen_due_floor,
+                        &mut deposit_traces, &mut bill_reopen_due_floor, &rate_timeline,
                     )?;
                 }
             }
@@ -18134,7 +18303,7 @@ fn evaluate_servicing_loan_inner(
                     effective_base_rate_m, &rate_overrides_m, &anchor_schedule.borrow(),
                     &period_anchor_days, &period_freqs_cell.borrow(), &period_sm_pairs_cell.borrow(), active_freq_cell.get(),
                     active_sm_pair, mob_period_by_days, &mut bills, &bill_dates,
-                    &mut deposit_traces, &mut bill_reopen_due_floor,
+                    &mut deposit_traces, &mut bill_reopen_due_floor, &rate_timeline,
                 )?;
             }
         }
@@ -18384,32 +18553,53 @@ fn evaluate_servicing_loan_inner(
                 let has_upcoming_bill = mob_next_bill_idx < bill_dates.len()
                     && snapshot < bill_dates[mob_next_bill_idx].1
                     && !mob_forced_by_days.borrow().contains(&bills[mob_next_bill_idx].bill_no);
-                let wps = wps_for_bill(mob_last_assessed_date, snapshot, mob_next_bill_idx, &bills, &bill_dates, &period_anchor_days);
                 let stub = compute_mob_partial_stub_with_split(
                     mob_last_assessed_date,
                     snapshot,
                     mob_basis(dsi_principal, mob_next_bill_idx, bill_dates.len()),
                     &mob_bal_mod_history,
                     has_upcoming_bill.then(|| mob_period_ppy_at(mob_next_bill_idx)),
-                    wps,
+                    None,
                     Some(&mut accrual_lines),
                     "Monthly-on-balance partial-month payoff accrual",
                     Some(&mut mob_closing_split),
                 )?;
+                if mob_closing_split.is_some()
+                    && mob_next_bill_idx < bill_dates.len()
+                    && snapshot < bill_dates[mob_next_bill_idx].1
+                {
+                    let wps_complete = wps_for_bill(
+                        mob_last_assessed_date,
+                        bill_dates[mob_next_bill_idx].1,
+                        mob_next_bill_idx,
+                        &bills,
+                        &bill_dates,
+                        &period_anchor_days,
+                    );
+                    if wps_complete.is_some() {
+                        compute_mob_partial_stub_with_split(
+                            mob_last_assessed_date,
+                            snapshot,
+                            mob_basis(dsi_principal, mob_next_bill_idx, bill_dates.len()),
+                            &mob_bal_mod_history,
+                            None,
+                            wps_complete,
+                            None,
+                            "",
+                            Some(&mut mob_closing_split_wps),
+                        )?;
+                    }
+                }
                 mob_closing_stub_interest = stub;
                 dsi_unpaid_interest = checked_add_i64(dsi_unpaid_interest, stub, "mobPayoffStubCents")?;
             } else if input.credit_unused_days_on_payoff && snapshot < mob_last_assessed_date {
-                let wps = bill_dates
-                    .iter()
-                    .position(|&(_, d)| d == mob_last_assessed_date)
-                    .and_then(|cbi| wps_for_bill(snapshot, mob_last_assessed_date, cbi, &bills, &bill_dates, &period_anchor_days));
                 let credit = compute_mob_partial_stub(
                     snapshot,
                     mob_last_assessed_date,
                     dsi_principal,
                     &mob_bal_mod_history,
                     None,
-                    wps,
+                    None,
                     Some(&mut accrual_lines),
                     "Monthly-on-balance unused-day payoff credit",
                 )?;
@@ -19396,7 +19586,7 @@ fn evaluate_servicing_loan_inner(
                                         effective_base_rate_m, &rate_overrides_m, &anchor_schedule.borrow(),
                                         &period_anchor_days, &period_freqs_cell.borrow(), &period_sm_pairs_cell.borrow(), active_freq_cell.get(),
                                         active_sm_pair, false, &mut bills, &bill_dates,
-                                        &mut deposit_traces, &mut bill_reopen_due_floor,
+                                        &mut deposit_traces, &mut bill_reopen_due_floor, &rate_timeline,
                                     )?;
                                 }
                             }
@@ -20035,7 +20225,7 @@ fn evaluate_servicing_loan_inner(
                                 effective_base_rate_m, &rate_overrides_m, &anchor_schedule.borrow(),
                                 &period_anchor_days, &period_freqs_cell.borrow(), &period_sm_pairs_cell.borrow(), active_freq_cell.get(),
                                 active_sm_pair, false, &mut bills, &bill_dates,
-                                &mut deposit_traces, &mut bill_reopen_due_floor,
+                                &mut deposit_traces, &mut bill_reopen_due_floor, &rate_timeline,
                             )?;
                         }
                     }
@@ -20111,7 +20301,7 @@ fn evaluate_servicing_loan_inner(
                                     effective_base_rate_m, &rate_overrides_m, &anchor_schedule.borrow(),
                                     &period_anchor_days, &period_freqs_cell.borrow(), &period_sm_pairs_cell.borrow(), active_freq_cell.get(),
                                     active_sm_pair, false, &mut bills, &bill_dates,
-                                    &mut deposit_traces, &mut bill_reopen_due_floor,
+                                    &mut deposit_traces, &mut bill_reopen_due_floor, &rate_timeline,
                                 )?;
                             }
                         }
@@ -21907,7 +22097,7 @@ fn evaluate_servicing_loan_inner(
                                     effective_base_rate_m, &rate_overrides_m, &anchor_schedule.borrow(),
                                     &period_anchor_days, &period_freqs_cell.borrow(), &period_sm_pairs_cell.borrow(), active_freq_cell.get(),
                                     active_sm_pair, false, &mut bills, &bill_dates,
-                                    &mut deposit_traces, &mut bill_reopen_due_floor,
+                                    &mut deposit_traces, &mut bill_reopen_due_floor, &rate_timeline,
                                 )?;
                             }
                         }
@@ -22558,7 +22748,7 @@ fn evaluate_servicing_loan_inner(
                             effective_base_rate_m, &rate_overrides_m, &anchor_schedule.borrow(),
                             &period_anchor_days, &period_freqs_cell.borrow(), &period_sm_pairs_cell.borrow(), active_freq_cell.get(),
                             active_sm_pair, false, &mut bills, &bill_dates,
-                            &mut deposit_traces, &mut bill_reopen_due_floor,
+                            &mut deposit_traces, &mut bill_reopen_due_floor, &rate_timeline,
                         )?;
                     }
                 }
@@ -22592,7 +22782,7 @@ fn evaluate_servicing_loan_inner(
                             effective_base_rate_m, &rate_overrides_m, &anchor_schedule.borrow(),
                             &period_anchor_days, &period_freqs_cell.borrow(), &period_sm_pairs_cell.borrow(), active_freq_cell.get(),
                             active_sm_pair, false, &mut bills, &bill_dates,
-                            &mut deposit_traces, &mut bill_reopen_due_floor,
+                            &mut deposit_traces, &mut bill_reopen_due_floor, &rate_timeline,
                         )?;
                     }
                 }
@@ -24119,6 +24309,20 @@ fn evaluate_servicing_loan_inner(
                 BillingModel::DailySimpleInterest => None,
             }
         },
+        current_period_pre_split_whole_share_interest_cents: if is_paid_in_full {
+            None
+        } else if input.billing_model == BillingModel::MonthlyOnBalance {
+            match (mob_closing_split, mob_closing_split_wps) {
+                (Some((d_dc, psi_dc, _)), Some((d_wps, psi_wps, _)))
+                    if d_dc == d_wps && psi_wps != psi_dc =>
+                {
+                    Some(psi_wps)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        },
         current_period_stub_principal_cents: if is_paid_in_full {
             None
         } else {
@@ -24154,6 +24358,10 @@ fn evaluate_servicing_loan_inner(
         current_period_forced_by_days: !is_paid_in_full
             && input.billing_model == BillingModel::MonthlyOnBalance
             && (mob_forced_open_split.is_some()
+                || first_future_bill_idx.is_some_and(|fi| {
+                    Ymd::parse(&bills[fi].period_start)
+                        .is_some_and(|ps_fi| rate_timeline.has_suspension_in(ps_fi, bill_dates[fi].1))
+                })
                 || (input.partial_months.period_length_is_by_days()
                     && first_future_bill_idx.is_some_and(|fi| {
                         let pair_fi = period_sm_pairs_cell
@@ -25207,14 +25415,34 @@ fn evaluate_servicing_loan_inner(
                                 let sd = Ymd::parse(po.op.current_period_split_date.as_deref()?)?;
                                 let pre_int = po.op.current_period_pre_split_interest_cents?;
                                 let anchor = opening_charged_through_cell.get().or(po.current_period_start).unwrap_or(schedule_start);
-                                (proj_cursor == anchor && sd >= proj_cursor && sd <= due_d).then_some((sd, pre_int))
+                                (proj_cursor == anchor && sd >= proj_cursor && sd <= due_d)
+                                    .then_some((sd, pre_int, po.op.current_period_pre_split_whole_share_interest_cents))
                             })
                         } else {
                             None
                         };
                         if !mob_i0_mods.is_empty() || open_mob_split_proj.is_some() {
+                            let b_ps = Ymd::parse(&bills[bill_idx].period_start).unwrap_or(proj_cursor);
+                            let wps_proj = mob_whole_period_share_at(
+                                proj_cursor,
+                                due_d,
+                                b_ps,
+                                due_d,
+                                pf,
+                                anc,
+                                period_sm_pairs_cell.borrow().get(bill_idx).copied().unwrap_or(active_sm_pair),
+                                forced_by_days
+                                    || waived_skip_intervals
+                                        .borrow()
+                                        .iter()
+                                        .any(|&(a, b)| a < due_d && b > proj_cursor),
+                                rate_timeline.has_suspension_in(proj_cursor, due_d),
+                            );
                             let (sd_start, mut seg_tot) = match open_mob_split_proj {
-                                Some((sd, pre_int)) => (sd, pre_int),
+                                Some((sd, pre_dc, pre_wps)) => (
+                                    sd,
+                                    if wps_proj.is_some() { pre_wps.unwrap_or(pre_dc) } else { pre_dc },
+                                ),
                                 None => (proj_cursor, 0i64),
                             };
                             let post_mods: Vec<(Ymd, i64)> = mob_i0_mods
@@ -25235,16 +25463,6 @@ fn evaluate_servicing_loan_inner(
                                     }
                                 }
                             }
-                            let wps_proj = mob_whole_period_share_at(
-                                proj_cursor,
-                                due_d,
-                                proj_cursor,
-                                due_d,
-                                pf,
-                                anc,
-                                period_sm_pairs_cell.borrow().get(bill_idx).copied().unwrap_or(active_sm_pair),
-                                forced_by_days,
-                            );
                             let mut seg_cur = sd_start;
                             for (md, amt) in post_mods.into_iter().chain(std::iter::once((due_d, 0))) {
                                 if md > seg_cur && seg_prin > 0 {
@@ -25293,15 +25511,21 @@ fn evaluate_servicing_loan_inner(
                         } else if (has_mid_split || forced_by_days || (mob_period_by_days_proj && !is_whole_standard))
                             && due_d > proj_cursor
                         {
+                            let b_ps = Ymd::parse(&bills[bill_idx].period_start).unwrap_or(proj_cursor);
                             let wps_proj = mob_whole_period_share_at(
                                 proj_cursor,
                                 due_d,
-                                proj_cursor,
+                                b_ps,
                                 due_d,
                                 pf,
                                 anc,
                                 period_sm_pairs_cell.borrow().get(bill_idx).copied().unwrap_or(active_sm_pair),
-                                forced_by_days,
+                                forced_by_days
+                                    || waived_skip_intervals
+                                        .borrow()
+                                        .iter()
+                                        .any(|&(a, b)| a < due_d && b > proj_cursor),
+                                rate_timeline.has_suspension_in(proj_cursor, due_d),
                             );
                             mob_accrue_across_rates_and_anchors(
                                 mob_proj_basis,
@@ -25830,7 +26054,7 @@ fn evaluate_servicing_loan_inner(
                             } else {
                                 true
                             };
-                            let eff_shortfall = if is_mob_whole && !clears_prin {
+                            let eff_shortfall = if is_mob && !clears_prin {
                                 (shortfall - mob_closing_stub_interest).max(0)
                             } else {
                                 shortfall
@@ -25871,7 +26095,163 @@ fn evaluate_servicing_loan_inner(
                             let _ = (f_left, i_left, sa_left, end_left);
                             let rem_p = p_left.min(eff_shortfall);
                             let prin_for_extra = rem_p;
-                            let extra_i = if prin_for_extra > 0 && due_y > snapshot {
+                            let extra_i = if is_mob && !clears_prin {
+                                let la = mob_closing_last_assessed.unwrap_or(snapshot);
+                                let paid_p = (remaining_principal - rem_p).max(0);
+                                let wake_mods: Vec<(Ymd, i64)> = if snapshot > la && snapshot < due_y {
+                                    let mut v: Vec<(Ymd, i64)> = principal_moves
+                                        .borrow()
+                                        .iter()
+                                        .copied()
+                                        .filter(|&(d, a)| a != 0 && d > la && d <= snapshot)
+                                        .collect();
+                                    if paid_p > 0 {
+                                        if input.partial_months.extra_principal_is_by_days() {
+                                            v.push((snapshot, -paid_p));
+                                        } else {
+                                            let mut pos_split = 0i64;
+                                            for &(md, a) in &v {
+                                                if md == snapshot {
+                                                    pos_split = (pos_split + a).max(0);
+                                                }
+                                            }
+                                            let offset = paid_p.min(pos_split);
+                                            if offset > 0 {
+                                                v.push((snapshot, -offset));
+                                            }
+                                        }
+                                    }
+                                    v.sort_by_key(|&(d, _)| d);
+                                    let mut net: Vec<(Ymd, i64)> = Vec::with_capacity(v.len());
+                                    for (d, a) in v {
+                                        if let Some(last) = net.last_mut().filter(|(ld, _)| *ld == d) {
+                                            last.1 = checked_add_i64(last.1, a, "reopenWakeNetModCents")?;
+                                        } else {
+                                            net.push((d, a));
+                                        }
+                                    }
+                                    net.retain(|&(_, a)| a != 0);
+                                    net
+                                } else {
+                                    Vec::new()
+                                };
+                                if (rem_p > 0 || !wake_mods.is_empty()) && due_y > la {
+                                    let b_ps = Ymd::parse(&bills[fi].period_start).unwrap_or(la);
+                                    let pf = period_freqs_cell
+                                        .borrow()
+                                        .get(fi)
+                                        .copied()
+                                        .unwrap_or(active_freq_cell.get());
+                                    let ppy = pf.periods_per_year_u32();
+                                    let anc = period_anchor_days
+                                        .get(fi)
+                                        .copied()
+                                        .unwrap_or(effective_first_anchor);
+                                    let pair = period_sm_pairs_cell
+                                        .borrow()
+                                        .get(fi)
+                                        .copied()
+                                        .unwrap_or(active_sm_pair);
+                                    let anc_opt = if input.convention == DayCountConvention::Thirty360Us {
+                                        effective_anchor_opt
+                                    } else if use_anchor_for_conv {
+                                        Some(anc)
+                                    } else {
+                                        None
+                                    };
+                                    let forced = mob_forced_by_days.borrow().contains(&bills[fi].bill_no);
+                                    let mob_period_by_days_w = input.partial_months.period_length_is_by_days();
+                                    let (has_mid_split, rate_m, eff_rates) = mob_period_rate_plan(
+                                        &rate_timeline,
+                                        &rate_overrides_m,
+                                        effective_base_rate_m,
+                                        la,
+                                        due_y,
+                                        mob_period_by_days_w,
+                                        None,
+                                    );
+                                    let is_whole_std = pf.is_whole_period(la, due_y, anc, pair);
+                                    if !wake_mods.is_empty()
+                                        || has_mid_split
+                                        || forced
+                                        || (mob_period_by_days_w && !is_whole_std)
+                                    {
+                                        let wps_wake = mob_whole_period_share_at(
+                                            la,
+                                            due_y,
+                                            b_ps,
+                                            due_y,
+                                            pf,
+                                            anc,
+                                            pair,
+                                            forced
+                                                || waived_skip_intervals
+                                                    .borrow()
+                                                    .iter()
+                                                    .any(|&(a, b)| a < due_y && b > la),
+                                            rate_timeline.has_suspension_in(la, due_y),
+                                        );
+                                        let delta_sum: i64 = wake_mods.iter().map(|&(_, a)| a).sum();
+                                        let mut seg_prin = (rem_p - delta_sum).max(0);
+                                        let mut max_seg_prin = seg_prin;
+                                        let mut seg_cur = la;
+                                        let mut seg_tot = 0i64;
+                                        for (md, amt) in wake_mods.into_iter().chain(std::iter::once((due_y, 0))) {
+                                            if md > seg_cur && seg_prin > 0 {
+                                                let (part, _) = mob_accrue_across_rates_and_anchors(
+                                                    seg_prin,
+                                                    seg_cur,
+                                                    md,
+                                                    rate_m,
+                                                    &eff_rates,
+                                                    input.convention,
+                                                    input.rounding_mode,
+                                                    anc_opt,
+                                                    &anchor_schedule.borrow(),
+                                                    ppy,
+                                                    wps_wake,
+                                                    None,
+                                                    None,
+                                                )?;
+                                                seg_tot = checked_add_i64(seg_tot, part, "reopenWakeSplitInt")?;
+                                            }
+                                            seg_cur = md;
+                                            seg_prin = checked_add_i64(seg_prin, amt, "reopenWakeSplitPrin")?.max(0);
+                                            if md < due_y && seg_prin > max_seg_prin {
+                                                max_seg_prin = seg_prin;
+                                            }
+                                        }
+                                        if !mob_period_by_days_w
+                                            && !input.partial_months.extra_principal_is_by_days()
+                                            && !has_mid_split
+                                            && !is_whole_std
+                                            && !forced
+                                        {
+                                            let num = (max_seg_prin as i128)
+                                                .checked_mul(rate_m as i128)
+                                                .ok_or_else(|| "reopenWakeWholeCap overflow".to_string())?;
+                                            let den = (ppy as i128) * 1_000_000i128;
+                                            let max_cap = i128_to_i64_checked(
+                                                round_rational(num, den, input.rounding_mode),
+                                                "reopenWakeWholeCapCents",
+                                            )?;
+                                            if seg_tot > max_cap {
+                                                seg_tot = max_cap;
+                                            }
+                                        }
+                                        seg_tot
+                                    } else {
+                                        let num = (rem_p as i128).saturating_mul(rate_m as i128);
+                                        let den = (ppy as i128) * 1_000_000i128;
+                                        i128_to_i64_checked(
+                                            round_rational(num, den, input.rounding_mode),
+                                            "reopenWakeMobInt",
+                                        )?
+                                    }
+                                } else {
+                                    0
+                                }
+                            } else if prin_for_extra > 0 && due_y > snapshot {
                                 let period_start_y = Ymd::parse(&bills[fi].period_start);
                                 let full_mob_period = is_mob_whole
                                     && reopened_on_any.is_none_or(|rd| period_start_y.is_some_and(|ps| rd <= ps));
@@ -26795,6 +27175,7 @@ fn rebuild_reopened_bills_after_payoff(
     bill_dates: &[(Ymd, Ymd)],
     traces: &mut [DepositAllocationTrace],
     bill_reopen_due_floor: &mut Vec<Option<Ymd>>,
+    rate_timeline: &EffectiveRateTimeline,
 ) -> Result<(), String> {
     if bills.is_empty() || bill_dates.is_empty() || (reopen_prin <= 0 && reopen_int <= 0) {
         return Ok(());
@@ -27013,7 +27394,18 @@ fn rebuild_reopened_bills_after_payoff(
                     let wps_ro = (billing_model == BillingModel::MonthlyOnBalance)
                         .then(|| {
                             Ymd::parse(&b.period_start).and_then(|ps| {
-                                mob_whole_period_share_at(prev_d, due_d, ps, due_d, pf, anc, pair, false)
+                                let eff_start = if settled_on > ps { settled_on } else { ps };
+                                mob_whole_period_share_at(
+                                    eff_start,
+                                    due_d,
+                                    ps,
+                                    due_d,
+                                    pf,
+                                    anc,
+                                    pair,
+                                    false,
+                                    rate_timeline.has_suspension_in(ps, due_d),
+                                )
                             })
                         })
                         .flatten();
