@@ -69,7 +69,7 @@ All Rust enums serialize as `SCREAMING_SNAKE_CASE` JSON strings:
 - **`PaymentFrequency`** (`servicing.rs`):
   `MONTHLY`, `SEMI_MONTHLY`, `BI_WEEKLY`, `WEEKLY`
 - **`WaterfallScope`** (`servicing.rs`):
-  `PER_BILL` (default, horizontal), `ALL_DUE_BILLS` (vertical across all due bills)
+  `PER_BILL` (`AMORTIZED` default, horizontal), `ALL_DUE_BILLS` (`DSI`/`MOB` default, vertical across all due bills; explicit `PER_BILL` fails closed on `DSI` and `MOB`, `#211`)
 - **`EarlyInstallmentRule`** (`servicing.rs`):
   `ON_RECEIPT` (default), `ON_DUE_DATE` (hold early regular installment until next due date when `<= snapshotDate`)
 - **`DepositExcessPolicy`** (`servicing.rs`):
@@ -402,10 +402,10 @@ assert_eq!(quote.total_payoff_cents, 3_693_500);
 
 | Language / Target | Target Ecosystem | Implementation Status | Notes |
 | --- | --- | --- | --- |
-| Rust library (`twinpencils-core`) | Rust / Cargo (`crates.io`) | **Published (`0.15.1`)** | `crates/twinpencils-core` (`serde` + `serde_json` only) |
-| JS / TS + WebAssembly (`@samemathco/twinpencils-core`) | JavaScript / TypeScript (`npm`) | **Published (`0.15.1`)** | `crates/twinpencils-wasm` + zero-dependency ESM/CJS wrapper and `.d.ts` declarations (29 WASM exports) |
+| Rust library (`twinpencils-core`) | Rust / Cargo (`crates.io`) | **Published (`0.16.0`)** | `crates/twinpencils-core` (`serde` + `serde_json` only) |
+| JS / TS + WebAssembly (`@samemathco/twinpencils-core`) | JavaScript / TypeScript (`npm`) | **Published (`0.16.0`)** | `crates/twinpencils-wasm` + zero-dependency ESM/CJS wrapper and `.d.ts` declarations (29 WASM exports) |
 | JSON Specs & Conformance (`@samemathco/specs`) | JSON Schema / Node.js (`npm`) | **Published (`0.1.0`)** | Versioned draft-07 contracts, 51 conformance vectors, 43 golden servicing loans (`18` + `25` in source repo), zero-dependency comparator CLI (`twinpencils-conformance`) |
-| Native CLI (`twinpencils-cli`) | Native binary (`crates.io`) | **Published (`0.15.1`)** | `crates/twinpencils-cli` (`conformance`, `eval-log`, `calculate`, `benchmark`) |
+| Native CLI (`twinpencils-cli`) | Native binary (`crates.io`) | **Published (`0.16.0`)** | `crates/twinpencils-cli` (`conformance`, `eval-log`, `calculate`, `benchmark`) |
 | C ABI (`twinpencils-ffi`) | Shared library | **Planned (Wave 2)** | Hardened JSON-in/JSON-out C99 ABI unlocking Python, .NET, Java, Go, PHP, Perl, Ruby |
 | Python | PyPI | **Planned** | Via `twinpencils-ffi` / `PyO3` + `maturin` abi3 wheels |
 | WASI Component (WIT) | OCI / wa.dev | **Planned** | Via `wit-bindgen` for pure-WASM Go (`wazero`), Java (`Chicory`), .NET (`Wasmtime`) |

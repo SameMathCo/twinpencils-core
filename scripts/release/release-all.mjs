@@ -379,7 +379,7 @@ function waitForMainCiRun(opts, mainSha) {
   if (!runId) {
     throw new Error(`Could not locate ci-verify.yml push run for main ${mainSha.slice(0, 7)}; pass --skip-main-ci-wait to override.`);
   }
-  for (let i = 0; i < 180; i += 1) {
+  for (let i = 0; i < 360; i += 1) {
     const raw = run('gh', [
       'run', 'view', runId,
       '--repo', opts.repo,
@@ -573,7 +573,7 @@ function waitForReleaseWorkflowAndOidc(opts, tag, mainSha, ciTgzPath, workDir, n
   }
   console.log(`  Found release.yml run ${runId}; waiting for Release Gate 1, Gate 2 & Gate 3 (cross-OS) before any registry publish...`);
   let approved = false;
-  for (let i = 0; i < 180; i += 1) {
+  for (let i = 0; i < 360; i += 1) {
     const infoRaw = run('gh', [
       'run', 'view', runId,
       '--repo', opts.repo,

@@ -3816,7 +3816,7 @@ mod tests {
         // 8. Large payment override cannot pay off balloon early
         let mut bal_ovr = mk_base(BillingModel::Amortized, "2025-02-01");
         bal_ovr.balloon_payment_cents = Some(400_000);
-        bal_ovr.payment_overrides.push(ServicingPaymentOverride { period: 1, payment_cents: 800_000, reason: "Big".into() });
+        bal_ovr.payment_overrides.push(ServicingPaymentOverride { period: 1, payment_cents: 800_000, reason: "Big".into(), ..Default::default() });
         let r_bal_ovr = evaluate_servicing_loan(&bal_ovr).unwrap();
         assert!(r_bal_ovr.bills[0].closing_balance_cents >= 400_000);
         assert!(r_bal_ovr.bills[11].scheduled_principal_cents >= 400_000);

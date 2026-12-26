@@ -14,7 +14,8 @@
 
 use crate::calendar::{
     days_30u_360_anchored, days_across_anchors, days_between_convention, encode_us30_anchor,
-    resolve_rate_millionths, year_fraction, year_fraction_icma, DayCountConvention,
+    resolve_rate_millionths, us30_period_clamps_31st, us30_rest_clamps_31st, year_fraction,
+    year_fraction_icma, DayCountConvention,
 };
 use crate::date::Ymd;
 use crate::dsi::{
@@ -80,9 +81,25 @@ pub struct ProofCertificateV1 {
     pub engines: Vec<ProofEngineCapability>,
 }
 
+/// The two due days a twice-a-month loan starts with: `dueDays`, or the pair that follows from its first due date or start date.
+fn first_due_days(input: &ServicingLoanInput) -> [u8; 2] {
+    let start = Ymd::parse(&input.start_date).map_or(1, |d| d.day);
+    if let Some(op) = &input.opening {
+        let next_due = Ymd::parse(&op.next_due_date);
+        let day = op.due_day.or(input.due_day).or(next_due.map(|d| d.day)).unwrap_or(start);
+        let day = next_due.map_or(day, |d| day.max(d.day));
+        return op.due_days.or(input.due_days).unwrap_or_else(|| PaymentFrequency::default_semi_monthly_pair(day));
+    }
+    input.due_days.unwrap_or_else(|| {
+        let first_due = input.first_due_date.as_deref().and_then(Ymd::parse);
+        PaymentFrequency::default_semi_monthly_pair(first_due.map_or(start, |d| d.day))
+    })
+}
+
 /// The due day every bill's period counts from, and the loan's own due day after the last bill.
 /// A `DUE_DATE` change updates the loan's own due day permanently; a one-off `dueDateOverrides`
 /// entry moves only that bill (and counts the next bill from the override day only if consecutive).
+/// Under 30/360 a twice-a-month loan counts month ends by the later of its two due days (#201, #210).
 fn period_due_days(
     input: &ServicingLoanInput,
     dues: &[Ymd],
@@ -96,18 +113,23 @@ fn period_due_days(
         .iter()
         .filter_map(|o| Ymd::parse(&o.due_date))
         .collect();
-    let (mut own, mut cur) = (own, first);
+    let mut pair = first_due_days(input);
+    let month_end = |day: u8, pair: [u8; 2]| input.payment_frequency.month_end_due_day(input.convention, day, pair);
+    let (first, mut own) = (month_end(first, pair), month_end(own, pair));
+    let mut cur = first;
     let mut days = Vec::with_capacity(dues.len());
     for (k, &due) in dues.iter().enumerate() {
         if k < onboarding {
             days.push(due.day);
         } else if let Some(&day) = moved.get(&due) {
-            days.push(cur);
-            own = day;
-            cur = day;
+            pair = PaymentFrequency::default_semi_monthly_pair(day);
+            own = month_end(day, pair);
+            // A due date moved to the end of February ends this period on the same day number the next one starts from (#201, #210).
+            days.push(if due.is_end_of_february() { own } else { cur });
+            cur = own;
         } else if overridden.contains(&due) {
             days.push(cur);
-            cur = due.day;
+            cur = month_end(due.day, pair);
         } else {
             days.push(if k == onboarding { first } else { own });
             cur = own;
@@ -307,7 +329,7 @@ pub fn verify_servicing_report_invariants(
     // #161: Verify delinquencyThresholdCents & highlights DPD consistency on open loans.
     if bill_conservation_ok && !report.highlights.is_paid_in_full && !report.bills.is_empty() {
         let is_all_due_amort = input.billing_model == BillingModel::Amortized
-            && input.waterfall_scope == crate::servicing::WaterfallScope::AllDueBills;
+            && input.waterfall_scope == Some(crate::servicing::WaterfallScope::AllDueBills);
         if !is_all_due_amort {
             for b in &report.bills {
                 if b.remaining_due_cents <= input.delinquency_threshold_cents
@@ -851,22 +873,19 @@ pub fn verify_servicing_report_invariants(
                         let prev_bal = prev_bal.saturating_sub(principal_removed_on(&|fd| fd == prev_due));
                         let forgive_in_post_cents = forgiven_when(&|fd| fd > mv_eff && fd < fb_due);
                         let forgive_in_post = forgive_in_post_cents > 0;
-                        let mod_anc = mv_first_due.day;
+                        let mod_pair = PaymentFrequency::semi_monthly_pair_after(first_due_days(input), mv_first_due);
+                        let mod_anc = active_freq_at_mod.month_end_due_day(input.convention, mv_first_due.day, mod_pair);
                         if !has_unpaid_or_cleared_before {
-                            let us30_eff_ge_30_m = |d: Ymd, feb_day: u8| -> bool {
-                                let feb_eom = d.month == 2 && d.day == crate::date::days_in_month(d.year, 2);
-                                if feb_eom && feb_day > d.day {
-                                    feb_day.min(30) >= 30
-                                } else {
-                                    d.day >= 30
-                                }
-                            };
-                            let anc_from = |agreed: Ymd| {
+                            // `before`: the code that the days up to the agreement were counted with (#210).
+                            let anc_from = |agreed: Ymd, before: Option<u8>| {
                                 if input.convention == DayCountConvention::Thirty360Us {
                                     if !use_anc {
                                         Some(encode_us30_anchor(0, mod_anc >= 30))
                                     } else {
-                                        Some(encode_us30_anchor(mod_anc, us30_eff_ge_30_m(agreed, mod_anc)))
+                                        Some(encode_us30_anchor(
+                                            mod_anc,
+                                            us30_rest_clamps_31st(before, agreed, fb_due, mod_anc),
+                                        ))
                                     }
                                 } else if use_anc {
                                     Some(mod_anc)
@@ -874,7 +893,6 @@ pub fn verify_servicing_report_invariants(
                                     None
                                 }
                             };
-                            let anc_post = anc_from(mv_eff);
                             let anc_pre = if input.convention == DayCountConvention::Thirty360Us {
                                 if !use_anc {
                                     Some(encode_us30_anchor(0, prev_anc_day >= 30))
@@ -916,8 +934,9 @@ pub fn verify_servicing_report_invariants(
                                 })
                                 .collect();
                             agreed.sort_by_key(|a| a.0);
-                            let (mut pre_int, mut pre_bal, mut pre_from, mut anc) = (0i64, prev_bal, prev_due, anc_pre);
+                            let (mut pre_int, mut pre_bal, mut pre_from, mut anc, mut ran_agreed) = (0i64, prev_bal, prev_due, anc_pre, false);
                             for (day, unpaid_interest, new_balance) in agreed {
+                                ran_agreed = true;
                                 pre_int = if unpaid_interest == ModifyUnpaidInterestRule::Keep && pre_bal > 0 {
                                     accrue_across_rates_and_anchors(
                                         pre_bal,
@@ -938,8 +957,9 @@ pub fn verify_servicing_report_invariants(
                                 } else {
                                     0
                                 };
-                                (pre_bal, pre_from, anc) = (new_balance, day, anc_from(day));
+                                (pre_bal, pre_from, anc) = (new_balance, day, anc_from(day, anc));
                             }
+                            let anc_post = if ran_agreed && pre_from == mv_eff { anc } else { anc_from(mv_eff, anc) };
                             if mv_ui != ModifyUnpaidInterestRule::Keep || forgive_in_pre {
                                 pre_int = 0;
                             }
@@ -1922,7 +1942,9 @@ pub fn verify_servicing_report_invariants(
         } else {
             true
         };
+        let tila_apr_ok = verify_tila_appendix_j(input, report);
         let tila_ok = tila_fee_ok
+            && tila_apr_ok
             && report.tila.annual_percentage_rate_pct.is_finite()
             && report.tila.annual_percentage_rate_pct >= 0.0
             && (report.tila.total_of_payments_cents < report.tila.amount_financed_cents
@@ -2300,24 +2322,6 @@ pub fn verify_servicing_report_invariants(
                     crate::servicing::PaymentFrequency::Monthly
                         | crate::servicing::PaymentFrequency::SemiMonthly
                 );
-                let semi_monthly = input.payment_frequency == crate::servicing::PaymentFrequency::SemiMonthly;
-                let us30_eff_ge_30 = |d: Ymd, feb_day: u8, sm_due_date: bool| -> bool {
-                    let feb_eom = d.month == 2 && d.day == crate::date::days_in_month(d.year, 2);
-                    if sm_due_date || (feb_eom && feb_day > d.day) {
-                        feb_day >= 30
-                    } else {
-                        d.day >= 30
-                    }
-                };
-                let p1_clamp_31st = |feb: u8| -> bool {
-                    match input.opening.as_ref() {
-                        None => s_d.day >= 30,
-                        Some(o) => match o.current_period_start.as_deref().and_then(Ymd::parse) {
-                            Some(ps) => us30_eff_ge_30(ps, feb, crate::servicing::opened_on_semi_monthly_due_date(input)),
-                            None => feb >= 30,
-                        },
-                    }
-                };
                 let enc = |clamp_31: bool, feb: u8| {
                     if !use_anc {
                         encode_us30_anchor(0, s_d.day >= 30)
@@ -2331,6 +2335,16 @@ pub fn verify_servicing_report_invariants(
                     .iter()
                     .filter_map(|b| Ymd::parse(&b.due_date))
                     .collect();
+                let p1_due = due_dates.get(onboarding_n).copied();
+                let p1_clamp_31st = |feb: u8| -> bool {
+                    match input.opening.as_ref() {
+                        None => us30_period_clamps_31st(s_d, p1_due, feb),
+                        Some(o) => match o.current_period_start.as_deref().and_then(Ymd::parse) {
+                            Some(ps) => us30_period_clamps_31st(ps, p1_due, feb),
+                            None => feb >= 30,
+                        },
+                    }
+                };
                 let mut due_move_anc: std::collections::HashMap<Ymd, u8> = std::collections::HashMap::new();
                 if let Some(snap_d) = Ymd::parse(&input.snapshot_date) {
                     for ch in &input.changes {
@@ -2392,7 +2406,8 @@ pub fn verify_servicing_report_invariants(
                     let mut prev_c = enc(p1_clamp_31st(init_a), init_a);
                     sched.push((sched_origin, prev_c));
                     for k in (onboarding_n + 1)..due_dates.len() {
-                        let ck = enc(us30_eff_ge_30(due_dates[k - 1], p_ancs[k], semi_monthly), p_ancs[k]);
+                        let clamp = us30_period_clamps_31st(due_dates[k - 1], Some(due_dates[k]), p_ancs[k]);
+                        let ck = enc(clamp, p_ancs[k]);
                         if ck != prev_c {
                             sched.push((due_dates[k - 1], ck));
                             prev_c = ck;
@@ -3034,20 +3049,12 @@ fn verify_payoff_invariant(
         input.payment_frequency,
         crate::servicing::PaymentFrequency::Monthly | crate::servicing::PaymentFrequency::SemiMonthly
     );
-    let semi_monthly = input.payment_frequency == crate::servicing::PaymentFrequency::SemiMonthly;
-    let us30_eff_ge_30_fp = |d: Ymd, feb_day: u8, sm_due_date: bool| -> bool {
-        let feb_eom = d.month == 2 && d.day == crate::date::days_in_month(d.year, 2);
-        if sm_due_date || (feb_eom && feb_day > d.day) {
-            feb_day >= 30
-        } else {
-            d.day >= 30
-        }
-    };
+    let p1_due_fp = bill_due_dates_all.get(onboarding_unpaid_count).copied();
     let p1_clamp_31st_fp = |feb: u8| -> bool {
         match input.opening.as_ref() {
-            None => start.day >= 30,
+            None => us30_period_clamps_31st(start, p1_due_fp, feb),
             Some(o) => match o.current_period_start.as_deref().and_then(Ymd::parse) {
-                Some(ps) => us30_eff_ge_30_fp(ps, feb, crate::servicing::opened_on_semi_monthly_due_date(input)),
+                Some(ps) => us30_period_clamps_31st(ps, p1_due_fp, feb),
                 None => feb >= 30,
             },
         }
@@ -3086,7 +3093,7 @@ fn verify_payoff_invariant(
         anchor_schedule.push((anchor_origin_fp, prev_c));
         for k in (onboarding_unpaid_count + 1)..bill_due_dates_all.len() {
             let ck = us30_enc_fp(
-                us30_eff_ge_30_fp(bill_due_dates_all[k - 1], period_anchors[k], semi_monthly),
+                us30_period_clamps_31st(bill_due_dates_all[k - 1], Some(bill_due_dates_all[k]), period_anchors[k]),
                 period_anchors[k],
             );
             if ck != prev_c {
@@ -4252,7 +4259,25 @@ fn verify_payoff_invariant(
                         }
                     }
                 }
-                let stub_by_days = |from_d: Ymd, to_d: Ymd, p_at_to: i64, mh: &[(Ymd, i64, bool)], cap_whole: bool| -> Result<i64, String> {
+                let wps_for_bi = |from_d: Ymd, to_d: Ymd, bi: usize| -> Option<(Ymd, Ymd, u32)> {
+                    let b = report.bills.get(bi)?;
+                    let p_due = *bill_due_dates.get(bi)?;
+                    let p_start = Ymd::parse(&b.period_start)?;
+                    let pf = bill_freqs.get(bi).copied().unwrap_or(input.payment_frequency);
+                    let anc = period_anchors.get(bi).copied().unwrap_or(anchor_day);
+                    let pair = bill_sm_pairs.get(bi).copied().unwrap_or(sm_first);
+                    crate::servicing::mob_whole_period_share_at(
+                        from_d,
+                        to_d,
+                        p_start,
+                        p_due,
+                        pf,
+                        anc,
+                        pair,
+                        freq_forced_by_days.contains(&bi),
+                    )
+                };
+                let stub_by_days = |from_d: Ymd, to_d: Ymd, p_at_to: i64, mh: &[(Ymd, i64, bool)], cap_whole: bool, whole_period_share: Option<(Ymd, Ymd, u32)>| -> Result<i64, String> {
                     if p_at_to <= 0 || to_d <= from_d {
                         return Ok(0);
                     }
@@ -4296,7 +4321,7 @@ fn verify_payoff_invariant(
                         .map(|(d, a, _)| (d, a))
                         .collect();
                     if mid.is_empty() && active_open_split.is_none() {
-                        let (mut acc, _) = accrue_across_rates_and_anchors(
+                        let (mut acc, _) = crate::servicing::mob_accrue_across_rates_and_anchors(
                             p_at_to,
                             from_d,
                             to_d,
@@ -4307,6 +4332,7 @@ fn verify_payoff_invariant(
                             effective_anchor_opt,
                             &anchor_schedule,
                             ppy,
+                            whole_period_share,
                             None,
                             None,
                         )?;
@@ -4329,7 +4355,7 @@ fn verify_payoff_invariant(
                     };
                     for (md, amt) in mid {
                         if md > sc && sp > 0 {
-                            let (acc, _) = accrue_across_rates_and_anchors(
+                            let (acc, _) = crate::servicing::mob_accrue_across_rates_and_anchors(
                                 sp,
                                 sc,
                                 md,
@@ -4340,6 +4366,7 @@ fn verify_payoff_invariant(
                                 effective_anchor_opt,
                                 &anchor_schedule,
                                 ppy,
+                                whole_period_share,
                                 None,
                                 None,
                             )?;
@@ -4352,7 +4379,7 @@ fn verify_payoff_invariant(
                         }
                     }
                     if to_d > sc && sp > 0 {
-                        let (acc, _) = accrue_across_rates_and_anchors(
+                        let (acc, _) = crate::servicing::mob_accrue_across_rates_and_anchors(
                             sp,
                             sc,
                             to_d,
@@ -4363,6 +4390,7 @@ fn verify_payoff_invariant(
                             effective_anchor_opt,
                             &anchor_schedule,
                             ppy,
+                            whole_period_share,
                             None,
                             None,
                         )?;
@@ -4390,9 +4418,9 @@ fn verify_payoff_invariant(
 
                 // #192: Days inside a waived month cost nothing; days before and after are charged as usual.
                 let in_waived_month = |from: Ymd, to: Ymd| waived_months.iter().any(|&(a, b)| a < to && b > from);
-                let calc_stub = |from_d: Ymd, to_d: Ymd, p_at_to: i64, mh: &[(Ymd, i64, bool)], cap_whole: bool| -> Result<i64, String> {
+                let calc_stub = |from_d: Ymd, to_d: Ymd, p_at_to: i64, mh: &[(Ymd, i64, bool)], cap_whole: bool, whole_period_share: Option<(Ymd, Ymd, u32)>| -> Result<i64, String> {
                     if !in_waived_month(from_d, to_d) {
-                        return stub_by_days(from_d, to_d, p_at_to, mh, cap_whole);
+                        return stub_by_days(from_d, to_d, p_at_to, mh, cap_whole, whole_period_share);
                     }
                     let mut total = 0i64;
                     let mut cur = from_d;
@@ -4408,7 +4436,7 @@ fn verify_payoff_invariant(
                                 .map(|m| m.1)
                                 .fold(0i64, i64::saturating_add);
                             total = total
-                                .checked_add(stub_by_days(cur, a, p_at_to.saturating_sub(later).max(0), mh, false)?)
+                                .checked_add(stub_by_days(cur, a, p_at_to.saturating_sub(later).max(0), mh, false, whole_period_share)?)
                                 .ok_or("verifyMob stub overflow")?;
                         }
                         cur = cur.max(b);
@@ -4480,7 +4508,7 @@ fn verify_payoff_invariant(
                             || in_waived_month(period_start, due_d)
                             || freq_forced_by_days.contains(&bi);
                         let monthly_int = if use_by_days {
-                            calc_stub(period_start, due_d, basis, mh, !is_std && !freq_forced_by_days.contains(&bi))?
+                            calc_stub(period_start, due_d, basis, mh, !is_std && !freq_forced_by_days.contains(&bi), wps_for_bi(period_start, due_d, bi))?
                         } else {
                             let num = (basis as i128)
                                 .checked_mul(rate_at_start_m as i128)
@@ -4643,7 +4671,7 @@ fn verify_payoff_invariant(
                             && schedule_start < bill_due_dates[next_bi]
                             && !in_waived_month(last_assessed, schedule_start)
                         {
-                            match calc_stub(last_assessed, schedule_start, mob_basis(prin, next_bi), &[], true) {
+                            match calc_stub(last_assessed, schedule_start, mob_basis(prin, next_bi), &[], true, wps_for_bi(last_assessed, schedule_start, next_bi)) {
                                 Ok(v) => {
                                     unpaid_int = unpaid_int.saturating_add(op.accrued_since_due_date_cents.saturating_sub(v));
                                 }
@@ -4701,7 +4729,7 @@ fn verify_payoff_invariant(
                                     let hu = nbit < bill_due_dates.len()
                                         && cd < bill_due_dates[nbit]
                                         && !freq_forced_by_days.contains(&nbit);
-                                    calc_stub(lat, cd, mob_basis(pt, nbit), &mht, hu).unwrap_or(0)
+                                    calc_stub(lat, cd, mob_basis(pt, nbit), &mht, hu, wps_for_bi(lat, cd, nbit)).unwrap_or(0)
                                 } else {
                                     0
                                 };
@@ -4767,7 +4795,7 @@ fn verify_payoff_invariant(
                             let hu = next_bi < bill_due_dates.len()
                                 && eff < bill_due_dates[next_bi]
                                 && !freq_forced_by_days.contains(&next_bi);
-                            calc_stub(last_assessed, eff, mob_basis(prin, next_bi), &mod_hist, hu).unwrap_or(0)
+                            calc_stub(last_assessed, eff, mob_basis(prin, next_bi), &mod_hist, hu, wps_for_bi(last_assessed, eff, next_bi)).unwrap_or(0)
                         } else {
                             0
                         };
@@ -4796,8 +4824,8 @@ fn verify_payoff_invariant(
                         .map(|r| r == PartialMonthMode::ByDays)
                         .unwrap_or(mob_extra_by_days_default);
                     let mut unused_credit_this_dep = 0i64;
-                    // Principal this payment put on overdue bills, when its rest paid the next bill (#149).
-                    let mut caught_up_prin = 0i64;
+                    let mut early_int_paid = 0i64;
+                    let mut early_prin_paid = 0i64;
                     // After the last due date every payment that can reach interest or principal charges the days since then first (#141, #145 Small #22).
                     let after_last_due = next_bi >= bill_due_dates.len();
                     let dep_order = dep_ref
@@ -4809,12 +4837,13 @@ fn verify_payoff_invariant(
                             && eff < bill_due_dates[next_bi]
                             && !freq_forced_by_days.contains(&next_bi);
                         let stub_preview = if eff > last_assessed {
-                            match calc_stub(last_assessed, eff, mob_basis(prin, next_bi), &mod_hist, has_upcoming) {
+                            match calc_stub(last_assessed, eff, mob_basis(prin, next_bi), &mod_hist, has_upcoming, wps_for_bi(last_assessed, eff, next_bi)) {
                                 Ok(v) => v,
                                 Err(_) => return (false, "Overflow computing MONTHLY_ON_BALANCE partial payoff stub.".into()),
                             }
                         } else if input.credit_unused_days_on_payoff && eff < last_assessed {
-                            match calc_stub(eff, last_assessed, mob_basis(prin, next_bi), &mod_hist, false) {
+                            let cbi = bill_due_dates.iter().position(|&d| d == last_assessed).unwrap_or(next_bi);
+                            match calc_stub(eff, last_assessed, mob_basis(prin, next_bi), &mod_hist, false, wps_for_bi(eff, last_assessed, cbi)) {
                                 Ok(v) => -v,
                                 Err(_) => return (false, "Overflow computing MONTHLY_ON_BALANCE unused-day credit.".into()),
                             }
@@ -4902,44 +4931,50 @@ fn verify_payoff_invariant(
                                 .and_then(|d| d.early_payment_window_days)
                                 .or(input.early_payment_window_days)
                                 .unwrap_or_else(|| active_freq_at_eff.default_early_payment_window_days());
-                            let next_due_opt = bill_due_dates.get(next_bi).copied();
-                            let days_early = next_due_opt.map(|nd| eff.days_between(nd)).unwrap_or(0);
-                            let in_early_win = next_due_opt.is_some()
-                                && dep_win > 0
-                                && days_early > 0
-                                && days_early <= dep_win as i64;
+                            let early_win_bi = |bi: usize| -> bool {
+                                bi < bill_due_dates.len()
+                                    && dep_win > 0
+                                    && {
+                                        let de = eff.days_between(bill_due_dates[bi]);
+                                        de > 0 && de <= dep_win as i64
+                                    }
+                            };
+                            let to_principal = match dep_ref.and_then(|d| d.excess_to) {
+                                Some(crate::servicing::DepositExcessPolicy::Principal) => true,
+                                Some(crate::servicing::DepositExcessPolicy::NextBills) => false,
+                                None => input.convert_excess_to_principal,
+                            };
+                            let in_early_win = early_win_bi(next_bi);
                             if in_early_win {
                                 let has_unpaid_past = bill_rem
                                     .iter()
                                     .zip(bill_due_dates.iter())
                                     .any(|(&r, &dy)| dy <= eff && r > 0);
-                                let mut pays_next_bill = unpaid_int <= 0 && !has_unpaid_past;
-                                if !pays_next_bill {
-                                    let is_due = |bill_no: u32| {
-                                        report
-                                            .bills
-                                            .iter()
-                                            .position(|b| b.bill_no == bill_no)
-                                            .is_some_and(|i| bill_due_dates[i] <= eff)
-                                    };
-                                    let fees_of = |due_only: bool| -> i64 {
-                                        t.bill_allocations
-                                            .iter()
-                                            .filter(|ba| !due_only || is_due(ba.bill_no))
-                                            .map(|ba| ba.allocated_fees_cents)
-                                            .sum()
-                                    };
+                                let mut budget_left = net_cash;
+                                let mut step_fees_rem = t.allocated_fees_cents;
+                                let mut do_multi_early = false;
+                                let mut first_step_bi: Option<usize> = None;
+                                let is_due = |bill_no: u32| {
+                                    report
+                                        .bills
+                                        .iter()
+                                        .position(|b| b.bill_no == bill_no)
+                                        .is_some_and(|i| bill_due_dates[i] <= eff)
+                                };
+                                let fees_of = |due_only: bool| -> i64 {
+                                    t.bill_allocations
+                                        .iter()
+                                        .filter(|ba| !due_only || is_due(ba.bill_no))
+                                        .map(|ba| ba.allocated_fees_cents)
+                                        .sum()
+                                };
+                                if unpaid_int > 0 || has_unpaid_past {
                                     let due: i64 = bill_rem
                                         .iter()
                                         .zip(bill_due_dates.iter())
                                         .filter(|&(_, &dy)| dy <= eff)
                                         .map(|(&r, _)| r.max(0))
                                         .sum();
-                                    let to_principal = match dep_ref.and_then(|d| d.excess_to) {
-                                        Some(crate::servicing::DepositExcessPolicy::Principal) => true,
-                                        Some(crate::servicing::DepositExcessPolicy::NextBills) => false,
-                                        None => input.convert_excess_to_principal,
-                                    };
                                     let need_cu = crate::servicing::cash_to_catch_up(
                                         &dep_order,
                                         t.allocated_fees_cents,
@@ -4949,19 +4984,24 @@ fn verify_payoff_invariant(
                                         input,
                                     );
                                     if let Some(n) = need_cu.filter(|&n| net_cash > n && !to_principal) {
-                                        pays_next_bill = true;
-                                        caught_up_prin = n - t.allocated_fees_cents - unpaid_int.max(0);
+                                        let i_pay = unpaid_int.max(0);
+                                        let p_pay = (n - step_fees_rem - i_pay).max(0).min(prin);
+                                        step_fees_rem = 0;
+                                        early_int_paid += i_pay;
+                                        early_prin_paid += p_pay;
+                                        unpaid_int -= i_pay;
                                         let bp = prin;
                                         let oob = mob_ob_cell.get();
-                                        prin -= caught_up_prin;
-                                        let nob = (oob - caught_up_prin).max(0).min(prin);
+                                        prin -= p_pay;
+                                        let nob = (oob - p_pay).max(0).min(prin);
                                         mob_ob_cell.set(nob);
-                                        if caught_up_prin > 0 {
+                                        if p_pay > 0 {
                                             push_ob_delta(&mut mod_hist, eff, bp, prin, oob, nob, dep_split_by_days);
                                         }
+                                        budget_left -= n;
+                                        do_multi_early = true;
                                     }
-                                }
-                                if pays_next_bill {
+                                } else {
                                     let bi = next_bi;
                                     next_bi += 1;
                                     if let Err(e) = assess_bill(
@@ -4976,6 +5016,78 @@ fn verify_payoff_invariant(
                                     ) {
                                         return (false, e);
                                     }
+                                    first_step_bi = Some(bi);
+                                    do_multi_early = !to_principal;
+                                }
+                                if do_multi_early && !to_principal {
+                                    let max_steps = report.bills.len() + 2;
+                                    for step in 0..max_steps {
+                                        let bi_opt = if step == 0 {
+                                            first_step_bi
+                                        } else {
+                                            if prin == 0 || !early_win_bi(next_bi) {
+                                                break;
+                                            }
+                                            let bi = next_bi;
+                                            next_bi += 1;
+                                            if let Err(e) = assess_bill(
+                                                bi,
+                                                prin,
+                                                bill_rem[bi],
+                                                &mut unpaid_int,
+                                                &mut mob_at_end_int,
+                                                &mut mob_at_end_rel,
+                                                &mut last_assessed,
+                                                &mod_hist,
+                                            ) {
+                                                return (false, e);
+                                            }
+                                            Some(bi)
+                                        };
+                                        let Some(bi) = bi_opt else {
+                                            continue;
+                                        };
+                                        if !early_win_bi(next_bi) {
+                                            break;
+                                        }
+                                        let b = &report.bills[bi];
+                                        let b_open_fee = if Ymd::parse(&b.open_date).is_some_and(|od| od <= eff) {
+                                            (b.scheduled_fees_cents - b.paid_fees_cents).max(0)
+                                        } else {
+                                            0
+                                        };
+                                        let f_step = if step == 0 { step_fees_rem } else { 0 };
+                                        let f_open = if step == 0 { fees_of(false) } else { 0 };
+                                        let due_step = (bill_rem[bi] - b_open_fee).max(0);
+                                        let Some(n) = crate::servicing::cash_to_catch_up(
+                                            &dep_order,
+                                            f_step,
+                                            f_open,
+                                            unpaid_int,
+                                            due_step,
+                                            input,
+                                        ) else {
+                                            break;
+                                        };
+                                        if budget_left <= n {
+                                            break;
+                                        }
+                                        let i_pay = unpaid_int.max(0);
+                                        let p_pay = (n - f_step - i_pay).max(0).min(prin);
+                                        step_fees_rem = 0;
+                                        early_int_paid += i_pay;
+                                        early_prin_paid += p_pay;
+                                        unpaid_int -= i_pay;
+                                        let bp = prin;
+                                        let oob = mob_ob_cell.get();
+                                        prin -= p_pay;
+                                        let nob = (oob - p_pay).max(0).min(prin);
+                                        mob_ob_cell.set(nob);
+                                        if p_pay > 0 {
+                                            push_ob_delta(&mut mod_hist, eff, bp, prin, oob, nob, dep_split_by_days);
+                                        }
+                                        budget_left -= n;
+                                    }
                                 }
                             }
                         }
@@ -4983,9 +5095,9 @@ fn verify_payoff_invariant(
 
                     // Issue #74 & #150: When closing with an unused-day or excess interest credit, trace.allocated_interest_cents is offset by -unused_credit_this_dep
                     if prin > 0
-                        && t.allocated_principal_cents - caught_up_prin == prin
+                        && t.allocated_principal_cents - early_prin_paid == prin
                         && unpaid_int.saturating_add(mob_at_end_int) < 0
-                        && t.allocated_interest_cents >= 0
+                        && t.allocated_interest_cents - early_int_paid >= 0
                         && unused_credit_this_dep == 0
                         && !(dep_order.len() == 1 && dep_order[0] == "PRINCIPAL")
                     {
@@ -4998,11 +5110,11 @@ fn verify_payoff_invariant(
                             ),
                         );
                     }
-                    let mob_int_pay = t.allocated_interest_cents + unused_credit_this_dep;
+                    let mob_int_pay = t.allocated_interest_cents - early_int_paid + unused_credit_this_dep;
                     let mob_avail_int = unpaid_int.max(0);
                     if mob_int_pay > mob_avail_int
                         && mob_at_end_int > 0
-                        && t.allocated_principal_cents - caught_up_prin == prin
+                        && t.allocated_principal_cents - early_prin_paid == prin
                         && mob_int_pay <= mob_avail_int.saturating_add(mob_at_end_int)
                     {
                         let from_at_end = mob_int_pay - mob_avail_int;
@@ -5011,7 +5123,7 @@ fn verify_payoff_invariant(
                     } else {
                         unpaid_int -= mob_int_pay;
                     }
-                    let rest_prin = t.allocated_principal_cents - caught_up_prin;
+                    let rest_prin = t.allocated_principal_cents - early_prin_paid;
                     let bp = prin;
                     let oob = mob_ob_cell.get();
                     prin -= rest_prin;
@@ -5120,7 +5232,7 @@ fn verify_payoff_invariant(
                                 let hu = nbit < bill_due_dates.len()
                                     && cd < bill_due_dates[nbit]
                                     && !freq_forced_by_days.contains(&nbit);
-                                calc_stub(lat, cd, mob_basis(pt, nbit), &mht, hu).unwrap_or(0)
+                                calc_stub(lat, cd, mob_basis(pt, nbit), &mht, hu, wps_for_bi(lat, cd, nbit)).unwrap_or(0)
                             } else {
                                 0
                             };
@@ -5183,12 +5295,13 @@ fn verify_payoff_invariant(
                         let has_upcoming = next_bi < bill_due_dates.len()
                             && snapshot < bill_due_dates[next_bi]
                             && !freq_forced_by_days.contains(&next_bi);
-                        match calc_stub(last_assessed, snapshot, mob_basis(prin, next_bi), &mod_hist, has_upcoming) {
+                        match calc_stub(last_assessed, snapshot, mob_basis(prin, next_bi), &mod_hist, has_upcoming, wps_for_bi(last_assessed, snapshot, next_bi)) {
                             Ok(stub) => unpaid_int = unpaid_int.saturating_add(stub),
                             Err(e) => return (false, e),
                         }
                     } else if input.credit_unused_days_on_payoff && snapshot < last_assessed {
-                        match calc_stub(snapshot, last_assessed, mob_basis(prin, next_bi), &mod_hist, false) {
+                        let cbi = bill_due_dates.iter().position(|&d| d == last_assessed).unwrap_or(next_bi);
+                        match calc_stub(snapshot, last_assessed, mob_basis(prin, next_bi), &mod_hist, false, wps_for_bi(snapshot, last_assessed, cbi)) {
                             Ok(credit) => mob_unused_credit_total += credit,
                             Err(e) => return (false, e),
                         }
@@ -6501,17 +6614,19 @@ fn verify_forward_cash_refund_conservation(
                     crate::servicing::PaymentFrequency::Monthly
                         | crate::servicing::PaymentFrequency::SemiMonthly
                 );
+                let dd = input.payment_frequency.month_end_due_day(
+                    input.convention,
+                    input.due_day.unwrap_or(start.day),
+                    first_due_days(input),
+                );
+                let first_due = report.bills.first().and_then(|b| Ymd::parse(&b.due_date));
                 let p1_anc = if input.convention == DayCountConvention::Thirty360Us {
                     Some(encode_us30_anchor(
-                        if use_anc {
-                            input.due_day.unwrap_or(start.day)
-                        } else {
-                            0
-                        },
-                        start.day >= 30,
+                        if use_anc { dd } else { 0 },
+                        if use_anc { us30_period_clamps_31st(start, first_due, dd) } else { start.day >= 30 },
                     ))
                 } else if use_anc {
-                    Some(input.due_day.unwrap_or(start.day))
+                    Some(dd)
                 } else {
                     None
                 };
@@ -6519,10 +6634,9 @@ fn verify_forward_cash_refund_conservation(
                 if let Some(c0) = p1_anc {
                     sched.push((start, c0));
                     if input.convention == DayCountConvention::Thirty360Us && use_anc {
-                        let dd = input.due_day.unwrap_or(start.day);
                         let c1 = encode_us30_anchor(dd, dd >= 30);
                         if c1 != c0 {
-                            if let Some(d1) = report.bills.first().and_then(|b| Ymd::parse(&b.due_date)) {
+                            if let Some(d1) = first_due {
                                 sched.push((d1, c1));
                             }
                         }
@@ -6679,10 +6793,12 @@ fn verify_forward_cash_refund_conservation(
                 .due_day
                 .or_else(|| input.first_due_date.as_deref().and_then(Ymd::parse).map(|d| d.day))
                 .unwrap_or(start.day);
+            let dd = input.payment_frequency.month_end_due_day(input.convention, dd, first_due_days(input));
+            let first_due = report.bills.first().and_then(|b| Ymd::parse(&b.due_date));
             let c0 = if input.convention == DayCountConvention::Thirty360Us {
                 Some(encode_us30_anchor(
                     if use_anc { dd } else { 0 },
-                    if use_anc { start.day >= 30 } else { dd >= 30 },
+                    if use_anc { us30_period_clamps_31st(start, first_due, dd) } else { dd >= 30 },
                 ))
             } else if use_anc {
                 Some(dd)
@@ -6749,6 +6865,190 @@ fn verify_forward_cash_refund_conservation(
             s.total_refunded_cents, s.remaining_principal_cents
         ),
     )
+}
+
+/// Independent non-circular Regulation Z Appendix J PV equation check (#209).
+/// Recomputes unit-periods directly from Appendix J (b)(3)–(b)(5) without calling `tila.rs`,
+/// catching single-payment compounding bugs and ±0.02%+ APR tampering.
+fn verify_tila_appendix_j(
+    input: &ServicingLoanInput,
+    report: &ServicingEvaluationReport,
+) -> bool {
+    let t = &report.tila;
+    if t.payment_schedule.is_empty() || t.amount_financed_cents <= 0 {
+        return true;
+    }
+    let Some(start) = Ymd::parse(&input.start_date) else {
+        return false;
+    };
+    let as_known = input.as_known_on_date.as_deref().and_then(Ymd::parse);
+    let initial_af = input.principal_cents.saturating_sub(input.origination_fee_cents);
+    if initial_af <= 0 {
+        return true;
+    }
+    let mut advances: Vec<(Ymd, i64)> = vec![(start, initial_af)];
+    for bm in &input.balance_modifications {
+        if !bm.planned_at_origination || bm.amount_cents <= 0 {
+            continue;
+        }
+        if let (Some(cutoff), Some(ed_s)) = (as_known, bm.entered_date.as_deref()) {
+            if Ymd::parse(ed_s).is_some_and(|ed| ed > cutoff) {
+                continue;
+            }
+        }
+        if let Some(d) = Ymd::parse(&bm.effective_date) {
+            if d >= start {
+                advances.push((d, bm.amount_cents));
+            }
+        }
+    }
+    let mut all_dates: Vec<Ymd> = Vec::with_capacity(t.payment_schedule.len());
+    let mut payments: Vec<(Ymd, i64)> = Vec::new();
+    for r in &t.payment_schedule {
+        let Some(d) = Ymd::parse(&r.payment_date) else {
+            return false;
+        };
+        all_dates.push(d);
+        if r.payment_amount_cents > 0 {
+            payments.push((d, r.payment_amount_cents));
+        }
+    }
+    if payments.is_empty() {
+        return t.annual_percentage_rate_pct == 0.0;
+    }
+    let total_adv: i128 = advances.iter().map(|&(_, a)| a as i128).sum();
+    let total_pmt: i128 = payments.iter().map(|&(_, p)| p as i128).sum();
+    if total_pmt <= total_adv {
+        return t.annual_percentage_rate_pct == 0.0;
+    }
+    let step_back = |due: Ymd, months: i32, day: u8| -> Ymd {
+        let total = due.year * 12 + due.month as i32 - 1 - months;
+        let (y, m) = (total.div_euclid(12), (total.rem_euclid(12) + 1) as u8);
+        Ymd::new(y, m, day.min(crate::date::days_in_month(y, m))).unwrap()
+    };
+    let (adv_tf, pmt_tf, ppy): (Vec<(u32, f64, i64)>, Vec<(u32, f64, i64)>, f64) =
+        if advances.len() == 1 && payments.len() == 1 && payments[0].0 > start {
+            // Appendix J (b)(4)(ii) and (b)(5)(v)-(vii) written independently
+            let due = payments[0].0;
+            let mut m = (due.year - start.year) * 12 + due.month as i32 - start.month as i32;
+            let whole = m > 0
+                && (step_back(due, m, due.day) == start
+                    || start.add_months(m, Some(start.day)) == due);
+            if !whole && step_back(due, m, due.day) < start {
+                m -= 1;
+            }
+            let (tu, fu, per_y) = if m < 12 {
+                let py = if whole {
+                    12.0 / m as f64
+                } else {
+                    365.0 / start.days_between(due) as f64
+                };
+                (1u32, 0.0f64, py)
+            } else {
+                let yrs = m / 12;
+                if whole {
+                    (yrs as u32, (m % 12) as f64 / 12.0, 1.0)
+                } else {
+                    let rest = start.days_between(step_back(due, yrs * 12, due.day)).max(0);
+                    (yrs as u32 + (rest / 365) as u32, (rest % 365) as f64 / 365.0, 1.0)
+                }
+            };
+            (vec![(0, 0.0, advances[0].1)], vec![(tu, fu, payments[0].1)], per_y)
+        } else {
+            let per_y = input.payment_frequency.periods_per_year();
+            let is_last = |d: &Ymd| d.day == crate::date::days_in_month(d.year, d.month);
+            let units_for = |d: Ymd| -> (u32, f64) {
+                if d <= start {
+                    return (0, 0.0);
+                }
+                let days = start.days_between(d).max(0);
+                let mpu = 12.0 / per_y;
+                let whole_m = (mpu - mpu.round()).abs() < 1e-9 && (1.0..=12.0).contains(&mpu.round());
+                if whole_m || (per_y - 24.0).abs() < 1e-9 {
+                    let day = if all_dates.len() > 1 && all_dates.iter().all(is_last) {
+                        31
+                    } else {
+                        let usual = all_dates.iter().map(|x| x.day).max().unwrap_or(d.day);
+                        if d.month == 2 && is_last(&d) && (usual == 29 || usual == 30) {
+                            usual
+                        } else {
+                            d.day
+                        }
+                    };
+                    let mut m = ((d.year - start.year) * 12 + d.month as i32 - start.month as i32).max(0);
+                    while m > 0 && step_back(d, m, day) < start {
+                        m -= 1;
+                    }
+                    let left = if m == 0 {
+                        days
+                    } else {
+                        start.days_between(step_back(d, m, day)).max(0)
+                    };
+                    if mpu < 11.5 {
+                        let unit = (30.0 * mpu).round() as i64;
+                        let n = 30 * m as i64 + left;
+                        ((n / unit) as u32, (n % unit) as f64 / unit as f64)
+                    } else {
+                        let years = m / 12;
+                        if left == 0 {
+                            (years as u32, (m % 12) as f64 / 12.0)
+                        } else {
+                            let rest = if years == 0 {
+                                days
+                            } else {
+                                start.days_between(step_back(d, years * 12, day)).max(0)
+                            };
+                            (years as u32 + (rest / 365) as u32, (rest % 365) as f64 / 365.0)
+                        }
+                    }
+                } else {
+                    match per_y.round() as i64 {
+                        13 => ((days / 28) as u32, (days % 28) as f64 / 28.0),
+                        26 => ((days / 14) as u32, (days % 14) as f64 / 14.0),
+                        52 => ((days / 7) as u32, (days % 7) as f64 / 7.0),
+                        _ => {
+                            let u = days as f64 * per_y / 365.0;
+                            (u.floor() as u32, u.fract().clamp(0.0, 1.0 - 1e-12))
+                        }
+                    }
+                }
+            };
+            let a_tf = advances
+                .iter()
+                .map(|&(d, a)| {
+                    let (w, f) = units_for(d);
+                    (w, f, a)
+                })
+                .collect();
+            let p_tf = payments
+                .iter()
+                .map(|&(d, p)| {
+                    let (tu, fu) = units_for(d);
+                    (tu, fu, p)
+                })
+                .collect();
+            (a_tf, p_tf, per_y)
+        };
+    let pv = |series: &[(u32, f64, i64)], r: f64| -> f64 {
+        let mut s = 0.0;
+        let base = 1.0 + r;
+        for &(tu, fu, amt) in series {
+            let denom = (1.0 + fu * r) * base.powi(tu as i32);
+            if denom.is_finite() && denom > 0.0 {
+                s += amt as f64 / denom;
+            }
+        }
+        s
+    };
+    let net_diff = |r: f64| pv(&pmt_tf, r) - pv(&adv_tf, r);
+    let apr = t.annual_percentage_rate_pct;
+    if !apr.is_finite() || apr < 0.0 {
+        return false;
+    }
+    let tol = (total_adv as f64) * 1e-12 + 1e-2;
+    let r_lo = ((apr - 0.01).max(0.0)) / (100.0 * ppy);
+    let r_hi = (apr + 0.01) / (100.0 * ppy);
+    net_diff(r_lo) >= -tol && net_diff(r_hi) <= tol
 }
 
 /// Independent day-by-day accrual sanity check (#145 Nice-to-have #5).
@@ -6859,11 +7159,14 @@ fn verify_daily_accrual_sanity(
         .due_day
         .or_else(|| input.first_due_date.as_deref().and_then(Ymd::parse).map(|d| d.day))
         .unwrap_or(start.day);
+    let base_anchor_day =
+        input.payment_frequency.month_end_due_day(input.convention, base_anchor_day, first_due_days(input));
+    let first_due_daily = report.bills.first().and_then(|b| Ymd::parse(&b.due_date));
     let anchor_for_daily = if input.convention == DayCountConvention::Thirty360Us {
         Some(encode_us30_anchor(
             if is_monthly_or_semi { base_anchor_day } else { 0 },
             if is_monthly_or_semi {
-                start.day >= 30
+                us30_period_clamps_31st(start, first_due_daily, base_anchor_day)
             } else {
                 base_anchor_day >= 30
             },
@@ -6873,24 +7176,9 @@ fn verify_daily_accrual_sanity(
     };
     let mut anchor_transitions: Vec<(Ymd, u8)> = Vec::new();
     if is_monthly_or_semi {
-        let semi_monthly_daily =
-            input.payment_frequency == crate::servicing::PaymentFrequency::SemiMonthly;
-        let us30_eff_ge_30_daily = |d: Ymd, feb_day: u8, sm_due_date: bool| -> bool {
-            let feb_eom = d.month == 2 && d.day == crate::date::days_in_month(d.year, 2);
-            if sm_due_date || (feb_eom && feb_day > d.day) {
-                feb_day >= 30
-            } else {
-                d.day >= 30
-            }
-        };
-        let encode_daily = |from: Ymd, day: u8, is_first: bool| -> u8 {
+        let encode_daily = |from: Ymd, due: Option<Ymd>, day: u8| -> u8 {
             if input.convention == DayCountConvention::Thirty360Us {
-                let clamp_31 = if is_first {
-                    start.day >= 30
-                } else {
-                    us30_eff_ge_30_daily(from, day, semi_monthly_daily)
-                };
-                encode_us30_anchor(day, clamp_31)
+                encode_us30_anchor(day, us30_period_clamps_31st(from, due, day))
             } else {
                 day
             }
@@ -6933,16 +7221,16 @@ fn verify_daily_accrual_sanity(
             }
         } else {
             let mut prev_code: Option<u8> = None;
-            for (k, (&_due, day)) in dues_daily.iter().zip(days_daily.iter().copied()).enumerate() {
+            for (k, (&due, day)) in dues_daily.iter().zip(days_daily.iter().copied()).enumerate() {
                 let from = if k == 0 { start } else { dues_daily[k - 1] };
-                let c = encode_daily(from, day, k == 0);
+                let c = encode_daily(from, Some(due), day);
                 if prev_code != Some(c) {
                     anchor_transitions.push((from, c));
                     prev_code = Some(c);
                 }
             }
             let last_d = *dues_daily.last().unwrap();
-            let post_code = encode_daily(last_d, post_a_daily, false);
+            let post_code = encode_daily(last_d, None, post_a_daily);
             if prev_code != Some(post_code) {
                 anchor_transitions.push((last_d, post_code));
             }

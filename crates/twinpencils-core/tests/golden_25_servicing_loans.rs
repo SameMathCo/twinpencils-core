@@ -15,7 +15,7 @@ use twinpencils_core::servicing::{
     evaluate_servicing_loan, AddToPrincipalAmount, AllocationStrategy, BillingModel,
     PartialMonthRule, PaymentFrequency, RateChangePaymentRule, ServicingChange,
     ServicingDeposit, ServicingLoanInput, ServicingOpeningState, SetAsideDueOn, SkipInterestRule,
-    TermChangePaymentRule, WaterfallScope,
+    TermChangePaymentRule,
 };
 
 #[test]
@@ -287,7 +287,6 @@ fn golden_25_servicing_loans_match_every_cent_and_certify() {
                 },
                 changes: changes.clone(),
                 opening: opening.clone(),
-                waterfall_scope: WaterfallScope::PerBill,
                 deposits: deposits.clone(),
                 ..Default::default()
             };

@@ -4363,6 +4363,140 @@ for (const [label, amt, rate, term] of [
       '#169 pendingChanges > 500 rejected',
     );
     passed += 1;
+
+    // v0.16.0 (#209, #210, #211) live WASM assertions
+    const v16SingleInput = {
+      id: 'V16-209',
+      name: 'V16-209',
+      startDate: '2026-01-01',
+      firstDueDate: '2026-07-01',
+      snapshotDate: '2026-01-01',
+      principalCents: 100_000,
+      originationFeeCents: 5_000,
+      annualRatePct: 0,
+      termMonths: 1,
+      contractPaymentCents: 100_000,
+      billingModel: 'MONTHLY_ON_BALANCE',
+      convention: 'THIRTY_360',
+      roundingMode: 'ROUND_HALF_UP',
+      allocationStrategy: 'FIFO',
+    };
+    const v16Single = core.evaluateServicingLoan(v16SingleInput);
+    assert.equal(v16Single.tila.annualPercentageRatePct.toFixed(2), '10.53', '#209 single-payment APR');
+    assert.equal(core.certifyServicingLoan(v16SingleInput).status, 'CERTIFIED', '#209 cert');
+    passed += 1;
+
+    const v16Eom = core.evaluateServicingLoan({
+      id: 'V16-210',
+      name: 'V16-210',
+      startDate: '2026-01-31',
+      snapshotDate: '2027-01-31',
+      principalCents: 1_000_000,
+      annualRatePct: 12,
+      termMonths: 13,
+      interestOnlyPeriods: 12,
+      billingModel: 'DAILY_SIMPLE_INTEREST',
+      convention: 'THIRTY_360_US',
+      roundingMode: 'ROUND_HALF_UP',
+      allocationStrategy: 'FIFO',
+    });
+    assert.equal(v16Eom.summary.payoffQuoteCents, 1_120_000, '#210 30U/360 month-end 360-day year');
+    passed += 1;
+
+    for (const bm of ['DAILY_SIMPLE_INTEREST', 'MONTHLY_ON_BALANCE']) {
+      assert.throws(
+        () => core.evaluateServicingLoan({
+          id: 'V16-211-1',
+          name: 'V16-211-1',
+          startDate: '2026-01-01',
+          snapshotDate: '2026-04-01',
+          principalCents: 1_000_000,
+          annualRatePct: 12,
+          termMonths: 12,
+          billingModel: bm,
+          waterfallScope: 'PER_BILL',
+          convention: 'THIRTY_360',
+          roundingMode: 'ROUND_HALF_UP',
+          allocationStrategy: 'FIFO',
+        }),
+        /PER_BILL|waterfallScope/i,
+        `#211 #1 ${bm} rejects explicit PER_BILL`,
+      );
+      passed += 1;
+    }
+
+    const v16MultiEarly = core.evaluateServicingLoan({
+      id: 'V16-211-2',
+      name: 'V16-211-2',
+      startDate: '2026-01-01',
+      snapshotDate: '2026-01-02',
+      principalCents: 1_000_000,
+      annualRatePct: 12,
+      termMonths: 26,
+      contractPaymentCents: 39_671,
+      paymentFrequency: 'WEEKLY',
+      earlyPaymentWindowDays: 14,
+      billingModel: 'MONTHLY_ON_BALANCE',
+      convention: 'THIRTY_360',
+      roundingMode: 'ROUND_HALF_UP',
+      allocationStrategy: 'FIFO',
+      deposits: [{ id: 'P1', effectiveDate: '2026-01-02', amountCents: 79_342 }],
+    });
+    assert.equal(v16MultiEarly.summary.totalPaidInterestCents, 4_529, '#211 #2 multi-bill early window');
+    passed += 1;
+
+    const v16WpsBase = {
+      id: 'V16-211-3',
+      name: 'V16-211-3',
+      startDate: '2026-01-01',
+      snapshotDate: '2026-04-01',
+      principalCents: 1_000_000,
+      annualRatePct: 12,
+      termMonths: 12,
+      contractPaymentCents: 88_849,
+      billingModel: 'MONTHLY_ON_BALANCE',
+      convention: 'ACTUAL_365',
+      roundingMode: 'ROUND_HALF_UP',
+      allocationStrategy: 'FIFO',
+    };
+    const v16WpsA = core.evaluateServicingLoan({
+      ...v16WpsBase,
+      deposits: [
+        { id: 'P1', effectiveDate: '2026-02-01', amountCents: 88_849 },
+        { id: 'P2', effectiveDate: '2026-03-01', amountCents: 88_849 },
+      ],
+    });
+    const v16WpsB = core.evaluateServicingLoan({
+      ...v16WpsBase,
+      deposits: [
+        { id: 'P1', effectiveDate: '2026-02-01', amountCents: 88_849 },
+        { id: 'P2', effectiveDate: '2026-03-01', amountCents: 88_849 },
+        { id: 'E1', effectiveDate: '2026-03-10', amountCents: 100, extraPrincipalRule: 'BY_DAYS' },
+      ],
+    });
+    const v16Saved = v16WpsA.summary.payoffQuoteCents - v16WpsB.summary.payoffQuoteCents;
+    assert.ok(v16Saved >= 100 && v16Saved <= 103, `#211 #3 whole-period day share saved=${v16Saved}`);
+    passed += 1;
+
+    const v16Planned = core.evaluateServicingLoan({
+      id: 'V16-211-4',
+      name: 'V16-211-4',
+      startDate: '2026-01-10',
+      firstDueDate: '2026-02-10',
+      snapshotDate: '2026-01-10',
+      principalCents: 554_000,
+      originationFeeCents: 54_000,
+      annualRatePct: 0,
+      termMonths: 24,
+      contractPaymentCents: 23_000,
+      billingModel: 'MONTHLY_ON_BALANCE',
+      convention: 'THIRTY_360',
+      roundingMode: 'ROUND_HALF_UP',
+      allocationStrategy: 'FIFO',
+      paymentOverrides: [{ period: 1, paymentCents: 25_000, plannedAtOrigination: true }],
+    });
+    assert.equal(v16Planned.tila.annualPercentageRatePct.toFixed(2), '10.08', '#211 #4 plannedAtOrigination paymentOverride');
+    passed += 1;
   }
 }
 

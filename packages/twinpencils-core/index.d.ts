@@ -67,6 +67,7 @@ export type RegularPaymentCountRule = 'RECEIVED' | 'DUE_DATE';
 export type AllocationStrategy = 'FIFO' | 'LIFO' | 'CUSTOM_ORDER' | 'EQUAL_DISTRIBUTION';
 export type PaymentFrequency = 'MONTHLY' | 'SEMI_MONTHLY' | 'BI_WEEKLY' | 'WEEKLY';
 export type DsiInterestRoundingRule = 'PER_PAYMENT' | 'WITHIN_BILLING_PERIOD' | 'KEEP_FRACTION';
+/** Waterfall scope for `AMORTIZED` loans (`'PER_BILL'` default for `AMORTIZED`). `DAILY_SIMPLE_INTEREST` and `MONTHLY_ON_BALANCE` always collect accrued/overdue interest before principal (`'ALL_DUE_BILLS'`); passing `'PER_BILL'` on those models fails closed. */
 export type WaterfallScope = 'PER_BILL' | 'ALL_DUE_BILLS';
 export type EarlyInstallmentRule = 'ON_RECEIPT' | 'ON_DUE_DATE';
 export type DepositExcessPolicy = 'NEXT_BILLS' | 'PRINCIPAL';
@@ -942,12 +943,16 @@ export interface ServicingRateOverride {
   ignoreFloor?: boolean;
   /** Bypass contract `rateCapBps`. */
   ignoreCap?: boolean;
+  /** True when this rate step was disclosed at origination (included in `report.tila`, #211). */
+  plannedAtOrigination?: boolean;
 }
 
 export interface ServicingPaymentOverride {
   period: number;
   paymentCents: number;
   reason?: string;
+  /** True when this payment override was disclosed at origination (included in `report.tila`, #211). */
+  plannedAtOrigination?: boolean;
 }
 
 export interface ServicingBalanceMod {
@@ -1357,6 +1362,7 @@ export interface ServicingLoanInput {
   roundingMode: RoundingMode;
   /** Priority order for `CUSTOM_ORDER`; each entry must be `'FEES' | 'INTEREST' | 'PRINCIPAL'` (unknown or duplicate buckets fail closed). */
   customWaterfall?: Array<'FEES' | 'INTEREST' | 'PRINCIPAL'>;
+  /** Defaults to `'PER_BILL'` for `AMORTIZED` and `'ALL_DUE_BILLS'` for `DAILY_SIMPLE_INTEREST` / `MONTHLY_ON_BALANCE`. Passing `'PER_BILL'` on `DAILY_SIMPLE_INTEREST` or `MONTHLY_ON_BALANCE` fails closed (#211). */
   waterfallScope?: WaterfallScope;
   earlyInstallments?: EarlyInstallmentRule;
   feesCountTowardDelinquency?: boolean;

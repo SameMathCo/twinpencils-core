@@ -107,6 +107,7 @@ for (const billingModel of MODELS) for (const [what, change] of Object.entries(C
     }
   });
 
-test('keep: a first period that begins on another day counts to the 31st as the US rule says', () => {
-  assert.equal(usd(see({ ...LOAN, startDate: '2026-01-10', firstDueDate: '2026-01-31' }, '2026-01-10').bills[0].scheduledInterestCents), '$70.00'); // 21 days
+// Updated for #210 / ADR 0006: month-end due dates count day 30 consistently (Jan 10 to Jan 31 is 20 days, not 21).
+test('a first period that begins on another day counts to the 31st as day 30 (#210)', () => {
+  assert.equal(usd(see({ ...LOAN, startDate: '2026-01-10', firstDueDate: '2026-01-31' }, '2026-01-10').bills[0].scheduledInterestCents), '$66.67'); // 20 days
 });

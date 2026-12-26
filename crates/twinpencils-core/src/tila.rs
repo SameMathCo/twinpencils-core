@@ -48,7 +48,7 @@ fn step_back_months(due: Ymd, months: i32, day: u8) -> Ymd {
 /// - Payments consistently on the 28th measure from the 28th.
 fn measuring_day(payment: Ymd, series: &[Ymd]) -> u8 {
     let is_last = |d: &Ymd| d.day == days_in_month(d.year, d.month);
-    if !series.is_empty() && series.iter().all(is_last) {
+    if series.len() > 1 && series.iter().all(is_last) {
         return 31;
     }
     let usual = series.iter().map(|d| d.day).max().unwrap_or(payment.day);
@@ -105,6 +105,32 @@ fn unit_periods_appendix_j(start: Ymd, payment: Ymd, series: &[Ymd], periods_per
     }
     let units = days as f64 * periods_per_year / 365.0;
     (units.floor() as u32, units.fract().clamp(0.0, 1.0 - 1e-12))
+}
+
+/// Appendix J (b)(4)(ii) and (b)(5)(v) to (vii): one advance repaid by one payment. The unit-period is the term of
+/// the loan, at most one year. Returns the full unit-periods, the fraction left over, and the unit-periods per year.
+pub(crate) fn single_payment_unit_periods(start: Ymd, due: Ymd) -> (u32, f64, f64) {
+    let back = |months: i32| step_back_months(due, months, due.day);
+    let mut months = (due.year - start.year) * 12 + due.month as i32 - start.month as i32;
+    // The same date of another month, or its last day when that month is too short (January 31 to February 28).
+    let whole = months > 0 && (back(months) == start || start.add_months(months, Some(start.day)) == due);
+    if !whole && back(months) < start {
+        months -= 1;
+    }
+    if months < 12 {
+        let per_year = if whole {
+            12.0 / months as f64
+        } else {
+            365.0 / start.days_between(due) as f64
+        };
+        return (1, 0.0, per_year);
+    }
+    let years = months / 12;
+    if whole {
+        return (years as u32, (months % 12) as f64 / 12.0, 1.0);
+    }
+    let rest_days = start.days_between(back(years * 12)).max(0);
+    (years as u32 + (rest_days / 365) as u32, (rest_days % 365) as f64 / 365.0, 1.0)
 }
 
 /// Solve periodic rate `r` (such that APR = periods_per_year * r * 100%) using Regulation Z
@@ -405,15 +431,26 @@ pub fn generate_tila_disclosure_dated(
     schedule: Vec<TilaPaymentRow>,
     periods_per_year: f64,
 ) -> Result<TilaDisclosure, String> {
+    if !periods_per_year.is_finite() || periods_per_year <= 0.0 || periods_per_year > 366.0 {
+        return Err("periodsPerYear must be finite and within (0, 366] for TILA APR".into());
+    }
     let dates = schedule
         .iter()
         .map(|r| Ymd::parse(&r.payment_date).ok_or_else(|| format!("Invalid TILA paymentDate: {}", r.payment_date)))
         .collect::<Result<Vec<_>, String>>()?;
+    let mut paid = schedule.iter().zip(&dates).filter(|(r, _)| r.payment_amount_cents > 0);
+    let single = match (paid.next(), paid.next()) {
+        (Some((_, &due)), None) if due > start_date => Some(single_payment_unit_periods(start_date, due)),
+        _ => None,
+    };
     let dated: Vec<(u32, f64, i64)> = schedule
         .iter()
         .zip(&dates)
         .map(|(r, &d)| {
-            let (t, f) = unit_periods_appendix_j(start_date, d, &dates, periods_per_year);
+            let (t, f) = match single {
+                Some((t, f, _)) => (t, f),
+                None => unit_periods_appendix_j(start_date, d, &dates, periods_per_year),
+            };
             (t, f, r.payment_amount_cents)
         })
         .collect();
@@ -422,6 +459,6 @@ pub fn generate_tila_disclosure_dated(
         prepaid_finance_charge_cents,
         schedule,
         &dated,
-        periods_per_year,
+        single.map_or(periods_per_year, |(_, _, per_year)| per_year),
     )
 }

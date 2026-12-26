@@ -489,7 +489,8 @@ fn issue_189_law_sweep_five_seed_regressions() {
             .find(|b| b.due_date == "2025-05-31")
             .unwrap()
             .paid_interest_cents;
-        assert_eq!(shown_int, 5_528, "seed 20261227 Bill #4 shown interest");
+        // April 30 -> May 31 is one month: 30 days on $8,628.77 at 7.44% (#201, #210).
+        assert_eq!(shown_int, 5_350, "seed 20261227 Bill #4 shown interest");
         assert_eq!(taken_int, shown_int, "seed 20261227 Bill #4 shown vs taken interest must match");
     }
 
@@ -667,7 +668,8 @@ fn issue_189_law_sweep_five_seed_regressions() {
             .find(|b| b.due_date == "2025-05-31")
             .unwrap()
             .paid_interest_cents;
-        assert_eq!(shown_int, 6_657, "seed 20261230 Bill #4 shown interest");
+        // May 7 -> May 31 is 23 days at 13% on $5,896.70, after 7 days at 13.49% (#201, #210).
+        assert_eq!(shown_int, 6_445, "seed 20261230 Bill #4 shown interest");
         assert_eq!(taken_int, shown_int, "seed 20261230 Bill #4 shown vs taken interest must match");
 
         // Handoff 2025-05-06 -> seen 2025-06-10

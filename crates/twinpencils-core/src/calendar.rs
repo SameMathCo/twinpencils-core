@@ -301,6 +301,29 @@ pub(crate) fn encode_icma_anchor(anchor_day: u8, is_364_day_freq: bool) -> u8 {
     }
 }
 
+/// Whether the 31st counts as day 30 in the loan period that starts on `from` and ends on `due` (`THIRTY_360_US`).
+/// Yes when the period starts on day 30 (the US rule; the end of February is day 30 too when the bill was due later in the month, #42), and yes when
+/// the loan is due at the end of the month: a due date on the 31st is the same day 30 as one on April 30 or February 28. If only the start decided,
+/// the period up to the 31st would charge a day 31 and the next one would start from day 30: one day too many (#54, #166, #201, #210).
+pub(crate) fn us30_period_clamps_31st(from: Ymd, due: Option<Ymd>, due_day: u8) -> bool {
+    let from_day = if from.is_end_of_february() {
+        from.day.max(due_day)
+    } else {
+        from.day
+    };
+    from_day >= 30 || due_day == 31 || due.is_some_and(|d| d.day == 31)
+}
+
+/// The same for the rest of a period that a new agreement or rhythm cuts on `eff`. `before` is the code the interest up to `eff` was counted with:
+/// signed on a 31st, the rest starts from the day number the first part ended on whenever `due.day != 31` (including when the new schedule's `due_day`
+/// is 31, e.g. `SEMI_MONTHLY [15, 31]` with `firstDueDate: Jun 15`), so that day isn't charged twice (#201, #210).
+pub(crate) fn us30_rest_clamps_31st(before: Option<u8>, eff: Ymd, due: Ymd, due_day: u8) -> bool {
+    match before {
+        Some(code) if eff.day == 31 && due.day != 31 => decode_us30_anchor(code).1,
+        _ => us30_period_clamps_31st(eff, Some(due), due_day),
+    }
+}
+
 /// Additive anchored 30U/360 count (#42, #54, #166):
 /// Assigns every date a single monotonically non-decreasing position
 /// `P(x) = 360*y + 30*m + d_eff(x)` where:
