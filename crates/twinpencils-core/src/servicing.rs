@@ -3598,6 +3598,355 @@ pub(crate) fn mob_period_rate_plan(
     (has_mid, eff_base, transitions)
 }
 
+/// Exact single-period interest calculation for `MONTHLY_ON_BALANCE` using checked `i128` arithmetic.
+fn round_whole_period_interest(
+    principal_cents: i64,
+    rate_m: i64,
+    ppy: u32,
+    rounding_mode: RoundingMode,
+    ctx: &str,
+) -> Result<i64, String> {
+    let num = (principal_cents as i128)
+        .checked_mul(rate_m as i128)
+        .ok_or_else(|| format!("{ctx} overflow"))?;
+    let den = (ppy as i128) * 1_000_000i128;
+    i128_to_i64_checked(round_rational(num, den, rounding_mode), ctx)
+}
+
+/// Sort dated balance deltas, combine same-day entries with checked addition, and drop zeroes.
+fn net_dated_deltas(mut raw: Vec<(Ymd, i64)>, ctx: &str) -> Result<Vec<(Ymd, i64)>, String> {
+    raw.sort_by_key(|&(d, _)| d);
+    let mut net: Vec<(Ymd, i64)> = Vec::with_capacity(raw.len());
+    for (d, a) in raw {
+        if let Some(last) = net.last_mut().filter(|(ld, _)| *ld == d) {
+            last.1 = checked_add_i64(last.1, a, ctx)?;
+        } else {
+            net.push((d, a));
+        }
+    }
+    net.retain(|&(_, a)| a != 0);
+    Ok(net)
+}
+
+/// Collect sorted, deduplicated lifecycle event dates up to `snapshot` (for DSI/MOB/AMORT day loops).
+fn collect_lifecycle_dates(
+    snapshot: Ymd,
+    forgive_dates: impl IntoIterator<Item = Ymd>,
+    int_adjs: &[(Ymd, usize, &ServicingInterestAdjustment)],
+    has_forgive: bool,
+    include_positive_int_adjs: bool,
+    dated_fees: &[DatedFeeState],
+    extra_dates: impl IntoIterator<Item = Ymd>,
+) -> Vec<Ymd> {
+    let mut dates: Vec<Ymd> = forgive_dates.into_iter().collect();
+    let has_neg_or_forgive =
+        int_adjs.iter().any(|(_, _, a)| a.amount_cents < 0) || has_forgive;
+    for &(d, _, adj) in int_adjs {
+        if d <= snapshot && (include_positive_int_adjs || adj.amount_cents < 0) {
+            dates.push(d);
+        }
+    }
+    if has_neg_or_forgive {
+        for df in dated_fees {
+            if let Some(wd) = df.waived_date {
+                if wd <= snapshot {
+                    dates.push(wd);
+                }
+            }
+        }
+    }
+    dates.extend(extra_dates);
+    dates.sort();
+    dates.dedup();
+    dates
+}
+
+/// Reduce active unwaived dated fees effective on or before `cutoff` by up to `max_cents`.
+fn consume_dated_fees_up_to(
+    df_list: &mut [DatedFeeState],
+    cutoff: Ymd,
+    max_cents: i64,
+) -> i64 {
+    let mut rem = max_cents;
+    let mut taken = 0i64;
+    for df in df_list.iter_mut() {
+        if rem <= 0 {
+            break;
+        }
+        if df.effective_date <= cutoff && df.waived_date.is_none_or(|w| cutoff < w) {
+            let u = (df.amount_cents - df.paid_cents).max(0);
+            let take = rem.min(u);
+            if take > 0 {
+                df.amount_cents -= take;
+                rem -= take;
+                taken += take;
+            }
+        }
+    }
+    taken
+}
+
+/// Waive all active unwaived dated fees effective on or before `cutoff` and all unpaid bill fees.
+fn waive_all_open_fees(
+    df_list: &mut [DatedFeeState],
+    b_list: &mut [ServicingBill],
+    cutoff: Ymd,
+) -> Result<i64, String> {
+    let mut rem_fees = 0i64;
+    for df in df_list.iter_mut() {
+        if df.effective_date <= cutoff && df.waived_date.is_none_or(|w| cutoff < w) {
+            let u = (df.amount_cents - df.paid_cents).max(0);
+            rem_fees = checked_add_i64(rem_fees, u, "forgivenFeesCents")?;
+            df.waived_date = Some(cutoff);
+        }
+    }
+    for b in b_list.iter_mut() {
+        let u = (b.scheduled_fees_cents - b.paid_fees_cents).max(0);
+        rem_fees = checked_add_i64(rem_fees, u, "forgivenFeesCents")?;
+        b.scheduled_fees_cents = b.paid_fees_cents;
+    }
+    Ok(rem_fees)
+}
+
+/// Lower past-due bills' remaining scheduled interest FIFO through `cutoff`.
+/// Returns total cents taken off bills.
+fn reduce_past_due_bill_interest_fifo(
+    b_list: &mut [ServicingBill],
+    bd_list: &[(Ymd, Ymd)],
+    cutoff: Ymd,
+    max_cents: i64,
+    clamp_to_remaining: bool,
+    io_range: Option<(usize, usize)>,
+    io_taken_off: &mut HashMap<u32, i64>,
+) -> i64 {
+    let mut rem = max_cents;
+    let mut taken = 0i64;
+    for (i, (b, &(_, due_y))) in b_list.iter_mut().zip(bd_list.iter()).enumerate() {
+        if rem <= 0 || due_y > cutoff {
+            break;
+        }
+        let bi_rem = (b.scheduled_interest_cents - b.paid_interest_cents).max(0);
+        let avail = if clamp_to_remaining {
+            bi_rem.min(b.remaining_due_cents)
+        } else {
+            bi_rem
+        };
+        let take = rem.min(avail);
+        if take > 0 {
+            b.scheduled_interest_cents -= take;
+            b.total_due_cents = (b.total_due_cents - take).max(0);
+            b.remaining_due_cents = (b.remaining_due_cents - take).max(0);
+            if b.remaining_due_cents == 0 {
+                b.days_past_due = 0;
+                b.status = "PAID".into();
+            }
+            if io_range.is_none_or(|(start, end)| i >= start && i < end) {
+                *io_taken_off.entry(b.bill_no).or_insert(0) += take;
+            }
+            rem -= take;
+            taken += take;
+        }
+    }
+    taken
+}
+
+fn emit_credit_exceeds_balance_warning(
+    warnings: &mut Vec<ServicingWarning>,
+    id: Option<String>,
+    date: Ymd,
+    raw_cr: i64,
+    prin_and_sa: i64,
+    applied_cr: i64,
+) {
+    if raw_cr > applied_cr {
+        warnings.push(ServicingWarning {
+            code: "INTEREST_CREDIT_EXCEEDS_BALANCE".into(),
+            id,
+            date: Some(date.to_iso()),
+            message: format!(
+                "Unapplied interest credit ({}¢) exceeds remaining principal and set-aside ({}¢) on payoff date {}; {}¢ could not be applied against principal (record a cash refund if due).",
+                raw_cr,
+                prin_and_sa,
+                date.to_iso(),
+                raw_cr - applied_cr
+            ),
+        });
+    }
+}
+
+fn mark_due_bills_paid_through(
+    b_list: &mut [ServicingBill],
+    bd_list: &[(Ymd, Ymd)],
+    cd: Ymd,
+) {
+    for (b, &(_, due_y)) in b_list.iter_mut().zip(bd_list.iter()) {
+        if due_y <= cd {
+            b.remaining_due_cents = 0;
+            b.days_past_due = 0;
+            b.status = "PAID".into();
+        }
+    }
+}
+
+type MobOpenSplit = (Ymd, i64, Option<i64>, Option<i64>, Option<i64>);
+
+struct MobProjectedPeriodParams<'a> {
+    from_d: Ymd,
+    due_d: Ymd,
+    bill_period_start: Ymd,
+    end_prin: i64,
+    mods: Vec<(Ymd, i64)>,
+    /// Optional hand-off split: `(split_date, pre_dc, pre_wps, sched_prin_opt, stub_prin_opt)`.
+    open_split: Option<MobOpenSplit>,
+    pf: PaymentFrequency,
+    anc: u8,
+    sm_pair: [u8; 2],
+    anc_opt: Option<u8>,
+    anchor_schedule: &'a [(Ymd, u8)],
+    forced_by_days: bool,
+    waived_in_period: bool,
+    mob_period_by_days: bool,
+    extra_prin_by_days: bool,
+    rate_timeline: &'a EffectiveRateTimeline,
+    rate_overrides_m: &'a [(Ymd, i64)],
+    effective_base_rate_m: i64,
+    convention: DayCountConvention,
+    rounding_mode: RoundingMode,
+}
+
+/// Shared `MONTHLY_ON_BALANCE` projected / woken future bill interest calculator.
+/// Used identically by both `project()` and `reopenWakeInt` so conservation holds by construction.
+fn compute_mob_projected_period_interest(p: MobProjectedPeriodParams<'_>) -> Result<i64, String> {
+    let ppy = p.pf.periods_per_year_u32();
+    let (has_mid_split, rate_m, eff_rates) = mob_period_rate_plan(
+        p.rate_timeline,
+        p.rate_overrides_m,
+        p.effective_base_rate_m,
+        p.from_d,
+        p.due_d,
+        p.mob_period_by_days,
+        None,
+    );
+    let is_whole_standard = p.pf.is_whole_period(p.from_d, p.due_d, p.anc, p.sm_pair);
+    if !p.mods.is_empty() || p.open_split.is_some() {
+        let wps = mob_whole_period_share_at(
+            p.from_d,
+            p.due_d,
+            p.bill_period_start,
+            p.due_d,
+            p.pf,
+            p.anc,
+            p.sm_pair,
+            p.forced_by_days || p.waived_in_period,
+            p.rate_timeline.has_suspension_in(p.from_d, p.due_d),
+        );
+        let (sd_start, mut seg_tot) = match p.open_split {
+            Some((sd, pre_dc, pre_wps, _, _)) => (
+                sd,
+                if wps.is_some() {
+                    pre_wps.unwrap_or(pre_dc)
+                } else {
+                    pre_dc
+                },
+            ),
+            None => (p.from_d, 0i64),
+        };
+        let post_mods: Vec<(Ymd, i64)> = p
+            .mods
+            .into_iter()
+            .filter(|&(md, _)| md > sd_start)
+            .collect();
+        let delta_sum: i64 = post_mods.iter().map(|&(_, a)| a).sum();
+        let mut seg_prin = (p.end_prin - delta_sum).max(0);
+        // #204 #6: Exclude zero-day balance changes at `due_d` from the whole-period cap.
+        let mut max_seg_prin = seg_prin;
+        if let Some((_, _, _, sched_p, stub_p)) = p.open_split {
+            if let Some(sp) = sched_p {
+                max_seg_prin = max_seg_prin.max(sp);
+            }
+            if let Some(sp) = stub_p {
+                max_seg_prin = max_seg_prin.max(sp);
+            }
+        }
+        let mut seg_cur = sd_start;
+        for (md, amt) in post_mods.into_iter().chain(std::iter::once((p.due_d, 0))) {
+            if md > seg_cur && seg_prin > 0 {
+                let (part, _) = mob_accrue_across_rates_and_anchors(
+                    seg_prin,
+                    seg_cur,
+                    md,
+                    rate_m,
+                    &eff_rates,
+                    p.convention,
+                    p.rounding_mode,
+                    p.anc_opt,
+                    p.anchor_schedule,
+                    ppy,
+                    wps,
+                    None,
+                    None,
+                )?;
+                seg_tot = checked_add_i64(seg_tot, part, "projMobSplitInt")?;
+            }
+            seg_cur = md;
+            seg_prin = checked_add_i64(seg_prin, amt, "projMobSplitPrin")?.max(0);
+            if md < p.due_d && seg_prin > max_seg_prin {
+                max_seg_prin = seg_prin;
+            }
+        }
+        if !p.mob_period_by_days
+            && !p.extra_prin_by_days
+            && !has_mid_split
+            && !is_whole_standard
+            && !p.forced_by_days
+        {
+            let max_cap = round_whole_period_interest(
+                max_seg_prin,
+                rate_m,
+                ppy,
+                p.rounding_mode,
+                "projMobWholeCapCents",
+            )?;
+            if seg_tot > max_cap {
+                seg_tot = max_cap;
+            }
+        }
+        Ok(seg_tot)
+    } else if (has_mid_split || p.forced_by_days || (p.mob_period_by_days && !is_whole_standard))
+        && p.due_d > p.from_d
+    {
+        let wps = mob_whole_period_share_at(
+            p.from_d,
+            p.due_d,
+            p.bill_period_start,
+            p.due_d,
+            p.pf,
+            p.anc,
+            p.sm_pair,
+            p.forced_by_days || p.waived_in_period,
+            p.rate_timeline.has_suspension_in(p.from_d, p.due_d),
+        );
+        Ok(mob_accrue_across_rates_and_anchors(
+            p.end_prin,
+            p.from_d,
+            p.due_d,
+            rate_m,
+            &eff_rates,
+            p.convention,
+            p.rounding_mode,
+            p.anc_opt,
+            p.anchor_schedule,
+            ppy,
+            wps,
+            None,
+            None,
+        )?
+        .0)
+    } else {
+        round_whole_period_interest(p.end_prin, rate_m, ppy, p.rounding_mode, "projMobInt")
+    }
+}
+
 /// Build an order-independent `EffectiveRateTimeline` from loan terms, optional `opening`,
 /// `rate_overrides`, and dated `changes` (#65, #69).
 pub(crate) fn build_effective_rate_timeline(
@@ -12527,19 +12876,7 @@ fn evaluate_servicing_loan_inner(
                 }
                 apply_int_adjs_up_to(fd, a_idx, prin, unpaid_int)?;
                 if f_rem {
-                    let mut rem_fees = 0i64;
-                    for df in df_list.iter_mut() {
-                        if df.effective_date <= fd && df.waived_date.is_none_or(|w| fd < w) {
-                            let u = (df.amount_cents - df.paid_cents).max(0);
-                            rem_fees = checked_add_i64(rem_fees, u, "forgivenFeesCents")?;
-                            df.waived_date = Some(fd);
-                        }
-                    }
-                    for b in b_list.iter_mut() {
-                        let u = (b.scheduled_fees_cents - b.paid_fees_cents).max(0);
-                        rem_fees = checked_add_i64(rem_fees, u, "forgivenFeesCents")?;
-                        b.scheduled_fees_cents = b.paid_fees_cents;
-                    }
+                    let rem_fees = waive_all_open_fees(df_list, b_list, fd)?;
                     let forg_int = checked_add_i64((*unpaid_int).max(0), *at_end_int, "totalForgivenCents")?;
                     let forg_now = checked_add_i64(
                         checked_add_i64(
@@ -12571,20 +12908,7 @@ fn evaluate_servicing_loan_inner(
                     let df_i = fi;
                     *unpaid_int = checked_sub_i64(*unpaid_int, df_i, "dsiForgivenInterest")?;
                     io_take_off(fd, df_i, true, b_list, cur_bill_dates);
-                    let mut rem_ff = ff;
-                    let mut actual_ff = 0i64;
-                    for df in df_list.iter_mut() {
-                        if rem_ff <= 0 {
-                            break;
-                        }
-                        if df.effective_date <= fd && df.waived_date.is_none_or(|w| fd < w) {
-                            let u = (df.amount_cents - df.paid_cents).max(0);
-                            let take = rem_ff.min(u);
-                            df.amount_cents -= take;
-                            rem_ff -= take;
-                            actual_ff += take;
-                        }
-                    }
+                    let actual_ff = consume_dated_fees_up_to(df_list, fd, ff);
                     *total_forg = checked_add_i64(*total_forg, df_p + df_i + actual_ff, "totalForgivenCents")?;
                 }
             }
@@ -12662,47 +12986,25 @@ fn evaluate_servicing_loan_inner(
                                 added_p = checked_add_i64(added_p, cap_i, "dsiCapInterest")?;
                                 // Issue #114: Lower past-due bills' remaining interest FIFO so the same dollars
                                 // are never both past due and capitalized into principal (matches AMORTIZED).
-                                let mut rem_cap_b = cap_i;
-                                for (b, &(_, due_y)) in b_list.iter_mut().zip(cur_bill_dates.iter()) {
-                                    if rem_cap_b <= 0 || due_y > cd {
-                                        break;
-                                    }
-                                    let bi_rem = (b.scheduled_interest_cents - b.paid_interest_cents).max(0);
-                                    let take = rem_cap_b.min(bi_rem).min(b.remaining_due_cents);
-                                    if take > 0 {
-                                        b.scheduled_interest_cents -= take;
-                                        b.total_due_cents = (b.total_due_cents - take).max(0);
-                                        b.remaining_due_cents = (b.remaining_due_cents - take).max(0);
-                                        if b.remaining_due_cents == 0 {
-                                            b.days_past_due = 0;
-                                            b.status = "PAID".into();
-                                        }
-                                        *io_taken_off.borrow_mut().entry(b.bill_no).or_insert(0) += take;
-                                        rem_cap_b -= take;
-                                    }
-                                }
-                                io_take_off(cd, rem_cap_b, false, b_list, cur_bill_dates);
+                                let taken_cap = reduce_past_due_bill_interest_fifo(
+                                    b_list,
+                                    cur_bill_dates,
+                                    cd,
+                                    cap_i,
+                                    true,
+                                    None,
+                                    &mut io_taken_off.borrow_mut(),
+                                );
+                                io_take_off(cd, cap_i - taken_cap, false, b_list, cur_bill_dates);
                             }
                         }
                         if let Some(f_amt) = ev.fees {
-                            let mut rem_f = match f_amt {
+                            let max_f = match f_amt {
                                 AddToPrincipalAmount::All => i64::MAX,
                                 AddToPrincipalAmount::Cents(c) => c,
                             };
-                            for df in df_list.iter_mut() {
-                                if rem_f <= 0 {
-                                    break;
-                                }
-                                if df.effective_date <= cd && df.waived_date.is_none_or(|w| cd < w) {
-                                    let u = (df.amount_cents - df.paid_cents).max(0);
-                                    let take = rem_f.min(u);
-                                    if take > 0 {
-                                        df.amount_cents -= take;
-                                        rem_f -= take;
-                                        added_p = checked_add_i64(added_p, take, "dsiCapFees")?;
-                                    }
-                                }
-                            }
+                            let take_f = consume_dated_fees_up_to(df_list, cd, max_f);
+                            added_p = checked_add_i64(added_p, take_f, "dsiCapFees")?;
                         }
                         if added_p > 0 {
                             *prin = checked_add_i64(*prin, added_p, "dsiPrincipalCents")?;
@@ -12737,28 +13039,16 @@ fn evaluate_servicing_loan_inner(
                             *sa_cents = checked_add_i64(*sa_cents, sa_i, "setAsideCents")?;
                             *tot_sa_int = checked_add_i64(*tot_sa_int, sa_i, "totalSetAsideFromInt")?;
                             // #132 Choice 2 & #131: Lower missed bills' unpaid interest FIFO (all bill types) and track IO remainder.
-                            let mut rem_sa_b = sa_i;
-                            for (i, b) in b_list.iter_mut().enumerate() {
-                                if rem_sa_b <= 0 || cur_bill_dates[i].1 > sd {
-                                    break;
-                                }
-                                let bi_rem = (b.scheduled_interest_cents - b.paid_interest_cents).max(0);
-                                let take = rem_sa_b.min(bi_rem).min(b.remaining_due_cents);
-                                if take > 0 {
-                                    b.scheduled_interest_cents -= take;
-                                    b.total_due_cents = (b.total_due_cents - take).max(0);
-                                    b.remaining_due_cents = (b.remaining_due_cents - take).max(0);
-                                    if b.remaining_due_cents == 0 {
-                                        b.days_past_due = 0;
-                                        b.status = "PAID".into();
-                                    }
-                                    if i >= onboarding_unpaid_count && i < io_end.get() {
-                                        *io_taken_off.borrow_mut().entry(b.bill_no).or_insert(0) += take;
-                                    }
-                                    rem_sa_b -= take;
-                                }
-                            }
-                            io_take_off(sd, rem_sa_b, false, b_list, cur_bill_dates);
+                            let taken_sa = reduce_past_due_bill_interest_fifo(
+                                b_list,
+                                cur_bill_dates,
+                                sd,
+                                sa_i,
+                                true,
+                                Some((onboarding_unpaid_count, io_end.get())),
+                                &mut io_taken_off.borrow_mut(),
+                            );
+                            io_take_off(sd, sa_i - taken_sa, false, b_list, cur_bill_dates);
                         }
                     }
                     (Some(_), None) => unreachable!(),
@@ -12768,48 +13058,22 @@ fn evaluate_servicing_loan_inner(
         };
 
         // Collect all distinct DSI lifecycle dates so same-day events run in strict phase order (#96, #98, #99)
-        let mut dsi_lifecycle_dates: Vec<Ymd> = Vec::new();
-        let has_any_neg_int_adj_or_forgive =
-            parsed_int_adjs.iter().any(|(_, _, a)| a.amount_cents < 0) || !forgive_events.is_empty();
-        for &(d, _, _, _, _, _) in &forgive_events {
-            dsi_lifecycle_dates.push(d);
-        }
-        for &(d, _, adj) in &parsed_int_adjs {
-            if adj.amount_cents < 0 && d <= snapshot {
-                dsi_lifecycle_dates.push(d);
-            }
-        }
-        if has_any_neg_int_adj_or_forgive {
-            for df in &dated_fees {
-                if let Some(wd) = df.waived_date {
-                    if wd <= snapshot {
-                        dsi_lifecycle_dates.push(wd);
-                    }
-                }
-            }
-        }
-        for ev in &add_to_principal_events {
-            dsi_lifecycle_dates.push(ev.eff);
-        }
-        for ev in &set_aside_events {
-            dsi_lifecycle_dates.push(ev.eff);
-        }
-        for &(d, _, _) in &re_age_events {
-            dsi_lifecycle_dates.push(d);
-        }
-        for b in &live_recalc_batches {
-            if b.ev_date <= snapshot {
-                dsi_lifecycle_dates.push(b.ev_date);
-            }
-        }
-        for mv in &modify_events {
-            dsi_lifecycle_dates.push(mv.eff);
-        }
-        for fe in &frequency_events {
-            dsi_lifecycle_dates.push(fe.eff);
-        }
-        dsi_lifecycle_dates.sort();
-        dsi_lifecycle_dates.dedup();
+        let dsi_lifecycle_dates = collect_lifecycle_dates(
+            snapshot,
+            forgive_events.iter().map(|&(d, ..)| d),
+            &parsed_int_adjs,
+            !forgive_events.is_empty(),
+            false,
+            &dated_fees,
+            add_to_principal_events
+                .iter()
+                .map(|e| e.eff)
+                .chain(set_aside_events.iter().map(|e| e.eff))
+                .chain(re_age_events.iter().map(|&(d, ..)| d))
+                .chain(live_recalc_batches.iter().filter(|b| b.ev_date <= snapshot).map(|b| b.ev_date))
+                .chain(modify_events.iter().map(|e| e.eff))
+                .chain(frequency_events.iter().map(|e| e.eff)),
+        );
         let mut dsi_lc_idx = 0usize;
         let mut dsi_rf_lc_idx = 0usize;
 
@@ -12882,17 +13146,7 @@ fn evaluate_servicing_loan_inner(
             let net_int = checked_add_i64(*unpaid_int, *at_end_int, "dsiCreditCloseNetInt")?;
             let raw_cr = (-net_int).max(0);
             let applied_cr = raw_cr.min(prin_and_sa);
-            if raw_cr > applied_cr {
-                warn_list.push(ServicingWarning {
-                    code: "INTEREST_CREDIT_EXCEEDS_BALANCE".into(),
-                    id: None,
-                    date: Some(cd.to_iso()),
-                    message: format!(
-                        "Unapplied interest credit ({}¢) exceeds remaining principal and set-aside ({}¢) on payoff date {}; {}¢ could not be applied against principal (record a cash refund if due).",
-                        raw_cr, prin_and_sa, cd.to_iso(), raw_cr - applied_cr
-                    ),
-                });
-            }
+            emit_credit_exceeds_balance_warning(warn_list, None, cd, raw_cr, prin_and_sa, applied_cr);
             if applied_cr > 0 {
                 *unused_cr = checked_add_i64(*unused_cr, applied_cr, "unusedInterestCreditCents")?;
             }
@@ -12904,13 +13158,7 @@ fn evaluate_servicing_loan_inner(
             prin_tl.push((cd, 0));
             *po_date = Some(cd);
             drop_bill_fees_after_payoff(b_list, bd_list, cd, input.fees_count_toward_delinquency);
-            for (b, &(_, due_y)) in b_list.iter_mut().zip(bd_list.iter()) {
-                if due_y <= cd {
-                    b.remaining_due_cents = 0;
-                    b.days_past_due = 0;
-                    b.status = "PAID".into();
-                }
-            }
+            mark_due_bills_paid_through(b_list, bd_list, cd);
             Ok(true)
         };
 
@@ -12980,6 +13228,242 @@ fn evaluate_servicing_loan_inner(
             }
             Ok(())
         };
+
+        // Single-source-of-truth DSI lifecycle day step (shared by pre- and post-deposit loops).
+        macro_rules! run_dsi_lifecycle_day {
+            ($d:expr) => {{
+                let d: Ymd = $d;
+                apply_forgiveness_up_to(
+                    d, false, &mut forgive_idx, &mut int_adj_idx, &mut dsi_principal, &mut dsi_unpaid_interest,
+                    &mut dsi_at_end_deferred_int, &mut dsi_at_end_released, &mut dsi_cursor, &mut dsi_bal_mod_idx,
+                    &mut dsi_wbp_state, &mut dsi_stretch_carry, &bill_dates, &mut total_forgiven_cents,
+                    &mut paid_off_date, &mut dated_fees, &mut bills, &mut dsi_prin_timeline, &mut set_aside_cents,
+                    &mut accrual_lines,
+                )?;
+                apply_dsi_cap_and_set_aside_up_to(
+                    d, false, &mut cap_idx, &mut sa_idx, &mut int_adj_idx, &mut dsi_principal, &mut dsi_unpaid_interest,
+                    &mut dsi_at_end_deferred_int, &mut dsi_at_end_released, &mut set_aside_cents,
+                    &mut total_capitalized_principal_cents, &mut total_set_aside_from_principal_cents,
+                    &mut total_set_aside_from_interest_cents, &mut dsi_cursor, &mut dsi_bal_mod_idx,
+                    &mut dsi_wbp_state, &mut dsi_stretch_carry, &bill_dates, &mut bills, &mut dsi_prin_timeline,
+                    &mut dated_fees, &mut accrual_lines,
+                )?;
+                apply_re_age_up_to(
+                    d, &mut re_age_idx, &mut bills, &mut bill_dates, &mut deferred_carried_after,
+                    &mut next_bill_carried_after, &mut at_end_carried_after,
+                    &mut period_anchor_days, &mut is_io_bill, &mut warnings, post_last_bill_anchor, active_sm_pair,
+                )?;
+                let lr_ctx = if live_recalc_idx < live_recalc_batches.len()
+                    && live_recalc_batches[live_recalc_idx].ev_date <= d
+                {
+                    let mut p_tmp = dsi_principal;
+                    let mut ui_tmp = dsi_unpaid_interest;
+                    let mut ae_tmp = dsi_at_end_deferred_int;
+                    let mut aer_tmp = dsi_at_end_released;
+                    let mut cur_tmp = dsi_cursor;
+                    let mut bm_tmp = dsi_bal_mod_idx;
+                    let mut wbp_tmp = dsi_wbp_state.clone();
+                    let mut carry_tmp = dsi_stretch_carry;
+                    let mut ptl_tmp = Vec::new();
+                    let mut lines_tmp = Vec::new();
+                    if d >= cur_tmp {
+                        advance_dsi_to(
+                            d, &mut p_tmp, &mut ui_tmp, &mut ae_tmp, &mut aer_tmp, &mut cur_tmp,
+                            &mut bm_tmp, &mut wbp_tmp, &mut carry_tmp, &bill_dates, &mut ptl_tmp,
+                            &mut lines_tmp,
+                        )?;
+                    }
+                    let mut ia_tmp = int_adj_idx;
+                    apply_int_adjs_up_to(d, &mut ia_tmp, &mut p_tmp, &mut ui_tmp)?;
+                    let use_pre = bm_tmp == dsi_bal_mod_idx && ia_tmp == int_adj_idx;
+                    if use_pre {
+                        LiveRecalcContext {
+                            real_principal: dsi_principal,
+                            interest_to: Some((dsi_cursor, dsi_unpaid_interest, dsi_at_end_deferred_int)),
+                            bal_mods_applied: dsi_bal_mod_idx,
+                            cur_set_aside: set_aside_cents,
+                            future_unpaid_dated_fees: 0,
+                            future_opening_int: 0,
+                            future_int_credit: 0,
+                            dsi_carry: dsi_stretch_carry,
+                        }
+                    } else {
+                        LiveRecalcContext {
+                            real_principal: p_tmp,
+                            interest_to: Some((cur_tmp, ui_tmp, ae_tmp)),
+                            bal_mods_applied: bm_tmp,
+                            cur_set_aside: set_aside_cents,
+                            future_unpaid_dated_fees: 0,
+                            future_opening_int: 0,
+                            future_int_credit: 0,
+                            dsi_carry: carry_tmp,
+                        }
+                    }
+                } else {
+                    LiveRecalcContext {
+                        real_principal: dsi_principal,
+                        interest_to: Some((dsi_cursor, dsi_unpaid_interest, dsi_at_end_deferred_int)),
+                        bal_mods_applied: dsi_bal_mod_idx,
+                        cur_set_aside: set_aside_cents,
+                        future_unpaid_dated_fees: 0,
+                        future_opening_int: 0,
+                        future_int_credit: 0,
+                        dsi_carry: dsi_stretch_carry,
+                    }
+                };
+                apply_live_recalc_up_to(
+                    d, false, &mut live_recalc_idx, &mut live_recalc_occurred, &mut active_regular_pmt,
+                    lr_ctx, &mut bills, &bill_dates, &mut deferred_carried_after,
+                    &mut next_bill_carried_after, &mut at_end_carried_after,
+                    &period_anchor_days, &is_io_bill,
+                )?;
+                if modify_idx < modify_events.len() && modify_events[modify_idx].eff <= d {
+                    if d >= dsi_cursor {
+                        advance_dsi_to(
+                            d, &mut dsi_principal, &mut dsi_unpaid_interest, &mut dsi_at_end_deferred_int,
+                            &mut dsi_at_end_released, &mut dsi_cursor, &mut dsi_bal_mod_idx,
+                            &mut dsi_wbp_state, &mut dsi_stretch_carry, &bill_dates, &mut dsi_prin_timeline,
+                            &mut accrual_lines,
+                        )?;
+                    }
+                    apply_int_adjs_up_to(d, &mut int_adj_idx, &mut dsi_principal, &mut dsi_unpaid_interest)?;
+                    if let Some(agreed) = modify_events.get(modify_idx).map(|e| e.eff).filter(|&e| e <= d) {
+                        let (_, moved_p, _) = release_payments_on_replaced_bills(
+                            agreed,
+                            dsi_principal,
+                            None,
+                            None,
+                            &bills,
+                            &bill_dates,
+                            &mut deposit_traces,
+                            &mut bill_gap_credits.borrow_mut(),
+                        )?;
+                        dsi_principal = (dsi_principal - moved_p).max(0);
+                    }
+                    if apply_modify_up_to(
+                        d, false, &mut modify_idx, &mut dsi_principal, &mut dsi_unpaid_interest,
+                        Some(&mut dsi_at_end_deferred_int), None,
+                        &mut set_aside_cents, &mut total_forgiven_cents, &mut total_capitalized_principal_cents,
+                        &mut total_set_aside_from_principal_cents, &mut total_set_aside_from_interest_cents,
+                        &mut active_regular_pmt, &mut bills, &mut bill_dates, &mut deferred_carried_after,
+                        &mut next_bill_carried_after, &mut at_end_carried_after,
+                        &mut period_anchor_days, &mut is_io_bill, &mut modifications_records,
+                        &mut post_last_bill_anchor, &mut active_sm_pair,
+                    )? {
+                        sm_pair_cell.set(active_sm_pair);
+                        dsi_stretch_carry = None;
+                        dsi_prin_timeline.push((d, dsi_principal));
+                    }
+                }
+                if frequency_idx < frequency_events.len() && frequency_events[frequency_idx].eff <= d {
+                    if d >= dsi_cursor {
+                        advance_dsi_to(
+                            d, &mut dsi_principal, &mut dsi_unpaid_interest, &mut dsi_at_end_deferred_int,
+                            &mut dsi_at_end_released, &mut dsi_cursor, &mut dsi_bal_mod_idx,
+                            &mut dsi_wbp_state, &mut dsi_stretch_carry, &bill_dates, &mut dsi_prin_timeline,
+                            &mut accrual_lines,
+                        )?;
+                    }
+                    apply_int_adjs_up_to(d, &mut int_adj_idx, &mut dsi_principal, &mut dsi_unpaid_interest)?;
+                    if let Some(agreed) = frequency_events.get(frequency_idx).map(|e| e.eff).filter(|&e| e <= d) {
+                        let (_, moved_p, _) = release_payments_on_replaced_bills(
+                            agreed,
+                            dsi_principal,
+                            None,
+                            None,
+                            &bills,
+                            &bill_dates,
+                            &mut deposit_traces,
+                            &mut bill_gap_credits.borrow_mut(),
+                        )?;
+                        if moved_p > 0 {
+                            dsi_principal = (dsi_principal - moved_p).max(0);
+                            dsi_prin_timeline.push((agreed, dsi_principal));
+                        }
+                    }
+                    if apply_frequency_up_to(
+                        d, false, &mut frequency_idx, dsi_principal, &mut dsi_unpaid_interest, Some(&mut dsi_at_end_deferred_int), set_aside_cents,
+                        Some(dsi_cursor),
+                        &mut active_regular_pmt, &mut bills, &mut bill_dates, &mut deferred_carried_after,
+                        &mut next_bill_carried_after, &mut at_end_carried_after,
+                        &mut period_anchor_days, &mut is_io_bill,
+                        &mut post_last_bill_anchor, &mut active_sm_pair,
+                    )? {
+                        sm_pair_cell.set(active_sm_pair);
+                        dsi_stretch_carry = None;
+                        // #203: When a subsequent WAIVED/AT_END skip covers the first bill of a DSI FREQUENCY change,
+                        // move/waive the pre-agreement portion `[a, d)` already accrued in `dsi_unpaid_interest`.
+                        let pre_skip_own = |a: Ymd, to_d: Ymd, lines: &[AccrualStretchLine]| -> i64 {
+                            lines
+                                .iter()
+                                .filter_map(|l| {
+                                    let lf = Ymd::parse(&l.from_date)?;
+                                    let lt = Ymd::parse(&l.to_date)?;
+                                    if lt <= a || lf >= to_d {
+                                        return None;
+                                    }
+                                    if lf >= a && lt <= to_d {
+                                        return Some(l.interest_cents);
+                                    }
+                                    let s = lf.max(a);
+                                    let e = lt.min(to_d);
+                                    accrue_across_rates_and_anchors(
+                                        l.principal_cents,
+                                        s,
+                                        e,
+                                        effective_base_rate_m,
+                                        &rate_overrides_m,
+                                        input.convention,
+                                        input.rounding_mode,
+                                        effective_anchor_opt,
+                                        &anchor_schedule.borrow(),
+                                        ppy_u32,
+                                        None,
+                                        None,
+                                    )
+                                    .ok()
+                                    .map(|(v, _)| v.min(l.interest_cents))
+                                })
+                                .fold(0i64, i64::saturating_add)
+                        };
+                        for iv in waived_skip_intervals.borrow().iter().copied() {
+                            if iv.0 < d && iv.1 > d && dsi_pre_freq_skip_done.insert(iv) {
+                                let neg_cr: i64 = parsed_int_adjs[..int_adj_idx]
+                                    .iter()
+                                    .filter(|&&(_, _, a)| a.amount_cents < 0)
+                                    .map(|&(_, _, a)| -a.amount_cents)
+                                    .fold(0i64, i64::saturating_add);
+                                let own = pre_skip_own(iv.0, d, &accrual_lines)
+                                    .min(dsi_unpaid_interest.saturating_add(neg_cr).max(0));
+                                dsi_unpaid_interest = checked_sub_i64(dsi_unpaid_interest, own, "dsiFreqWaivedPreInt")?;
+                            }
+                        }
+                        for iv in at_end_skip_intervals.borrow().iter().copied() {
+                            if iv.0 < d && iv.1 > d && dsi_pre_freq_skip_done.insert(iv) {
+                                let own = pre_skip_own(iv.0, d, &accrual_lines).min(dsi_unpaid_interest.max(0));
+                                dsi_unpaid_interest -= own;
+                                dsi_at_end_deferred_int = checked_add_i64(dsi_at_end_deferred_int, own, "dsiFreqAtEndPreInt")?;
+                            }
+                        }
+                    }
+                }
+                let closed_by_cr = try_close_dsi_by_credit_on(
+                    d, &mut dsi_principal, &mut dsi_unpaid_interest, &mut dsi_at_end_deferred_int,
+                    &mut dsi_at_end_released, &mut dsi_cursor, &mut dsi_bal_mod_idx, &mut int_adj_idx,
+                    &mut dsi_wbp_state, &mut dsi_stretch_carry, &mut set_aside_cents,
+                    &mut unused_interest_credit_cents, &mut paid_off_date, &mut dsi_prin_timeline,
+                    &mut bills, &bill_dates, &dated_fees, &mut accrual_lines, &mut warnings,
+                )?;
+                if !closed_by_cr {
+                    apply_dsi_principal_spilling_int_adjs_on(
+                        d, &mut dsi_principal, &mut dsi_unpaid_interest, &mut dsi_at_end_deferred_int,
+                        &mut dsi_at_end_released, &mut dsi_cursor, &mut dsi_bal_mod_idx, &mut int_adj_idx,
+                        &mut dsi_wbp_state, &mut dsi_stretch_carry, &paid_off_date, &mut dsi_prin_timeline,
+                        &bill_dates, &mut accrual_lines,
+                    )?;
+                }
+            }};
+        }
 
         let mut dep_queue = init_dep_queue();
         loop {
@@ -13276,235 +13760,7 @@ fn evaluate_servicing_loan_inner(
                 let d = dsi_lifecycle_dates[dsi_lc_idx];
                 dsi_lc_idx += 1;
                 dsi_rf_lc_idx = dsi_rf_lc_idx.max(dsi_lc_idx);
-                apply_forgiveness_up_to(
-                    d, false, &mut forgive_idx, &mut int_adj_idx, &mut dsi_principal, &mut dsi_unpaid_interest,
-                    &mut dsi_at_end_deferred_int, &mut dsi_at_end_released, &mut dsi_cursor, &mut dsi_bal_mod_idx,
-                    &mut dsi_wbp_state, &mut dsi_stretch_carry, &bill_dates, &mut total_forgiven_cents,
-                    &mut paid_off_date, &mut dated_fees, &mut bills, &mut dsi_prin_timeline, &mut set_aside_cents,
-                    &mut accrual_lines,
-                )?;
-                apply_dsi_cap_and_set_aside_up_to(
-                    d, false, &mut cap_idx, &mut sa_idx, &mut int_adj_idx, &mut dsi_principal, &mut dsi_unpaid_interest,
-                    &mut dsi_at_end_deferred_int, &mut dsi_at_end_released, &mut set_aside_cents,
-                    &mut total_capitalized_principal_cents, &mut total_set_aside_from_principal_cents,
-                    &mut total_set_aside_from_interest_cents, &mut dsi_cursor, &mut dsi_bal_mod_idx,
-                    &mut dsi_wbp_state, &mut dsi_stretch_carry, &bill_dates, &mut bills, &mut dsi_prin_timeline,
-                    &mut dated_fees, &mut accrual_lines,
-                )?;
-                apply_re_age_up_to(
-                    d, &mut re_age_idx, &mut bills, &mut bill_dates, &mut deferred_carried_after,
-                    &mut next_bill_carried_after, &mut at_end_carried_after,
-                    &mut period_anchor_days, &mut is_io_bill, &mut warnings, post_last_bill_anchor, active_sm_pair,
-                )?;
-                let lr_ctx = if live_recalc_idx < live_recalc_batches.len()
-                    && live_recalc_batches[live_recalc_idx].ev_date <= d
-                {
-                    let mut p_tmp = dsi_principal;
-                    let mut ui_tmp = dsi_unpaid_interest;
-                    let mut ae_tmp = dsi_at_end_deferred_int;
-                    let mut aer_tmp = dsi_at_end_released;
-                    let mut cur_tmp = dsi_cursor;
-                    let mut bm_tmp = dsi_bal_mod_idx;
-                    let mut wbp_tmp = dsi_wbp_state.clone();
-                    let mut carry_tmp = dsi_stretch_carry;
-                    let mut ptl_tmp = Vec::new();
-                    let mut lines_tmp = Vec::new();
-                    if d >= cur_tmp {
-                        advance_dsi_to(
-                            d, &mut p_tmp, &mut ui_tmp, &mut ae_tmp, &mut aer_tmp, &mut cur_tmp,
-                            &mut bm_tmp, &mut wbp_tmp, &mut carry_tmp, &bill_dates, &mut ptl_tmp,
-                            &mut lines_tmp,
-                        )?;
-                    }
-                    let mut ia_tmp = int_adj_idx;
-                    apply_int_adjs_up_to(d, &mut ia_tmp, &mut p_tmp, &mut ui_tmp)?;
-                    let use_pre = bm_tmp == dsi_bal_mod_idx && ia_tmp == int_adj_idx;
-                    if use_pre {
-                        LiveRecalcContext {
-                            real_principal: dsi_principal,
-                            interest_to: Some((dsi_cursor, dsi_unpaid_interest, dsi_at_end_deferred_int)),
-                            bal_mods_applied: dsi_bal_mod_idx,
-                            cur_set_aside: set_aside_cents,
-                            future_unpaid_dated_fees: 0,
-                            future_opening_int: 0,
-                            future_int_credit: 0,
-                            dsi_carry: dsi_stretch_carry,
-                        }
-                    } else {
-                        LiveRecalcContext {
-                            real_principal: p_tmp,
-                            interest_to: Some((cur_tmp, ui_tmp, ae_tmp)),
-                            bal_mods_applied: bm_tmp,
-                            cur_set_aside: set_aside_cents,
-                            future_unpaid_dated_fees: 0,
-                            future_opening_int: 0,
-                            future_int_credit: 0,
-                            dsi_carry: carry_tmp,
-                        }
-                    }
-                } else {
-                    LiveRecalcContext {
-                        real_principal: dsi_principal,
-                        interest_to: Some((dsi_cursor, dsi_unpaid_interest, dsi_at_end_deferred_int)),
-                        bal_mods_applied: dsi_bal_mod_idx,
-                        cur_set_aside: set_aside_cents,
-                        future_unpaid_dated_fees: 0,
-                        future_opening_int: 0,
-                        future_int_credit: 0,
-                        dsi_carry: dsi_stretch_carry,
-                    }
-                };
-                apply_live_recalc_up_to(
-                    d, false, &mut live_recalc_idx, &mut live_recalc_occurred, &mut active_regular_pmt,
-                    lr_ctx, &mut bills, &bill_dates, &mut deferred_carried_after,
-                    &mut next_bill_carried_after, &mut at_end_carried_after,
-                    &period_anchor_days, &is_io_bill,
-                )?;
-                if modify_idx < modify_events.len() && modify_events[modify_idx].eff <= d {
-                    if d >= dsi_cursor {
-                        advance_dsi_to(
-                            d, &mut dsi_principal, &mut dsi_unpaid_interest, &mut dsi_at_end_deferred_int,
-                            &mut dsi_at_end_released, &mut dsi_cursor, &mut dsi_bal_mod_idx,
-                            &mut dsi_wbp_state, &mut dsi_stretch_carry, &bill_dates, &mut dsi_prin_timeline,
-                            &mut accrual_lines,
-                        )?;
-                    }
-                    apply_int_adjs_up_to(d, &mut int_adj_idx, &mut dsi_principal, &mut dsi_unpaid_interest)?;
-                    if let Some(agreed) = modify_events.get(modify_idx).map(|e| e.eff).filter(|&e| e <= d) {
-                        let (_, moved_p, _) = release_payments_on_replaced_bills(
-                            agreed,
-                            dsi_principal,
-                            None,
-                            None,
-                            &bills,
-                            &bill_dates,
-                            &mut deposit_traces,
-                            &mut bill_gap_credits.borrow_mut(),
-                        )?;
-                        dsi_principal = (dsi_principal - moved_p).max(0);
-                    }
-                    if apply_modify_up_to(
-                        d, false, &mut modify_idx, &mut dsi_principal, &mut dsi_unpaid_interest,
-                        Some(&mut dsi_at_end_deferred_int), None,
-                        &mut set_aside_cents, &mut total_forgiven_cents, &mut total_capitalized_principal_cents,
-                        &mut total_set_aside_from_principal_cents, &mut total_set_aside_from_interest_cents,
-                        &mut active_regular_pmt, &mut bills, &mut bill_dates, &mut deferred_carried_after,
-                        &mut next_bill_carried_after, &mut at_end_carried_after,
-                        &mut period_anchor_days, &mut is_io_bill, &mut modifications_records,
-                        &mut post_last_bill_anchor, &mut active_sm_pair,
-                    )? {
-                        sm_pair_cell.set(active_sm_pair);
-                        dsi_stretch_carry = None;
-                        dsi_prin_timeline.push((d, dsi_principal));
-                    }
-                }
-                if frequency_idx < frequency_events.len() && frequency_events[frequency_idx].eff <= d {
-                    if d >= dsi_cursor {
-                        advance_dsi_to(
-                            d, &mut dsi_principal, &mut dsi_unpaid_interest, &mut dsi_at_end_deferred_int,
-                            &mut dsi_at_end_released, &mut dsi_cursor, &mut dsi_bal_mod_idx,
-                            &mut dsi_wbp_state, &mut dsi_stretch_carry, &bill_dates, &mut dsi_prin_timeline,
-                            &mut accrual_lines,
-                        )?;
-                    }
-                    apply_int_adjs_up_to(d, &mut int_adj_idx, &mut dsi_principal, &mut dsi_unpaid_interest)?;
-                    if let Some(agreed) = frequency_events.get(frequency_idx).map(|e| e.eff).filter(|&e| e <= d) {
-                        let (_, moved_p, _) = release_payments_on_replaced_bills(
-                            agreed,
-                            dsi_principal,
-                            None,
-                            None,
-                            &bills,
-                            &bill_dates,
-                            &mut deposit_traces,
-                            &mut bill_gap_credits.borrow_mut(),
-                        )?;
-                        if moved_p > 0 {
-                            dsi_principal = (dsi_principal - moved_p).max(0);
-                            dsi_prin_timeline.push((agreed, dsi_principal));
-                        }
-                    }
-                    if apply_frequency_up_to(
-                        d, false, &mut frequency_idx, dsi_principal, &mut dsi_unpaid_interest, Some(&mut dsi_at_end_deferred_int), set_aside_cents,
-                        Some(dsi_cursor),
-                        &mut active_regular_pmt, &mut bills, &mut bill_dates, &mut deferred_carried_after,
-                        &mut next_bill_carried_after, &mut at_end_carried_after,
-                        &mut period_anchor_days, &mut is_io_bill,
-                        &mut post_last_bill_anchor, &mut active_sm_pair,
-                    )? {
-                        sm_pair_cell.set(active_sm_pair);
-                        dsi_stretch_carry = None;
-                        // #203: When a subsequent WAIVED/AT_END skip covers the first bill of a DSI FREQUENCY change,
-                        // move/waive the pre-agreement portion `[a, d)` already accrued in `dsi_unpaid_interest`.
-                        let pre_skip_own = |a: Ymd, to_d: Ymd, lines: &[AccrualStretchLine]| -> i64 {
-                            lines
-                                .iter()
-                                .filter_map(|l| {
-                                    let lf = Ymd::parse(&l.from_date)?;
-                                    let lt = Ymd::parse(&l.to_date)?;
-                                    if lt <= a || lf >= to_d {
-                                        return None;
-                                    }
-                                    if lf >= a && lt <= to_d {
-                                        return Some(l.interest_cents);
-                                    }
-                                    let s = lf.max(a);
-                                    let e = lt.min(to_d);
-                                    accrue_across_rates_and_anchors(
-                                        l.principal_cents,
-                                        s,
-                                        e,
-                                        effective_base_rate_m,
-                                        &rate_overrides_m,
-                                        input.convention,
-                                        input.rounding_mode,
-                                        effective_anchor_opt,
-                                        &anchor_schedule.borrow(),
-                                        ppy_u32,
-                                        None,
-                                        None,
-                                    )
-                                    .ok()
-                                    .map(|(v, _)| v.min(l.interest_cents))
-                                })
-                                .fold(0i64, i64::saturating_add)
-                        };
-                        for iv in waived_skip_intervals.borrow().iter().copied() {
-                            if iv.0 < d && iv.1 > d && dsi_pre_freq_skip_done.insert(iv) {
-                                let neg_cr: i64 = parsed_int_adjs[..int_adj_idx]
-                                    .iter()
-                                    .filter(|&&(_, _, a)| a.amount_cents < 0)
-                                    .map(|&(_, _, a)| -a.amount_cents)
-                                    .fold(0i64, i64::saturating_add);
-                                let own = pre_skip_own(iv.0, d, &accrual_lines)
-                                    .min(dsi_unpaid_interest.saturating_add(neg_cr).max(0));
-                                dsi_unpaid_interest = checked_sub_i64(dsi_unpaid_interest, own, "dsiFreqWaivedPreInt")?;
-                            }
-                        }
-                        for iv in at_end_skip_intervals.borrow().iter().copied() {
-                            if iv.0 < d && iv.1 > d && dsi_pre_freq_skip_done.insert(iv) {
-                                let own = pre_skip_own(iv.0, d, &accrual_lines).min(dsi_unpaid_interest.max(0));
-                                dsi_unpaid_interest -= own;
-                                dsi_at_end_deferred_int = checked_add_i64(dsi_at_end_deferred_int, own, "dsiFreqAtEndPreInt")?;
-                            }
-                        }
-                    }
-                }
-                let closed_by_cr = try_close_dsi_by_credit_on(
-                    d, &mut dsi_principal, &mut dsi_unpaid_interest, &mut dsi_at_end_deferred_int,
-                    &mut dsi_at_end_released, &mut dsi_cursor, &mut dsi_bal_mod_idx, &mut int_adj_idx,
-                    &mut dsi_wbp_state, &mut dsi_stretch_carry, &mut set_aside_cents,
-                    &mut unused_interest_credit_cents, &mut paid_off_date, &mut dsi_prin_timeline,
-                    &mut bills, &bill_dates, &dated_fees, &mut accrual_lines, &mut warnings,
-                )?;
-                if !closed_by_cr {
-                    apply_dsi_principal_spilling_int_adjs_on(
-                        d, &mut dsi_principal, &mut dsi_unpaid_interest, &mut dsi_at_end_deferred_int,
-                        &mut dsi_at_end_released, &mut dsi_cursor, &mut dsi_bal_mod_idx, &mut int_adj_idx,
-                        &mut dsi_wbp_state, &mut dsi_stretch_carry, &paid_off_date, &mut dsi_prin_timeline,
-                        &bill_dates, &mut accrual_lines,
-                    )?;
-                }
+                run_dsi_lifecycle_day!(d);
             }
             // Same-day partial FORGIVE (forgiveRemaining: false), ADD_TO_PRINCIPAL and SET_ASIDE come before today's payment (#134).
             apply_forgiveness_up_to(
@@ -13670,20 +13926,14 @@ fn evaluate_servicing_loan_inner(
                     }
                     let raw_credit = (-dsi_unpaid_interest).max(0);
                     let applied_credit = raw_credit.min(prin_and_sa);
-                    if raw_credit > applied_credit {
-                        warnings.push(ServicingWarning {
-                            code: "INTEREST_CREDIT_EXCEEDS_BALANCE".into(),
-                            id: Some(dep.id.clone()),
-                            date: Some(eff.to_iso()),
-                            message: format!(
-                                "Unapplied interest credit ({}¢) exceeds remaining principal and set-aside ({}¢) on payoff date {}; {}¢ could not be applied against principal (record a cash refund if due).",
-                                raw_credit,
-                                prin_and_sa,
-                                eff.to_iso(),
-                                raw_credit - applied_credit
-                            ),
-                        });
-                    }
+                    emit_credit_exceeds_balance_warning(
+                        &mut warnings,
+                        Some(dep.id.clone()),
+                        *eff,
+                        raw_credit,
+                        prin_and_sa,
+                        applied_credit,
+                    );
                     if applied_credit > 0 {
                         unused_interest_credit_cents = checked_add_i64(
                             unused_interest_credit_cents,
@@ -14354,233 +14604,7 @@ fn evaluate_servicing_loan_inner(
         while dsi_lc_idx < dsi_lifecycle_dates.len() && dsi_lifecycle_dates[dsi_lc_idx] <= snapshot {
             let d = dsi_lifecycle_dates[dsi_lc_idx];
             dsi_lc_idx += 1;
-            apply_forgiveness_up_to(
-                d, false, &mut forgive_idx, &mut int_adj_idx, &mut dsi_principal, &mut dsi_unpaid_interest,
-                &mut dsi_at_end_deferred_int, &mut dsi_at_end_released, &mut dsi_cursor, &mut dsi_bal_mod_idx,
-                &mut dsi_wbp_state, &mut dsi_stretch_carry, &bill_dates, &mut total_forgiven_cents,
-                &mut paid_off_date, &mut dated_fees, &mut bills, &mut dsi_prin_timeline, &mut set_aside_cents,
-                &mut accrual_lines,
-            )?;
-            apply_dsi_cap_and_set_aside_up_to(
-                d, false, &mut cap_idx, &mut sa_idx, &mut int_adj_idx, &mut dsi_principal, &mut dsi_unpaid_interest,
-                &mut dsi_at_end_deferred_int, &mut dsi_at_end_released, &mut set_aside_cents,
-                &mut total_capitalized_principal_cents, &mut total_set_aside_from_principal_cents,
-                &mut total_set_aside_from_interest_cents, &mut dsi_cursor, &mut dsi_bal_mod_idx,
-                &mut dsi_wbp_state, &mut dsi_stretch_carry, &bill_dates, &mut bills, &mut dsi_prin_timeline,
-                &mut dated_fees, &mut accrual_lines,
-            )?;
-            apply_re_age_up_to(
-                d, &mut re_age_idx, &mut bills, &mut bill_dates, &mut deferred_carried_after,
-                &mut next_bill_carried_after, &mut at_end_carried_after,
-                &mut period_anchor_days, &mut is_io_bill, &mut warnings, post_last_bill_anchor, active_sm_pair,
-            )?;
-            let lr_ctx = if live_recalc_idx < live_recalc_batches.len()
-                && live_recalc_batches[live_recalc_idx].ev_date <= d
-            {
-                let mut p_tmp = dsi_principal;
-                let mut ui_tmp = dsi_unpaid_interest;
-                let mut ae_tmp = dsi_at_end_deferred_int;
-                let mut aer_tmp = dsi_at_end_released;
-                let mut cur_tmp = dsi_cursor;
-                let mut bm_tmp = dsi_bal_mod_idx;
-                let mut wbp_tmp = dsi_wbp_state.clone();
-                let mut carry_tmp = dsi_stretch_carry;
-                let mut ptl_tmp = Vec::new();
-                let mut lines_tmp = Vec::new();
-                if d >= cur_tmp {
-                    advance_dsi_to(
-                        d, &mut p_tmp, &mut ui_tmp, &mut ae_tmp, &mut aer_tmp, &mut cur_tmp,
-                        &mut bm_tmp, &mut wbp_tmp, &mut carry_tmp, &bill_dates, &mut ptl_tmp,
-                        &mut lines_tmp,
-                    )?;
-                }
-                let mut ia_tmp = int_adj_idx;
-                apply_int_adjs_up_to(d, &mut ia_tmp, &mut p_tmp, &mut ui_tmp)?;
-                let use_pre = bm_tmp == dsi_bal_mod_idx && ia_tmp == int_adj_idx;
-                if use_pre {
-                    LiveRecalcContext {
-                        real_principal: dsi_principal,
-                        interest_to: Some((dsi_cursor, dsi_unpaid_interest, dsi_at_end_deferred_int)),
-                        bal_mods_applied: dsi_bal_mod_idx,
-                        cur_set_aside: set_aside_cents,
-                        future_unpaid_dated_fees: 0,
-                        future_opening_int: 0,
-                        future_int_credit: 0,
-                        dsi_carry: dsi_stretch_carry,
-                    }
-                } else {
-                    LiveRecalcContext {
-                        real_principal: p_tmp,
-                        interest_to: Some((cur_tmp, ui_tmp, ae_tmp)),
-                        bal_mods_applied: bm_tmp,
-                        cur_set_aside: set_aside_cents,
-                        future_unpaid_dated_fees: 0,
-                        future_opening_int: 0,
-                        future_int_credit: 0,
-                        dsi_carry: carry_tmp,
-                    }
-                }
-            } else {
-                LiveRecalcContext {
-                    real_principal: dsi_principal,
-                    interest_to: Some((dsi_cursor, dsi_unpaid_interest, dsi_at_end_deferred_int)),
-                    bal_mods_applied: dsi_bal_mod_idx,
-                    cur_set_aside: set_aside_cents,
-                    future_unpaid_dated_fees: 0,
-                    future_opening_int: 0,
-                    future_int_credit: 0,
-                    dsi_carry: dsi_stretch_carry,
-                }
-            };
-            apply_live_recalc_up_to(
-                d, false, &mut live_recalc_idx, &mut live_recalc_occurred, &mut active_regular_pmt,
-                lr_ctx, &mut bills, &bill_dates, &mut deferred_carried_after,
-                &mut next_bill_carried_after, &mut at_end_carried_after,
-                &period_anchor_days, &is_io_bill,
-            )?;
-            if modify_idx < modify_events.len() && modify_events[modify_idx].eff <= d {
-                if d >= dsi_cursor {
-                    advance_dsi_to(
-                        d, &mut dsi_principal, &mut dsi_unpaid_interest, &mut dsi_at_end_deferred_int,
-                        &mut dsi_at_end_released, &mut dsi_cursor, &mut dsi_bal_mod_idx,
-                        &mut dsi_wbp_state, &mut dsi_stretch_carry, &bill_dates, &mut dsi_prin_timeline,
-                        &mut accrual_lines,
-                    )?;
-                }
-                apply_int_adjs_up_to(d, &mut int_adj_idx, &mut dsi_principal, &mut dsi_unpaid_interest)?;
-                if let Some(agreed) = modify_events.get(modify_idx).map(|e| e.eff).filter(|&e| e <= d) {
-                    let (_, moved_p, _) = release_payments_on_replaced_bills(
-                        agreed,
-                        dsi_principal,
-                        None,
-                        None,
-                        &bills,
-                        &bill_dates,
-                        &mut deposit_traces,
-                        &mut bill_gap_credits.borrow_mut(),
-                    )?;
-                    dsi_principal = (dsi_principal - moved_p).max(0);
-                }
-                if apply_modify_up_to(
-                    d, false, &mut modify_idx, &mut dsi_principal, &mut dsi_unpaid_interest,
-                    Some(&mut dsi_at_end_deferred_int), None,
-                    &mut set_aside_cents, &mut total_forgiven_cents, &mut total_capitalized_principal_cents,
-                    &mut total_set_aside_from_principal_cents, &mut total_set_aside_from_interest_cents,
-                    &mut active_regular_pmt, &mut bills, &mut bill_dates, &mut deferred_carried_after,
-                    &mut next_bill_carried_after, &mut at_end_carried_after,
-                    &mut period_anchor_days, &mut is_io_bill, &mut modifications_records,
-                    &mut post_last_bill_anchor, &mut active_sm_pair,
-                )? {
-                    sm_pair_cell.set(active_sm_pair);
-                    dsi_stretch_carry = None;
-                    dsi_prin_timeline.push((d, dsi_principal));
-                }
-            }
-            if frequency_idx < frequency_events.len() && frequency_events[frequency_idx].eff <= d {
-                if d >= dsi_cursor {
-                    advance_dsi_to(
-                        d, &mut dsi_principal, &mut dsi_unpaid_interest, &mut dsi_at_end_deferred_int,
-                        &mut dsi_at_end_released, &mut dsi_cursor, &mut dsi_bal_mod_idx,
-                        &mut dsi_wbp_state, &mut dsi_stretch_carry, &bill_dates, &mut dsi_prin_timeline,
-                        &mut accrual_lines,
-                    )?;
-                }
-                apply_int_adjs_up_to(d, &mut int_adj_idx, &mut dsi_principal, &mut dsi_unpaid_interest)?;
-                if let Some(agreed) = frequency_events.get(frequency_idx).map(|e| e.eff).filter(|&e| e <= d) {
-                    let (_, moved_p, _) = release_payments_on_replaced_bills(
-                        agreed,
-                        dsi_principal,
-                        None,
-                        None,
-                        &bills,
-                        &bill_dates,
-                        &mut deposit_traces,
-                        &mut bill_gap_credits.borrow_mut(),
-                    )?;
-                    if moved_p > 0 {
-                        dsi_principal = (dsi_principal - moved_p).max(0);
-                        dsi_prin_timeline.push((agreed, dsi_principal));
-                    }
-                }
-                if apply_frequency_up_to(
-                    d, false, &mut frequency_idx, dsi_principal, &mut dsi_unpaid_interest, Some(&mut dsi_at_end_deferred_int), set_aside_cents,
-                    Some(dsi_cursor),
-                    &mut active_regular_pmt, &mut bills, &mut bill_dates, &mut deferred_carried_after,
-                    &mut next_bill_carried_after, &mut at_end_carried_after,
-                    &mut period_anchor_days, &mut is_io_bill,
-                    &mut post_last_bill_anchor, &mut active_sm_pair,
-                )? {
-                    sm_pair_cell.set(active_sm_pair);
-                    dsi_stretch_carry = None;
-                    let pre_skip_own = |a: Ymd, to_d: Ymd, lines: &[AccrualStretchLine]| -> i64 {
-                        lines
-                            .iter()
-                            .filter_map(|l| {
-                                let lf = Ymd::parse(&l.from_date)?;
-                                let lt = Ymd::parse(&l.to_date)?;
-                                if lt <= a || lf >= to_d {
-                                    return None;
-                                }
-                                if lf >= a && lt <= to_d {
-                                    return Some(l.interest_cents);
-                                }
-                                let s = lf.max(a);
-                                let e = lt.min(to_d);
-                                accrue_across_rates_and_anchors(
-                                    l.principal_cents,
-                                    s,
-                                    e,
-                                    effective_base_rate_m,
-                                    &rate_overrides_m,
-                                    input.convention,
-                                    input.rounding_mode,
-                                    effective_anchor_opt,
-                                    &anchor_schedule.borrow(),
-                                    ppy_u32,
-                                    None,
-                                    None,
-                                )
-                                .ok()
-                                .map(|(v, _)| v.min(l.interest_cents))
-                            })
-                            .fold(0i64, i64::saturating_add)
-                    };
-                    for iv in waived_skip_intervals.borrow().iter().copied() {
-                        if iv.0 < d && iv.1 > d && dsi_pre_freq_skip_done.insert(iv) {
-                            let neg_cr: i64 = parsed_int_adjs[..int_adj_idx]
-                                .iter()
-                                .filter(|&&(_, _, a)| a.amount_cents < 0)
-                                .map(|&(_, _, a)| -a.amount_cents)
-                                .fold(0i64, i64::saturating_add);
-                            let own = pre_skip_own(iv.0, d, &accrual_lines)
-                                .min(dsi_unpaid_interest.saturating_add(neg_cr).max(0));
-                            dsi_unpaid_interest = checked_sub_i64(dsi_unpaid_interest, own, "dsiFreqWaivedPreInt")?;
-                        }
-                    }
-                    for iv in at_end_skip_intervals.borrow().iter().copied() {
-                        if iv.0 < d && iv.1 > d && dsi_pre_freq_skip_done.insert(iv) {
-                            let own = pre_skip_own(iv.0, d, &accrual_lines).min(dsi_unpaid_interest.max(0));
-                            dsi_unpaid_interest -= own;
-                            dsi_at_end_deferred_int = checked_add_i64(dsi_at_end_deferred_int, own, "dsiFreqAtEndPreInt")?;
-                        }
-                    }
-                }
-            }
-            let closed_by_cr = try_close_dsi_by_credit_on(
-                d, &mut dsi_principal, &mut dsi_unpaid_interest, &mut dsi_at_end_deferred_int,
-                &mut dsi_at_end_released, &mut dsi_cursor, &mut dsi_bal_mod_idx, &mut int_adj_idx,
-                &mut dsi_wbp_state, &mut dsi_stretch_carry, &mut set_aside_cents,
-                &mut unused_interest_credit_cents, &mut paid_off_date, &mut dsi_prin_timeline,
-                &mut bills, &bill_dates, &dated_fees, &mut accrual_lines, &mut warnings,
-            )?;
-            if !closed_by_cr {
-                apply_dsi_principal_spilling_int_adjs_on(
-                    d, &mut dsi_principal, &mut dsi_unpaid_interest, &mut dsi_at_end_deferred_int,
-                    &mut dsi_at_end_released, &mut dsi_cursor, &mut dsi_bal_mod_idx, &mut int_adj_idx,
-                    &mut dsi_wbp_state, &mut dsi_stretch_carry, &paid_off_date, &mut dsi_prin_timeline,
-                    &bill_dates, &mut accrual_lines,
-                )?;
-            }
+            run_dsi_lifecycle_day!(d);
         }
 
         if let Some(hook) = late_fee_hook {
@@ -15777,19 +15801,7 @@ fn evaluate_servicing_loan_inner(
                         *at_end_int = 0;
                         *at_end_rel = true;
                     }
-                    let mut rem_fees = 0i64;
-                    for df in df_list.iter_mut() {
-                        if df.effective_date <= fd && df.waived_date.is_none_or(|w| fd < w) {
-                            let u = (df.amount_cents - df.paid_cents).max(0);
-                            rem_fees = checked_add_i64(rem_fees, u, "forgivenFeesCents")?;
-                            df.waived_date = Some(fd);
-                        }
-                    }
-                    for b in b_list.iter_mut() {
-                        let u = (b.scheduled_fees_cents - b.paid_fees_cents).max(0);
-                        rem_fees = checked_add_i64(rem_fees, u, "forgivenFeesCents")?;
-                        b.scheduled_fees_cents = b.paid_fees_cents;
-                    }
+                    let rem_fees = waive_all_open_fees(df_list, b_list, fd)?;
                     let forg_now = checked_add_i64(
                         checked_add_i64(
                             checked_add_i64(*prin, *sa_cents, "totalForgivenCents")?,
@@ -15822,20 +15834,7 @@ fn evaluate_servicing_loan_inner(
                     let df_i = fi;
                     *unpaid_int = checked_sub_i64(*unpaid_int, df_i, "mobUnpaidInterestCents")?;
                     io_take_off(fd, df_i, true, b_list, bd_list);
-                    let mut rem_ff = ff;
-                    let mut actual_ff = 0i64;
-                    for df in df_list.iter_mut() {
-                        if rem_ff <= 0 {
-                            break;
-                        }
-                        if df.effective_date <= fd && df.waived_date.is_none_or(|w| fd < w) {
-                            let u = (df.amount_cents - df.paid_cents).max(0);
-                            let take = rem_ff.min(u);
-                            df.amount_cents -= take;
-                            rem_ff -= take;
-                            actual_ff += take;
-                        }
-                    }
+                    let actual_ff = consume_dated_fees_up_to(df_list, fd, ff);
                     *total_forg = checked_add_i64(*total_forg, df_p + df_i + actual_ff, "totalForgivenCents")?;
                 }
             }
@@ -15912,47 +15911,25 @@ fn evaluate_servicing_loan_inner(
                                 *unpaid_int -= cap_i;
                                 added_p = checked_add_i64(added_p, cap_i, "mobCapInterest")?;
                                 // Issue #114: Lower past-due bills' remaining interest FIFO (matches AMORTIZED).
-                                let mut rem_cap_b = cap_i;
-                                for (b, &(_, due_y)) in b_list.iter_mut().zip(bd_list.iter()) {
-                                    if rem_cap_b <= 0 || due_y > cd {
-                                        break;
-                                    }
-                                    let bi_rem = (b.scheduled_interest_cents - b.paid_interest_cents).max(0);
-                                    let take = rem_cap_b.min(bi_rem).min(b.remaining_due_cents);
-                                    if take > 0 {
-                                        b.scheduled_interest_cents -= take;
-                                        b.total_due_cents = (b.total_due_cents - take).max(0);
-                                        b.remaining_due_cents = (b.remaining_due_cents - take).max(0);
-                                        if b.remaining_due_cents == 0 {
-                                            b.days_past_due = 0;
-                                            b.status = "PAID".into();
-                                        }
-                                        *io_taken_off.borrow_mut().entry(b.bill_no).or_insert(0) += take;
-                                        rem_cap_b -= take;
-                                    }
-                                }
-                                io_take_off(cd, rem_cap_b, false, b_list, bd_list);
+                                let taken_cap = reduce_past_due_bill_interest_fifo(
+                                    b_list,
+                                    bd_list,
+                                    cd,
+                                    cap_i,
+                                    true,
+                                    None,
+                                    &mut io_taken_off.borrow_mut(),
+                                );
+                                io_take_off(cd, cap_i - taken_cap, false, b_list, bd_list);
                             }
                         }
                         if let Some(f_amt) = ev.fees {
-                            let mut rem_f = match f_amt {
+                            let max_f = match f_amt {
                                 AddToPrincipalAmount::All => i64::MAX,
                                 AddToPrincipalAmount::Cents(c) => c,
                             };
-                            for df in df_list.iter_mut() {
-                                if rem_f <= 0 {
-                                    break;
-                                }
-                                if df.effective_date <= cd && df.waived_date.is_none_or(|w| cd < w) {
-                                    let u = (df.amount_cents - df.paid_cents).max(0);
-                                    let take = rem_f.min(u);
-                                    if take > 0 {
-                                        df.amount_cents -= take;
-                                        rem_f -= take;
-                                        added_p = checked_add_i64(added_p, take, "mobCapFees")?;
-                                    }
-                                }
-                            }
+                            let take_f = consume_dated_fees_up_to(df_list, cd, max_f);
+                            added_p = checked_add_i64(added_p, take_f, "mobCapFees")?;
                         }
                         if added_p > 0 {
                             let before_p = *prin;
@@ -15989,28 +15966,16 @@ fn evaluate_servicing_loan_inner(
                             *sa_cents = checked_add_i64(*sa_cents, sa_i, "setAsideCents")?;
                             *tot_sa_int = checked_add_i64(*tot_sa_int, sa_i, "totalSetAsideFromInt")?;
                             // #132 Choice 2 & #131: Lower missed bills' unpaid interest FIFO (all bill types) and track IO remainder.
-                            let mut rem_sa_b = sa_i;
-                            for (i, b) in b_list.iter_mut().enumerate() {
-                                if rem_sa_b <= 0 || bd_list[i].1 > sd {
-                                    break;
-                                }
-                                let bi_rem = (b.scheduled_interest_cents - b.paid_interest_cents).max(0);
-                                let take = rem_sa_b.min(bi_rem).min(b.remaining_due_cents);
-                                if take > 0 {
-                                    b.scheduled_interest_cents -= take;
-                                    b.total_due_cents = (b.total_due_cents - take).max(0);
-                                    b.remaining_due_cents = (b.remaining_due_cents - take).max(0);
-                                    if b.remaining_due_cents == 0 {
-                                        b.days_past_due = 0;
-                                        b.status = "PAID".into();
-                                    }
-                                    if i >= onboarding_unpaid_count && i < io_end.get() {
-                                        *io_taken_off.borrow_mut().entry(b.bill_no).or_insert(0) += take;
-                                    }
-                                    rem_sa_b -= take;
-                                }
-                            }
-                            io_take_off(sd, rem_sa_b, false, b_list, bd_list);
+                            let taken_sa = reduce_past_due_bill_interest_fifo(
+                                b_list,
+                                bd_list,
+                                sd,
+                                sa_i,
+                                true,
+                                Some((onboarding_unpaid_count, io_end.get())),
+                                &mut io_taken_off.borrow_mut(),
+                            );
+                            io_take_off(sd, sa_i - taken_sa, false, b_list, bd_list);
                         }
                     }
                     (Some(_), None) => unreachable!(),
@@ -16019,48 +15984,22 @@ fn evaluate_servicing_loan_inner(
             Ok(())
         };
 
-        let mut mob_lifecycle_dates: Vec<Ymd> = Vec::new();
-        let mob_has_neg_or_forgive =
-            parsed_int_adjs.iter().any(|(_, _, a)| a.amount_cents < 0) || !forgive_events.is_empty();
-        for &(d, _, _, _, _, _) in &forgive_events {
-            mob_lifecycle_dates.push(d);
-        }
-        for &(d, _, adj) in &parsed_int_adjs {
-            if adj.amount_cents < 0 && d <= snapshot {
-                mob_lifecycle_dates.push(d);
-            }
-        }
-        if mob_has_neg_or_forgive {
-            for df in &dated_fees {
-                if let Some(wd) = df.waived_date {
-                    if wd <= snapshot {
-                        mob_lifecycle_dates.push(wd);
-                    }
-                }
-            }
-        }
-        for ev in &add_to_principal_events {
-            mob_lifecycle_dates.push(ev.eff);
-        }
-        for ev in &set_aside_events {
-            mob_lifecycle_dates.push(ev.eff);
-        }
-        for &(d, _, _) in &re_age_events {
-            mob_lifecycle_dates.push(d);
-        }
-        for b in &live_recalc_batches {
-            if b.ev_date <= snapshot {
-                mob_lifecycle_dates.push(b.ev_date);
-            }
-        }
-        for mv in &modify_events {
-            mob_lifecycle_dates.push(mv.eff);
-        }
-        for fe in &frequency_events {
-            mob_lifecycle_dates.push(fe.eff);
-        }
-        mob_lifecycle_dates.sort();
-        mob_lifecycle_dates.dedup();
+        let mob_lifecycle_dates = collect_lifecycle_dates(
+            snapshot,
+            forgive_events.iter().map(|&(d, ..)| d),
+            &parsed_int_adjs,
+            !forgive_events.is_empty(),
+            false,
+            &dated_fees,
+            add_to_principal_events
+                .iter()
+                .map(|e| e.eff)
+                .chain(set_aside_events.iter().map(|e| e.eff))
+                .chain(re_age_events.iter().map(|&(d, ..)| d))
+                .chain(live_recalc_batches.iter().filter(|b| b.ev_date <= snapshot).map(|b| b.ev_date))
+                .chain(modify_events.iter().map(|e| e.eff))
+                .chain(frequency_events.iter().map(|e| e.eff)),
+        );
         let mut mob_lc_idx = 0usize;
         let mut mob_rf_lc_idx = 0usize;
 
@@ -16169,17 +16108,7 @@ fn evaluate_servicing_loan_inner(
             let prin_and_sa = checked_add_i64(*prin, *sa_cents, "mobCreditClosePrinSa")?;
             let raw_cr = (-*unpaid_int).max(0);
             let applied_cr = raw_cr.min(prin_and_sa);
-            if raw_cr > applied_cr {
-                warn_list.push(ServicingWarning {
-                    code: "INTEREST_CREDIT_EXCEEDS_BALANCE".into(),
-                    id: None,
-                    date: Some(cd.to_iso()),
-                    message: format!(
-                        "Unapplied interest credit ({}¢) exceeds remaining principal and set-aside ({}¢) on payoff date {}; {}¢ could not be applied against principal (record a cash refund if due).",
-                        raw_cr, prin_and_sa, cd.to_iso(), raw_cr - applied_cr
-                    ),
-                });
-            }
+            emit_credit_exceeds_balance_warning(warn_list, None, cd, raw_cr, prin_and_sa, applied_cr);
             if applied_cr > 0 {
                 *unused_cr = checked_add_i64(*unused_cr, applied_cr, "unusedInterestCreditCents")?;
             }
@@ -16190,13 +16119,7 @@ fn evaluate_servicing_loan_inner(
             *paid_early = true;
             *po_date = Some(cd);
             drop_bill_fees_after_payoff(b_list, bd_list, cd, input.fees_count_toward_delinquency);
-            for (b, &(_, due_y)) in b_list.iter_mut().zip(bd_list.iter()) {
-                if due_y <= cd {
-                    b.remaining_due_cents = 0;
-                    b.days_past_due = 0;
-                    b.status = "PAID".into();
-                }
-            }
+            mark_due_bills_paid_through(b_list, bd_list, cd);
             Ok(true)
         };
 
@@ -16262,6 +16185,240 @@ fn evaluate_servicing_loan_inner(
             apply_mob_int_adjs_up_to(d, a_idx, prin, unpaid_int, mod_hist)?;
             Ok(())
         };
+
+        // Single-source-of-truth MOB lifecycle day step (shared by pre- and post-deposit loops).
+        macro_rules! run_mob_lifecycle_day {
+            ($d:expr) => {{
+                let d: Ymd = $d;
+                apply_mob_forgiveness_up_to(
+                    d, false, &mut mob_forgive_idx, &mut mob_int_adj_idx, &mut dsi_principal,
+                    &mut dsi_unpaid_interest, &mut mob_at_end_deferred_int, &mut mob_at_end_released,
+                    &mut set_aside_cents, &mut mob_next_bill_idx, &mut mob_last_assessed_date,
+                    &mut dsi_bal_mod_idx, &mut mob_bal_mod_history, &mut total_forgiven_cents,
+                    &mut paid_off_date, &mut mob_paid_off_early, &mut dated_fees, &mut bills,
+                    &bill_dates, &period_anchor_days, &is_io_bill, &mut accrual_lines,
+                )?;
+                apply_mob_cap_and_set_aside_up_to(
+                    d, false, &mut mob_cap_idx, &mut mob_sa_idx, &mut mob_int_adj_idx, &mut dsi_principal,
+                    &mut dsi_unpaid_interest, &mut mob_at_end_deferred_int, &mut mob_at_end_released,
+                    &mut set_aside_cents, &mut total_capitalized_principal_cents,
+                    &mut total_set_aside_from_principal_cents, &mut total_set_aside_from_interest_cents,
+                    &mut mob_next_bill_idx, &mut mob_last_assessed_date, &mut dsi_bal_mod_idx,
+                    &mut mob_bal_mod_history, &mut mob_paid_off_early, &mut dated_fees, &mut bills,
+                    &bill_dates, &period_anchor_days, &is_io_bill, &mut accrual_lines,
+                )?;
+                apply_re_age_up_to(
+                    d, &mut re_age_idx, &mut bills, &mut bill_dates, &mut deferred_carried_after,
+                    &mut next_bill_carried_after, &mut at_end_carried_after,
+                    &mut period_anchor_days, &mut is_io_bill, &mut warnings, post_last_bill_anchor, active_sm_pair,
+                )?;
+                let mob_pre_ctx = LiveRecalcContext {
+                    real_principal: dsi_principal,
+                    interest_to: Some((mob_last_assessed_date, dsi_unpaid_interest, mob_at_end_deferred_int)),
+                    bal_mods_applied: dsi_bal_mod_idx,
+                    cur_set_aside: set_aside_cents,
+                    future_unpaid_dated_fees: 0,
+                    future_opening_int: 0,
+                    future_int_credit: 0,
+                    dsi_carry: None,
+                };
+                if live_recalc_idx < live_recalc_batches.len()
+                    && live_recalc_batches[live_recalc_idx].ev_date <= d
+                {
+                    let pre_bm = dsi_bal_mod_idx;
+                    let pre_ia = mob_int_adj_idx;
+                    let pre_ni = mob_next_bill_idx;
+                    advance_mob_to(
+                        d, &mut dsi_principal, &mut dsi_unpaid_interest, &mut mob_at_end_deferred_int,
+                        &mut mob_at_end_released, &mut mob_next_bill_idx, &mut mob_last_assessed_date,
+                        &mut dsi_bal_mod_idx, &mut mob_bal_mod_history, &mut mob_paid_off_early,
+                        &mut bills, &bill_dates, &period_anchor_days, &is_io_bill, &mut accrual_lines,
+                    )?;
+                    apply_mob_int_adjs_up_to(d, &mut mob_int_adj_idx, &mut dsi_principal, &mut dsi_unpaid_interest, &mut mob_bal_mod_history)?;
+                    let use_ctx = if dsi_bal_mod_idx == pre_bm && mob_int_adj_idx == pre_ia && mob_next_bill_idx == pre_ni {
+                        mob_pre_ctx
+                    } else {
+                        LiveRecalcContext {
+                            real_principal: dsi_principal,
+                            interest_to: Some((mob_last_assessed_date, dsi_unpaid_interest, mob_at_end_deferred_int)),
+                            bal_mods_applied: dsi_bal_mod_idx,
+                            cur_set_aside: set_aside_cents,
+                            future_unpaid_dated_fees: 0,
+                            future_opening_int: 0,
+                            future_int_credit: 0,
+                            dsi_carry: None,
+                        }
+                    };
+                    *principal_moves.borrow_mut() = mob_bal_mod_history
+                        .iter()
+                        .filter(|m| m.2)
+                        .map(|m| (m.0, m.1))
+                        .collect();
+                    apply_live_recalc_up_to(
+                        d, false, &mut live_recalc_idx, &mut live_recalc_occurred, &mut active_regular_pmt,
+                        use_ctx, &mut bills, &bill_dates, &mut deferred_carried_after,
+                        &mut next_bill_carried_after, &mut at_end_carried_after,
+                        &period_anchor_days, &is_io_bill,
+                    )?;
+                } else {
+                    *principal_moves.borrow_mut() = mob_bal_mod_history
+                        .iter()
+                        .filter(|m| m.2)
+                        .map(|m| (m.0, m.1))
+                        .collect();
+                    apply_live_recalc_up_to(
+                        d, false, &mut live_recalc_idx, &mut live_recalc_occurred, &mut active_regular_pmt,
+                        mob_pre_ctx, &mut bills, &bill_dates, &mut deferred_carried_after,
+                        &mut next_bill_carried_after, &mut at_end_carried_after,
+                        &period_anchor_days, &is_io_bill,
+                    )?;
+                }
+                if modify_idx < modify_events.len() && modify_events[modify_idx].eff <= d {
+                    advance_mob_to(
+                        d, &mut dsi_principal, &mut dsi_unpaid_interest, &mut mob_at_end_deferred_int,
+                        &mut mob_at_end_released, &mut mob_next_bill_idx, &mut mob_last_assessed_date,
+                        &mut dsi_bal_mod_idx, &mut mob_bal_mod_history, &mut mob_paid_off_early,
+                        &mut bills, &bill_dates, &period_anchor_days, &is_io_bill, &mut accrual_lines,
+                    )?;
+                    apply_mob_int_adjs_up_to(d, &mut mob_int_adj_idx, &mut dsi_principal, &mut dsi_unpaid_interest, &mut mob_bal_mod_history)?;
+                    if !modify_settled_cell.borrow()[modify_idx] && d > mob_last_assessed_date && dsi_principal > 0 {
+                        let wps = wps_for_bill(mob_last_assessed_date, d, mob_next_bill_idx, &bills, &bill_dates, &period_anchor_days);
+                        let pre_stub = compute_mob_partial_stub(
+                            mob_last_assessed_date,
+                            d,
+                            mob_basis(dsi_principal, mob_next_bill_idx, bill_dates.len()),
+                            &mob_bal_mod_history,
+                            None,
+                            wps,
+                            Some(&mut accrual_lines),
+                            "Monthly-on-balance pre-modify stub",
+                        )?;
+                        dsi_unpaid_interest = checked_add_i64(dsi_unpaid_interest, pre_stub, "mobPreModifyStub")?;
+                        mob_last_assessed_date = d;
+                    }
+                    interest_charged_to.set(mob_last_assessed_date);
+                    if let Some(agreed) = modify_events.get(modify_idx).map(|e| e.eff).filter(|&e| e <= d) {
+                        let (_, moved_p, _) = release_payments_on_replaced_bills(
+                            agreed,
+                            dsi_principal,
+                            None,
+                            None,
+                            &bills,
+                            &bill_dates,
+                            &mut deposit_traces,
+                            &mut bill_gap_credits.borrow_mut(),
+                        )?;
+                        if moved_p > 0 {
+                            dsi_principal = (dsi_principal - moved_p).max(0);
+                            mob_bal_mod_history.push((agreed, -moved_p, false));
+                        }
+                    }
+                    if apply_modify_up_to(
+                        d, false, &mut modify_idx, &mut dsi_principal, &mut dsi_unpaid_interest,
+                        Some(&mut mob_at_end_deferred_int), None,
+                        &mut set_aside_cents, &mut total_forgiven_cents, &mut total_capitalized_principal_cents,
+                        &mut total_set_aside_from_principal_cents, &mut total_set_aside_from_interest_cents,
+                        &mut active_regular_pmt, &mut bills, &mut bill_dates, &mut deferred_carried_after,
+                        &mut next_bill_carried_after, &mut at_end_carried_after,
+                        &mut period_anchor_days, &mut is_io_bill, &mut modifications_records,
+                        &mut post_last_bill_anchor, &mut active_sm_pair,
+                    )? {
+                        sm_pair_cell.set(active_sm_pair);
+                        mob_last_assessed_date = mob_last_assessed_date.max(d);
+                        mob_next_bill_idx = bill_dates.iter().take_while(|&&(_, bd)| bd <= mob_last_assessed_date).count();
+                        // #190: Until a refund the old due dates were used; mark the running bill BY_DAYS.
+                        if mob_last_assessed_date > d && (mob_next_bill_idx == 0 || bill_dates[mob_next_bill_idx - 1].1 != mob_last_assessed_date) {
+                            if let Some(running) = bills.get(mob_next_bill_idx) {
+                                mob_forced_by_days.borrow_mut().insert(running.bill_no);
+                            }
+                        }
+                        mob_sm_cell.set(active_sm_pair);
+                        if mob_due_date_mode {
+                            let new_ob = bills
+                                .iter()
+                                .zip(bill_dates.iter())
+                                .filter(|(b, &(_, bd))| bd <= d && b.remaining_due_cents > 0)
+                                .map(|(b, _)| (b.scheduled_principal_cents - b.paid_principal_cents).max(0))
+                                .fold(0i64, i64::saturating_add)
+                                .min(dsi_principal);
+                            mob_open_billed_prin.set(new_ob);
+                        }
+                    }
+                }
+                if frequency_idx < frequency_events.len() && frequency_events[frequency_idx].eff <= d {
+                    advance_mob_to(
+                        d, &mut dsi_principal, &mut dsi_unpaid_interest, &mut mob_at_end_deferred_int,
+                        &mut mob_at_end_released, &mut mob_next_bill_idx, &mut mob_last_assessed_date,
+                        &mut dsi_bal_mod_idx, &mut mob_bal_mod_history, &mut mob_paid_off_early,
+                        &mut bills, &bill_dates, &period_anchor_days, &is_io_bill, &mut accrual_lines,
+                    )?;
+                    apply_mob_int_adjs_up_to(d, &mut mob_int_adj_idx, &mut dsi_principal, &mut dsi_unpaid_interest, &mut mob_bal_mod_history)?;
+                    interest_charged_to.set(mob_last_assessed_date);
+                    if let Some(agreed) = frequency_events.get(frequency_idx).map(|e| e.eff).filter(|&e| e <= d) {
+                        let (_, moved_p, _) = release_payments_on_replaced_bills(
+                            agreed,
+                            dsi_principal,
+                            None,
+                            None,
+                            &bills,
+                            &bill_dates,
+                            &mut deposit_traces,
+                            &mut bill_gap_credits.borrow_mut(),
+                        )?;
+                        if moved_p > 0 {
+                            dsi_principal = (dsi_principal - moved_p).max(0);
+                            mob_bal_mod_history.push((agreed, -moved_p, false));
+                        }
+                    }
+                    if apply_frequency_up_to(
+                        d, false, &mut frequency_idx, dsi_principal, &mut dsi_unpaid_interest, None, set_aside_cents,
+                        None,
+                        &mut active_regular_pmt, &mut bills, &mut bill_dates, &mut deferred_carried_after,
+                        &mut next_bill_carried_after, &mut at_end_carried_after,
+                        &mut period_anchor_days, &mut is_io_bill,
+                        &mut post_last_bill_anchor, &mut active_sm_pair,
+                    )? {
+                        sm_pair_cell.set(active_sm_pair);
+                        // Issue #170: keep `mob_last_assessed_date` at prior period start so pre-switch days are never lost.
+                        // Issue #185: skip past any already-charged due date so the month is never charged twice.
+                        // Issue #192: if pre-switch days sat inside a superseded `WAIVED` month, advance to `d`.
+                        if waived_skip_intervals
+                            .borrow()
+                            .iter()
+                            .any(|&(a, b)| a <= mob_last_assessed_date && b >= d)
+                        {
+                            mob_last_assessed_date = mob_last_assessed_date.max(d);
+                            interest_charged_to.set(mob_last_assessed_date);
+                        }
+                        mob_next_bill_idx = bill_dates.iter().take_while(|&&(_, bd)| bd <= mob_last_assessed_date.max(d)).count();
+                        // #190: Until a refund the old due dates were used; mark the running bill BY_DAYS.
+                        if mob_last_assessed_date > d && (mob_next_bill_idx == 0 || bill_dates[mob_next_bill_idx - 1].1 != mob_last_assessed_date) {
+                            if let Some(running) = bills.get(mob_next_bill_idx) {
+                                mob_forced_by_days.borrow_mut().insert(running.bill_no);
+                            }
+                        }
+                        mob_sm_cell.set(active_sm_pair);
+                    }
+                }
+                let closed_by_cr = try_close_mob_by_credit_on(
+                    d, &mut dsi_principal, &mut dsi_unpaid_interest, &mut mob_at_end_deferred_int,
+                    &mut mob_at_end_released, &mut set_aside_cents, &mut mob_next_bill_idx,
+                    &mut mob_last_assessed_date, &mut dsi_bal_mod_idx, &mut mob_int_adj_idx,
+                    &mut mob_bal_mod_history, &mut mob_paid_off_early, &mut unused_interest_credit_cents,
+                    &mut paid_off_date, &mut bills, &bill_dates, &period_anchor_days, &is_io_bill,
+                    &dated_fees, &mut accrual_lines, &mut warnings,
+                )?;
+                if !closed_by_cr {
+                    apply_mob_principal_spilling_int_adjs_on(
+                        d, &mut dsi_principal, &mut dsi_unpaid_interest, &mut mob_at_end_deferred_int,
+                        &mut mob_at_end_released, &mut mob_next_bill_idx, &mut mob_last_assessed_date,
+                        &mut dsi_bal_mod_idx, &mut mob_int_adj_idx, &mut mob_bal_mod_history,
+                        &mut mob_paid_off_early, &paid_off_date, &mut bills, &bill_dates,
+                        &period_anchor_days, &is_io_bill, &mut accrual_lines,
+                    )?;
+                }
+            }};
+        }
 
         let mut dep_queue = init_dep_queue();
         loop {
@@ -16628,233 +16785,7 @@ fn evaluate_servicing_loan_inner(
                 let d = mob_lifecycle_dates[mob_lc_idx];
                 mob_lc_idx += 1;
                 mob_rf_lc_idx = mob_rf_lc_idx.max(mob_lc_idx);
-                apply_mob_forgiveness_up_to(
-                    d, false, &mut mob_forgive_idx, &mut mob_int_adj_idx, &mut dsi_principal,
-                    &mut dsi_unpaid_interest, &mut mob_at_end_deferred_int, &mut mob_at_end_released,
-                    &mut set_aside_cents, &mut mob_next_bill_idx, &mut mob_last_assessed_date,
-                    &mut dsi_bal_mod_idx, &mut mob_bal_mod_history, &mut total_forgiven_cents,
-                    &mut paid_off_date, &mut mob_paid_off_early, &mut dated_fees, &mut bills,
-                    &bill_dates, &period_anchor_days, &is_io_bill, &mut accrual_lines,
-                )?;
-                apply_mob_cap_and_set_aside_up_to(
-                    d, false, &mut mob_cap_idx, &mut mob_sa_idx, &mut mob_int_adj_idx, &mut dsi_principal,
-                    &mut dsi_unpaid_interest, &mut mob_at_end_deferred_int, &mut mob_at_end_released,
-                    &mut set_aside_cents, &mut total_capitalized_principal_cents,
-                    &mut total_set_aside_from_principal_cents, &mut total_set_aside_from_interest_cents,
-                    &mut mob_next_bill_idx, &mut mob_last_assessed_date, &mut dsi_bal_mod_idx,
-                    &mut mob_bal_mod_history, &mut mob_paid_off_early, &mut dated_fees, &mut bills,
-                    &bill_dates, &period_anchor_days, &is_io_bill, &mut accrual_lines,
-                )?;
-                apply_re_age_up_to(
-                    d, &mut re_age_idx, &mut bills, &mut bill_dates, &mut deferred_carried_after,
-                    &mut next_bill_carried_after, &mut at_end_carried_after,
-                    &mut period_anchor_days, &mut is_io_bill, &mut warnings, post_last_bill_anchor, active_sm_pair,
-                )?;
-                let mob_pre_ctx = LiveRecalcContext {
-                    real_principal: dsi_principal,
-                    interest_to: Some((mob_last_assessed_date, dsi_unpaid_interest, mob_at_end_deferred_int)),
-                    bal_mods_applied: dsi_bal_mod_idx,
-                    cur_set_aside: set_aside_cents,
-                    future_unpaid_dated_fees: 0,
-                    future_opening_int: 0,
-                    future_int_credit: 0,
-                    dsi_carry: None,
-                };
-                if live_recalc_idx < live_recalc_batches.len()
-                    && live_recalc_batches[live_recalc_idx].ev_date <= d
-                {
-                    let pre_bm = dsi_bal_mod_idx;
-                    let pre_ia = mob_int_adj_idx;
-                    let pre_ni = mob_next_bill_idx;
-                    advance_mob_to(
-                        d, &mut dsi_principal, &mut dsi_unpaid_interest, &mut mob_at_end_deferred_int,
-                        &mut mob_at_end_released, &mut mob_next_bill_idx, &mut mob_last_assessed_date,
-                        &mut dsi_bal_mod_idx, &mut mob_bal_mod_history, &mut mob_paid_off_early,
-                        &mut bills, &bill_dates, &period_anchor_days, &is_io_bill, &mut accrual_lines,
-                    )?;
-                    apply_mob_int_adjs_up_to(d, &mut mob_int_adj_idx, &mut dsi_principal, &mut dsi_unpaid_interest, &mut mob_bal_mod_history)?;
-                    let use_ctx = if dsi_bal_mod_idx == pre_bm && mob_int_adj_idx == pre_ia && mob_next_bill_idx == pre_ni {
-                        mob_pre_ctx
-                    } else {
-                        LiveRecalcContext {
-                            real_principal: dsi_principal,
-                            interest_to: Some((mob_last_assessed_date, dsi_unpaid_interest, mob_at_end_deferred_int)),
-                            bal_mods_applied: dsi_bal_mod_idx,
-                            cur_set_aside: set_aside_cents,
-                            future_unpaid_dated_fees: 0,
-                            future_opening_int: 0,
-                            future_int_credit: 0,
-                            dsi_carry: None,
-                        }
-                    };
-                    *principal_moves.borrow_mut() = mob_bal_mod_history
-                        .iter()
-                        .filter(|m| m.2)
-                        .map(|m| (m.0, m.1))
-                        .collect();
-                    apply_live_recalc_up_to(
-                        d, false, &mut live_recalc_idx, &mut live_recalc_occurred, &mut active_regular_pmt,
-                        use_ctx, &mut bills, &bill_dates, &mut deferred_carried_after,
-                        &mut next_bill_carried_after, &mut at_end_carried_after,
-                        &period_anchor_days, &is_io_bill,
-                    )?;
-                } else {
-                    *principal_moves.borrow_mut() = mob_bal_mod_history
-                        .iter()
-                        .filter(|m| m.2)
-                        .map(|m| (m.0, m.1))
-                        .collect();
-                    apply_live_recalc_up_to(
-                        d, false, &mut live_recalc_idx, &mut live_recalc_occurred, &mut active_regular_pmt,
-                        mob_pre_ctx, &mut bills, &bill_dates, &mut deferred_carried_after,
-                        &mut next_bill_carried_after, &mut at_end_carried_after,
-                        &period_anchor_days, &is_io_bill,
-                    )?;
-                }
-                if modify_idx < modify_events.len() && modify_events[modify_idx].eff <= d {
-                    advance_mob_to(
-                        d, &mut dsi_principal, &mut dsi_unpaid_interest, &mut mob_at_end_deferred_int,
-                        &mut mob_at_end_released, &mut mob_next_bill_idx, &mut mob_last_assessed_date,
-                        &mut dsi_bal_mod_idx, &mut mob_bal_mod_history, &mut mob_paid_off_early,
-                        &mut bills, &bill_dates, &period_anchor_days, &is_io_bill, &mut accrual_lines,
-                    )?;
-                    apply_mob_int_adjs_up_to(d, &mut mob_int_adj_idx, &mut dsi_principal, &mut dsi_unpaid_interest, &mut mob_bal_mod_history)?;
-                    if !modify_settled_cell.borrow()[modify_idx] && d > mob_last_assessed_date && dsi_principal > 0 {
-                        let wps = wps_for_bill(mob_last_assessed_date, d, mob_next_bill_idx, &bills, &bill_dates, &period_anchor_days);
-                        let pre_stub = compute_mob_partial_stub(
-                            mob_last_assessed_date,
-                            d,
-                            mob_basis(dsi_principal, mob_next_bill_idx, bill_dates.len()),
-                            &mob_bal_mod_history,
-                            None,
-                            wps,
-                            Some(&mut accrual_lines),
-                            "Monthly-on-balance pre-modify stub",
-                        )?;
-                        dsi_unpaid_interest = checked_add_i64(dsi_unpaid_interest, pre_stub, "mobPreModifyStub")?;
-                        mob_last_assessed_date = d;
-                    }
-                    interest_charged_to.set(mob_last_assessed_date);
-                    if let Some(agreed) = modify_events.get(modify_idx).map(|e| e.eff).filter(|&e| e <= d) {
-                        let (_, moved_p, _) = release_payments_on_replaced_bills(
-                            agreed,
-                            dsi_principal,
-                            None,
-                            None,
-                            &bills,
-                            &bill_dates,
-                            &mut deposit_traces,
-                            &mut bill_gap_credits.borrow_mut(),
-                        )?;
-                        if moved_p > 0 {
-                            dsi_principal = (dsi_principal - moved_p).max(0);
-                            mob_bal_mod_history.push((agreed, -moved_p, false));
-                        }
-                    }
-                    if apply_modify_up_to(
-                        d, false, &mut modify_idx, &mut dsi_principal, &mut dsi_unpaid_interest,
-                        Some(&mut mob_at_end_deferred_int), None,
-                        &mut set_aside_cents, &mut total_forgiven_cents, &mut total_capitalized_principal_cents,
-                        &mut total_set_aside_from_principal_cents, &mut total_set_aside_from_interest_cents,
-                        &mut active_regular_pmt, &mut bills, &mut bill_dates, &mut deferred_carried_after,
-                        &mut next_bill_carried_after, &mut at_end_carried_after,
-                        &mut period_anchor_days, &mut is_io_bill, &mut modifications_records,
-                        &mut post_last_bill_anchor, &mut active_sm_pair,
-                    )? {
-                        sm_pair_cell.set(active_sm_pair);
-                        mob_last_assessed_date = mob_last_assessed_date.max(d);
-                        mob_next_bill_idx = bill_dates.iter().take_while(|&&(_, bd)| bd <= mob_last_assessed_date).count();
-                        // #190: Until a refund the old due dates were used; mark the running bill BY_DAYS.
-                        if mob_last_assessed_date > d && (mob_next_bill_idx == 0 || bill_dates[mob_next_bill_idx - 1].1 != mob_last_assessed_date) {
-                            if let Some(running) = bills.get(mob_next_bill_idx) {
-                                mob_forced_by_days.borrow_mut().insert(running.bill_no);
-                            }
-                        }
-                        mob_sm_cell.set(active_sm_pair);
-                        if mob_due_date_mode {
-                            let new_ob = bills
-                                .iter()
-                                .zip(bill_dates.iter())
-                                .filter(|(b, &(_, bd))| bd <= d && b.remaining_due_cents > 0)
-                                .map(|(b, _)| (b.scheduled_principal_cents - b.paid_principal_cents).max(0))
-                                .fold(0i64, i64::saturating_add)
-                                .min(dsi_principal);
-                            mob_open_billed_prin.set(new_ob);
-                        }
-                    }
-                }
-                if frequency_idx < frequency_events.len() && frequency_events[frequency_idx].eff <= d {
-                    advance_mob_to(
-                        d, &mut dsi_principal, &mut dsi_unpaid_interest, &mut mob_at_end_deferred_int,
-                        &mut mob_at_end_released, &mut mob_next_bill_idx, &mut mob_last_assessed_date,
-                        &mut dsi_bal_mod_idx, &mut mob_bal_mod_history, &mut mob_paid_off_early,
-                        &mut bills, &bill_dates, &period_anchor_days, &is_io_bill, &mut accrual_lines,
-                    )?;
-                    apply_mob_int_adjs_up_to(d, &mut mob_int_adj_idx, &mut dsi_principal, &mut dsi_unpaid_interest, &mut mob_bal_mod_history)?;
-                    interest_charged_to.set(mob_last_assessed_date);
-                    if let Some(agreed) = frequency_events.get(frequency_idx).map(|e| e.eff).filter(|&e| e <= d) {
-                        let (_, moved_p, _) = release_payments_on_replaced_bills(
-                            agreed,
-                            dsi_principal,
-                            None,
-                            None,
-                            &bills,
-                            &bill_dates,
-                            &mut deposit_traces,
-                            &mut bill_gap_credits.borrow_mut(),
-                        )?;
-                        if moved_p > 0 {
-                            dsi_principal = (dsi_principal - moved_p).max(0);
-                            mob_bal_mod_history.push((agreed, -moved_p, false));
-                        }
-                    }
-                    if apply_frequency_up_to(
-                        d, false, &mut frequency_idx, dsi_principal, &mut dsi_unpaid_interest, None, set_aside_cents,
-                        None,
-                        &mut active_regular_pmt, &mut bills, &mut bill_dates, &mut deferred_carried_after,
-                        &mut next_bill_carried_after, &mut at_end_carried_after,
-                        &mut period_anchor_days, &mut is_io_bill,
-                        &mut post_last_bill_anchor, &mut active_sm_pair,
-                    )? {
-                        sm_pair_cell.set(active_sm_pair);
-                        // Issue #170: keep `mob_last_assessed_date` at prior period start so pre-switch days are never lost.
-                        // Issue #185: skip past any already-charged due date so the month is never charged twice.
-                        // Issue #192: if pre-switch days sat inside a superseded `WAIVED` month, advance to `d`.
-                        if waived_skip_intervals
-                            .borrow()
-                            .iter()
-                            .any(|&(a, b)| a <= mob_last_assessed_date && b >= d)
-                        {
-                            mob_last_assessed_date = mob_last_assessed_date.max(d);
-                            interest_charged_to.set(mob_last_assessed_date);
-                        }
-                        mob_next_bill_idx = bill_dates.iter().take_while(|&&(_, bd)| bd <= mob_last_assessed_date.max(d)).count();
-                        // #190: Until a refund the old due dates were used; mark the running bill BY_DAYS.
-                        if mob_last_assessed_date > d && (mob_next_bill_idx == 0 || bill_dates[mob_next_bill_idx - 1].1 != mob_last_assessed_date) {
-                            if let Some(running) = bills.get(mob_next_bill_idx) {
-                                mob_forced_by_days.borrow_mut().insert(running.bill_no);
-                            }
-                        }
-                        mob_sm_cell.set(active_sm_pair);
-                    }
-                }
-                let closed_by_cr = try_close_mob_by_credit_on(
-                    d, &mut dsi_principal, &mut dsi_unpaid_interest, &mut mob_at_end_deferred_int,
-                    &mut mob_at_end_released, &mut set_aside_cents, &mut mob_next_bill_idx,
-                    &mut mob_last_assessed_date, &mut dsi_bal_mod_idx, &mut mob_int_adj_idx,
-                    &mut mob_bal_mod_history, &mut mob_paid_off_early, &mut unused_interest_credit_cents,
-                    &mut paid_off_date, &mut bills, &bill_dates, &period_anchor_days, &is_io_bill,
-                    &dated_fees, &mut accrual_lines, &mut warnings,
-                )?;
-                if !closed_by_cr {
-                    apply_mob_principal_spilling_int_adjs_on(
-                        d, &mut dsi_principal, &mut dsi_unpaid_interest, &mut mob_at_end_deferred_int,
-                        &mut mob_at_end_released, &mut mob_next_bill_idx, &mut mob_last_assessed_date,
-                        &mut dsi_bal_mod_idx, &mut mob_int_adj_idx, &mut mob_bal_mod_history,
-                        &mut mob_paid_off_early, &paid_off_date, &mut bills, &bill_dates,
-                        &period_anchor_days, &is_io_bill, &mut accrual_lines,
-                    )?;
-                }
+                run_mob_lifecycle_day!(d);
             }
             // Same-day partial FORGIVE (forgiveRemaining: false), ADD_TO_PRINCIPAL and SET_ASIDE come before today's payment (#134).
             apply_mob_forgiveness_up_to(
@@ -17075,20 +17006,14 @@ fn evaluate_servicing_loan_inner(
                         let avail_prin_sa =
                             (mob_prin_and_sa - mob_unused_credit_applied_this_dep).max(0);
                         let extra_credit = raw_extra.min(avail_prin_sa);
-                        if raw_extra > extra_credit {
-                            warnings.push(ServicingWarning {
-                                code: "INTEREST_CREDIT_EXCEEDS_BALANCE".into(),
-                                id: Some(dep.id.clone()),
-                                date: Some(mob_eff.to_iso()),
-                                message: format!(
-                                    "Unapplied interest credit ({}¢) exceeds remaining principal and set-aside ({}¢) on payoff date {}; {}¢ could not be applied against principal (record a cash refund if due).",
-                                    raw_extra,
-                                    avail_prin_sa,
-                                    mob_eff.to_iso(),
-                                    raw_extra - extra_credit
-                                ),
-                            });
-                        }
+                        emit_credit_exceeds_balance_warning(
+                            &mut warnings,
+                            Some(dep.id.clone()),
+                            mob_eff,
+                            raw_extra,
+                            avail_prin_sa,
+                            extra_credit,
+                        );
                         if extra_credit > 0 {
                             unused_interest_credit_cents = checked_add_i64(
                                 unused_interest_credit_cents,
@@ -18024,233 +17949,7 @@ fn evaluate_servicing_loan_inner(
         while mob_lc_idx < mob_lifecycle_dates.len() && mob_lifecycle_dates[mob_lc_idx] <= snapshot {
             let d = mob_lifecycle_dates[mob_lc_idx];
             mob_lc_idx += 1;
-            apply_mob_forgiveness_up_to(
-                d, false, &mut mob_forgive_idx, &mut mob_int_adj_idx, &mut dsi_principal,
-                &mut dsi_unpaid_interest, &mut mob_at_end_deferred_int, &mut mob_at_end_released,
-                &mut set_aside_cents, &mut mob_next_bill_idx, &mut mob_last_assessed_date,
-                &mut dsi_bal_mod_idx, &mut mob_bal_mod_history, &mut total_forgiven_cents,
-                &mut paid_off_date, &mut mob_paid_off_early, &mut dated_fees, &mut bills,
-                &bill_dates, &period_anchor_days, &is_io_bill, &mut accrual_lines,
-            )?;
-            apply_mob_cap_and_set_aside_up_to(
-                d, false, &mut mob_cap_idx, &mut mob_sa_idx, &mut mob_int_adj_idx, &mut dsi_principal,
-                &mut dsi_unpaid_interest, &mut mob_at_end_deferred_int, &mut mob_at_end_released,
-                &mut set_aside_cents, &mut total_capitalized_principal_cents,
-                &mut total_set_aside_from_principal_cents, &mut total_set_aside_from_interest_cents,
-                &mut mob_next_bill_idx, &mut mob_last_assessed_date, &mut dsi_bal_mod_idx,
-                &mut mob_bal_mod_history, &mut mob_paid_off_early, &mut dated_fees, &mut bills,
-                &bill_dates, &period_anchor_days, &is_io_bill, &mut accrual_lines,
-            )?;
-            apply_re_age_up_to(
-                d, &mut re_age_idx, &mut bills, &mut bill_dates, &mut deferred_carried_after,
-                &mut next_bill_carried_after, &mut at_end_carried_after,
-                &mut period_anchor_days, &mut is_io_bill, &mut warnings, post_last_bill_anchor, active_sm_pair,
-            )?;
-            let mob_pre_ctx = LiveRecalcContext {
-                real_principal: dsi_principal,
-                interest_to: Some((mob_last_assessed_date, dsi_unpaid_interest, mob_at_end_deferred_int)),
-                bal_mods_applied: dsi_bal_mod_idx,
-                cur_set_aside: set_aside_cents,
-                future_unpaid_dated_fees: 0,
-                future_opening_int: 0,
-                future_int_credit: 0,
-                dsi_carry: None,
-            };
-            if live_recalc_idx < live_recalc_batches.len()
-                && live_recalc_batches[live_recalc_idx].ev_date <= d
-            {
-                let pre_bm = dsi_bal_mod_idx;
-                let pre_ia = mob_int_adj_idx;
-                let pre_ni = mob_next_bill_idx;
-                advance_mob_to(
-                    d, &mut dsi_principal, &mut dsi_unpaid_interest, &mut mob_at_end_deferred_int,
-                    &mut mob_at_end_released, &mut mob_next_bill_idx, &mut mob_last_assessed_date,
-                    &mut dsi_bal_mod_idx, &mut mob_bal_mod_history, &mut mob_paid_off_early,
-                    &mut bills, &bill_dates, &period_anchor_days, &is_io_bill, &mut accrual_lines,
-                )?;
-                apply_mob_int_adjs_up_to(d, &mut mob_int_adj_idx, &mut dsi_principal, &mut dsi_unpaid_interest, &mut mob_bal_mod_history)?;
-                let use_ctx = if dsi_bal_mod_idx == pre_bm && mob_int_adj_idx == pre_ia && mob_next_bill_idx == pre_ni {
-                    mob_pre_ctx
-                } else {
-                    LiveRecalcContext {
-                        real_principal: dsi_principal,
-                        interest_to: Some((mob_last_assessed_date, dsi_unpaid_interest, mob_at_end_deferred_int)),
-                        bal_mods_applied: dsi_bal_mod_idx,
-                        cur_set_aside: set_aside_cents,
-                        future_unpaid_dated_fees: 0,
-                        future_opening_int: 0,
-                        future_int_credit: 0,
-                        dsi_carry: None,
-                    }
-                };
-                *principal_moves.borrow_mut() = mob_bal_mod_history
-                    .iter()
-                    .filter(|m| m.2)
-                    .map(|m| (m.0, m.1))
-                    .collect();
-                apply_live_recalc_up_to(
-                    d, false, &mut live_recalc_idx, &mut live_recalc_occurred, &mut active_regular_pmt,
-                    use_ctx, &mut bills, &bill_dates, &mut deferred_carried_after,
-                    &mut next_bill_carried_after, &mut at_end_carried_after,
-                    &period_anchor_days, &is_io_bill,
-                )?;
-            } else {
-                *principal_moves.borrow_mut() = mob_bal_mod_history
-                    .iter()
-                    .filter(|m| m.2)
-                    .map(|m| (m.0, m.1))
-                    .collect();
-                apply_live_recalc_up_to(
-                    d, false, &mut live_recalc_idx, &mut live_recalc_occurred, &mut active_regular_pmt,
-                    mob_pre_ctx, &mut bills, &bill_dates, &mut deferred_carried_after,
-                    &mut next_bill_carried_after, &mut at_end_carried_after,
-                    &period_anchor_days, &is_io_bill,
-                )?;
-            }
-            if modify_idx < modify_events.len() && modify_events[modify_idx].eff <= d {
-                advance_mob_to(
-                    d, &mut dsi_principal, &mut dsi_unpaid_interest, &mut mob_at_end_deferred_int,
-                    &mut mob_at_end_released, &mut mob_next_bill_idx, &mut mob_last_assessed_date,
-                    &mut dsi_bal_mod_idx, &mut mob_bal_mod_history, &mut mob_paid_off_early,
-                    &mut bills, &bill_dates, &period_anchor_days, &is_io_bill, &mut accrual_lines,
-                )?;
-                apply_mob_int_adjs_up_to(d, &mut mob_int_adj_idx, &mut dsi_principal, &mut dsi_unpaid_interest, &mut mob_bal_mod_history)?;
-                if !modify_settled_cell.borrow()[modify_idx] && d > mob_last_assessed_date && dsi_principal > 0 {
-                    let wps = wps_for_bill(mob_last_assessed_date, d, mob_next_bill_idx, &bills, &bill_dates, &period_anchor_days);
-                    let pre_stub = compute_mob_partial_stub(
-                        mob_last_assessed_date,
-                        d,
-                        mob_basis(dsi_principal, mob_next_bill_idx, bill_dates.len()),
-                        &mob_bal_mod_history,
-                        None,
-                        wps,
-                        Some(&mut accrual_lines),
-                        "Monthly-on-balance pre-modify stub",
-                    )?;
-                    dsi_unpaid_interest = checked_add_i64(dsi_unpaid_interest, pre_stub, "mobPreModifyStub")?;
-                    mob_last_assessed_date = d;
-                }
-                interest_charged_to.set(mob_last_assessed_date);
-                if let Some(agreed) = modify_events.get(modify_idx).map(|e| e.eff).filter(|&e| e <= d) {
-                    let (_, moved_p, _) = release_payments_on_replaced_bills(
-                        agreed,
-                        dsi_principal,
-                        None,
-                        None,
-                        &bills,
-                        &bill_dates,
-                        &mut deposit_traces,
-                        &mut bill_gap_credits.borrow_mut(),
-                    )?;
-                    if moved_p > 0 {
-                        dsi_principal = (dsi_principal - moved_p).max(0);
-                        mob_bal_mod_history.push((agreed, -moved_p, false));
-                    }
-                }
-                if apply_modify_up_to(
-                    d, false, &mut modify_idx, &mut dsi_principal, &mut dsi_unpaid_interest,
-                    Some(&mut mob_at_end_deferred_int), None,
-                    &mut set_aside_cents, &mut total_forgiven_cents, &mut total_capitalized_principal_cents,
-                    &mut total_set_aside_from_principal_cents, &mut total_set_aside_from_interest_cents,
-                    &mut active_regular_pmt, &mut bills, &mut bill_dates, &mut deferred_carried_after,
-                    &mut next_bill_carried_after, &mut at_end_carried_after,
-                    &mut period_anchor_days, &mut is_io_bill, &mut modifications_records,
-                    &mut post_last_bill_anchor, &mut active_sm_pair,
-                )? {
-                    sm_pair_cell.set(active_sm_pair);
-                    mob_last_assessed_date = mob_last_assessed_date.max(d);
-                    mob_next_bill_idx = bill_dates.iter().take_while(|&&(_, bd)| bd <= mob_last_assessed_date).count();
-                    // #190: Until a refund the old due dates were used; mark the running bill BY_DAYS.
-                    if mob_last_assessed_date > d && (mob_next_bill_idx == 0 || bill_dates[mob_next_bill_idx - 1].1 != mob_last_assessed_date) {
-                        if let Some(running) = bills.get(mob_next_bill_idx) {
-                            mob_forced_by_days.borrow_mut().insert(running.bill_no);
-                        }
-                    }
-                    mob_sm_cell.set(active_sm_pair);
-                    if mob_due_date_mode {
-                        let new_ob = bills
-                            .iter()
-                            .zip(bill_dates.iter())
-                            .filter(|(b, &(_, bd))| bd <= d && b.remaining_due_cents > 0)
-                            .map(|(b, _)| (b.scheduled_principal_cents - b.paid_principal_cents).max(0))
-                            .fold(0i64, i64::saturating_add)
-                            .min(dsi_principal);
-                        mob_open_billed_prin.set(new_ob);
-                    }
-                }
-            }
-            if frequency_idx < frequency_events.len() && frequency_events[frequency_idx].eff <= d {
-                advance_mob_to(
-                    d, &mut dsi_principal, &mut dsi_unpaid_interest, &mut mob_at_end_deferred_int,
-                    &mut mob_at_end_released, &mut mob_next_bill_idx, &mut mob_last_assessed_date,
-                    &mut dsi_bal_mod_idx, &mut mob_bal_mod_history, &mut mob_paid_off_early,
-                    &mut bills, &bill_dates, &period_anchor_days, &is_io_bill, &mut accrual_lines,
-                )?;
-                apply_mob_int_adjs_up_to(d, &mut mob_int_adj_idx, &mut dsi_principal, &mut dsi_unpaid_interest, &mut mob_bal_mod_history)?;
-                interest_charged_to.set(mob_last_assessed_date);
-                if let Some(agreed) = frequency_events.get(frequency_idx).map(|e| e.eff).filter(|&e| e <= d) {
-                    let (_, moved_p, _) = release_payments_on_replaced_bills(
-                        agreed,
-                        dsi_principal,
-                        None,
-                        None,
-                        &bills,
-                        &bill_dates,
-                        &mut deposit_traces,
-                        &mut bill_gap_credits.borrow_mut(),
-                    )?;
-                    if moved_p > 0 {
-                        dsi_principal = (dsi_principal - moved_p).max(0);
-                        mob_bal_mod_history.push((agreed, -moved_p, false));
-                    }
-                }
-                if apply_frequency_up_to(
-                    d, false, &mut frequency_idx, dsi_principal, &mut dsi_unpaid_interest, None, set_aside_cents,
-                    None,
-                    &mut active_regular_pmt, &mut bills, &mut bill_dates, &mut deferred_carried_after,
-                    &mut next_bill_carried_after, &mut at_end_carried_after,
-                    &mut period_anchor_days, &mut is_io_bill,
-                    &mut post_last_bill_anchor, &mut active_sm_pair,
-                )? {
-                    sm_pair_cell.set(active_sm_pair);
-                    // Issue #170: keep `mob_last_assessed_date` at prior period start so pre-switch days are never lost.
-                    // Issue #185: skip past any already-charged due date so the month is never charged twice.
-                    // Issue #192: if pre-switch days sat inside a superseded `WAIVED` month, advance to `d`.
-                    if waived_skip_intervals
-                        .borrow()
-                        .iter()
-                        .any(|&(a, b)| a <= mob_last_assessed_date && b >= d)
-                    {
-                        mob_last_assessed_date = mob_last_assessed_date.max(d);
-                        interest_charged_to.set(mob_last_assessed_date);
-                    }
-                    mob_next_bill_idx = bill_dates.iter().take_while(|&&(_, bd)| bd <= mob_last_assessed_date.max(d)).count();
-                    // #190: Until a refund the old due dates were used; mark the running bill BY_DAYS.
-                    if mob_last_assessed_date > d && (mob_next_bill_idx == 0 || bill_dates[mob_next_bill_idx - 1].1 != mob_last_assessed_date) {
-                        if let Some(running) = bills.get(mob_next_bill_idx) {
-                            mob_forced_by_days.borrow_mut().insert(running.bill_no);
-                        }
-                    }
-                    mob_sm_cell.set(active_sm_pair);
-                }
-            }
-            let closed_by_cr = try_close_mob_by_credit_on(
-                d, &mut dsi_principal, &mut dsi_unpaid_interest, &mut mob_at_end_deferred_int,
-                &mut mob_at_end_released, &mut set_aside_cents, &mut mob_next_bill_idx,
-                &mut mob_last_assessed_date, &mut dsi_bal_mod_idx, &mut mob_int_adj_idx,
-                &mut mob_bal_mod_history, &mut mob_paid_off_early, &mut unused_interest_credit_cents,
-                &mut paid_off_date, &mut bills, &bill_dates, &period_anchor_days, &is_io_bill,
-                &dated_fees, &mut accrual_lines, &mut warnings,
-            )?;
-            if !closed_by_cr {
-                apply_mob_principal_spilling_int_adjs_on(
-                    d, &mut dsi_principal, &mut dsi_unpaid_interest, &mut mob_at_end_deferred_int,
-                    &mut mob_at_end_released, &mut mob_next_bill_idx, &mut mob_last_assessed_date,
-                    &mut dsi_bal_mod_idx, &mut mob_int_adj_idx, &mut mob_bal_mod_history,
-                    &mut mob_paid_off_early, &paid_off_date, &mut bills, &bill_dates,
-                    &period_anchor_days, &is_io_bill, &mut accrual_lines,
-                )?;
-            }
+            run_mob_lifecycle_day!(d);
         }
 
         // Advance remaining due dates and balance modifications up to snapshot
@@ -18932,13 +18631,7 @@ fn evaluate_servicing_loan_inner(
                         }
                     }
                     drop_bill_fees_after_payoff(bills_ref, bd_list, fd, input.fees_count_toward_delinquency);
-                    for (b, &(_, due_y)) in bills_ref.iter_mut().zip(bd_list.iter()) {
-                        if due_y <= fd {
-                            b.remaining_due_cents = 0;
-                            b.days_past_due = 0;
-                            b.status = "PAID".into();
-                        }
-                    }
+                    mark_due_bills_paid_through(bills_ref, bd_list, fd);
                     *am_paid = true;
                     *po_date = Some(fd);
                 } else {
@@ -18988,20 +18681,7 @@ fn evaluate_servicing_loan_inner(
                             *int_credit = checked_add_i64(*int_credit, rem_fi, "amortIntCredit")?;
                         }
                     }
-                    let mut rem_ff = ff;
-                    let mut actual_ff = 0i64;
-                    for df in df_list.iter_mut() {
-                        if rem_ff <= 0 {
-                            break;
-                        }
-                        if df.effective_date <= fd && df.waived_date.is_none_or(|w| fd < w) {
-                            let u = (df.amount_cents - df.paid_cents).max(0);
-                            let take = rem_ff.min(u);
-                            df.amount_cents -= take;
-                            rem_ff -= take;
-                            actual_ff += take;
-                        }
-                    }
+                    let actual_ff = consume_dated_fees_up_to(df_list, fd, ff);
                     *tot_forg = checked_add_i64(*tot_forg, df_p + fi + actual_ff, "totalForgivenCents")?;
                 }
             }
@@ -19047,45 +18727,24 @@ fn evaluate_servicing_loan_inner(
                     *fee_pushed_int -= take_pushed;
                     rem_i -= take_pushed;
                     added_p = checked_add_i64(added_p, take_open + take_pushed, "amortCapInt")?;
-                    for (b, &(_, due_y)) in b_list.iter_mut().zip(bd_list.iter()) {
-                        if rem_i <= 0 || due_y > ev.eff {
-                            break;
-                        }
-                        let bi_rem = (b.scheduled_interest_cents - b.paid_interest_cents).max(0);
-                        let take = rem_i.min(bi_rem);
-                        if take > 0 {
-                            b.scheduled_interest_cents -= take;
-                            b.total_due_cents = (b.total_due_cents - take).max(0);
-                            b.remaining_due_cents = (b.remaining_due_cents - take).max(0);
-                            if b.remaining_due_cents == 0 {
-                                b.days_past_due = 0;
-                                b.status = "PAID".into();
-                            }
-                            *io_taken_off.borrow_mut().entry(b.bill_no).or_insert(0) += take;
-                            rem_i -= take;
-                            added_p = checked_add_i64(added_p, take, "amortCapInt")?;
-                        }
-                    }
+                    let taken_cap = reduce_past_due_bill_interest_fifo(
+                        b_list,
+                        bd_list,
+                        ev.eff,
+                        rem_i,
+                        false,
+                        None,
+                        &mut io_taken_off.borrow_mut(),
+                    );
+                    added_p = checked_add_i64(added_p, taken_cap, "amortCapInt")?;
                 }
                 if let Some(f_amt) = ev.fees {
-                    let mut rem_f = match f_amt {
+                    let max_f = match f_amt {
                         AddToPrincipalAmount::All => i64::MAX,
                         AddToPrincipalAmount::Cents(c) => c,
                     };
-                    for df in df_list.iter_mut() {
-                        if rem_f <= 0 {
-                            break;
-                        }
-                        if df.effective_date <= ev.eff && df.waived_date.is_none_or(|w| ev.eff < w) {
-                            let u = (df.amount_cents - df.paid_cents).max(0);
-                            let take = rem_f.min(u);
-                            if take > 0 {
-                                df.amount_cents -= take;
-                                rem_f -= take;
-                                added_p = checked_add_i64(added_p, take, "amortCapFees")?;
-                            }
-                        }
-                    }
+                    let take_f = consume_dated_fees_up_to(df_list, ev.eff, max_f);
+                    added_p = checked_add_i64(added_p, take_f, "amortCapFees")?;
                 }
                 if added_p > 0 {
                     *running_prin = checked_add_i64(*running_prin, added_p, "runningLoanPrincipalCents")?;
@@ -19116,30 +18775,18 @@ fn evaluate_servicing_loan_inner(
                     let take_pushed = (rem_si - take_open).min((*fee_pushed_int).max(0));
                     *fee_pushed_int -= take_pushed;
                     let mut taken_si = take_open + take_pushed;
-                    let mut left_si = rem_si - taken_si;
+                    let left_si = rem_si - taken_si;
                     // Then the unpaid interest of the bills already due, as in `ADD_TO_PRINCIPAL` (#132).
-                    for (i, (b, &(_, due_y))) in b_list.iter_mut().zip(bd_list.iter()).enumerate() {
-                        if left_si <= 0 || due_y > ev.eff {
-                            break;
-                        }
-                        let take = left_si
-                            .min((b.scheduled_interest_cents - b.paid_interest_cents).max(0))
-                            .min(b.remaining_due_cents);
-                        if take > 0 {
-                            b.scheduled_interest_cents -= take;
-                            b.total_due_cents = (b.total_due_cents - take).max(0);
-                            b.remaining_due_cents = (b.remaining_due_cents - take).max(0);
-                            if b.remaining_due_cents == 0 {
-                                b.days_past_due = 0;
-                                b.status = "PAID".into();
-                            }
-                            if i >= onboarding_unpaid_count && i < io_end.get() {
-                                *io_taken_off.borrow_mut().entry(b.bill_no).or_insert(0) += take;
-                            }
-                            left_si -= take;
-                            taken_si = checked_add_i64(taken_si, take, "setAsideInt")?;
-                        }
-                    }
+                    let taken_b = reduce_past_due_bill_interest_fifo(
+                        b_list,
+                        bd_list,
+                        ev.eff,
+                        left_si,
+                        true,
+                        Some((onboarding_unpaid_count, io_end.get())),
+                        &mut io_taken_off.borrow_mut(),
+                    );
+                    taken_si = checked_add_i64(taken_si, taken_b, "setAsideInt")?;
                     *sa_cents = checked_add_i64(*sa_cents, taken_si, "setAsideCents")?;
                     *tot_sa_int = checked_add_i64(*tot_sa_int, taken_si, "totalSetAsideFromInt")?;
                 }
@@ -19148,48 +18795,24 @@ fn evaluate_servicing_loan_inner(
         };
 
         // Unified chronological lifecycle dates for AMORTIZED (matches DSI & MOB, #114).
-        let mut amort_lifecycle_dates: Vec<Ymd> = Vec::new();
         let amort_has_neg_or_forgive =
             parsed_int_adjs.iter().any(|(_, _, a)| a.amount_cents < 0) || !forgive_events.is_empty();
-        for &(d, _, _, _, _, _) in &forgive_events {
-            amort_lifecycle_dates.push(d);
-        }
-        for &(d, _, _) in &parsed_int_adjs {
-            if d <= snapshot {
-                amort_lifecycle_dates.push(d);
-            }
-        }
-        if amort_has_neg_or_forgive {
-            for df in &dated_fees {
-                if let Some(wd) = df.waived_date {
-                    if wd <= snapshot {
-                        amort_lifecycle_dates.push(wd);
-                    }
-                }
-            }
-        }
-        for ev in &add_to_principal_events {
-            amort_lifecycle_dates.push(ev.eff);
-        }
-        for ev in &set_aside_events {
-            amort_lifecycle_dates.push(ev.eff);
-        }
-        for &(d, _, _) in &re_age_events {
-            amort_lifecycle_dates.push(d);
-        }
-        for b in &live_recalc_batches {
-            if b.ev_date <= snapshot {
-                amort_lifecycle_dates.push(b.ev_date);
-            }
-        }
-        for mv in &modify_events {
-            amort_lifecycle_dates.push(mv.eff);
-        }
-        for fe in &frequency_events {
-            amort_lifecycle_dates.push(fe.eff);
-        }
-        amort_lifecycle_dates.sort();
-        amort_lifecycle_dates.dedup();
+        let amort_lifecycle_dates = collect_lifecycle_dates(
+            snapshot,
+            forgive_events.iter().map(|&(d, ..)| d),
+            &parsed_int_adjs,
+            !forgive_events.is_empty(),
+            true,
+            &dated_fees,
+            add_to_principal_events
+                .iter()
+                .map(|e| e.eff)
+                .chain(set_aside_events.iter().map(|e| e.eff))
+                .chain(re_age_events.iter().map(|&(d, ..)| d))
+                .chain(live_recalc_batches.iter().filter(|b| b.ev_date <= snapshot).map(|b| b.ev_date))
+                .chain(modify_events.iter().map(|e| e.eff))
+                .chain(frequency_events.iter().map(|e| e.eff)),
+        );
         let mut amort_lc_idx = 0usize;
         // #184: Something agreed between a payment and its refund counts with the money that was
         // kept, as if the rest had never come. So the refund counts just before the first change
@@ -19306,17 +18929,7 @@ fn evaluate_servicing_loan_inner(
                 }
                 let raw_cr = (-net_int).max(0);
                 let applied_cr = raw_cr.min(prin_and_sa);
-                if raw_cr > applied_cr {
-                    warn_list.push(ServicingWarning {
-                        code: "INTEREST_CREDIT_EXCEEDS_BALANCE".into(),
-                        id: None,
-                        date: Some(cd.to_iso()),
-                        message: format!(
-                            "Unapplied interest credit ({}¢) exceeds remaining principal and set-aside ({}¢) on payoff date {}; {}¢ could not be applied against principal (record a cash refund if due).",
-                            raw_cr, prin_and_sa, cd.to_iso(), raw_cr - applied_cr
-                        ),
-                    });
-                }
+                emit_credit_exceeds_balance_warning(warn_list, None, cd, raw_cr, prin_and_sa, applied_cr);
                 if applied_cr > 0 {
                     *unused_cr = checked_add_i64(*unused_cr, applied_cr, "unusedInterestCreditCents")?;
                 }
@@ -19472,6 +19085,544 @@ fn evaluate_servicing_loan_inner(
             Ok(true)
         };
 
+        // Single-source-of-truth AMORTIZED lifecycle day step (shared by pre- and post-deposit loops).
+        macro_rules! run_amort_lifecycle_day {
+            ($d:expr, $include_snap_extras:expr) => {{
+                let d: Ymd = $d;
+
+                let mut earliest_lc_d: Option<Ymd> = None;
+                while am_mod_idx < bal_mods_as_of_snapshot.len()
+                    && bal_mods_as_of_snapshot[am_mod_idx].0 <= d
+                {
+                    let (md, amt) = bal_mods_as_of_snapshot[am_mod_idx];
+                    am_mod_idx += 1;
+                    running_loan_principal =
+                        checked_add_i64(running_loan_principal, amt, "runningLoanPrincipalCents")?.max(0);
+                    amort_prin_timeline.push((md, running_loan_principal));
+                    earliest_lc_d = Some(earliest_lc_d.map_or(md, |e| e.min(md)));
+                    apply_bal_mod_to_amort_np(md, amt, &mut amort_post_near_payoff, &mut accrual_lines)?;
+                    if amt > 0 && running_loan_principal > 0 {
+                        let was_po = amort_paid_off || amort_settled_on.is_some() && running_loan_principal == amt;
+                        let po_prev = amort_settled_on.or(paid_off_date);
+                        amort_paid_off = false;
+                        paid_off_date = None;
+                        if was_po {
+                            if let Some(sd) = po_prev {
+                                settled_on_any = settled_on_any.or(Some(sd));
+                                reopened_on_any = Some(reopened_on_any.map_or(md, |e| e.max(md)));
+                                rebuild_reopened_bills_after_payoff(
+                                    sd, md, amt, 0, true, false, active_regular_pmt,
+                                    input.billing_model, input.convention, input.rounding_mode,
+                                    use_anchor_for_conv, effective_first_anchor,
+                                    effective_base_rate_m, &rate_overrides_m, &anchor_schedule.borrow(),
+                                    &period_anchor_days, &period_freqs_cell.borrow(), &period_sm_pairs_cell.borrow(), active_freq_cell.get(),
+                                    active_sm_pair, false, &mut bills, &bill_dates,
+                                    &mut deposit_traces, &mut bill_reopen_due_floor, &rate_timeline,
+                                )?;
+                            }
+                        }
+                    }
+                }
+                let prev_p_lc = running_loan_principal;
+                apply_amort_forgive_up_to(
+                    d,
+                    false,
+                    &mut am_forgive_idx,
+                    &mut am_int_adj_idx,
+                    &mut running_loan_principal,
+                    total_paid_prin_running,
+                    &mut amort_opening_int_remaining,
+                    &mut amort_fee_pushed_int,
+                    &mut amort_io_overpaid_credit,
+                    &mut amort_forgiven_prin,
+                    &mut amort_forgiven_int,
+                    &mut amort_int_credit_to_prin,
+                    &mut set_aside_cents,
+                    &mut total_capitalized_principal_cents,
+                    &mut total_set_aside_from_principal_cents,
+                    &mut amort_unapplied_int_credit,
+                    &mut total_forgiven_cents,
+                    &mut amort_paid_off,
+                    &mut paid_off_date,
+                    &mut amort_post_near_payoff,
+                    &mut bills,
+                    &bill_dates,
+                    &deferred_carried_after,
+                    &next_bill_carried_after,
+                    &at_end_carried_after,
+                    &is_io_bill,
+                    &amort_prin_timeline,
+                    &mut dated_fees,
+                )?;
+                if amort_paid_off && amort_settled_on.is_none() {
+                    amort_settled_on = paid_off_date;
+                }
+                apply_amort_int_adjs_up_to(
+                    d,
+                    &mut am_int_adj_idx,
+                    &mut amort_opening_int_remaining,
+                    &mut amort_unapplied_int_credit,
+                    &mut running_loan_principal,
+                    &mut amort_int_credit_to_prin,
+                    &mut amort_post_near_payoff,
+                    total_paid_prin_running,
+                    amort_fee_pushed_int,
+                    amort_io_overpaid_credit,
+                    amort_forgiven_prin,
+                    set_aside_cents,
+                    total_capitalized_principal_cents,
+                    total_set_aside_from_principal_cents,
+                    &bills,
+                    &bill_dates,
+                    &deferred_carried_after,
+                    &next_bill_carried_after,
+                    &at_end_carried_after,
+                    &dated_fees,
+                    &is_io_bill,
+                    &amort_prin_timeline,
+                )?;
+                let _ = try_close_amort_by_credit_on(
+                    d, &mut running_loan_principal, total_paid_prin_running,
+                    &mut amort_opening_int_remaining, &mut amort_fee_pushed_int,
+                    &mut amort_io_overpaid_credit, amort_forgiven_prin, amort_int_credit_to_prin,
+                    &mut set_aside_cents, total_capitalized_principal_cents,
+                    total_set_aside_from_principal_cents, &mut amort_unapplied_int_credit,
+                    &mut unused_interest_credit_cents, &mut amort_paid_off, &mut paid_off_date,
+                    &mut amort_settled_on, &mut amort_post_near_payoff, &mut bills, &bill_dates,
+                    &deferred_carried_after, &next_bill_carried_after, &at_end_carried_after,
+                    &dated_fees, &is_io_bill, &mut amort_prin_timeline, &mut accrual_lines, &mut warnings,
+                )?;
+                apply_amort_cap_and_set_aside_up_to(
+                    d,
+                    false,
+                    &mut am_cap_idx,
+                    &mut am_sa_idx,
+                    &mut running_loan_principal,
+                    &mut amort_opening_int_remaining,
+                    &mut amort_fee_pushed_int,
+                    &mut set_aside_cents,
+                    &mut total_capitalized_principal_cents,
+                    &mut total_set_aside_from_principal_cents,
+                    &mut total_set_aside_from_interest_cents,
+                    &mut bills,
+                    &bill_dates,
+                    &mut dated_fees,
+                )?;
+                if running_loan_principal != prev_p_lc {
+                    amort_prin_timeline.push((d, running_loan_principal));
+                    earliest_lc_d = Some(earliest_lc_d.map_or(d, |e| e.min(d)));
+                }
+                if let Some(cd) = earliest_lc_d {
+                    let reclass_lc = refresh_io_bills(
+                        &amort_prin_timeline,
+                        Some(cd),
+                        true,
+                        &mut bills,
+                        &bill_dates,
+                        &mut deferred_carried_after,
+                        &mut next_bill_carried_after,
+                        &mut at_end_carried_after,
+                        &is_io_bill,
+                        &period_anchor_days,
+                    )?;
+                    apply_io_reclass(
+                        reclass_lc,
+                        &mut amort_fee_pushed_int,
+                        &mut amort_io_overpaid_credit,
+                    )?;
+                }
+                apply_re_age_up_to(
+                    d,
+                    &mut re_age_idx,
+                    &mut bills,
+                    &mut bill_dates,
+                    &mut deferred_carried_after,
+                    &mut next_bill_carried_after,
+                    &mut at_end_carried_after,
+                    &mut period_anchor_days,
+                    &mut is_io_bill,
+                    &mut warnings,
+                    post_last_bill_anchor,
+                    active_sm_pair,
+                )?;
+                let paid_before_lr = if input.billing_model == BillingModel::Amortized
+                    && live_recalc_idx < live_recalc_batches.len()
+                    && bills.iter().zip(bill_dates.iter()).any(|(b, &(_, bd))| bd > d && b.total_paid_cents > 0)
+                    && (set_aside_events.iter().any(|e| e.eff <= d)
+                        || add_to_principal_events.iter().any(|e| e.eff <= d)
+                        || forgive_events.iter().any(|e| e.0 <= d && e.2 > 0)
+                        || amort_int_credit_spilled_dates.borrow().iter().any(|&sd| sd <= d)
+                        || !amort_paid_ahead.borrow().is_empty())
+                {
+                    Some(
+                        bills
+                            .iter()
+                            .map(|b| (b.scheduled_interest_cents, b.scheduled_principal_cents, b.paid_interest_cents, b.paid_principal_cents, b.paid_fees_cents))
+                            .collect::<Vec<_>>(),
+                    )
+                } else {
+                    None
+                };
+                if !amort_paid_off && amort_post_near_payoff.is_none() {
+                    let dated_fees_at_d: i64 = if $include_snap_extras && d == snapshot
+                        && default_waterfall.first().is_some_and(|b| b == "FEES")
+                        && !input.fees_count_toward_delinquency
+                    {
+                        dated_fees
+                            .iter()
+                            .filter(|df| {
+                                df.effective_date <= d && df.waived_date.is_none_or(|w| d < w)
+                            })
+                            .map(|df| (df.amount_cents - df.paid_cents).max(0))
+                            .sum()
+                    } else {
+                        0
+                    };
+                    apply_live_recalc_up_to(
+                        d,
+                        false,
+                        &mut live_recalc_idx,
+                        &mut live_recalc_occurred,
+                        &mut active_regular_pmt,
+                        LiveRecalcContext {
+                            real_principal: running_loan_principal,
+                            interest_to: None,
+                            bal_mods_applied: am_mod_idx,
+                            cur_set_aside: set_aside_cents,
+                            future_unpaid_dated_fees: dated_fees_at_d,
+                            future_opening_int: if $include_snap_extras && d == snapshot {
+                                amort_opening_int_remaining.max(0)
+                            } else {
+                                0
+                            },
+                            future_int_credit: if $include_snap_extras && d == snapshot {
+                                amort_unapplied_int_credit.max(0)
+                            } else {
+                                0
+                            },
+                            dsi_carry: None,
+                        },
+                        &mut bills,
+                        &bill_dates,
+                        &mut deferred_carried_after,
+                        &mut next_bill_carried_after,
+                        &mut at_end_carried_after,
+                        &period_anchor_days,
+                        &is_io_bill,
+                    )?;
+                    if let Some(before) = paid_before_lr {
+                        let principal_before_interest = input.allocation_strategy == AllocationStrategy::CustomOrder
+                            && default_waterfall.iter().position(|b| b == "PRINCIPAL")
+                                < default_waterfall.iter().position(|b| b == "INTEREST");
+                        let (net_dp, unnamed_dp) = reconcile_amort_paid_ahead_after_prin_move(
+                            d,
+                            &before,
+                            input.fees_count_toward_delinquency,
+                            principal_before_interest,
+                            &mut bills,
+                            &bill_dates,
+                            &mut deposit_traces,
+                            &mut total_overpayment_cents,
+                        )?;
+                        amort_opening_prin_reclass = checked_add_i64(
+                            amort_opening_prin_reclass,
+                            unnamed_dp,
+                            "amortOpeningPrinReclass",
+                        )?;
+                        if net_dp != 0 {
+                            running_loan_principal = (running_loan_principal - net_dp).max(0);
+                            total_paid_prin_running = (total_paid_prin_running + net_dp).max(0);
+                            amort_prin_timeline.push((d, running_loan_principal));
+                        }
+                    }
+                }
+                if amort_fee_pushed_int > 0
+                    && (modify_events.get(modify_idx).is_some_and(|e| e.eff <= d)
+                        || frequency_events.get(frequency_idx).is_some_and(|e| e.eff <= d))
+                {
+                    amort_opening_int_remaining = checked_add_i64(
+                        amort_opening_int_remaining,
+                        amort_fee_pushed_int,
+                        "modifyFeePushedInt",
+                    )?;
+                    amort_fee_pushed_int = 0;
+                }
+                if modify_idx < modify_events.len()
+                    && modify_events[modify_idx].eff <= d
+                    && !modify_settled_cell.borrow()[modify_idx]
+                {
+                    let q_pre = compute_amortized_payoff_as_of(
+                        &waived_skip_intervals.borrow(),
+                        d,
+                        schedule_start,
+                        opening_charged_through_cell.get(),
+                        opening_stub_opt,
+                        opening_split_opt,
+            &opening_prepaid_periods.borrow(),
+                        initial_balance,
+                        amort_opening_int_remaining,
+                        amort_fee_pushed_int,
+                        amort_io_overpaid_credit,
+                        &bal_mods_as_of_snapshot,
+                        total_paid_prin_running,
+                        amort_forgiven_prin,
+                        amort_int_credit_to_prin,
+                        set_aside_cents,
+                        total_capitalized_principal_cents,
+                        total_set_aside_from_principal_cents,
+                        amort_unapplied_int_credit,
+                        &principal_moves.borrow(),
+                        &amort_refund_moves.borrow(),
+                        &bills,
+                        &bill_dates,
+                        &deferred_carried_after,
+                        &next_bill_carried_after,
+                        &at_end_carried_after,
+                        opening_deferred_int_cell.get(),
+                        opening_next_bill_int,
+                        opening_at_end_int,
+                        &dated_fees,
+                        effective_base_rate_m,
+                        &rate_overrides_m,
+                        input.convention,
+                        input.rounding_mode,
+                        effective_anchor_opt,
+                        &anchor_schedule.borrow(),
+                        ppy_u32,
+                        &is_io_bill,
+                        &amort_prin_timeline,
+                        Some(&mut accrual_lines),
+                    )?;
+                    if q_pre.stub_earned > 0 {
+                        amort_opening_int_remaining = checked_add_i64(
+                            amort_opening_int_remaining,
+                            q_pre.stub_earned,
+                            "amortPreModifyStub",
+                        )?;
+                    }
+                }
+                if let Some(agreed) = modify_events.get(modify_idx).map(|e| e.eff).filter(|&e| e <= d) {
+                    let (to_interest, to_principal, unnamed_to_prin) = release_payments_on_replaced_bills(
+                        agreed,
+                        running_loan_principal,
+                        Some(amort_opening_int_remaining),
+                        Some(&mut opening_prepaid_periods.borrow_mut()),
+                        &bills,
+                        &bill_dates,
+                        &mut deposit_traces,
+                        &mut bill_gap_credits.borrow_mut(),
+                    )?;
+                    if opening_charged_through_cell.get().is_some_and(|ct| ct > agreed) {
+                        opening_charged_through_cell.set(Some(agreed));
+                    }
+                    amort_opening_prin_reclass = checked_add_i64(
+                        amort_opening_prin_reclass,
+                        unnamed_to_prin,
+                        "amortOpeningPrinReclass",
+                    )?;
+                    amort_opening_int_remaining -= to_interest;
+                    running_loan_principal -= to_principal;
+                    total_paid_prin_running =
+                        checked_add_i64(total_paid_prin_running, to_principal, "totalPaidPrincipalCents")?;
+                    if to_principal > 0 {
+                        amort_prin_timeline.push((agreed, running_loan_principal));
+                    }
+                }
+                apply_modify_up_to(
+                    d,
+                    false,
+                    &mut modify_idx,
+                    &mut running_loan_principal,
+                    &mut amort_opening_int_remaining,
+                    None,
+                    Some(&mut opening_deferred_int),
+                    &mut set_aside_cents,
+                    &mut total_forgiven_cents,
+                    &mut total_capitalized_principal_cents,
+                    &mut total_set_aside_from_principal_cents,
+                    &mut total_set_aside_from_interest_cents,
+                    &mut active_regular_pmt,
+                    &mut bills,
+                    &mut bill_dates,
+                    &mut deferred_carried_after,
+                    &mut next_bill_carried_after,
+                    &mut at_end_carried_after,
+                    &mut period_anchor_days,
+                    &mut is_io_bill,
+                    &mut modifications_records,
+                    &mut post_last_bill_anchor,
+                    &mut active_sm_pair,
+                )?;
+                opening_deferred_int_cell.set(opening_deferred_int);
+                sm_pair_cell.set(active_sm_pair);
+                if let Some(agreed) = frequency_events.get(frequency_idx).map(|e| e.eff).filter(|&e| e <= d) {
+                    let any_replaced_paid = bills
+                        .iter()
+                        .zip(bill_dates.iter())
+                        .any(|(b, &(_, dd))| dd > agreed && b.total_paid_cents > 0)
+                        || opening_prepaid_periods.borrow().iter().any(|&(_, dd, _, pi)| dd > agreed && pi > 0);
+                    let earliest_drained_ps = opening_prepaid_periods
+                        .borrow()
+                        .iter()
+                        .filter(|&&(_, dd, _, _)| dd > agreed)
+                        .map(|&(ps, _, _, _)| ps)
+                        .min();
+                    let q_pre_stub = if any_replaced_paid {
+                        compute_amortized_payoff_as_of(
+                            &waived_skip_intervals.borrow(),
+                            agreed,
+                            schedule_start,
+                            opening_charged_through_cell.get(),
+                            opening_stub_opt,
+                            opening_split_opt,
+                            &opening_prepaid_periods.borrow(),
+                            initial_balance,
+                            amort_opening_int_remaining,
+                            amort_fee_pushed_int,
+                            amort_io_overpaid_credit,
+                            &bal_mods_as_of_snapshot,
+                            total_paid_prin_running,
+                            amort_forgiven_prin,
+                            amort_int_credit_to_prin,
+                            set_aside_cents,
+                            total_capitalized_principal_cents,
+                            total_set_aside_from_principal_cents,
+                            amort_unapplied_int_credit,
+                            &principal_moves.borrow(),
+                            &amort_refund_moves.borrow(),
+                            &bills,
+                            &bill_dates,
+                            &deferred_carried_after,
+                            &next_bill_carried_after,
+                            &at_end_carried_after,
+                            opening_deferred_int_cell.get(),
+                            opening_next_bill_int,
+                            opening_at_end_int,
+                            &dated_fees,
+                            effective_base_rate_m,
+                            &rate_overrides_m,
+                            input.convention,
+                            input.rounding_mode,
+                            effective_anchor_opt,
+                            &anchor_schedule.borrow(),
+                            ppy_u32,
+                            &is_io_bill,
+                            &amort_prin_timeline,
+                            None,
+                        )?
+                        .stub_earned
+                    } else {
+                        0
+                    };
+                    let (to_interest, to_principal, unnamed_to_prin) = release_payments_on_replaced_bills(
+                        agreed,
+                        running_loan_principal,
+                        Some(amort_opening_int_remaining),
+                        Some(&mut opening_prepaid_periods.borrow_mut()),
+                        &bills,
+                        &bill_dates,
+                        &mut deposit_traces,
+                        &mut bill_gap_credits.borrow_mut(),
+                    )?;
+                    if opening_charged_through_cell.get().is_some_and(|ct| ct > agreed) {
+                        opening_charged_through_cell.set(Some(earliest_drained_ps.unwrap_or(agreed)));
+                    }
+                    amort_opening_prin_reclass = checked_add_i64(
+                        amort_opening_prin_reclass,
+                        unnamed_to_prin,
+                        "amortOpeningPrinReclass",
+                    )?;
+                    amort_opening_int_remaining -= to_interest;
+                    running_loan_principal -= to_principal;
+                    total_paid_prin_running =
+                        checked_add_i64(total_paid_prin_running, to_principal, "totalPaidPrincipalCents")?;
+                    if to_principal > 0 {
+                        amort_prin_timeline.push((agreed, running_loan_principal));
+                    }
+                    if any_replaced_paid && q_pre_stub > 0 {
+                        let first_ps = bill_dates
+                            .iter()
+                            .take_while(|&&(_, dd)| dd <= agreed)
+                            .last()
+                            .map(|&(_, dd)| dd)
+                            .or_else(|| opening_charged_through_cell.get())
+                            .or_else(|| opening_parsed.as_ref().and_then(|po| po.current_period_start))
+                            .unwrap_or(schedule_start);
+                        if agreed > first_ps {
+                            let open_prin_before: i64 = bills
+                                .iter()
+                                .zip(bill_dates.iter())
+                                .filter(|(b, &(_, dd))| dd <= agreed && b.remaining_due_cents > 0)
+                                .map(|(b, _)| (b.scheduled_principal_cents - b.paid_principal_cents).max(0))
+                                .fold(0i64, i64::saturating_add);
+                            let new_freq_prin = (running_loan_principal - open_prin_before).max(0);
+                            let earlier_rates: Vec<(Ymd, i64)> = rate_overrides_m
+                                .iter()
+                                .copied()
+                                .filter(|&(rd, _)| rd <= agreed)
+                                .collect();
+                            let first_open = bill_dates.iter().position(|&(_, dd)| dd > agreed);
+                            let stub_after = cut_month(
+                                new_freq_prin,
+                                first_ps,
+                                agreed,
+                                first_open.map(|at| &bills[at]),
+                                first_open.is_some_and(|at| is_io_bill[at]),
+                            )?
+                            .interest(agreed, |balance, from, to| {
+                                accrue_across_rates_and_anchors(
+                                    balance,
+                                    from,
+                                    to,
+                                    effective_base_rate_m,
+                                    &earlier_rates,
+                                    input.convention,
+                                    input.rounding_mode,
+                                    effective_anchor_opt,
+                                    &anchor_schedule.borrow(),
+                                    ppy_u32,
+                                    None,
+                                    None,
+                                )
+                                .map(|(interest, _)| interest)
+                            })?;
+                            let pre_delta = q_pre_stub.saturating_sub(stub_after).max(0);
+                            if pre_delta > 0 {
+                                amort_opening_int_remaining = checked_add_i64(
+                                    amort_opening_int_remaining,
+                                    pre_delta,
+                                    "amortPreFreqPrepaidDelta",
+                                )?;
+                            }
+                        }
+                    }
+                }
+                if apply_frequency_up_to(
+                    d,
+                    false,
+                    &mut frequency_idx,
+                    running_loan_principal,
+                    &mut amort_opening_int_remaining,
+                    Some(&mut opening_deferred_int),
+                    set_aside_cents,
+                    None,
+                    &mut active_regular_pmt,
+                    &mut bills,
+                    &mut bill_dates,
+                    &mut deferred_carried_after,
+                    &mut next_bill_carried_after,
+                    &mut at_end_carried_after,
+                    &mut period_anchor_days,
+                    &mut is_io_bill,
+                    &mut post_last_bill_anchor,
+                    &mut active_sm_pair,
+                )? {
+                    opening_deferred_int_cell.set(opening_deferred_int);
+                    sm_pair_cell.set(active_sm_pair);
+                }
+            }};
+        }
+
         let mut dep_queue = init_dep_queue();
         loop {
             let pick_idx = dep_queue
@@ -19558,515 +19709,7 @@ fn evaluate_servicing_loan_inner(
                 });
                 if let Some(d) = next_lc.filter(|&d| next_rf.is_none_or(|ri| d < counts_on(ri))) {
                     amort_lc_idx += 1;
-
-                    let mut earliest_lc_d: Option<Ymd> = None;
-                    while am_mod_idx < bal_mods_as_of_snapshot.len()
-                        && bal_mods_as_of_snapshot[am_mod_idx].0 <= d
-                    {
-                        let (md, amt) = bal_mods_as_of_snapshot[am_mod_idx];
-                        am_mod_idx += 1;
-                        running_loan_principal =
-                            checked_add_i64(running_loan_principal, amt, "runningLoanPrincipalCents")?.max(0);
-                        amort_prin_timeline.push((md, running_loan_principal));
-                        earliest_lc_d = Some(earliest_lc_d.map_or(md, |e| e.min(md)));
-                        apply_bal_mod_to_amort_np(md, amt, &mut amort_post_near_payoff, &mut accrual_lines)?;
-                        if amt > 0 && running_loan_principal > 0 {
-                            let was_po = amort_paid_off || amort_settled_on.is_some() && running_loan_principal == amt;
-                            let po_prev = amort_settled_on.or(paid_off_date);
-                            amort_paid_off = false;
-                            paid_off_date = None;
-                            if was_po {
-                                if let Some(sd) = po_prev {
-                                    settled_on_any = settled_on_any.or(Some(sd));
-                                    reopened_on_any = Some(reopened_on_any.map_or(md, |e| e.max(md)));
-                                    rebuild_reopened_bills_after_payoff(
-                                        sd, md, amt, 0, true, false, active_regular_pmt,
-                                        input.billing_model, input.convention, input.rounding_mode,
-                                        use_anchor_for_conv, effective_first_anchor,
-                                        effective_base_rate_m, &rate_overrides_m, &anchor_schedule.borrow(),
-                                        &period_anchor_days, &period_freqs_cell.borrow(), &period_sm_pairs_cell.borrow(), active_freq_cell.get(),
-                                        active_sm_pair, false, &mut bills, &bill_dates,
-                                        &mut deposit_traces, &mut bill_reopen_due_floor, &rate_timeline,
-                                    )?;
-                                }
-                            }
-                        }
-                    }
-                    let prev_p_lc = running_loan_principal;
-                    apply_amort_forgive_up_to(
-                        d,
-                        false,
-                        &mut am_forgive_idx,
-                        &mut am_int_adj_idx,
-                        &mut running_loan_principal,
-                        total_paid_prin_running,
-                        &mut amort_opening_int_remaining,
-                        &mut amort_fee_pushed_int,
-                        &mut amort_io_overpaid_credit,
-                        &mut amort_forgiven_prin,
-                        &mut amort_forgiven_int,
-                        &mut amort_int_credit_to_prin,
-                        &mut set_aside_cents,
-                        &mut total_capitalized_principal_cents,
-                        &mut total_set_aside_from_principal_cents,
-                        &mut amort_unapplied_int_credit,
-                        &mut total_forgiven_cents,
-                        &mut amort_paid_off,
-                        &mut paid_off_date,
-                        &mut amort_post_near_payoff,
-                        &mut bills,
-                        &bill_dates,
-                        &deferred_carried_after,
-                        &next_bill_carried_after,
-                        &at_end_carried_after,
-                        &is_io_bill,
-                        &amort_prin_timeline,
-                        &mut dated_fees,
-                    )?;
-                    if amort_paid_off && amort_settled_on.is_none() {
-                        amort_settled_on = paid_off_date;
-                    }
-                    apply_amort_int_adjs_up_to(
-                        d,
-                        &mut am_int_adj_idx,
-                        &mut amort_opening_int_remaining,
-                        &mut amort_unapplied_int_credit,
-                        &mut running_loan_principal,
-                        &mut amort_int_credit_to_prin,
-                        &mut amort_post_near_payoff,
-                        total_paid_prin_running,
-                        amort_fee_pushed_int,
-                        amort_io_overpaid_credit,
-                        amort_forgiven_prin,
-                        set_aside_cents,
-                        total_capitalized_principal_cents,
-                        total_set_aside_from_principal_cents,
-                        &bills,
-                        &bill_dates,
-                        &deferred_carried_after,
-                        &next_bill_carried_after,
-                        &at_end_carried_after,
-                        &dated_fees,
-                        &is_io_bill,
-                        &amort_prin_timeline,
-                    )?;
-                    let _ = try_close_amort_by_credit_on(
-                        d, &mut running_loan_principal, total_paid_prin_running,
-                        &mut amort_opening_int_remaining, &mut amort_fee_pushed_int,
-                        &mut amort_io_overpaid_credit, amort_forgiven_prin, amort_int_credit_to_prin,
-                        &mut set_aside_cents, total_capitalized_principal_cents,
-                        total_set_aside_from_principal_cents, &mut amort_unapplied_int_credit,
-                        &mut unused_interest_credit_cents, &mut amort_paid_off, &mut paid_off_date,
-                        &mut amort_settled_on, &mut amort_post_near_payoff, &mut bills, &bill_dates,
-                        &deferred_carried_after, &next_bill_carried_after, &at_end_carried_after,
-                        &dated_fees, &is_io_bill, &mut amort_prin_timeline, &mut accrual_lines, &mut warnings,
-                    )?;
-                    apply_amort_cap_and_set_aside_up_to(
-                        d,
-                        false,
-                        &mut am_cap_idx,
-                        &mut am_sa_idx,
-                        &mut running_loan_principal,
-                        &mut amort_opening_int_remaining,
-                        &mut amort_fee_pushed_int,
-                        &mut set_aside_cents,
-                        &mut total_capitalized_principal_cents,
-                        &mut total_set_aside_from_principal_cents,
-                        &mut total_set_aside_from_interest_cents,
-                        &mut bills,
-                        &bill_dates,
-                        &mut dated_fees,
-                    )?;
-                    if running_loan_principal != prev_p_lc {
-                        amort_prin_timeline.push((d, running_loan_principal));
-                        earliest_lc_d = Some(earliest_lc_d.map_or(d, |e| e.min(d)));
-                    }
-                    if let Some(cd) = earliest_lc_d {
-                        let reclass_lc = refresh_io_bills(
-                            &amort_prin_timeline,
-                            Some(cd),
-                            true,
-                            &mut bills,
-                            &bill_dates,
-                            &mut deferred_carried_after,
-                            &mut next_bill_carried_after,
-                            &mut at_end_carried_after,
-                            &is_io_bill,
-                            &period_anchor_days,
-                        )?;
-                        apply_io_reclass(
-                            reclass_lc,
-                            &mut amort_fee_pushed_int,
-                            &mut amort_io_overpaid_credit,
-                        )?;
-                    }
-                    apply_re_age_up_to(
-                        d,
-                        &mut re_age_idx,
-                        &mut bills,
-                        &mut bill_dates,
-                        &mut deferred_carried_after,
-                        &mut next_bill_carried_after,
-                        &mut at_end_carried_after,
-                        &mut period_anchor_days,
-                        &mut is_io_bill,
-                        &mut warnings,
-                        post_last_bill_anchor,
-                        active_sm_pair,
-                    )?;
-                    let paid_before_lr = if input.billing_model == BillingModel::Amortized
-                        && live_recalc_idx < live_recalc_batches.len()
-                        && bills.iter().zip(bill_dates.iter()).any(|(b, &(_, bd))| bd > d && b.total_paid_cents > 0)
-                        && (set_aside_events.iter().any(|e| e.eff <= d)
-                            || add_to_principal_events.iter().any(|e| e.eff <= d)
-                            || forgive_events.iter().any(|e| e.0 <= d && e.2 > 0)
-                            || amort_int_credit_spilled_dates.borrow().iter().any(|&sd| sd <= d)
-                            || !amort_paid_ahead.borrow().is_empty())
-                    {
-                        Some(
-                            bills
-                                .iter()
-                                .map(|b| (b.scheduled_interest_cents, b.scheduled_principal_cents, b.paid_interest_cents, b.paid_principal_cents, b.paid_fees_cents))
-                                .collect::<Vec<_>>(),
-                        )
-                    } else {
-                        None
-                    };
-                    if !amort_paid_off && amort_post_near_payoff.is_none() {
-                        apply_live_recalc_up_to(
-                            d,
-                            false,
-                            &mut live_recalc_idx,
-                            &mut live_recalc_occurred,
-                            &mut active_regular_pmt,
-                            LiveRecalcContext {
-                                real_principal: running_loan_principal,
-                                interest_to: None,
-                                bal_mods_applied: am_mod_idx,
-                                cur_set_aside: set_aside_cents,
-                                future_unpaid_dated_fees: 0,
-                                future_opening_int: 0,
-                                future_int_credit: 0,
-                                dsi_carry: None,
-                            },
-                            &mut bills,
-                            &bill_dates,
-                            &mut deferred_carried_after,
-                            &mut next_bill_carried_after,
-                            &mut at_end_carried_after,
-                            &period_anchor_days,
-                            &is_io_bill,
-                        )?;
-                        if let Some(before) = paid_before_lr {
-                            let principal_before_interest = input.allocation_strategy == AllocationStrategy::CustomOrder
-                                && default_waterfall.iter().position(|b| b == "PRINCIPAL")
-                                    < default_waterfall.iter().position(|b| b == "INTEREST");
-                            let (net_dp, unnamed_dp) = reconcile_amort_paid_ahead_after_prin_move(
-                                d,
-                                &before,
-                                input.fees_count_toward_delinquency,
-                                principal_before_interest,
-                                &mut bills,
-                                &bill_dates,
-                                &mut deposit_traces,
-                                &mut total_overpayment_cents,
-                            )?;
-                            amort_opening_prin_reclass = checked_add_i64(
-                                amort_opening_prin_reclass,
-                                unnamed_dp,
-                                "amortOpeningPrinReclass",
-                            )?;
-                            if net_dp != 0 {
-                                running_loan_principal = (running_loan_principal - net_dp).max(0);
-                                total_paid_prin_running = (total_paid_prin_running + net_dp).max(0);
-                                amort_prin_timeline.push((d, running_loan_principal));
-                            }
-                        }
-                    }
-                    if amort_fee_pushed_int > 0
-                        && (modify_events.get(modify_idx).is_some_and(|e| e.eff <= d)
-                            || frequency_events.get(frequency_idx).is_some_and(|e| e.eff <= d))
-                    {
-                        amort_opening_int_remaining = checked_add_i64(
-                            amort_opening_int_remaining,
-                            amort_fee_pushed_int,
-                            "modifyFeePushedInt",
-                        )?;
-                        amort_fee_pushed_int = 0;
-                    }
-                    if modify_idx < modify_events.len()
-                        && modify_events[modify_idx].eff <= d
-                        && !modify_settled_cell.borrow()[modify_idx]
-                    {
-                        let q_pre = compute_amortized_payoff_as_of(
-                            &waived_skip_intervals.borrow(),
-                            d,
-                            schedule_start,
-                            opening_charged_through_cell.get(),
-                            opening_stub_opt,
-                            opening_split_opt,
-            &opening_prepaid_periods.borrow(),
-                            initial_balance,
-                            amort_opening_int_remaining,
-                            amort_fee_pushed_int,
-                            amort_io_overpaid_credit,
-                            &bal_mods_as_of_snapshot,
-                            total_paid_prin_running,
-                            amort_forgiven_prin,
-                            amort_int_credit_to_prin,
-                            set_aside_cents,
-                            total_capitalized_principal_cents,
-                            total_set_aside_from_principal_cents,
-                            amort_unapplied_int_credit,
-                            &principal_moves.borrow(),
-                            &amort_refund_moves.borrow(),
-                            &bills,
-                            &bill_dates,
-                            &deferred_carried_after,
-                            &next_bill_carried_after,
-                            &at_end_carried_after,
-                            opening_deferred_int_cell.get(),
-                            opening_next_bill_int,
-                            opening_at_end_int,
-                            &dated_fees,
-                            effective_base_rate_m,
-                            &rate_overrides_m,
-                            input.convention,
-                            input.rounding_mode,
-                            effective_anchor_opt,
-                            &anchor_schedule.borrow(),
-                            ppy_u32,
-                            &is_io_bill,
-                            &amort_prin_timeline,
-                            Some(&mut accrual_lines),
-                        )?;
-                        if q_pre.stub_earned > 0 {
-                            amort_opening_int_remaining = checked_add_i64(
-                                amort_opening_int_remaining,
-                                q_pre.stub_earned,
-                                "amortPreModifyStub",
-                            )?;
-                        }
-                    }
-                    if let Some(agreed) = modify_events.get(modify_idx).map(|e| e.eff).filter(|&e| e <= d) {
-                        let (to_interest, to_principal, unnamed_to_prin) = release_payments_on_replaced_bills(
-                            agreed,
-                            running_loan_principal,
-                            Some(amort_opening_int_remaining),
-                            Some(&mut opening_prepaid_periods.borrow_mut()),
-                            &bills,
-                            &bill_dates,
-                            &mut deposit_traces,
-                            &mut bill_gap_credits.borrow_mut(),
-                        )?;
-                        if opening_charged_through_cell.get().is_some_and(|ct| ct > agreed) {
-                            opening_charged_through_cell.set(Some(agreed));
-                        }
-                        amort_opening_prin_reclass = checked_add_i64(
-                            amort_opening_prin_reclass,
-                            unnamed_to_prin,
-                            "amortOpeningPrinReclass",
-                        )?;
-                        amort_opening_int_remaining -= to_interest;
-                        running_loan_principal -= to_principal;
-                        total_paid_prin_running =
-                            checked_add_i64(total_paid_prin_running, to_principal, "totalPaidPrincipalCents")?;
-                        if to_principal > 0 {
-                            amort_prin_timeline.push((agreed, running_loan_principal));
-                        }
-                    }
-                    apply_modify_up_to(
-                        d,
-                        false,
-                        &mut modify_idx,
-                        &mut running_loan_principal,
-                        &mut amort_opening_int_remaining,
-                        None,
-                        Some(&mut opening_deferred_int),
-                        &mut set_aside_cents,
-                        &mut total_forgiven_cents,
-                        &mut total_capitalized_principal_cents,
-                        &mut total_set_aside_from_principal_cents,
-                        &mut total_set_aside_from_interest_cents,
-                        &mut active_regular_pmt,
-                        &mut bills,
-                        &mut bill_dates,
-                        &mut deferred_carried_after,
-                        &mut next_bill_carried_after,
-                        &mut at_end_carried_after,
-                        &mut period_anchor_days,
-                        &mut is_io_bill,
-                        &mut modifications_records,
-                        &mut post_last_bill_anchor,
-                        &mut active_sm_pair,
-                    )?;
-                    opening_deferred_int_cell.set(opening_deferred_int);
-                    sm_pair_cell.set(active_sm_pair);
-                    if let Some(agreed) = frequency_events.get(frequency_idx).map(|e| e.eff).filter(|&e| e <= d) {
-                        let any_replaced_paid = bills
-                            .iter()
-                            .zip(bill_dates.iter())
-                            .any(|(b, &(_, dd))| dd > agreed && b.total_paid_cents > 0)
-                            || opening_prepaid_periods.borrow().iter().any(|&(_, dd, _, pi)| dd > agreed && pi > 0);
-                        let earliest_drained_ps = opening_prepaid_periods
-                            .borrow()
-                            .iter()
-                            .filter(|&&(_, dd, _, _)| dd > agreed)
-                            .map(|&(ps, _, _, _)| ps)
-                            .min();
-                        let q_pre_stub = if any_replaced_paid {
-                            compute_amortized_payoff_as_of(
-                                &waived_skip_intervals.borrow(),
-                                agreed,
-                                schedule_start,
-                                opening_charged_through_cell.get(),
-                                opening_stub_opt,
-                                opening_split_opt,
-                                &opening_prepaid_periods.borrow(),
-                                initial_balance,
-                                amort_opening_int_remaining,
-                                amort_fee_pushed_int,
-                                amort_io_overpaid_credit,
-                                &bal_mods_as_of_snapshot,
-                                total_paid_prin_running,
-                                amort_forgiven_prin,
-                                amort_int_credit_to_prin,
-                                set_aside_cents,
-                                total_capitalized_principal_cents,
-                                total_set_aside_from_principal_cents,
-                                amort_unapplied_int_credit,
-                                &principal_moves.borrow(),
-                                &amort_refund_moves.borrow(),
-                                &bills,
-                                &bill_dates,
-                                &deferred_carried_after,
-                                &next_bill_carried_after,
-                                &at_end_carried_after,
-                                opening_deferred_int_cell.get(),
-                                opening_next_bill_int,
-                                opening_at_end_int,
-                                &dated_fees,
-                                effective_base_rate_m,
-                                &rate_overrides_m,
-                                input.convention,
-                                input.rounding_mode,
-                                effective_anchor_opt,
-                                &anchor_schedule.borrow(),
-                                ppy_u32,
-                                &is_io_bill,
-                                &amort_prin_timeline,
-                                None,
-                            )?
-                            .stub_earned
-                        } else {
-                            0
-                        };
-                        let (to_interest, to_principal, unnamed_to_prin) = release_payments_on_replaced_bills(
-                            agreed,
-                            running_loan_principal,
-                            Some(amort_opening_int_remaining),
-                            Some(&mut opening_prepaid_periods.borrow_mut()),
-                            &bills,
-                            &bill_dates,
-                            &mut deposit_traces,
-                            &mut bill_gap_credits.borrow_mut(),
-                        )?;
-                        if opening_charged_through_cell.get().is_some_and(|ct| ct > agreed) {
-                            opening_charged_through_cell.set(Some(earliest_drained_ps.unwrap_or(agreed)));
-                        }
-                        amort_opening_prin_reclass = checked_add_i64(
-                            amort_opening_prin_reclass,
-                            unnamed_to_prin,
-                            "amortOpeningPrinReclass",
-                        )?;
-                        amort_opening_int_remaining -= to_interest;
-                        running_loan_principal -= to_principal;
-                        total_paid_prin_running =
-                            checked_add_i64(total_paid_prin_running, to_principal, "totalPaidPrincipalCents")?;
-                        if to_principal > 0 {
-                            amort_prin_timeline.push((agreed, running_loan_principal));
-                        }
-                        if any_replaced_paid && q_pre_stub > 0 {
-                            let first_ps = bill_dates
-                                .iter()
-                                .take_while(|&&(_, dd)| dd <= agreed)
-                                .last()
-                                .map(|&(_, dd)| dd)
-                                .or_else(|| opening_charged_through_cell.get())
-                                .or_else(|| opening_parsed.as_ref().and_then(|po| po.current_period_start))
-                                .unwrap_or(schedule_start);
-                            if agreed > first_ps {
-                                let open_prin_before: i64 = bills
-                                    .iter()
-                                    .zip(bill_dates.iter())
-                                    .filter(|(b, &(_, dd))| dd <= agreed && b.remaining_due_cents > 0)
-                                    .map(|(b, _)| (b.scheduled_principal_cents - b.paid_principal_cents).max(0))
-                                    .fold(0i64, i64::saturating_add);
-                                let new_freq_prin = (running_loan_principal - open_prin_before).max(0);
-                                let earlier_rates: Vec<(Ymd, i64)> = rate_overrides_m
-                                    .iter()
-                                    .copied()
-                                    .filter(|&(rd, _)| rd <= agreed)
-                                    .collect();
-                                let first_open = bill_dates.iter().position(|&(_, dd)| dd > agreed);
-                                let stub_after = cut_month(
-                                    new_freq_prin,
-                                    first_ps,
-                                    agreed,
-                                    first_open.map(|at| &bills[at]),
-                                    first_open.is_some_and(|at| is_io_bill[at]),
-                                )?
-                                .interest(agreed, |balance, from, to| {
-                                    accrue_across_rates_and_anchors(
-                                        balance,
-                                        from,
-                                        to,
-                                        effective_base_rate_m,
-                                        &earlier_rates,
-                                        input.convention,
-                                        input.rounding_mode,
-                                        effective_anchor_opt,
-                                        &anchor_schedule.borrow(),
-                                        ppy_u32,
-                                        None,
-                                        None,
-                                    )
-                                    .map(|(interest, _)| interest)
-                                })?;
-                                let pre_delta = q_pre_stub.saturating_sub(stub_after).max(0);
-                                if pre_delta > 0 {
-                                    amort_opening_int_remaining = checked_add_i64(
-                                        amort_opening_int_remaining,
-                                        pre_delta,
-                                        "amortPreFreqPrepaidDelta",
-                                    )?;
-                                }
-                            }
-                        }
-                    }
-                    if apply_frequency_up_to(
-                        d,
-                        false,
-                        &mut frequency_idx,
-                        running_loan_principal,
-                        &mut amort_opening_int_remaining,
-                        Some(&mut opening_deferred_int),
-                        set_aside_cents,
-                        None,
-                        &mut active_regular_pmt,
-                        &mut bills,
-                        &mut bill_dates,
-                        &mut deferred_carried_after,
-                        &mut next_bill_carried_after,
-                        &mut at_end_carried_after,
-                        &mut period_anchor_days,
-                        &mut is_io_bill,
-                        &mut post_last_bill_anchor,
-                        &mut active_sm_pair,
-                    )? {
-                        opening_deferred_int_cell.set(opening_deferred_int);
-                        sm_pair_cell.set(active_sm_pair);
-                    }
+                    run_amort_lifecycle_day!(d, false);
                 } else if let Some(ri) = next_rf {
                     processed_fwd_refund[ri] = true;
 
@@ -22069,537 +21712,7 @@ fn evaluate_servicing_loan_inner(
                 .filter(|&d| d <= snapshot);
             if let Some(d) = next_lc.filter(|&d| next_rf.is_none_or(|ri| d < counts_on(ri))) {
                 amort_lc_idx += 1;
-
-                let mut earliest_lc2_d: Option<Ymd> = None;
-                while am_mod_idx < bal_mods_as_of_snapshot.len()
-                    && bal_mods_as_of_snapshot[am_mod_idx].0 <= d
-                {
-                    let (md, amt) = bal_mods_as_of_snapshot[am_mod_idx];
-                    am_mod_idx += 1;
-                    running_loan_principal =
-                        checked_add_i64(running_loan_principal, amt, "runningLoanPrincipalCents")?.max(0);
-                    amort_prin_timeline.push((md, running_loan_principal));
-                    earliest_lc2_d = Some(earliest_lc2_d.map_or(md, |e| e.min(md)));
-                    apply_bal_mod_to_amort_np(md, amt, &mut amort_post_near_payoff, &mut accrual_lines)?;
-                    if amt > 0 && running_loan_principal > 0 {
-                        let was_po = amort_paid_off || amort_settled_on.is_some() && running_loan_principal == amt;
-                        let po_prev = amort_settled_on.or(paid_off_date);
-                        amort_paid_off = false;
-                        paid_off_date = None;
-                        if was_po {
-                            if let Some(sd) = po_prev {
-                                settled_on_any = settled_on_any.or(Some(sd));
-                                reopened_on_any = Some(reopened_on_any.map_or(md, |e| e.max(md)));
-                                rebuild_reopened_bills_after_payoff(
-                                    sd, md, amt, 0, true, false, active_regular_pmt,
-                                    input.billing_model, input.convention, input.rounding_mode,
-                                    use_anchor_for_conv, effective_first_anchor,
-                                    effective_base_rate_m, &rate_overrides_m, &anchor_schedule.borrow(),
-                                    &period_anchor_days, &period_freqs_cell.borrow(), &period_sm_pairs_cell.borrow(), active_freq_cell.get(),
-                                    active_sm_pair, false, &mut bills, &bill_dates,
-                                    &mut deposit_traces, &mut bill_reopen_due_floor, &rate_timeline,
-                                )?;
-                            }
-                        }
-                    }
-                }
-                let prev_p_lc2 = running_loan_principal;
-                apply_amort_forgive_up_to(
-                    d,
-                    false,
-                    &mut am_forgive_idx,
-                    &mut am_int_adj_idx,
-                    &mut running_loan_principal,
-                    total_paid_prin_running,
-                    &mut amort_opening_int_remaining,
-                    &mut amort_fee_pushed_int,
-                    &mut amort_io_overpaid_credit,
-                    &mut amort_forgiven_prin,
-                    &mut amort_forgiven_int,
-                    &mut amort_int_credit_to_prin,
-                    &mut set_aside_cents,
-                    &mut total_capitalized_principal_cents,
-                    &mut total_set_aside_from_principal_cents,
-                    &mut amort_unapplied_int_credit,
-                    &mut total_forgiven_cents,
-                    &mut amort_paid_off,
-                    &mut paid_off_date,
-                    &mut amort_post_near_payoff,
-                    &mut bills,
-                    &bill_dates,
-                    &deferred_carried_after,
-                    &next_bill_carried_after,
-                    &at_end_carried_after,
-                    &is_io_bill,
-                    &amort_prin_timeline,
-                    &mut dated_fees,
-                )?;
-                if amort_paid_off && amort_settled_on.is_none() {
-                    amort_settled_on = paid_off_date;
-                }
-                apply_amort_int_adjs_up_to(
-                    d,
-                    &mut am_int_adj_idx,
-                    &mut amort_opening_int_remaining,
-                    &mut amort_unapplied_int_credit,
-                    &mut running_loan_principal,
-                    &mut amort_int_credit_to_prin,
-                    &mut amort_post_near_payoff,
-                    total_paid_prin_running,
-                    amort_fee_pushed_int,
-                    amort_io_overpaid_credit,
-                    amort_forgiven_prin,
-                    set_aside_cents,
-                    total_capitalized_principal_cents,
-                    total_set_aside_from_principal_cents,
-                    &bills,
-                    &bill_dates,
-                    &deferred_carried_after,
-                    &next_bill_carried_after,
-                    &at_end_carried_after,
-                    &dated_fees,
-                    &is_io_bill,
-                    &amort_prin_timeline,
-                )?;
-                let _ = try_close_amort_by_credit_on(
-                    d, &mut running_loan_principal, total_paid_prin_running,
-                    &mut amort_opening_int_remaining, &mut amort_fee_pushed_int,
-                    &mut amort_io_overpaid_credit, amort_forgiven_prin, amort_int_credit_to_prin,
-                    &mut set_aside_cents, total_capitalized_principal_cents,
-                    total_set_aside_from_principal_cents, &mut amort_unapplied_int_credit,
-                    &mut unused_interest_credit_cents, &mut amort_paid_off, &mut paid_off_date,
-                    &mut amort_settled_on, &mut amort_post_near_payoff, &mut bills, &bill_dates,
-                    &deferred_carried_after, &next_bill_carried_after, &at_end_carried_after,
-                    &dated_fees, &is_io_bill, &mut amort_prin_timeline, &mut accrual_lines, &mut warnings,
-                )?;
-                apply_amort_cap_and_set_aside_up_to(
-                    d,
-                    false,
-                    &mut am_cap_idx,
-                    &mut am_sa_idx,
-                    &mut running_loan_principal,
-                    &mut amort_opening_int_remaining,
-                    &mut amort_fee_pushed_int,
-                    &mut set_aside_cents,
-                    &mut total_capitalized_principal_cents,
-                    &mut total_set_aside_from_principal_cents,
-                    &mut total_set_aside_from_interest_cents,
-                    &mut bills,
-                    &bill_dates,
-                    &mut dated_fees,
-                )?;
-                if running_loan_principal != prev_p_lc2 {
-                    amort_prin_timeline.push((d, running_loan_principal));
-                    earliest_lc2_d = Some(earliest_lc2_d.map_or(d, |e| e.min(d)));
-                }
-                if let Some(cd) = earliest_lc2_d {
-                    let reclass_lc2 = refresh_io_bills(
-                        &amort_prin_timeline,
-                        Some(cd),
-                        true,
-                        &mut bills,
-                        &bill_dates,
-                        &mut deferred_carried_after,
-                        &mut next_bill_carried_after,
-                        &mut at_end_carried_after,
-                        &is_io_bill,
-                        &period_anchor_days,
-                    )?;
-                    apply_io_reclass(
-                        reclass_lc2,
-                        &mut amort_fee_pushed_int,
-                        &mut amort_io_overpaid_credit,
-                    )?;
-                }
-                apply_re_age_up_to(
-                    d,
-                    &mut re_age_idx,
-                    &mut bills,
-                    &mut bill_dates,
-                    &mut deferred_carried_after,
-                    &mut next_bill_carried_after,
-                    &mut at_end_carried_after,
-                    &mut period_anchor_days,
-                    &mut is_io_bill,
-                    &mut warnings,
-                    post_last_bill_anchor,
-                    active_sm_pair,
-                )?;
-                let paid_before_lr2 = if input.billing_model == BillingModel::Amortized
-                    && live_recalc_idx < live_recalc_batches.len()
-                    && bills.iter().zip(bill_dates.iter()).any(|(b, &(_, bd))| bd > d && b.total_paid_cents > 0)
-                    && (set_aside_events.iter().any(|e| e.eff <= d)
-                        || add_to_principal_events.iter().any(|e| e.eff <= d)
-                        || forgive_events.iter().any(|e| e.0 <= d && e.2 > 0)
-                        || amort_int_credit_spilled_dates.borrow().iter().any(|&sd| sd <= d)
-                        || !amort_paid_ahead.borrow().is_empty())
-                {
-                    Some(
-                        bills
-                            .iter()
-                            .map(|b| (b.scheduled_interest_cents, b.scheduled_principal_cents, b.paid_interest_cents, b.paid_principal_cents, b.paid_fees_cents))
-                            .collect::<Vec<_>>(),
-                    )
-                } else {
-                    None
-                };
-                if !amort_paid_off && amort_post_near_payoff.is_none() {
-                    let dated_fees_at_d: i64 = if d == snapshot
-                        && default_waterfall.first().is_some_and(|b| b == "FEES")
-                        && !input.fees_count_toward_delinquency
-                    {
-                        dated_fees
-                            .iter()
-                            .filter(|df| {
-                                df.effective_date <= d && df.waived_date.is_none_or(|w| d < w)
-                            })
-                            .map(|df| (df.amount_cents - df.paid_cents).max(0))
-                            .sum()
-                    } else {
-                        0
-                    };
-                    apply_live_recalc_up_to(
-                        d,
-                        false,
-                        &mut live_recalc_idx,
-                        &mut live_recalc_occurred,
-                        &mut active_regular_pmt,
-                        LiveRecalcContext {
-                            real_principal: running_loan_principal,
-                            interest_to: None,
-                            bal_mods_applied: am_mod_idx,
-                            cur_set_aside: set_aside_cents,
-                            future_unpaid_dated_fees: dated_fees_at_d,
-                            future_opening_int: if d == snapshot {
-                                amort_opening_int_remaining.max(0)
-                            } else {
-                                0
-                            },
-                            future_int_credit: if d == snapshot {
-                                amort_unapplied_int_credit.max(0)
-                            } else {
-                                0
-                            },
-                            dsi_carry: None,
-                        },
-                        &mut bills,
-                        &bill_dates,
-                        &mut deferred_carried_after,
-                        &mut next_bill_carried_after,
-                        &mut at_end_carried_after,
-                        &period_anchor_days,
-                        &is_io_bill,
-                    )?;
-                    if let Some(before) = paid_before_lr2 {
-                        let principal_before_interest = input.allocation_strategy == AllocationStrategy::CustomOrder
-                            && default_waterfall.iter().position(|b| b == "PRINCIPAL")
-                                < default_waterfall.iter().position(|b| b == "INTEREST");
-                        let (net_dp, unnamed_dp) = reconcile_amort_paid_ahead_after_prin_move(
-                            d,
-                            &before,
-                            input.fees_count_toward_delinquency,
-                            principal_before_interest,
-                            &mut bills,
-                            &bill_dates,
-                            &mut deposit_traces,
-                            &mut total_overpayment_cents,
-                        )?;
-                        amort_opening_prin_reclass = checked_add_i64(
-                            amort_opening_prin_reclass,
-                            unnamed_dp,
-                            "amortOpeningPrinReclass",
-                        )?;
-                        if net_dp != 0 {
-                            running_loan_principal = (running_loan_principal - net_dp).max(0);
-                            total_paid_prin_running = (total_paid_prin_running + net_dp).max(0);
-                            amort_prin_timeline.push((d, running_loan_principal));
-                        }
-                    }
-                }
-                if amort_fee_pushed_int > 0
-                    && (modify_events.get(modify_idx).is_some_and(|e| e.eff <= d)
-                        || frequency_events.get(frequency_idx).is_some_and(|e| e.eff <= d))
-                {
-                    amort_opening_int_remaining = checked_add_i64(
-                        amort_opening_int_remaining,
-                        amort_fee_pushed_int,
-                        "modifyFeePushedInt",
-                    )?;
-                    amort_fee_pushed_int = 0;
-                }
-                if modify_idx < modify_events.len()
-                    && modify_events[modify_idx].eff <= d
-                    && !modify_settled_cell.borrow()[modify_idx]
-                {
-                    let q_pre = compute_amortized_payoff_as_of(
-                        &waived_skip_intervals.borrow(),
-                        d,
-                        schedule_start,
-                        opening_charged_through_cell.get(),
-                        opening_stub_opt,
-                        opening_split_opt,
-            &opening_prepaid_periods.borrow(),
-                        initial_balance,
-                        amort_opening_int_remaining,
-                        amort_fee_pushed_int,
-                        amort_io_overpaid_credit,
-                        &bal_mods_as_of_snapshot,
-                        total_paid_prin_running,
-                        amort_forgiven_prin,
-                        amort_int_credit_to_prin,
-                        set_aside_cents,
-                        total_capitalized_principal_cents,
-                        total_set_aside_from_principal_cents,
-                        amort_unapplied_int_credit,
-                        &principal_moves.borrow(),
-                        &amort_refund_moves.borrow(),
-                        &bills,
-                        &bill_dates,
-                        &deferred_carried_after,
-                        &next_bill_carried_after,
-                        &at_end_carried_after,
-                        opening_deferred_int_cell.get(),
-                        opening_next_bill_int,
-                        opening_at_end_int,
-                        &dated_fees,
-                        effective_base_rate_m,
-                        &rate_overrides_m,
-                        input.convention,
-                        input.rounding_mode,
-                        effective_anchor_opt,
-                        &anchor_schedule.borrow(),
-                        ppy_u32,
-                        &is_io_bill,
-                        &amort_prin_timeline,
-                        Some(&mut accrual_lines),
-                    )?;
-                    if q_pre.stub_earned > 0 {
-                        amort_opening_int_remaining = checked_add_i64(
-                            amort_opening_int_remaining,
-                            q_pre.stub_earned,
-                            "amortPreModifyStub",
-                        )?;
-                    }
-                }
-                if let Some(agreed) = modify_events.get(modify_idx).map(|e| e.eff).filter(|&e| e <= d) {
-                    let (to_interest, to_principal, unnamed_to_prin) = release_payments_on_replaced_bills(
-                        agreed,
-                        running_loan_principal,
-                        Some(amort_opening_int_remaining),
-                        Some(&mut opening_prepaid_periods.borrow_mut()),
-                        &bills,
-                        &bill_dates,
-                        &mut deposit_traces,
-                        &mut bill_gap_credits.borrow_mut(),
-                    )?;
-                    if opening_charged_through_cell.get().is_some_and(|ct| ct > agreed) {
-                        opening_charged_through_cell.set(Some(agreed));
-                    }
-                    amort_opening_prin_reclass = checked_add_i64(
-                        amort_opening_prin_reclass,
-                        unnamed_to_prin,
-                        "amortOpeningPrinReclass",
-                    )?;
-                    amort_opening_int_remaining -= to_interest;
-                    running_loan_principal -= to_principal;
-                    total_paid_prin_running =
-                        checked_add_i64(total_paid_prin_running, to_principal, "totalPaidPrincipalCents")?;
-                    if to_principal > 0 {
-                        amort_prin_timeline.push((agreed, running_loan_principal));
-                    }
-                }
-                apply_modify_up_to(
-                    d,
-                    false,
-                    &mut modify_idx,
-                    &mut running_loan_principal,
-                    &mut amort_opening_int_remaining,
-                    None,
-                    Some(&mut opening_deferred_int),
-                    &mut set_aside_cents,
-                    &mut total_forgiven_cents,
-                    &mut total_capitalized_principal_cents,
-                    &mut total_set_aside_from_principal_cents,
-                    &mut total_set_aside_from_interest_cents,
-                    &mut active_regular_pmt,
-                    &mut bills,
-                    &mut bill_dates,
-                    &mut deferred_carried_after,
-                    &mut next_bill_carried_after,
-                    &mut at_end_carried_after,
-                    &mut period_anchor_days,
-                    &mut is_io_bill,
-                    &mut modifications_records,
-                    &mut post_last_bill_anchor,
-                    &mut active_sm_pair,
-                )?;
-                opening_deferred_int_cell.set(opening_deferred_int);
-                sm_pair_cell.set(active_sm_pair);
-                if let Some(agreed) = frequency_events.get(frequency_idx).map(|e| e.eff).filter(|&e| e <= d) {
-                    let any_replaced_paid = bills
-                        .iter()
-                        .zip(bill_dates.iter())
-                        .any(|(b, &(_, dd))| dd > agreed && b.total_paid_cents > 0)
-                        || opening_prepaid_periods.borrow().iter().any(|&(_, dd, _, pi)| dd > agreed && pi > 0);
-                    let earliest_drained_ps = opening_prepaid_periods
-                        .borrow()
-                        .iter()
-                        .filter(|&&(_, dd, _, _)| dd > agreed)
-                        .map(|&(ps, _, _, _)| ps)
-                        .min();
-                    let q_pre_stub = if any_replaced_paid {
-                        compute_amortized_payoff_as_of(
-                            &waived_skip_intervals.borrow(),
-                            agreed,
-                            schedule_start,
-                            opening_charged_through_cell.get(),
-                            opening_stub_opt,
-                            opening_split_opt,
-                            &opening_prepaid_periods.borrow(),
-                            initial_balance,
-                            amort_opening_int_remaining,
-                            amort_fee_pushed_int,
-                            amort_io_overpaid_credit,
-                            &bal_mods_as_of_snapshot,
-                            total_paid_prin_running,
-                            amort_forgiven_prin,
-                            amort_int_credit_to_prin,
-                            set_aside_cents,
-                            total_capitalized_principal_cents,
-                            total_set_aside_from_principal_cents,
-                            amort_unapplied_int_credit,
-                            &principal_moves.borrow(),
-                            &amort_refund_moves.borrow(),
-                            &bills,
-                            &bill_dates,
-                            &deferred_carried_after,
-                            &next_bill_carried_after,
-                            &at_end_carried_after,
-                            opening_deferred_int_cell.get(),
-                            opening_next_bill_int,
-                            opening_at_end_int,
-                            &dated_fees,
-                            effective_base_rate_m,
-                            &rate_overrides_m,
-                            input.convention,
-                            input.rounding_mode,
-                            effective_anchor_opt,
-                            &anchor_schedule.borrow(),
-                            ppy_u32,
-                            &is_io_bill,
-                            &amort_prin_timeline,
-                            None,
-                        )?
-                        .stub_earned
-                    } else {
-                        0
-                    };
-                    let (to_interest, to_principal, unnamed_to_prin) = release_payments_on_replaced_bills(
-                        agreed,
-                        running_loan_principal,
-                        Some(amort_opening_int_remaining),
-                        Some(&mut opening_prepaid_periods.borrow_mut()),
-                        &bills,
-                        &bill_dates,
-                        &mut deposit_traces,
-                        &mut bill_gap_credits.borrow_mut(),
-                    )?;
-                    if opening_charged_through_cell.get().is_some_and(|ct| ct > agreed) {
-                        opening_charged_through_cell.set(Some(earliest_drained_ps.unwrap_or(agreed)));
-                    }
-                    amort_opening_prin_reclass = checked_add_i64(
-                        amort_opening_prin_reclass,
-                        unnamed_to_prin,
-                        "amortOpeningPrinReclass",
-                    )?;
-                    amort_opening_int_remaining -= to_interest;
-                    running_loan_principal -= to_principal;
-                    total_paid_prin_running =
-                        checked_add_i64(total_paid_prin_running, to_principal, "totalPaidPrincipalCents")?;
-                    if to_principal > 0 {
-                        amort_prin_timeline.push((agreed, running_loan_principal));
-                    }
-                    if any_replaced_paid && q_pre_stub > 0 {
-                        let first_ps = bill_dates
-                            .iter()
-                            .take_while(|&&(_, dd)| dd <= agreed)
-                            .last()
-                            .map(|&(_, dd)| dd)
-                            .or_else(|| opening_charged_through_cell.get())
-                            .or_else(|| opening_parsed.as_ref().and_then(|po| po.current_period_start))
-                            .unwrap_or(schedule_start);
-                        if agreed > first_ps {
-                            let open_prin_before: i64 = bills
-                                .iter()
-                                .zip(bill_dates.iter())
-                                .filter(|(b, &(_, dd))| dd <= agreed && b.remaining_due_cents > 0)
-                                .map(|(b, _)| (b.scheduled_principal_cents - b.paid_principal_cents).max(0))
-                                .fold(0i64, i64::saturating_add);
-                            let new_freq_prin = (running_loan_principal - open_prin_before).max(0);
-                            let earlier_rates: Vec<(Ymd, i64)> = rate_overrides_m
-                                .iter()
-                                .copied()
-                                .filter(|&(rd, _)| rd <= agreed)
-                                .collect();
-                            let first_open = bill_dates.iter().position(|&(_, dd)| dd > agreed);
-                            let stub_after = cut_month(
-                                new_freq_prin,
-                                first_ps,
-                                agreed,
-                                first_open.map(|at| &bills[at]),
-                                first_open.is_some_and(|at| is_io_bill[at]),
-                            )?
-                            .interest(agreed, |balance, from, to| {
-                                accrue_across_rates_and_anchors(
-                                    balance,
-                                    from,
-                                    to,
-                                    effective_base_rate_m,
-                                    &earlier_rates,
-                                    input.convention,
-                                    input.rounding_mode,
-                                    effective_anchor_opt,
-                                    &anchor_schedule.borrow(),
-                                    ppy_u32,
-                                    None,
-                                    None,
-                                )
-                                .map(|(interest, _)| interest)
-                            })?;
-                            let pre_delta = q_pre_stub.saturating_sub(stub_after).max(0);
-                            if pre_delta > 0 {
-                                amort_opening_int_remaining = checked_add_i64(
-                                    amort_opening_int_remaining,
-                                    pre_delta,
-                                    "amortPreFreqPrepaidDelta",
-                                )?;
-                            }
-                        }
-                    }
-                }
-                if apply_frequency_up_to(
-                    d,
-                    false,
-                    &mut frequency_idx,
-                    running_loan_principal,
-                    &mut amort_opening_int_remaining,
-                    Some(&mut opening_deferred_int),
-                    set_aside_cents,
-                    None,
-                    &mut active_regular_pmt,
-                    &mut bills,
-                    &mut bill_dates,
-                    &mut deferred_carried_after,
-                    &mut next_bill_carried_after,
-                    &mut at_end_carried_after,
-                    &mut period_anchor_days,
-                    &mut is_io_bill,
-                    &mut post_last_bill_anchor,
-                    &mut active_sm_pair,
-                )? {
-                    opening_deferred_int_cell.set(opening_deferred_int);
-                    sm_pair_cell.set(active_sm_pair);
-                }
+                run_amort_lifecycle_day!(d, true);
             } else if let Some(ri) = next_rf {
                 processed_fwd_refund[ri] = true;
 
@@ -25358,22 +24471,7 @@ fn evaluate_servicing_loan_inner(
                         0
                     } else {
                         let forced_by_days = mob_forced_by_days.borrow().contains(&bills[bill_idx].bill_no);
-                        let (has_mid_split, rate_m, eff_rates) = mob_period_rate_plan(
-                            &rate_timeline,
-                            &rate_overrides_m,
-                            effective_base_rate_m,
-                            proj_cursor,
-                            due_d,
-                            mob_period_by_days_proj,
-                            None,
-                        );
-                        let is_whole_standard = pf.is_whole_period(
-                            proj_cursor,
-                            due_d,
-                            anc,
-                            period_sm_pairs_cell.borrow().get(bill_idx).copied().unwrap_or(active_sm_pair),
-                        );
-                        let mut mob_i0_mods: Vec<(Ymd, i64)> = if i == 0 && snapshot > proj_cursor && snapshot < due_d {
+                        let mob_i0_mods: Vec<(Ymd, i64)> = if i == 0 && snapshot > proj_cursor && snapshot < due_d {
                             let mut v: Vec<(Ymd, i64)> = principal_moves
                                 .borrow()
                                 .iter()
@@ -25396,17 +24494,7 @@ fn evaluate_servicing_loan_inner(
                                     }
                                 }
                             }
-                            v.sort_by_key(|&(d, _)| d);
-                            let mut net: Vec<(Ymd, i64)> = Vec::with_capacity(v.len());
-                            for (d, a) in v {
-                                if let Some(last) = net.last_mut().filter(|(ld, _)| *ld == d) {
-                                    last.1 = checked_add_i64(last.1, a, "projMobNetModCents")?;
-                                } else {
-                                    net.push((d, a));
-                                }
-                            }
-                            net.retain(|&(_, a)| a != 0);
-                            net
+                            net_dated_deltas(v, "projMobNetModCents")?
                         } else {
                             Vec::new()
                         };
@@ -25415,142 +24503,45 @@ fn evaluate_servicing_loan_inner(
                                 let sd = Ymd::parse(po.op.current_period_split_date.as_deref()?)?;
                                 let pre_int = po.op.current_period_pre_split_interest_cents?;
                                 let anchor = opening_charged_through_cell.get().or(po.current_period_start).unwrap_or(schedule_start);
-                                (proj_cursor == anchor && sd >= proj_cursor && sd <= due_d)
-                                    .then_some((sd, pre_int, po.op.current_period_pre_split_whole_share_interest_cents))
+                                (proj_cursor == anchor && sd >= proj_cursor && sd <= due_d).then_some((
+                                    sd,
+                                    pre_int,
+                                    po.op.current_period_pre_split_whole_share_interest_cents,
+                                    po.op.scheduled_principal_cents,
+                                    po.op.current_period_stub_principal_cents,
+                                ))
                             })
                         } else {
                             None
                         };
-                        if !mob_i0_mods.is_empty() || open_mob_split_proj.is_some() {
-                            let b_ps = Ymd::parse(&bills[bill_idx].period_start).unwrap_or(proj_cursor);
-                            let wps_proj = mob_whole_period_share_at(
-                                proj_cursor,
-                                due_d,
-                                b_ps,
-                                due_d,
-                                pf,
-                                anc,
-                                period_sm_pairs_cell.borrow().get(bill_idx).copied().unwrap_or(active_sm_pair),
-                                forced_by_days
-                                    || waived_skip_intervals
-                                        .borrow()
-                                        .iter()
-                                        .any(|&(a, b)| a < due_d && b > proj_cursor),
-                                rate_timeline.has_suspension_in(proj_cursor, due_d),
-                            );
-                            let (sd_start, mut seg_tot) = match open_mob_split_proj {
-                                Some((sd, pre_dc, pre_wps)) => (
-                                    sd,
-                                    if wps_proj.is_some() { pre_wps.unwrap_or(pre_dc) } else { pre_dc },
-                                ),
-                                None => (proj_cursor, 0i64),
-                            };
-                            let post_mods: Vec<(Ymd, i64)> = mob_i0_mods
-                                .drain(..)
-                                .filter(|&(md, _)| md > sd_start)
-                                .collect();
-                            let delta_sum: i64 = post_mods.iter().map(|&(_, a)| a).sum();
-                            let mut seg_prin = (mob_proj_basis - delta_sum).max(0);
-                            // #204 #6: Exclude zero-day balance changes at `due_d` from the whole-period cap.
-                            let mut max_seg_prin = seg_prin;
-                            if open_mob_split_proj.is_some() {
-                                if let Some(po) = opening_parsed.as_ref() {
-                                    if let Some(sp) = po.op.scheduled_principal_cents {
-                                        max_seg_prin = max_seg_prin.max(sp);
-                                    }
-                                    if let Some(sp) = po.op.current_period_stub_principal_cents {
-                                        max_seg_prin = max_seg_prin.max(sp);
-                                    }
-                                }
-                            }
-                            let mut seg_cur = sd_start;
-                            for (md, amt) in post_mods.into_iter().chain(std::iter::once((due_d, 0))) {
-                                if md > seg_cur && seg_prin > 0 {
-                                    let (part, _) = mob_accrue_across_rates_and_anchors(
-                                        seg_prin,
-                                        seg_cur,
-                                        md,
-                                        rate_m,
-                                        &eff_rates,
-                                        input.convention,
-                                        input.rounding_mode,
-                                        anc_opt,
-                                        &anchor_schedule.borrow(),
-                                        pf_ppy,
-                                        wps_proj,
-                                        None,
-                                        None,
-                                    )?;
-                                    seg_tot = checked_add_i64(seg_tot, part, "projMobSplitInt")?;
-                                }
-                                seg_cur = md;
-                                seg_prin = checked_add_i64(seg_prin, amt, "projMobSplitPrin")?.max(0);
-                                if md < due_d && seg_prin > max_seg_prin {
-                                    max_seg_prin = seg_prin;
-                                }
-                            }
-                            if !mob_period_by_days_proj
-                                && !input.partial_months.extra_principal_is_by_days()
-                                && !has_mid_split
-                                && !is_whole_standard
-                                && !forced_by_days
-                            {
-                                let num = (max_seg_prin as i128)
-                                    .checked_mul(rate_m as i128)
-                                    .ok_or_else(|| "projMobWholeCap overflow".to_string())?;
-                                let den = (pf_ppy as i128) * 1_000_000i128;
-                                let max_cap = i128_to_i64_checked(
-                                    round_rational(num, den, input.rounding_mode),
-                                    "projMobWholeCapCents",
-                                )?;
-                                if seg_tot > max_cap {
-                                    seg_tot = max_cap;
-                                }
-                            }
-                            seg_tot
-                        } else if (has_mid_split || forced_by_days || (mob_period_by_days_proj && !is_whole_standard))
-                            && due_d > proj_cursor
-                        {
-                            let b_ps = Ymd::parse(&bills[bill_idx].period_start).unwrap_or(proj_cursor);
-                            let wps_proj = mob_whole_period_share_at(
-                                proj_cursor,
-                                due_d,
-                                b_ps,
-                                due_d,
-                                pf,
-                                anc,
-                                period_sm_pairs_cell.borrow().get(bill_idx).copied().unwrap_or(active_sm_pair),
-                                forced_by_days
-                                    || waived_skip_intervals
-                                        .borrow()
-                                        .iter()
-                                        .any(|&(a, b)| a < due_d && b > proj_cursor),
-                                rate_timeline.has_suspension_in(proj_cursor, due_d),
-                            );
-                            mob_accrue_across_rates_and_anchors(
-                                mob_proj_basis,
-                                proj_cursor,
-                                due_d,
-                                rate_m,
-                                &eff_rates,
-                                input.convention,
-                                input.rounding_mode,
-                                anc_opt,
-                                &anchor_schedule.borrow(),
-                                pf_ppy,
-                                wps_proj,
-                                None,
-                                None,
-                            )?
-                            .0
-                        } else {
-                            let num = (mob_proj_basis as i128).saturating_mul(rate_m as i128);
-                            let den = (pf_ppy as i128) * 1_000_000i128;
-                            i128_to_i64_checked(
-                                round_rational(num, den, input.rounding_mode),
-                                "projMobInt",
-                            )?
-                        }
+                        let b_ps = Ymd::parse(&bills[bill_idx].period_start).unwrap_or(proj_cursor);
+                        let sm_pair = period_sm_pairs_cell.borrow().get(bill_idx).copied().unwrap_or(active_sm_pair);
+                        let waived_in_period = waived_skip_intervals
+                            .borrow()
+                            .iter()
+                            .any(|&(a, b)| a < due_d && b > proj_cursor);
+                        compute_mob_projected_period_interest(MobProjectedPeriodParams {
+                            from_d: proj_cursor,
+                            due_d,
+                            bill_period_start: b_ps,
+                            end_prin: mob_proj_basis,
+                            mods: mob_i0_mods,
+                            open_split: open_mob_split_proj,
+                            pf,
+                            anc,
+                            sm_pair,
+                            anc_opt,
+                            anchor_schedule: &anchor_schedule.borrow(),
+                            forced_by_days,
+                            waived_in_period,
+                            mob_period_by_days: mob_period_by_days_proj,
+                            extra_prin_by_days: input.partial_months.extra_principal_is_by_days(),
+                            rate_timeline: &rate_timeline,
+                            rate_overrides_m: &rate_overrides_m,
+                            effective_base_rate_m,
+                            convention: input.convention,
+                            rounding_mode: input.rounding_mode,
+                        })?
                     }
                 } else if due_d > proj_cursor && proj_prin > 0 {
                     if input.interest_rounding_rule == DsiInterestRoundingRule::WithinBillingPeriod {
@@ -26121,17 +25112,7 @@ fn evaluate_servicing_loan_inner(
                                             }
                                         }
                                     }
-                                    v.sort_by_key(|&(d, _)| d);
-                                    let mut net: Vec<(Ymd, i64)> = Vec::with_capacity(v.len());
-                                    for (d, a) in v {
-                                        if let Some(last) = net.last_mut().filter(|(ld, _)| *ld == d) {
-                                            last.1 = checked_add_i64(last.1, a, "reopenWakeNetModCents")?;
-                                        } else {
-                                            net.push((d, a));
-                                        }
-                                    }
-                                    net.retain(|&(_, a)| a != 0);
-                                    net
+                                    net_dated_deltas(v, "reopenWakeNetModCents")?
                                 } else {
                                     Vec::new()
                                 };
@@ -26142,7 +25123,6 @@ fn evaluate_servicing_loan_inner(
                                         .get(fi)
                                         .copied()
                                         .unwrap_or(active_freq_cell.get());
-                                    let ppy = pf.periods_per_year_u32();
                                     let anc = period_anchor_days
                                         .get(fi)
                                         .copied()
@@ -26160,94 +25140,32 @@ fn evaluate_servicing_loan_inner(
                                         None
                                     };
                                     let forced = mob_forced_by_days.borrow().contains(&bills[fi].bill_no);
-                                    let mob_period_by_days_w = input.partial_months.period_length_is_by_days();
-                                    let (has_mid_split, rate_m, eff_rates) = mob_period_rate_plan(
-                                        &rate_timeline,
-                                        &rate_overrides_m,
+                                    let waived_in_period = waived_skip_intervals
+                                        .borrow()
+                                        .iter()
+                                        .any(|&(a, b)| a < due_y && b > la);
+                                    compute_mob_projected_period_interest(MobProjectedPeriodParams {
+                                        from_d: la,
+                                        due_d: due_y,
+                                        bill_period_start: b_ps,
+                                        end_prin: rem_p,
+                                        mods: wake_mods,
+                                        open_split: None,
+                                        pf,
+                                        anc,
+                                        sm_pair: pair,
+                                        anc_opt,
+                                        anchor_schedule: &anchor_schedule.borrow(),
+                                        forced_by_days: forced,
+                                        waived_in_period,
+                                        mob_period_by_days: input.partial_months.period_length_is_by_days(),
+                                        extra_prin_by_days: input.partial_months.extra_principal_is_by_days(),
+                                        rate_timeline: &rate_timeline,
+                                        rate_overrides_m: &rate_overrides_m,
                                         effective_base_rate_m,
-                                        la,
-                                        due_y,
-                                        mob_period_by_days_w,
-                                        None,
-                                    );
-                                    let is_whole_std = pf.is_whole_period(la, due_y, anc, pair);
-                                    if !wake_mods.is_empty()
-                                        || has_mid_split
-                                        || forced
-                                        || (mob_period_by_days_w && !is_whole_std)
-                                    {
-                                        let wps_wake = mob_whole_period_share_at(
-                                            la,
-                                            due_y,
-                                            b_ps,
-                                            due_y,
-                                            pf,
-                                            anc,
-                                            pair,
-                                            forced
-                                                || waived_skip_intervals
-                                                    .borrow()
-                                                    .iter()
-                                                    .any(|&(a, b)| a < due_y && b > la),
-                                            rate_timeline.has_suspension_in(la, due_y),
-                                        );
-                                        let delta_sum: i64 = wake_mods.iter().map(|&(_, a)| a).sum();
-                                        let mut seg_prin = (rem_p - delta_sum).max(0);
-                                        let mut max_seg_prin = seg_prin;
-                                        let mut seg_cur = la;
-                                        let mut seg_tot = 0i64;
-                                        for (md, amt) in wake_mods.into_iter().chain(std::iter::once((due_y, 0))) {
-                                            if md > seg_cur && seg_prin > 0 {
-                                                let (part, _) = mob_accrue_across_rates_and_anchors(
-                                                    seg_prin,
-                                                    seg_cur,
-                                                    md,
-                                                    rate_m,
-                                                    &eff_rates,
-                                                    input.convention,
-                                                    input.rounding_mode,
-                                                    anc_opt,
-                                                    &anchor_schedule.borrow(),
-                                                    ppy,
-                                                    wps_wake,
-                                                    None,
-                                                    None,
-                                                )?;
-                                                seg_tot = checked_add_i64(seg_tot, part, "reopenWakeSplitInt")?;
-                                            }
-                                            seg_cur = md;
-                                            seg_prin = checked_add_i64(seg_prin, amt, "reopenWakeSplitPrin")?.max(0);
-                                            if md < due_y && seg_prin > max_seg_prin {
-                                                max_seg_prin = seg_prin;
-                                            }
-                                        }
-                                        if !mob_period_by_days_w
-                                            && !input.partial_months.extra_principal_is_by_days()
-                                            && !has_mid_split
-                                            && !is_whole_std
-                                            && !forced
-                                        {
-                                            let num = (max_seg_prin as i128)
-                                                .checked_mul(rate_m as i128)
-                                                .ok_or_else(|| "reopenWakeWholeCap overflow".to_string())?;
-                                            let den = (ppy as i128) * 1_000_000i128;
-                                            let max_cap = i128_to_i64_checked(
-                                                round_rational(num, den, input.rounding_mode),
-                                                "reopenWakeWholeCapCents",
-                                            )?;
-                                            if seg_tot > max_cap {
-                                                seg_tot = max_cap;
-                                            }
-                                        }
-                                        seg_tot
-                                    } else {
-                                        let num = (rem_p as i128).saturating_mul(rate_m as i128);
-                                        let den = (ppy as i128) * 1_000_000i128;
-                                        i128_to_i64_checked(
-                                            round_rational(num, den, input.rounding_mode),
-                                            "reopenWakeMobInt",
-                                        )?
-                                    }
+                                        convention: input.convention,
+                                        rounding_mode: input.rounding_mode,
+                                    })?
                                 } else {
                                     0
                                 }
