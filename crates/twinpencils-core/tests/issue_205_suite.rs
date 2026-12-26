@@ -741,7 +741,7 @@ fn issue_205_seed_20261226_anchor_handoff_and_forgive_refund_regressions() {
                 // On 2026-01-13, 14 more days of interest accrue on the refunded principal delta too (~66¢),
                 // so verify payoff increased by strictly more than 8519¢ and both certify 7/7.
                 assert!(
-                    jump >= 8_519 && jump <= 8_519 + 200,
+                    (8_519..=8_519 + 200).contains(&jump),
                     "S8 ({kind}) on {check_d}: unexpected jump {jump}¢"
                 );
             }
