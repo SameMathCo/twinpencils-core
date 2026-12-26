@@ -1,8 +1,16 @@
 use super::helpers::DatedFeeState;
+use super::engine::{evaluate_servicing_loan_inner, evaluate_servicing_loan_with_opts};
+use super::helpers::{BillGapCreditRecord, event_known_on, non_slice_credits_for};
+use super::refunds_and_reopen::{put_closing_payments_on_bills, split_bill_lines_like_payments, sync_bill_payment_slices_to_totals};
+use super::post_loop::{build_markdown_explanation, wants_report_section};
+use super::rate_timeline::EffectiveRateTimeline;
 use super::types::*;
+use crate::dsi::AccrualStretchLine;
+use crate::tila::TilaDisclosure;
+use std::collections::HashSet;
 use crate::date::Ymd;
 use crate::rounding::{round_rational, RoundingMode};
-use crate::i128_to_i64_checked;
+use crate::{checked_add_i64, i128_to_i64_checked};
 
 pub(super) struct LateFeeCutoffItem {
     pub(super) bill_idx: usize,
@@ -203,3 +211,497 @@ pub(super) fn date_str_in_window(raw: &str, from: Ymd, through: Ymd) -> bool {
     }
 }
 
+
+pub(super) struct LateFeeEvalArgs<'a> {
+    pub(super) input: &'a ServicingLoanInput,
+    pub(super) snapshot: Ymd,
+    pub(super) as_known_on: Option<Ymd>,
+    pub(super) base_rate_m: i64,
+    pub(super) skip_projection: bool,
+    pub(super) rate_timeline: &'a EffectiveRateTimeline,
+    pub(super) bill_dates: &'a [(Ymd, Ymd)],
+    pub(super) skipped_set: &'a HashSet<u32>,
+    pub(super) highlights: ServicingHighlights,
+    pub(super) summary: ServicingSummary,
+    pub(super) tila: TilaDisclosure,
+    pub(super) bills: Vec<ServicingBill>,
+    pub(super) deposit_traces: Vec<DepositAllocationTrace>,
+    pub(super) fee_ledger: Vec<ServicingFeeRecord>,
+    pub(super) interest_adjustment_records: Vec<ServicingInterestAdjustmentRecord>,
+    pub(super) accrual_lines: Vec<AccrualStretchLine>,
+    pub(super) closing_snapshot: ServicingOpeningState,
+    pub(super) warnings: Vec<ServicingWarning>,
+    pub(super) modifications_records: Vec<ServicingModificationRecord>,
+    pub(super) bill_gap_credits: &'a [BillGapCreditRecord],
+    pub(super) amort_closing_deposits: &'a [String],
+}
+
+pub(super) fn evaluate_contract_late_fees(
+    args: LateFeeEvalArgs<'_>,
+) -> Result<ServicingEvaluationReport, String> {
+    let LateFeeEvalArgs {
+        input,
+        snapshot,
+        as_known_on,
+        base_rate_m,
+        skip_projection,
+        rate_timeline,
+        bill_dates,
+        skipped_set,
+        highlights,
+        summary,
+        tila,
+        mut bills,
+        mut deposit_traces,
+        fee_ledger,
+        interest_adjustment_records,
+        accrual_lines,
+        closing_snapshot,
+        warnings,
+        modifications_records,
+        bill_gap_credits,
+        amort_closing_deposits,
+    } = args;
+    // Issue #92: Contract-driven late-fee evaluation & optional auto-application
+    if let Some(ref rule) = input.late_fee_rule {
+        let mut working = input.clone();
+        working.late_fee_rule = None;
+        let mut auto_added_any = false;
+        let mut late_fee_checks: Vec<ServicingLateFeeCheck> = Vec::new();
+        let mut matched_fee_indices: HashSet<usize> = HashSet::new();
+
+        // Pre-index caller-supplied LATE fees known as of `as_known_on` and effective <= `snapshot`
+        let caller_late_fees: Vec<(usize, Ymd, Option<Ymd>, i64)> = input
+            .fees
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| {
+                if f.kind != DatedFeeKind::Late {
+                    return None;
+                }
+                if !event_known_on(&f.entered_date, as_known_on).unwrap_or(false) {
+                    return None;
+                }
+                let eff = Ymd::parse(&f.effective_date)?;
+                if eff > snapshot {
+                    return None;
+                }
+                let bdd = f.bill_due_date.as_deref().filter(|s| !s.trim().is_empty()).and_then(Ymd::parse);
+                Some((i, eff, bdd, f.amount_cents))
+            })
+            .collect();
+        let mut match_caller_late_fees =
+            |due_ymd: Ymd, next_due_opt: Option<Ymd>, fee_date: Ymd| -> Result<i64, String> {
+                let mut total = 0i64;
+                for &(fi, feff, bdd_opt, famt) in &caller_late_fees {
+                    if matched_fee_indices.contains(&fi) {
+                        continue;
+                    }
+                    let matches = match bdd_opt {
+                        Some(bdd) => bdd == due_ymd,
+                        None => {
+                            feff >= due_ymd
+                                && next_due_opt
+                                    .is_none_or(|nd| feff < nd || (feff == fee_date && fee_date >= nd))
+                        }
+                    };
+                    if matches {
+                        total = checked_add_i64(total, famt, "chargedLateFee")?;
+                        matched_fee_indices.insert(fi);
+                    }
+                }
+                Ok(total)
+            };
+
+        // Issue #113: O(B) single chronological pass for eligible late-fee evaluations.
+        if can_use_single_pass_late_fee(input) {
+            let mut cutoff_items: Vec<LateFeeCutoffItem> = Vec::new();
+            let mut not_due_checks: Vec<(usize, ServicingLateFeeCheck)> = Vec::new();
+            for (bi, (b, &(_, due_ymd))) in bills.iter().zip(bill_dates.iter()).enumerate() {
+                if b.total_due_cents <= 0 {
+                    continue;
+                }
+                let mut last_grace = due_ymd.add_days(rule.grace_days as i64);
+                if rule.extend_grace_to_business_day {
+                    let cal = rule
+                        .holiday_calendar
+                        .unwrap_or(crate::timing::HolidayCalendar::FederalReserve);
+                    let custom_hols: Vec<Ymd> = rule
+                        .custom_holidays
+                        .iter()
+                        .filter_map(|s| Ymd::parse(s))
+                        .collect();
+                    last_grace = cal.same_or_next_business_day(last_grace, &custom_hols);
+                }
+                let fee_date = last_grace.add_days(1);
+                let next_due_opt = bill_dates.get(bi + 1).map(|&(_, d)| d);
+                let charged_fee_cents = match_caller_late_fees(due_ymd, next_due_opt, fee_date)?;
+                if fee_date > snapshot {
+                    if charged_fee_cents > 0 {
+                        not_due_checks.push((
+                            bi,
+                            ServicingLateFeeCheck {
+                                bill_no: b.bill_no,
+                                due_date: b.due_date.clone(),
+                                last_grace_date: last_grace.to_iso(),
+                                fee_date: fee_date.to_iso(),
+                                unpaid_due_cents: 0,
+                                expected_fee_cents: 0,
+                                charged_fee_cents,
+                                status: "NOT_DUE".into(),
+                            },
+                        ));
+                    }
+                    continue;
+                }
+                let suspended_on_fee_date = rate_timeline.is_suspended_at(fee_date);
+                let is_bill_skipped = skipped_set.contains(&b.bill_no);
+                let eligible = (!is_bill_skipped || rule.assess_on_skipped)
+                    && (!suspended_on_fee_date || rule.assess_while_suspended)
+                    && rule.max_occurrences_per_period > 0;
+                if eligible {
+                    cutoff_items.push(LateFeeCutoffItem {
+                        bill_idx: bi,
+                        bill_no: b.bill_no,
+                        due_ymd,
+                        last_grace,
+                        fee_date,
+                        charged_fee_cents,
+                        bill_total_due: b.total_due_cents,
+                        unpaid_after_grace: 0,
+                        expected_fee_cents: 0,
+                        needs_exact_probe: false,
+                    });
+                } else if charged_fee_cents > 0 {
+                    not_due_checks.push((
+                        bi,
+                        ServicingLateFeeCheck {
+                            bill_no: b.bill_no,
+                            due_date: b.due_date.clone(),
+                            last_grace_date: last_grace.to_iso(),
+                            fee_date: fee_date.to_iso(),
+                            unpaid_due_cents: 0,
+                            expected_fee_cents: 0,
+                            charged_fee_cents,
+                            status: "NOT_DUE".into(),
+                        },
+                    ));
+                }
+            }
+            cutoff_items.sort_by_key(|it| (it.last_grace, it.bill_idx));
+
+            let mut pass_in = working.clone();
+            pass_in.include = Some(vec![ServicingReportSection::Summary]);
+            if rule.anti_pyramiding {
+                pass_in.fees.retain(|f| f.kind != DatedFeeKind::Late);
+                pass_in
+                    .per_term_fees
+                    .retain(|f| !is_late_per_term_fee(f));
+            }
+            let mut hook = LateFeeCutoffHook {
+                items: cutoff_items,
+                next_idx: 0,
+                rule,
+                rounding_mode: input.rounding_mode,
+                delinquency_threshold_cents: input.delinquency_threshold_cents,
+                auto_added_fees: Vec::new(),
+            };
+            let _ = evaluate_servicing_loan_inner(&pass_in, true, None, Some(&mut hook), None)?;
+            working.fees.extend(hook.auto_added_fees);
+
+            let mut collected: Vec<(usize, ServicingLateFeeCheck)> = not_due_checks;
+            let mut probe_items: Vec<LateFeeCutoffItem> = hook.items;
+            probe_items.sort_by_key(|it| it.bill_idx);
+            for item in probe_items {
+                let (unpaid_after_grace, expected_fee_cents) = if item.needs_exact_probe {
+                    let mut probe = working.clone();
+                    probe.snapshot_date = item.last_grace.to_iso();
+                    probe.include = Some(vec![
+                        ServicingReportSection::Bills,
+                        ServicingReportSection::Summary,
+                    ]);
+                    if rule.anti_pyramiding {
+                        probe.fees.retain(|f| f.kind != DatedFeeKind::Late);
+                        probe
+                            .per_term_fees
+                            .retain(|f| !is_late_per_term_fee(f));
+                    }
+                    let probe_rep = evaluate_servicing_loan_with_opts(&probe, true)?;
+                    let rem_on_grace = probe_rep
+                        .bills
+                        .iter()
+                        .find(|pb| pb.due_date == item.due_ymd.to_iso())
+                        .map(|pb| pb.remaining_due_cents)
+                        .unwrap_or(0);
+                    let raw_u = if probe_rep.summary.payoff_quote_cents <= 0 {
+                        0
+                    } else {
+                        rem_on_grace.min(probe_rep.summary.payoff_quote_cents)
+                    };
+                    let u = if raw_u <= input.delinquency_threshold_cents {
+                        0
+                    } else {
+                        raw_u
+                    };
+                    let exp = calc_late_fee_amount(
+                        rule,
+                        u,
+                        item.bill_total_due,
+                        input.rounding_mode,
+                    )?;
+                    if rule.apply_to_loan && exp > 0 && item.charged_fee_cents == 0 {
+                        working.fees.push(ServicingDatedFee {
+                            id: format!("AUTO_LATE_{}", item.due_ymd.to_iso()),
+                            effective_date: item.fee_date.to_iso(),
+                            entered_date: None,
+                            kind: DatedFeeKind::Late,
+                            amount_cents: exp,
+                            waived_date: None,
+                            waive_entered_date: None,
+                            label: format!("Auto-assessed late fee for bill due {}", item.due_ymd.to_iso()),
+                            bill_due_date: Some(item.due_ymd.to_iso()),
+                        });
+                    }
+                    (u, exp)
+                } else {
+                    (item.unpaid_after_grace, item.expected_fee_cents)
+                };
+                if rule.apply_to_loan && expected_fee_cents > 0 && item.charged_fee_cents == 0 {
+                    auto_added_any = true;
+                }
+                if expected_fee_cents > 0 || item.charged_fee_cents > 0 {
+                    let effective_charged = if rule.apply_to_loan && item.charged_fee_cents == 0 {
+                        expected_fee_cents
+                    } else {
+                        item.charged_fee_cents
+                    };
+                    let status = if expected_fee_cents == 0 && effective_charged > 0 {
+                        "NOT_DUE"
+                    } else if effective_charged == expected_fee_cents {
+                        "MATCHES"
+                    } else if effective_charged > expected_fee_cents {
+                        "TOO_HIGH"
+                    } else {
+                        "MISSING"
+                    };
+                    collected.push((
+                        item.bill_idx,
+                        ServicingLateFeeCheck {
+                            bill_no: item.bill_no,
+                            due_date: item.due_ymd.to_iso(),
+                            last_grace_date: item.last_grace.to_iso(),
+                            fee_date: item.fee_date.to_iso(),
+                            unpaid_due_cents: unpaid_after_grace,
+                            expected_fee_cents,
+                            charged_fee_cents: effective_charged,
+                            status: status.into(),
+                        },
+                    ));
+                }
+            }
+            collected.sort_by_key(|(bi, _)| *bi);
+            late_fee_checks = collected.into_iter().map(|(_, c)| c).collect();
+        } else {
+        let handoff = input.opening.as_ref().and_then(|o| Ymd::parse(&o.as_of));
+        for (bi, (b, &(_, due_ymd))) in bills.iter().zip(bill_dates.iter()).enumerate() {
+            if b.total_due_cents <= 0 {
+                continue;
+            }
+            let mut last_grace = due_ymd.add_days(rule.grace_days as i64);
+            if rule.extend_grace_to_business_day {
+                let cal = rule
+                    .holiday_calendar
+                    .unwrap_or(crate::timing::HolidayCalendar::FederalReserve);
+                let custom_hols: Vec<Ymd> = rule
+                    .custom_holidays
+                    .iter()
+                    .filter_map(|s| Ymd::parse(s))
+                    .collect();
+                last_grace = cal.same_or_next_business_day(last_grace, &custom_hols);
+            }
+            let mut fee_date = last_grace.add_days(1);
+            let next_due_opt = bill_dates.get(bi + 1).map(|&(_, d)| d);
+
+            if fee_date > snapshot {
+                let charged_fee_cents = match_caller_late_fees(due_ymd, next_due_opt, fee_date)?;
+                if charged_fee_cents > 0 {
+                    late_fee_checks.push(ServicingLateFeeCheck {
+                        bill_no: b.bill_no,
+                        due_date: b.due_date.clone(),
+                        last_grace_date: last_grace.to_iso(),
+                        fee_date: fee_date.to_iso(),
+                        unpaid_due_cents: 0,
+                        expected_fee_cents: 0,
+                        charged_fee_cents,
+                        status: "NOT_DUE".into(),
+                    });
+                }
+                continue;
+            }
+
+            let suspended_on_fee_date = rate_timeline.is_suspended_at(fee_date);
+            let is_bill_skipped = skipped_set.contains(&b.bill_no);
+            // A fee day on or before handoff was judged prior to takeover and belongs in `opening` (#124).
+            let eligible = handoff.is_none_or(|h| fee_date > h)
+                && (!is_bill_skipped || rule.assess_on_skipped)
+                && (!suspended_on_fee_date || rule.assess_while_suspended)
+                && rule.max_occurrences_per_period > 0;
+
+            let unpaid_after_grace = if eligible {
+                let mut probe = working.clone();
+                probe.snapshot_date = last_grace.to_iso();
+                probe.include = Some(vec![
+                    ServicingReportSection::Bills,
+                    ServicingReportSection::Summary,
+                ]);
+                if rule.anti_pyramiding {
+                    // Anti-pyramiding (#92): ignore prior LATE fees when deciding whether a bill is late!
+                    probe.fees.retain(|f| f.kind != DatedFeeKind::Late);
+                    probe.per_term_fees.retain(|f| !is_late_per_term_fee(f));
+                }
+                let unpaid_on_grace = |p: &ServicingLoanInput| -> Result<i64, String> {
+                    let rep = evaluate_servicing_loan_with_opts(p, true)?;
+                    let rem = rep
+                        .bills
+                        .iter()
+                        .find(|pb| pb.due_date == b.due_date)
+                        .map_or(0, |pb| pb.remaining_due_cents);
+                    let raw_u = rem.min(rep.summary.payoff_quote_cents.max(0));
+                    Ok(if raw_u <= input.delinquency_threshold_cents {
+                        0
+                    } else {
+                        raw_u
+                    })
+                };
+                let mut unpaid = unpaid_on_grace(&probe)?;
+                if unpaid == 0 {
+                    // A payment returned after grace days leaves the bill late from the return date (#124).
+                    let mut backs: Vec<(Ymd, usize)> = Vec::new();
+                    for (i, d) in probe.deposits.iter().enumerate() {
+                        let back = d.returned_date.as_deref().and_then(Ymd::parse);
+                        let known = event_known_on(&d.entered_date, as_known_on)?
+                            && event_known_on(&d.return_entered_date, as_known_on)?;
+                        if let (true, true, Some(rd)) = (d.active, known, back) {
+                            if rd > last_grace
+                                && rd <= snapshot
+                                && Ymd::parse(&d.effective_date).is_some_and(|e| e <= last_grace)
+                            {
+                                backs.push((rd, i));
+                            }
+                        }
+                    }
+                    backs.sort();
+                    let mut k = 0usize;
+                    while k < backs.len() {
+                        let rd = backs[k].0;
+                        while k < backs.len() && backs[k].0 == rd {
+                            probe.deposits[backs[k].1].active = false;
+                            k += 1;
+                        }
+                        unpaid = unpaid_on_grace(&probe)?;
+                        if unpaid > 0 {
+                            fee_date = rd.max(fee_date);
+                            if !rule.assess_while_suspended && rate_timeline.is_suspended_at(fee_date) {
+                                unpaid = 0;
+                            }
+                            break;
+                        }
+                    }
+                }
+                unpaid
+            } else {
+                0
+            };
+
+            let expected_fee_cents =
+                calc_late_fee_amount(rule, unpaid_after_grace, b.total_due_cents, input.rounding_mode)?;
+            let charged_fee_cents = match_caller_late_fees(due_ymd, next_due_opt, fee_date)?;
+
+            if rule.apply_to_loan && expected_fee_cents > 0 && charged_fee_cents == 0 {
+                working.fees.push(ServicingDatedFee {
+                    id: format!("AUTO_LATE_{}", b.due_date),
+                    effective_date: fee_date.to_iso(),
+                    entered_date: None,
+                    kind: DatedFeeKind::Late,
+                    amount_cents: expected_fee_cents,
+                    waived_date: None,
+                    waive_entered_date: None,
+                    label: format!("Auto-assessed late fee for bill due {}", b.due_date),
+                    bill_due_date: Some(b.due_date.clone()),
+                });
+                auto_added_any = true;
+            }
+
+            if expected_fee_cents > 0 || charged_fee_cents > 0 {
+                let effective_charged = if rule.apply_to_loan && charged_fee_cents == 0 {
+                    expected_fee_cents
+                } else {
+                    charged_fee_cents
+                };
+                let status = if expected_fee_cents == 0 && effective_charged > 0 {
+                    "NOT_DUE"
+                } else if effective_charged == expected_fee_cents {
+                    "MATCHES"
+                } else if effective_charged > expected_fee_cents {
+                    "TOO_HIGH"
+                } else {
+                    "MISSING"
+                };
+                late_fee_checks.push(ServicingLateFeeCheck {
+                    bill_no: b.bill_no,
+                    due_date: b.due_date.clone(),
+                    last_grace_date: last_grace.to_iso(),
+                    fee_date: fee_date.to_iso(),
+                    unpaid_due_cents: unpaid_after_grace,
+                    expected_fee_cents,
+                    charged_fee_cents: effective_charged,
+                    status: status.into(),
+                });
+            }
+        }
+        }
+
+        if auto_added_any {
+            let mut applied_rep = evaluate_servicing_loan_with_opts(&working, skip_projection)?;
+            if wants_report_section(input, ServicingReportSection::LateFees) {
+                applied_rep.late_fees = late_fee_checks;
+            }
+            return Ok(applied_rep);
+        }
+
+        let nsc_final = non_slice_credits_for(&bills, bill_gap_credits);
+        if input.billing_model == BillingModel::Amortized {
+            put_closing_payments_on_bills(&mut bills, &mut deposit_traces, amort_closing_deposits);
+            sync_bill_payment_slices_to_totals(&mut bills, &mut deposit_traces, &nsc_final);
+        } else {
+            sync_bill_payment_slices_to_totals(&mut bills, &mut deposit_traces, &nsc_final);
+            split_bill_lines_like_payments(&mut bills, &mut deposit_traces);
+        }
+
+        let markdown_explanation = build_markdown_explanation(input, base_rate_m, &tila, &summary, &highlights);
+
+        return Ok(ServicingEvaluationReport {
+            core_version: env!("CARGO_PKG_VERSION").to_string(),
+            loan_id: input.id.clone(),
+            loan_name: input.name.clone(),
+            snapshot_date: input.snapshot_date.clone(),
+            highlights,
+            summary,
+            tila: if wants_report_section(input, ServicingReportSection::Tila) { tila } else { TilaDisclosure::default() },
+            bills: if wants_report_section(input, ServicingReportSection::Bills) { bills } else { Vec::new() },
+            deposit_traces: if wants_report_section(input, ServicingReportSection::DepositTraces) { deposit_traces } else { Vec::new() },
+            fee_ledger: if wants_report_section(input, ServicingReportSection::FeeLedger) { fee_ledger } else { Vec::new() },
+            interest_adjustments: if wants_report_section(input, ServicingReportSection::InterestAdjustments) { interest_adjustment_records } else { Vec::new() },
+            accrual_lines: if wants_report_section(input, ServicingReportSection::AccrualLines) { accrual_lines } else { Vec::new() },
+            closing_snapshot: if wants_report_section(input, ServicingReportSection::ClosingSnapshot) { closing_snapshot } else { ServicingOpeningState::default() },
+            markdown_explanation,
+            warnings: if wants_report_section(input, ServicingReportSection::Warnings) { warnings } else { Vec::new() },
+            late_fees: if wants_report_section(input, ServicingReportSection::LateFees) { late_fee_checks } else { Vec::new() },
+            modifications: if wants_report_section(input, ServicingReportSection::Modifications) { modifications_records } else { Vec::new() },
+            amounts_asked: Vec::new(),
+            included_sections: input.include.clone(),
+        });
+    }
+
+    unreachable!("evaluate_contract_late_fees called only when input.late_fee_rule.is_some()")
+}

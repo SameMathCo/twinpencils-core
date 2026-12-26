@@ -7,8 +7,11 @@
 
 mod analytics;
 mod engine;
+mod handoff;
 mod helpers;
 mod late_fees;
+mod post_loop;
+mod projection;
 mod rate_timeline;
 mod refunds_and_reopen;
 mod types;

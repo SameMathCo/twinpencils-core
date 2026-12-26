@@ -1925,3 +1925,23 @@ pub(super) fn check_amounts_asked(input: &ServicingLoanInput) -> Result<Vec<Serv
     Ok(out)
 }
 
+
+pub(super) fn is_364_freq(f: PaymentFrequency) -> bool {
+    matches!(f, PaymentFrequency::Weekly | PaymentFrequency::BiWeekly)
+}
+
+pub(super) fn non_slice_credits_for(
+    b_list: &[ServicingBill],
+    bill_gap_credits: &[BillGapCreditRecord],
+) -> Vec<i64> {
+    let mut out: Vec<i64> = b_list.iter().map(|b| b.late_fee_credit_cents.max(0)).collect();
+    for rec in bill_gap_credits {
+        if !rec.is_fee {
+            if let Some(bi) = b_list.iter().position(|b| b.bill_no == rec.bill_no) {
+                let add = rec.ci.saturating_add(rec.cp).saturating_add(rec.cf).max(0);
+                out[bi] = out[bi].saturating_add(add);
+            }
+        }
+    }
+    out
+}
