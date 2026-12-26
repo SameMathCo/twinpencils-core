@@ -17,6 +17,24 @@ Concise standing instructions for AI agents and contributors working on `twinpen
 - a test or a certificate check would have to be loosened or removed
 - it needs an account: registries, trusted publishing, yanking, repository settings
 
+### Repository Navigation Map
+
+| Path | What Lives There |
+|---|---|
+| `crates/twinpencils-core/src/` | All financial math (zero runtime deps beyond `serde` / `serde_json`). Core modules: `servicing.rs`, `formal_proofs.rs`, `dsi.rs`, `calendar.rs`, `date.rs`, `tila.rs`, `verify.rs`, `fee_ledger.rs`, `timing.rs`, `rounding.rs`, `bigint.rs`, `fixed_monthly.rs`, `transaction_log.rs`. |
+| `crates/twinpencils-core/tests/integration/` | Consolidated Rust integration test harness (`main.rs` + 43 issue, golden, appendix, and invariant modules). |
+| `crates/twinpencils-core/tests/property_scale_suite.rs` | Standalone high-scale randomized property suite (`--test property_scale_suite`). |
+| `crates/twinpencils-wasm/` | Thin JSON-over-WASM bridge (`wasm-bindgen`, no financial math). |
+| `crates/twinpencils-cli/` | Native CLI calling `twinpencils-core` (`conformance`, `calculate`, `benchmark`). |
+| `packages/twinpencils-core/` | `@samemathco/twinpencils-core` JS/TS wrapper (`index.mjs`, `index.d.ts`, staged `wasm/`). |
+| `packages/specs/` | `@samemathco/specs` (`0.1.0`, v1 schemas & golden fixtures; leave untouched unless v1 contracts change). |
+| `conformance/` | Zero-dep Node conformance suites, Ajv 8 schema tests, and `conformance/standards/published-examples.test.mjs`. |
+| `tests/reports/` | Verbatim reporter-supplied `node:test` regressions run by `scripts/ci/run-reports.mjs`. |
+| `scripts/ci/` | CI gates (`check-standards.mjs`, `laws-on-every-event.test.mjs`, `test-overflow-boundaries.mjs` + `overflow/`, `test-declaration-parity.mjs`, `test-binary-paths.mjs`, `test-doc-links.mjs`, `verify-apache2-candidate.mjs`, `test-js-runtime-modes.mjs`, `test-installed-bin.mjs`, `test-standalone-crates.mjs`). |
+| `scripts/release/` | Unified release orchestrator (`release-all.mjs`). |
+| `docs/` | `ARCHITECTURE.md`, `CALCULATION_SPEC.md`, `STANDARDS.md`, `QA.md`, `RELEASING.md`, `decisions/` (ADRs), `INTEGRATION_GUIDE.md`, `LLM_INSTRUCTIONS.md`, `llms*.txt`. |
+| `.github/workflows/` | `ci-verify.yml` (PR + main), `release.yml` (Release Gates 1–3 + publish), `nightly-formal.yml` (Kani/Z3/laws). |
+
 ## 1. Deep Understanding & Issue/Patch Triage (Never Trust Blindly)
 
 - **Understand the whole ask and area first.** Read the full issue, every sibling path in the affected area, and the relevant spec/decision record before changing a single line.

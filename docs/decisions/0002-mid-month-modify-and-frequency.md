@@ -38,4 +38,4 @@ Loans with mid-month `MODIFY` (`MONTHLY_ON_BALANCE`, `AMORTIZED`) or mid-month `
 
 ## Tests
 
-Laws 2, 5, and 10, `tests/reports/new-agreement-keeps-the-interest.test.mjs`, and `crates/twinpencils-core/tests/issue_170_171_172_174_175_179_suite.rs`.
+Laws 2, 5, and 10, `tests/reports/new-agreement-keeps-the-interest.test.mjs`, and `crates/twinpencils-core/tests/integration/issue_170_171_172_174_175_179_suite.rs`.

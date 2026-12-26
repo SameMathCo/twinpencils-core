@@ -46,4 +46,4 @@ Consistency with `MONTHLY_ON_BALANCE` whole-period billing (`1 / period_ppy` per
 
 ## Tests
 
-`tests/reports/running-list-9.test.mjs`, `tests/reports/payoff-inside-a-month.test.mjs`, `conformance/standards/published-examples.test.mjs` (`M-2`), `crates/twinpencils-core/tests/issues_209_210_211_suite.rs`, `scripts/ci/laws-on-every-event.test.mjs` (Laws 2, 3, and 9 across all 5 conventions), and `ProofCertificateV1`.
+`tests/reports/running-list-9.test.mjs`, `tests/reports/payoff-inside-a-month.test.mjs`, `conformance/standards/published-examples.test.mjs` (`M-2`), `crates/twinpencils-core/tests/integration/issues_209_210_211_suite.rs`, `scripts/ci/laws-on-every-event.test.mjs` (Laws 2, 3, and 9 across all 5 conventions), and `ProofCertificateV1`.

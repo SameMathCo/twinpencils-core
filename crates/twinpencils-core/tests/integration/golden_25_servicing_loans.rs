@@ -20,7 +20,7 @@ use twinpencils_core::servicing::{
 
 #[test]
 fn golden_25_servicing_loans_match_every_cent_and_certify() {
-    let raw = include_str!("../../../contracts/golden-servicing-25/v1/loans.json");
+    let raw = include_str!("../../../../contracts/golden-servicing-25/v1/loans.json");
     let doc: Value = serde_json::from_str(raw).expect("valid golden 25 loans JSON");
     let contracts = doc["contracts"].as_object().expect("contracts object");
     let scenarios = doc["scenarios"].as_array().expect("scenarios array");

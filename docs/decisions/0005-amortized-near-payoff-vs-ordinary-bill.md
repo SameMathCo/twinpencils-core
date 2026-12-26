@@ -35,4 +35,4 @@ $10,000.00 at 12%, 12 months from 2026-01-01, 30/360, $888.49 on the 1st. Februa
 
 ## Tests
 
-Laws 1, 2, 4, 8, `tests/reports/late-bill-before-a-small-last-bill.test.mjs`, and `crates/twinpencils-core/tests/issue_170_171_172_174_175_179_suite.rs`.
+Laws 1, 2, 4, 8, `tests/reports/late-bill-before-a-small-last-bill.test.mjs`, and `crates/twinpencils-core/tests/integration/issue_170_171_172_174_175_179_suite.rs`.

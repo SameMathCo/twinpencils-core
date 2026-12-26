@@ -37,4 +37,4 @@ None — documents existing options and clarifies that `'WHOLE'` is our decision
 
 ## Tests
 
-`conformance/standards/published-examples.test.mjs` (`I-5`), `crates/twinpencils-core/tests/issues_209_210_211_suite.rs` (`issue_211_3_mob_split_whole_period_day_share`), and `docs/STANDARDS.md` (`I-5`).
+`conformance/standards/published-examples.test.mjs` (`I-5`), `crates/twinpencils-core/tests/integration/issues_209_210_211_suite.rs` (`issue_211_3_mob_split_whole_period_day_share`), and `docs/STANDARDS.md` (`I-5`).

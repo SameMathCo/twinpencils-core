@@ -1,0 +1,49 @@
+//! Consolidated integration test harness for `twinpencils-core`.
+//!
+//! All issue, golden, appendix, and invariant suites live under `tests/integration/`
+//! so Cargo compiles and links a single binary instead of 43 separate executables.
+//! `tests/property_scale_suite.rs` remains a standalone binary for `--test property_scale_suite`.
+
+mod appendix_j_published;
+mod eight_universal_rules;
+mod golden_17_servicing_loans;
+mod golden_25_servicing_loans;
+mod issue_150_suite;
+mod issue_153_suite;
+mod issue_154_suite;
+mod issue_156_suite;
+mod issue_157_suite;
+mod issue_158_suite;
+mod issue_159_suite;
+mod issue_160_suite;
+mod issue_161_suite;
+mod issue_163_suite;
+mod issue_164_suite;
+mod issue_166_suite;
+mod issue_167_suite;
+mod issue_168_169_suite;
+mod issue_170_171_172_174_175_179_suite;
+mod issue_178_suite;
+mod issue_180_to_186_suite;
+mod issue_189_suite;
+mod issue_190_191_192_suite;
+mod issue_193_suite;
+mod issue_196_suite;
+mod issue_205_suite;
+mod issues_105_to_108_suite;
+mod issues_110_to_118_suite;
+mod issues_119_to_125_suite;
+mod issues_127_128_130_suite;
+mod issues_131_132_134_suite;
+mod issues_135_136_138_suite;
+mod issues_139_to_143_suite;
+mod issues_147_148_149_and_145_suite;
+mod issues_194_195_suite;
+mod issues_200_to_204_suite;
+mod issues_206_207_suite;
+mod issues_209_210_211_suite;
+mod issues_23_to_40_suite;
+mod issues_47_to_60_suite;
+mod issues_65_to_78_suite;
+mod issues_79_to_104_suite;
+mod universal_invariants_and_pairs_suite;

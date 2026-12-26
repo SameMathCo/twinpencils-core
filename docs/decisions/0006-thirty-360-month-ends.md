@@ -38,4 +38,4 @@ Scheduled `THIRTY_360` and `THIRTY_360_US` loans with a due date on the 31st, a 
 
 ## Tests
 
-`tests/reports/end-of-month-is-day-30.test.mjs`, `tests/reports/twice-a-month-due-on-the-31st.test.mjs`, `tests/reports/moved-to-february-28.test.mjs`, `crates/twinpencils-core/tests/issues_209_210_211_suite.rs`, `scripts/ci/laws-on-every-event.test.mjs`, and `ProofCertificateV1`.
+`tests/reports/end-of-month-is-day-30.test.mjs`, `tests/reports/twice-a-month-due-on-the-31st.test.mjs`, `tests/reports/moved-to-february-28.test.mjs`, `crates/twinpencils-core/tests/integration/issues_209_210_211_suite.rs`, `scripts/ci/laws-on-every-event.test.mjs`, and `ProofCertificateV1`.
