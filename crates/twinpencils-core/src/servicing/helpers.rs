@@ -1945,3 +1945,9 @@ pub(super) fn non_slice_credits_for(
     }
     out
 }
+
+/// Unbilled principal basis for `MONTHLY_ON_BALANCE` interest calculations.
+#[inline]
+pub(super) fn mob_unbilled_principal(principal_cents: i64, open_billed_principal_cents: i64) -> i64 {
+    (principal_cents - open_billed_principal_cents).max(0)
+}

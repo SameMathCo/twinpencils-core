@@ -21,7 +21,7 @@ Concise standing instructions for AI agents and contributors working on `twinpen
 
 | Path | What Lives There |
 |---|---|
-| `crates/twinpencils-core/src/` | All financial math (zero runtime deps beyond `serde` / `serde_json`). Core modules: `servicing/` (`types.rs`, `helpers.rs`, `rate_timeline.rs`, `late_fees.rs`, `schedule_state.rs`, `setup.rs`, `engine.rs`, `engine_dsi.rs`, `engine_mob.rs`, `engine_amort.rs`, `post_loop.rs`, `handoff.rs`, `projection.rs`, `refunds_and_reopen.rs`, `analytics.rs`), `formal_proofs.rs`, `dsi.rs`, `calendar.rs`, `date.rs`, `tila.rs`, `verify.rs`, `fee_ledger.rs`, `timing.rs`, `rounding.rs`, `bigint.rs`, `fixed_monthly.rs`, `transaction_log.rs`. |
+| `crates/twinpencils-core/src/` | All financial math (zero runtime deps beyond `serde` / `serde_json`). Core modules: `servicing/` (`types.rs`, `helpers.rs`, `rate_timeline.rs`, `late_fees.rs`, `schedule_state.rs`, `setup.rs`, `engine.rs`, `engine_dsi.rs`, `engine_mob.rs`, `engine_amort.rs`, `post_loop.rs`, `handoff.rs`, `projection.rs`, `refunds_and_reopen.rs`, `analytics.rs`), `formal_proofs/` (`mod.rs`, `invariants.rs`, `payoff.rs`, `conservation.rs`, `tila_and_accrual.rs`, `kani_proofs.rs`), `dsi.rs`, `calendar.rs`, `date.rs`, `tila.rs`, `verify.rs`, `fee_ledger.rs`, `timing.rs`, `rounding.rs`, `bigint.rs`, `fixed_monthly.rs`, `transaction_log.rs`. |
 | `crates/twinpencils-core/tests/integration/` | Consolidated Rust integration test harness (`main.rs` + 43 issue, golden, appendix, and invariant modules). |
 | `crates/twinpencils-core/tests/property_scale_suite.rs` | Standalone high-scale randomized property suite (`--test property_scale_suite`). |
 | `crates/twinpencils-wasm/` | Thin JSON-over-WASM bridge (`wasm-bindgen`, no financial math). |
@@ -59,14 +59,14 @@ Concise standing instructions for AI agents and contributors working on `twinpen
 - **A new change type or option gets its line in the random loans in the same pull request.** Every value gives other numbers in every model, or the input is refused.
 - **Zero new runtime dependencies** in `crates/twinpencils-core/Cargo.toml` (`serde` + `serde_json` only).
 - Maintain Rust `edition = "2021"` and `rust-version = "1.85"` (avoid post-1.85 syntax/APIs).
-- Keep Rust core, `crates/twinpencils-wasm`, `packages/twinpencils-core/index.d.ts`, `formal_proofs.rs`, and docs ([`CHANGELOG.md`](./CHANGELOG.md) Before/After table, [`docs/CALCULATION_SPEC.md`](./docs/CALCULATION_SPEC.md), [`docs/INTEGRATION_GUIDE.md`](./docs/INTEGRATION_GUIDE.md), [`docs/LLM_INSTRUCTIONS.md`](./docs/LLM_INSTRUCTIONS.md), [`docs/llms.txt`](./docs/llms.txt), [`docs/llms-full.txt`](./docs/llms-full.txt), READMEs) in sync.
+- Keep Rust core, `crates/twinpencils-wasm`, `packages/twinpencils-core/index.d.ts`, `formal_proofs/` (`mod.rs`, `invariants.rs`, `payoff.rs`, `conservation.rs`, `tila_and_accrual.rs`, `kani_proofs.rs`), and docs ([`CHANGELOG.md`](./CHANGELOG.md) Before/After table, [`docs/CALCULATION_SPEC.md`](./docs/CALCULATION_SPEC.md), [`docs/INTEGRATION_GUIDE.md`](./docs/INTEGRATION_GUIDE.md), [`docs/LLM_INSTRUCTIONS.md`](./docs/LLM_INSTRUCTIONS.md), [`docs/llms.txt`](./docs/llms.txt), [`docs/llms-full.txt`](./docs/llms-full.txt), READMEs) in sync.
 - Leave `packages/specs/` untouched unless v1 contracts or conformance fixtures change.
 
 ## 3. Verification & Negative/Adversarial Test Expansion
 
 - **The example is not the rule.** Verify across all 3 billing models + day-count conventions (`THIRTY_360`, `THIRTY_360_US`, `ACTUAL_365`, `ACTUAL_360`) and expand **negative/adversarial cases**: boundaries, invalid inputs, reversed ordering, multi-event/refund/handoff combos, paid-ahead bills, and `-C overflow-checks=off`.
 - **Verify tests kill mutations:** check that new tests catch single-operator flips (`<` vs `<=`, `+` vs `-`, swapped guards; use `cargo mutants --in-diff` when available).
-- Whenever a real bug slipped past `ProofCertificateV1`, add the **law** it broke, not a check for that one case and not a second copy of the engine's steps ([`docs/QA.md`](./docs/QA.md#6-the-certificate)). Strengthen [`crates/twinpencils-core/src/formal_proofs.rs`](./crates/twinpencils-core/src/formal_proofs.rs) (keeping `invariants.len() == 7`) and add **tamper-killer tests** proving the verifier fails closed.
+- Whenever a real bug slipped past `ProofCertificateV1`, add the **law** it broke, not a check for that one case and not a second copy of the engine's steps ([`docs/QA.md`](./docs/QA.md#6-the-certificate)). Strengthen [`crates/twinpencils-core/src/formal_proofs/`](./crates/twinpencils-core/src/formal_proofs/) (keeping `invariants.len() == 7`) and add **tamper-killer tests** proving the verifier fails closed.
 
 Run before opening/updating a PR:
 

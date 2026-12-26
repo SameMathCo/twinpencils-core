@@ -1490,7 +1490,7 @@ pub(super) fn build_forecast_and_summary(
                     }
                 } else if ctx.input.billing_model == BillingModel::MonthlyOnBalance {
                     let mob_proj_basis = if mob_due_date_proj {
-                        (proj_prin - proj_open_billed).max(0)
+                        mob_unbilled_principal(proj_prin, proj_open_billed)
                     } else {
                         proj_prin
                     };
@@ -1766,7 +1766,7 @@ pub(super) fn build_forecast_and_summary(
                     break;
                 } else {
                     if mob_due_date_proj && skip.is_none() && !ctx.is_io_bill.get(bill_idx).copied().unwrap_or(false) && bill_idx + 1 < state.bills.len() {
-                        let mob_proj_b = (proj_prin - proj_open_billed).max(0);
+                        let mob_proj_b = mob_unbilled_principal(proj_prin, proj_open_billed);
                         let unpaid_bf = if ctx.input.fees_count_toward_delinquency { sched_rem_f } else { 0 };
                         let bp_part = (pmt_c - unpaid_bf - period_int).max(0).min(mob_proj_b);
                         proj_open_billed = proj_open_billed.saturating_add(bp_part).min(proj_prin);
