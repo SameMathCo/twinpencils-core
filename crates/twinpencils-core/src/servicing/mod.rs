@@ -7,6 +7,9 @@
 
 mod analytics;
 mod engine;
+mod engine_amort;
+mod engine_dsi;
+mod engine_mob;
 mod handoff;
 mod helpers;
 mod late_fees;
@@ -15,6 +18,7 @@ mod projection;
 mod rate_timeline;
 mod refunds_and_reopen;
 mod schedule_state;
+mod setup;
 mod types;
 
 pub use self::analytics::{

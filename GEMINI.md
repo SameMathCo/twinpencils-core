@@ -21,7 +21,7 @@ Concise standing instructions for AI agents and contributors working on `twinpen
 
 | Path | What Lives There |
 |---|---|
-| `crates/twinpencils-core/src/` | All financial math (zero runtime deps beyond `serde` / `serde_json`). Core modules: `servicing/` (`types.rs`, `helpers.rs`, `rate_timeline.rs`, `late_fees.rs`, `schedule_state.rs`, `engine.rs`, `post_loop.rs`, `handoff.rs`, `projection.rs`, `refunds_and_reopen.rs`, `analytics.rs`), `formal_proofs.rs`, `dsi.rs`, `calendar.rs`, `date.rs`, `tila.rs`, `verify.rs`, `fee_ledger.rs`, `timing.rs`, `rounding.rs`, `bigint.rs`, `fixed_monthly.rs`, `transaction_log.rs`. |
+| `crates/twinpencils-core/src/` | All financial math (zero runtime deps beyond `serde` / `serde_json`). Core modules: `servicing/` (`types.rs`, `helpers.rs`, `rate_timeline.rs`, `late_fees.rs`, `schedule_state.rs`, `setup.rs`, `engine.rs`, `engine_dsi.rs`, `engine_mob.rs`, `engine_amort.rs`, `post_loop.rs`, `handoff.rs`, `projection.rs`, `refunds_and_reopen.rs`, `analytics.rs`), `formal_proofs.rs`, `dsi.rs`, `calendar.rs`, `date.rs`, `tila.rs`, `verify.rs`, `fee_ledger.rs`, `timing.rs`, `rounding.rs`, `bigint.rs`, `fixed_monthly.rs`, `transaction_log.rs`. |
 | `crates/twinpencils-core/tests/integration/` | Consolidated Rust integration test harness (`main.rs` + 43 issue, golden, appendix, and invariant modules). |
 | `crates/twinpencils-core/tests/property_scale_suite.rs` | Standalone high-scale randomized property suite (`--test property_scale_suite`). |
 | `crates/twinpencils-wasm/` | Thin JSON-over-WASM bridge (`wasm-bindgen`, no financial math). |

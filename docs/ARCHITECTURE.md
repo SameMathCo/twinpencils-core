@@ -8,7 +8,7 @@ For people and agents who change the engine. Users of the library need [`INTEGRA
 
 | File in `crates/twinpencils-core/src` | What it holds |
 |---|---|
-| `servicing/` | A loan over its whole life: `mod.rs` (re-exports), `types.rs`, `helpers.rs`, `rate_timeline.rs`, `late_fees.rs` (cutoffs + contract late-fee eval), `schedule_state.rs` (typed `ScheduleState` & tail/modification methods), `engine.rs` (setup & 3 model loops), `post_loop.rs` (boundary structs & markdown), `handoff.rs`, `projection.rs` (classify/payoff & forecast/summary), `refunds_and_reopen.rs`, `analytics.rs` |
+| `servicing/` | A loan over its whole life: `mod.rs` (re-exports), `types.rs`, `helpers.rs`, `rate_timeline.rs`, `late_fees.rs` (cutoffs + contract late-fee eval), `schedule_state.rs` (typed `ScheduleState` & tail/modification methods, 0 `RefCell`/`Cell`), `setup.rs` (`LoanSetup`, `ScheduleStateInit`, `RunState`, `prepare_loan`, deposit queue helpers), `engine.rs` (concise orchestrator & `cancel_loan`), `engine_dsi.rs`, `engine_mob.rs`, `engine_amort.rs` (the 3 model engines, 0 `RefCell`/`Cell`, real `run_*_lifecycle_day` closures), `post_loop.rs` (boundary structs & markdown), `handoff.rs`, `projection.rs` (classify/payoff & forecast/summary), `refunds_and_reopen.rs`, `analytics.rs` |
 | `formal_proofs.rs` | The certificate (`certifyServicingLoan`) and the Kani harnesses |
 | `dsi.rs` | A second, separate daily-interest calculator (`replayDsiLoan`) |
 | `calendar.rs`, `date.rs` | Day counts and dates |
@@ -18,7 +18,7 @@ For people and agents who change the engine. Users of the library need [`INTEGRA
 
 ## 2. The stages of `evaluate_servicing_loan_inner`
 
-One function in `servicing/engine.rs`. Search for the text below; line numbers move with every release, these comments don't.
+One orchestrator in `servicing/engine.rs` dispatching `servicing/setup.rs` → `engine_{dsi,mob,amort}.rs` → `projection.rs` → `handoff.rs` → `late_fees.rs`. Search for the text below; line numbers move with every release, these comments don't.
 
 | Stage | Search for |
 |---|---|
