@@ -80,6 +80,42 @@ pub struct ProofCertificateV1 {
     pub engines: Vec<ProofEngineCapability>,
 }
 
+/// The due day every bill's period counts from, and the loan's own due day after the last bill.
+/// A `DUE_DATE` change updates the loan's own due day permanently; a one-off `dueDateOverrides`
+/// entry moves only that bill (and counts the next bill from the override day only if consecutive).
+fn period_due_days(
+    input: &ServicingLoanInput,
+    dues: &[Ymd],
+    onboarding: usize,
+    first: u8,
+    own: u8,
+    moved: &std::collections::HashMap<Ymd, u8>,
+) -> (Vec<u8>, u8) {
+    let overridden: std::collections::HashSet<Ymd> = input
+        .due_date_overrides
+        .iter()
+        .filter_map(|o| Ymd::parse(&o.due_date))
+        .collect();
+    let (mut own, mut cur) = (own, first);
+    let mut days = Vec::with_capacity(dues.len());
+    for (k, &due) in dues.iter().enumerate() {
+        if k < onboarding {
+            days.push(due.day);
+        } else if let Some(&day) = moved.get(&due) {
+            days.push(cur);
+            own = day;
+            cur = day;
+        } else if overridden.contains(&due) {
+            days.push(cur);
+            cur = due.day;
+        } else {
+            days.push(if k == onboarding { first } else { own });
+            cur = own;
+        }
+    }
+    (days, own)
+}
+
 /// Certify all runtime mathematical invariants on a `ServicingLoanInput` directly via the canonical Rust core.
 pub fn certify_servicing_loan(input: &ServicingLoanInput) -> Result<ProofCertificateV1, String> {
     let report = evaluate_servicing_loan(input)?;
@@ -645,18 +681,20 @@ pub fn verify_servicing_report_invariants(
                     entered_date,
                     unpaid_interest,
                     past_due_bills,
+                    first_due_date,
                     ..
                 } if is_known_chk(entered_date) => {
                     let ed = Ymd::parse(effective_date)?;
+                    let fdd = Ymd::parse(first_due_date)?;
                     if snap_opt.is_some_and(|sn| ed > sn) {
                         return None;
                     }
-                    Some((ed, *unpaid_interest, *past_due_bills))
+                    Some((ed, *unpaid_interest, *past_due_bills, fdd))
                 }
                 _ => None,
             })
-            .max_by_key(|&(ed, _, _)| ed);
-        if let (Some(start_d), Some(base_raw), Some((mv_eff, mv_ui, _))) = (
+            .max_by_key(|&(ed, _, _, _)| ed);
+        if let (Some(start_d), Some(base_raw), Some((mv_eff, mv_ui, _, mv_first_due))) = (
             Ymd::parse(&input.start_date),
             resolve_rate_millionths(input.annual_rate_bps, input.annual_rate_pct).ok(),
             latest_mod,
@@ -731,9 +769,26 @@ pub fn verify_servicing_report_invariants(
                         let (prev_due, prev_bal, prev_anc_day) = if first_idx > 0 {
                             let pb = &report.bills[first_idx - 1];
                             let pd = Ymd::parse(&pb.due_date).unwrap_or(start_d);
-                            let pa = if pd.month == 2
-                                && pd.day == crate::date::days_in_month(pd.year, 2)
-                            {
+                            let moved_to_pd = input.changes.iter().find_map(|c| match c {
+                                ServicingChange::DueDate {
+                                    effective_date,
+                                    entered_date,
+                                    due_date,
+                                    new_due_date,
+                                    due_day,
+                                    ..
+                                } if is_known_chk(entered_date) => {
+                                    let ed = Ymd::parse(effective_date)?;
+                                    let td = Ymd::parse(due_date)?;
+                                    let nd = Ymd::parse(new_due_date)?;
+                                    (snap_opt.is_none_or(|sn| ed <= sn) && td >= ed && nd == pd)
+                                        .then_some(due_day.unwrap_or(nd.day))
+                                }
+                                _ => None,
+                            });
+                            let pa = if let Some(ma) = moved_to_pd {
+                                ma
+                            } else if pd.day == crate::date::days_in_month(pd.year, pd.month) && pd.day < 31 {
                                 if first_idx >= 2 {
                                     Ymd::parse(&report.bills[first_idx - 2].due_date)
                                         .map(|d| d.day)
@@ -750,37 +805,76 @@ pub fn verify_servicing_report_invariants(
                             (start_d, input.principal_cents, start_d.day)
                         };
                         let forgive_in_pre = forgive_dates.iter().any(|&fd| fd > prev_due && fd <= mv_eff);
-                        let forgive_in_post_cents: i64 = input
-                            .changes
-                            .iter()
-                            .filter_map(|c| match c {
-                                ServicingChange::Forgive {
-                                    effective_date,
-                                    entered_date,
-                                    principal_cents,
-                                    ..
-                                } if *principal_cents > 0 && is_known_chk(entered_date) => {
-                                    let fd = Ymd::parse(effective_date)?;
-                                    (fd > mv_eff && fd < fb_due && snap_opt.is_none_or(|sn| fd <= sn))
-                                        .then_some(*principal_cents)
-                                }
-                                _ => None,
-                            })
-                            .fold(0i64, i64::saturating_add);
+                        let principal_removed_on = |during: &dyn Fn(Ymd) -> bool| -> i64 {
+                            input
+                                .changes
+                                .iter()
+                                .filter_map(|c| match c {
+                                    ServicingChange::Forgive {
+                                        effective_date,
+                                        entered_date,
+                                        principal_cents,
+                                        ..
+                                    }
+                                    | ServicingChange::SetAside {
+                                        effective_date,
+                                        entered_date,
+                                        principal_cents,
+                                        ..
+                                    } if *principal_cents > 0 && is_known_chk(entered_date) => {
+                                        let fd = Ymd::parse(effective_date)?;
+                                        (during(fd) && snap_opt.is_none_or(|sn| fd <= sn)).then_some(*principal_cents)
+                                    }
+                                    _ => None,
+                                })
+                                .fold(0i64, i64::saturating_add)
+                        };
+                        let forgiven_when = |during: &dyn Fn(Ymd) -> bool| -> i64 {
+                            input
+                                .changes
+                                .iter()
+                                .filter_map(|c| match c {
+                                    ServicingChange::Forgive {
+                                        effective_date,
+                                        entered_date,
+                                        principal_cents,
+                                        ..
+                                    } if *principal_cents > 0 && is_known_chk(entered_date) => {
+                                        let fd = Ymd::parse(effective_date)?;
+                                        (during(fd) && snap_opt.is_none_or(|sn| fd <= sn)).then_some(*principal_cents)
+                                    }
+                                    _ => None,
+                                })
+                                .fold(0i64, i64::saturating_add)
+                        };
+                        // Principal forgiven/set-aside on the last due date is not in that bill's closing balance yet (#200).
+                        let prev_bal = prev_bal.saturating_sub(principal_removed_on(&|fd| fd == prev_due));
+                        let forgive_in_post_cents = forgiven_when(&|fd| fd > mv_eff && fd < fb_due);
                         let forgive_in_post = forgive_in_post_cents > 0;
-                        let mod_anc = fb_due.day;
+                        let mod_anc = mv_first_due.day;
                         if !has_unpaid_or_cleared_before {
-                            let anc_post = if input.convention == DayCountConvention::Thirty360Us {
-                                if !use_anc {
-                                    Some(encode_us30_anchor(0, mod_anc >= 30))
+                            let us30_eff_ge_30_m = |d: Ymd, feb_day: u8| -> bool {
+                                let feb_eom = d.month == 2 && d.day == crate::date::days_in_month(d.year, 2);
+                                if feb_eom && feb_day > d.day {
+                                    feb_day.min(30) >= 30
                                 } else {
-                                    Some(encode_us30_anchor(mod_anc, mv_eff.day >= 30))
+                                    d.day >= 30
                                 }
-                            } else if use_anc {
-                                Some(mod_anc)
-                            } else {
-                                None
                             };
+                            let anc_from = |agreed: Ymd| {
+                                if input.convention == DayCountConvention::Thirty360Us {
+                                    if !use_anc {
+                                        Some(encode_us30_anchor(0, mod_anc >= 30))
+                                    } else {
+                                        Some(encode_us30_anchor(mod_anc, us30_eff_ge_30_m(agreed, mod_anc)))
+                                    }
+                                } else if use_anc {
+                                    Some(mod_anc)
+                                } else {
+                                    None
+                                }
+                            };
+                            let anc_post = anc_from(mv_eff);
                             let anc_pre = if input.convention == DayCountConvention::Thirty360Us {
                                 if !use_anc {
                                     Some(encode_us30_anchor(0, prev_anc_day >= 30))
@@ -801,30 +895,54 @@ pub fn verify_servicing_report_invariants(
                             } else {
                                 None
                             };
-                            let pre_int = if mv_ui == ModifyUnpaidInterestRule::Keep
-                                && mv_eff > prev_due
-                                && prev_bal > 0
-                                && !forgive_in_pre
-                            {
-                                accrue_across_rates_and_anchors(
-                                    prev_bal,
-                                    prev_due,
-                                    mv_eff,
-                                    rt.base_rate_m,
-                                    &rt.effective_schedule,
-                                    input.convention,
-                                    input.rounding_mode,
-                                    anc_pre,
-                                    &[],
-                                    ppy,
-                                    None,
-                                    None,
-                                )
-                                .map(|(v, _)| v)
-                                .unwrap_or(0)
-                            } else {
-                                0
-                            };
+                            // All agreements of this period, in order (#200). From each one on the days count
+                            // on its new balance, and one that adds or forgives unpaid interest settles prior days.
+                            let mut agreed: Vec<(Ymd, ModifyUnpaidInterestRule, i64)> = input
+                                .changes
+                                .iter()
+                                .filter_map(|c| match c {
+                                    ServicingChange::Modify {
+                                        id,
+                                        effective_date,
+                                        entered_date,
+                                        unpaid_interest,
+                                        ..
+                                    } if is_known_chk(entered_date) => {
+                                        let day = Ymd::parse(effective_date).filter(|&d| d > prev_due && d <= mv_eff)?;
+                                        let after = report.modifications.iter().find(|m| m.id == *id)?;
+                                        Some((day, *unpaid_interest, after.new_principal_cents))
+                                    }
+                                    _ => None,
+                                })
+                                .collect();
+                            agreed.sort_by_key(|a| a.0);
+                            let (mut pre_int, mut pre_bal, mut pre_from, mut anc) = (0i64, prev_bal, prev_due, anc_pre);
+                            for (day, unpaid_interest, new_balance) in agreed {
+                                pre_int = if unpaid_interest == ModifyUnpaidInterestRule::Keep && pre_bal > 0 {
+                                    accrue_across_rates_and_anchors(
+                                        pre_bal,
+                                        pre_from,
+                                        day,
+                                        rt.base_rate_m,
+                                        &rt.effective_schedule,
+                                        input.convention,
+                                        input.rounding_mode,
+                                        anc,
+                                        &[],
+                                        ppy,
+                                        None,
+                                        None,
+                                    )
+                                    .map(|(v, _)| pre_int.saturating_add(v))
+                                    .unwrap_or(pre_int)
+                                } else {
+                                    0
+                                };
+                                (pre_bal, pre_from, anc) = (new_balance, day, anc_from(day));
+                            }
+                            if mv_ui != ModifyUnpaidInterestRule::Keep || forgive_in_pre {
+                                pre_int = 0;
+                            }
                             if fb.opening_balance_cents > 0 && fb.scheduled_principal_cents > 0 && !forgive_in_pre {
                                 let post_basis = fb.opening_balance_cents.saturating_add(forgive_in_post_cents);
                                 if let Ok((post_int, _)) = accrue_across_rates_and_anchors(
@@ -935,6 +1053,28 @@ pub fn verify_servicing_report_invariants(
                             && fb_due > mv_eff
                             && !forgive_in_post
                         {
+                            let due_move_after_mod = |orig_due: Ymd, actual_due: Ymd| -> Option<u8> {
+                                input.changes.iter().filter_map(|c| match c {
+                                    ServicingChange::DueDate {
+                                        effective_date,
+                                        entered_date,
+                                        due_date,
+                                        new_due_date,
+                                        due_day,
+                                        ..
+                                    } if is_known_chk(entered_date) => {
+                                        let ed = Ymd::parse(effective_date)?;
+                                        let dd = Ymd::parse(due_date)?;
+                                        let nd = Ymd::parse(new_due_date)?;
+                                        (ed > mv_eff
+                                            && snap_opt.is_none_or(|sn| ed <= sn)
+                                            && (dd == orig_due || nd == actual_due))
+                                            .then_some(due_day.unwrap_or(nd.day))
+                                    }
+                                    _ => None,
+                                }).next_back()
+                            };
+                            let mut sub_anc = due_move_after_mod(mv_first_due, fb_due).unwrap_or(mod_anc);
                             let mut prev_close = fb.closing_balance_cents;
                             let mut prev_ok = true;
                             for sb in report.bills.iter().skip(first_idx + 1) {
@@ -957,12 +1097,12 @@ pub fn verify_servicing_report_invariants(
                                 }
                                 let anc_sub = if input.convention == DayCountConvention::Thirty360Us {
                                     if !use_anc {
-                                        Some(encode_us30_anchor(0, mod_anc >= 30))
+                                        Some(encode_us30_anchor(0, sub_anc >= 30))
                                     } else {
-                                        Some(encode_us30_anchor(mod_anc, mod_anc >= 30))
+                                        Some(encode_us30_anchor(sub_anc, sub_anc >= 30))
                                     }
                                 } else if use_anc {
-                                    Some(mod_anc)
+                                    Some(sub_anc)
                                 } else {
                                     None
                                 };
@@ -988,6 +1128,9 @@ pub fn verify_servicing_report_invariants(
                                         );
                                         break;
                                     }
+                                }
+                                if let Some(moved_a) = due_move_after_mod(sd, sd) {
+                                    sub_anc = moved_a;
                                 }
                                 prev_close = sb.closing_balance_cents;
                             }
@@ -2157,10 +2300,11 @@ pub fn verify_servicing_report_invariants(
                     crate::servicing::PaymentFrequency::Monthly
                         | crate::servicing::PaymentFrequency::SemiMonthly
                 );
-                let us30_eff_ge_30 = |d: Ymd, feb_day: u8| -> bool {
+                let semi_monthly = input.payment_frequency == crate::servicing::PaymentFrequency::SemiMonthly;
+                let us30_eff_ge_30 = |d: Ymd, feb_day: u8, sm_due_date: bool| -> bool {
                     let feb_eom = d.month == 2 && d.day == crate::date::days_in_month(d.year, 2);
-                    if feb_eom && feb_day > d.day {
-                        feb_day.min(30) >= 30
+                    if sm_due_date || (feb_eom && feb_day > d.day) {
+                        feb_day >= 30
                     } else {
                         d.day >= 30
                     }
@@ -2169,8 +2313,7 @@ pub fn verify_servicing_report_invariants(
                     match input.opening.as_ref() {
                         None => s_d.day >= 30,
                         Some(o) => match o.current_period_start.as_deref().and_then(Ymd::parse) {
-                            Some(ps) if ps == s_d => s_d.day >= 30,
-                            Some(ps) => us30_eff_ge_30(ps, feb),
+                            Some(ps) => us30_eff_ge_30(ps, feb, crate::servicing::opened_on_semi_monthly_due_date(input)),
                             None => feb >= 30,
                         },
                     }
@@ -2211,8 +2354,6 @@ pub fn verify_servicing_report_invariants(
                         }
                     }
                 }
-                let has_moves = input.payment_frequency == crate::servicing::PaymentFrequency::Monthly
-                    && (!input.due_date_overrides.is_empty() || !due_move_anc.is_empty());
                 let (first_a, sub_a) = if let Some(op) = &input.opening {
                     let sub_dd = op
                         .due_day
@@ -2226,43 +2367,8 @@ pub fn verify_servicing_report_invariants(
                 } else {
                     (s_d.day, s_d.day)
                 };
-                let mut p_ancs: Vec<u8> = Vec::with_capacity(due_dates.len());
-                let mut cur_a = sub_a;
-                let mut post_a = sub_a;
-                for (bi, &dd) in due_dates.iter().enumerate() {
-                    if bi < onboarding_n {
-                        p_ancs.push(dd.day);
-                        continue;
-                    }
-                    let is_first = bi == onboarding_n;
-                    let act = if is_first { first_a } else { cur_a };
-                    if let Some(&ta) = due_move_anc.get(&dd) {
-                        p_ancs.push(act);
-                        cur_a = ta;
-                        post_a = ta;
-                    } else {
-                        let clamp = cur_a >= 29
-                            && dd.day < cur_a
-                            && dd.day == crate::date::days_in_month(dd.year, dd.month);
-                        if has_moves && !is_first && dd.day != cur_a && !clamp {
-                            p_ancs.push(cur_a);
-                            cur_a = dd.day;
-                            post_a = dd.day;
-                        } else if has_moves
-                            && is_first
-                            && !input.due_date_overrides.is_empty()
-                            && dd.day != act
-                            && !(act >= 29 && dd.day == crate::date::days_in_month(dd.year, dd.month))
-                        {
-                            p_ancs.push(act);
-                            cur_a = dd.day;
-                            post_a = dd.day;
-                        } else {
-                            p_ancs.push(act);
-                            post_a = cur_a;
-                        }
-                    }
-                }
+                let (p_ancs, post_a) =
+                    period_due_days(input, &due_dates, onboarding_n, first_a, sub_a, &due_move_anc);
                 let mut sched: Vec<(Ymd, u8)> = Vec::new();
                 let init_a = p_ancs.get(onboarding_n).copied().unwrap_or(first_a);
                 let sched_origin = input
@@ -2270,11 +2376,23 @@ pub fn verify_servicing_report_invariants(
                     .as_ref()
                     .and_then(|o| o.current_period_start.as_deref().and_then(Ymd::parse))
                     .map_or(sched_start, |ps| ps.min(sched_start));
+                let first_period_uses_anc = !use_anc
+                    && input
+                        .opening
+                        .as_ref()
+                        .and_then(|o| o.current_period_payment_frequency)
+                        .is_some_and(|pf| {
+                            matches!(
+                                pf,
+                                crate::servicing::PaymentFrequency::Monthly
+                                    | crate::servicing::PaymentFrequency::SemiMonthly
+                            )
+                        });
                 if use_anc {
                     let mut prev_c = enc(p1_clamp_31st(init_a), init_a);
                     sched.push((sched_origin, prev_c));
                     for k in (onboarding_n + 1)..due_dates.len() {
-                        let ck = enc(us30_eff_ge_30(due_dates[k - 1], p_ancs[k]), p_ancs[k]);
+                        let ck = enc(us30_eff_ge_30(due_dates[k - 1], p_ancs[k], semi_monthly), p_ancs[k]);
                         if ck != prev_c {
                             sched.push((due_dates[k - 1], ck));
                             prev_c = ck;
@@ -2284,6 +2402,15 @@ pub fn verify_servicing_report_invariants(
                         let post_c = enc(post_a >= 30, post_a);
                         if post_c != prev_c {
                             sched.push((last_dd, post_c));
+                        }
+                    }
+                } else if first_period_uses_anc {
+                    let p1_c = encode_us30_anchor(init_a, p1_clamp_31st(init_a));
+                    sched.push((sched_origin, p1_c));
+                    if let Some(&first_dd) = due_dates.get(onboarding_n) {
+                        let post_c = encode_us30_anchor(0, post_a >= 30);
+                        if post_c != p1_c {
+                            sched.push((first_dd, post_c));
                         }
                     }
                 } else {
@@ -2382,8 +2509,36 @@ pub fn verify_servicing_report_invariants(
             }
         }
         if icma_ok {
+            if ppy == 52 || ppy == 26 {
+                let d0 = Ymd::new(2025, 1, 1).unwrap();
+                let cal = year_fraction_icma(d0, d0.add_days(364), anchor_day, ppy);
+                if cal != (1, 1) {
+                    icma_ok = false;
+                    icma_detail = format!(
+                        "ICMA unit-year calibration failed for {} periods/yr: 364 days gave {}/{}, expected 1/1.",
+                        ppy, cal.0, cal.1
+                    );
+                }
+            } else {
+                let anc = anchor_day.clamp(1, 31);
+                let common_s = Ymd::new(2025, 1, anc).unwrap();
+                let common_e = Ymd::new(2026, 1, anc).unwrap();
+                let leap_s = Ymd::new(2024, 1, anc).unwrap();
+                let leap_e = Ymd::new(2025, 1, anc).unwrap();
+                let common_cal = year_fraction_icma(common_s, common_e, anc, ppy);
+                let leap_cal = year_fraction_icma(leap_s, leap_e, anc, ppy);
+                if common_cal != (1, 1) || leap_cal != (1, 1) {
+                    icma_ok = false;
+                    icma_detail = format!(
+                        "ICMA unit-year calibration failed (anchor day {}, {} periods/yr): common={}/{}, leap-crossing={}/{}, expected 1/1.",
+                        anc, ppy, common_cal.0, common_cal.1, leap_cal.0, leap_cal.1
+                    );
+                }
+            }
+        }
+        if icma_ok {
             icma_detail = format!(
-                "Verified Actual/Actual ICMA anchored year-fraction additivity across {} probes (anchor day {}, {} periods/yr).",
+                "Verified Actual/Actual ICMA anchored year-fraction additivity and unit-year calibration across {} probes (anchor day {}, {} periods/yr).",
                 probes.len(),
                 anchor_day,
                 ppy
@@ -2827,9 +2982,8 @@ fn verify_payoff_invariant(
         None => return (false, "Invalid bill dueDate during payoff verification.".into()),
     };
 
-    // Issue #73.2, #72, #78, #69 Case 7: Reconstruct per-period anchor days strictly from loan terms + moves
+    // Issue #73.2, #72, #78, #69 Case 7, #206: Reconstruct per-period anchor days strictly from loan terms + moves
     // (NEVER from max of the first 4 finished bill dates!).
-    let mut period_anchors: Vec<u8> = Vec::with_capacity(bill_due_dates_all.len());
     let (first_anchor, subsequent_opening_due_day) = if let Some(op) = &input.opening {
         let sub_dd = op
             .due_day
@@ -2864,45 +3018,14 @@ fn verify_payoff_invariant(
             }
         }
     }
-    let has_due_moves = input.payment_frequency == crate::servicing::PaymentFrequency::Monthly
-        && (!input.due_date_overrides.is_empty() || !due_move_anchors.is_empty());
-    let mut cur_anc = subsequent_opening_due_day;
-    let mut post_last_bill_anchor = subsequent_opening_due_day;
-    for (idx, &due_d) in bill_due_dates_all.iter().enumerate() {
-        if idx < onboarding_unpaid_count {
-            period_anchors.push(due_d.day);
-            continue;
-        }
-        let is_first_post = idx == onboarding_unpaid_count;
-        let active_anc = if is_first_post { first_anchor } else { cur_anc };
-        if let Some(&target_a) = due_move_anchors.get(&due_d) {
-            period_anchors.push(active_anc);
-            cur_anc = target_a;
-            post_last_bill_anchor = target_a;
-        } else {
-            let is_short_month_clamp = cur_anc >= 29
-                && due_d.day < cur_anc
-                && due_d.day == crate::date::days_in_month(due_d.year, due_d.month);
-            if has_due_moves && !is_first_post && due_d.day != cur_anc && !is_short_month_clamp {
-                let prev_a = cur_anc;
-                cur_anc = due_d.day;
-                post_last_bill_anchor = due_d.day;
-                period_anchors.push(prev_a);
-            } else if has_due_moves
-                && is_first_post
-                && !input.due_date_overrides.is_empty()
-                && due_d.day != active_anc
-                && !(active_anc >= 29 && due_d.day == crate::date::days_in_month(due_d.year, due_d.month))
-            {
-                period_anchors.push(active_anc);
-                cur_anc = due_d.day;
-                post_last_bill_anchor = due_d.day;
-            } else {
-                period_anchors.push(active_anc);
-                post_last_bill_anchor = cur_anc;
-            }
-        }
-    }
+    let (period_anchors, post_last_bill_anchor) = period_due_days(
+        input,
+        &bill_due_dates_all,
+        onboarding_unpaid_count,
+        first_anchor,
+        subsequent_opening_due_day,
+        &due_move_anchors,
+    );
     let anchor_day = period_anchors
         .get(onboarding_unpaid_count)
         .copied()
@@ -2911,10 +3034,11 @@ fn verify_payoff_invariant(
         input.payment_frequency,
         crate::servicing::PaymentFrequency::Monthly | crate::servicing::PaymentFrequency::SemiMonthly
     );
-    let us30_eff_ge_30_fp = |d: Ymd, feb_day: u8| -> bool {
+    let semi_monthly = input.payment_frequency == crate::servicing::PaymentFrequency::SemiMonthly;
+    let us30_eff_ge_30_fp = |d: Ymd, feb_day: u8, sm_due_date: bool| -> bool {
         let feb_eom = d.month == 2 && d.day == crate::date::days_in_month(d.year, 2);
-        if feb_eom && feb_day > d.day {
-            feb_day.min(30) >= 30
+        if sm_due_date || (feb_eom && feb_day > d.day) {
+            feb_day >= 30
         } else {
             d.day >= 30
         }
@@ -2923,8 +3047,7 @@ fn verify_payoff_invariant(
         match input.opening.as_ref() {
             None => start.day >= 30,
             Some(o) => match o.current_period_start.as_deref().and_then(Ymd::parse) {
-                Some(ps) if ps == start => start.day >= 30,
-                Some(ps) => us30_eff_ge_30_fp(ps, feb),
+                Some(ps) => us30_eff_ge_30_fp(ps, feb, crate::servicing::opened_on_semi_monthly_due_date(input)),
                 None => feb >= 30,
             },
         }
@@ -2946,12 +3069,24 @@ fn verify_payoff_invariant(
         .and_then(|o| o.current_period_start.as_deref().and_then(Ymd::parse))
         .map_or(schedule_start_common, |ps| ps.min(schedule_start_common));
     let mut anchor_schedule: Vec<(Ymd, u8)> = Vec::new();
+    let first_period_uses_anchor_fp = !use_anchor_for_conv_fp
+        && input
+            .opening
+            .as_ref()
+            .and_then(|o| o.current_period_payment_frequency)
+            .is_some_and(|pf| {
+                matches!(
+                    pf,
+                    crate::servicing::PaymentFrequency::Monthly
+                        | crate::servicing::PaymentFrequency::SemiMonthly
+                )
+            });
     if use_anchor_for_conv_fp {
         let mut prev_c = us30_enc_fp(p1_clamp_31st_fp(anchor_day), anchor_day);
         anchor_schedule.push((anchor_origin_fp, prev_c));
         for k in (onboarding_unpaid_count + 1)..bill_due_dates_all.len() {
             let ck = us30_enc_fp(
-                us30_eff_ge_30_fp(bill_due_dates_all[k - 1], period_anchors[k]),
+                us30_eff_ge_30_fp(bill_due_dates_all[k - 1], period_anchors[k], semi_monthly),
                 period_anchors[k],
             );
             if ck != prev_c {
@@ -2966,11 +3101,31 @@ fn verify_payoff_invariant(
                 anchor_schedule.push((last_due, post_c));
             }
         }
+    } else if first_period_uses_anchor_fp {
+        let p1_c = if input.convention == DayCountConvention::Thirty360Us {
+            encode_us30_anchor(anchor_day, p1_clamp_31st_fp(anchor_day))
+        } else {
+            anchor_day
+        };
+        anchor_schedule.push((anchor_origin_fp, p1_c));
+        if let Some(&first_due) = bill_due_dates_all.get(onboarding_unpaid_count) {
+            let post_c = if input.convention == DayCountConvention::Thirty360Us {
+                encode_us30_anchor(0, post_last_bill_anchor >= 30)
+            } else {
+                0
+            };
+            if post_c != p1_c {
+                anchor_schedule.push((first_due, post_c));
+            }
+        }
     } else if input.convention == DayCountConvention::Thirty360Us {
         anchor_schedule.push((anchor_origin_fp, encode_us30_anchor(0, anchor_day >= 30)));
     }
 
-    let effective_anchor_opt = if use_anchor_for_conv_fp || input.convention == DayCountConvention::Thirty360Us {
+    let effective_anchor_opt = if use_anchor_for_conv_fp
+        || first_period_uses_anchor_fp
+        || input.convention == DayCountConvention::Thirty360Us
+    {
         anchor_schedule.first().map(|&(_, c)| c)
     } else {
         None
@@ -3216,16 +3371,17 @@ fn verify_payoff_invariant(
                     .as_ref()
                     .map(|o| o.next_bill_deferred_interest_cents.max(0))
                     .unwrap_or(0);
-                let own = own.min(unpaid_int.saturating_add(opening_nb)).max(0);
                 let open_month = |iv: &[(Ymd, Ymd)]| {
                     iv.iter()
                         .any(|&(a, b)| a <= schedule_start && schedule_start < b)
                 };
                 if open_month(&at_end_skip_intervals) {
-                    unpaid_int -= own;
-                    at_end_int = at_end_int.saturating_add(own);
+                    let own_clamped = own.min(unpaid_int.saturating_add(opening_nb)).max(0);
+                    unpaid_int -= own_clamped;
+                    at_end_int = at_end_int.saturating_add(own_clamped);
                 } else if open_month(&waived_skip_intervals) {
-                    unpaid_int -= own;
+                    // #204 #4: Do not clamp waived open-period interest against negative interest credits.
+                    unpaid_int = unpaid_int.saturating_sub(own.max(0));
                 }
             }
             if let Some(nb) = input
@@ -3944,7 +4100,8 @@ fn verify_payoff_invariant(
                         mh.push((d, delta, split));
                     }
                 };
-                // Twice a month (#143): the two due days the loan starts with, and the ones it has now.
+                // Twice a month (#143, #207): reconstruct exact per-bill due-day pairs strictly from input + changes
+                // (never retroactively changing paid bills before a DUE_DATE move, and never depending on closingSnapshot.dueDays).
                 let sm_first = input
                     .opening
                     .as_ref()
@@ -3958,7 +4115,6 @@ fn verify_payoff_invariant(
                             .unwrap_or(schedule_start);
                         crate::servicing::PaymentFrequency::default_semi_monthly_pair(first.day)
                     });
-                let sm_now = report.closing_snapshot.due_days.unwrap_or(sm_first);
 
                 let mut int_adjs: Vec<(Ymd, usize, i64)> = Vec::new();
                 for (idx, adj) in input.interest_adjustments.iter().enumerate() {
@@ -4023,11 +4179,75 @@ fn verify_payoff_invariant(
                         freq_forced_by_days.insert(fi);
                     }
                 }
+                let mut bill_sm_pairs: Vec<[u8; 2]> = vec![sm_first; bill_due_dates.len()];
+                for &(eff_d, _, ch) in &parsed_changes {
+                    if eff_d > snapshot {
+                        continue;
+                    }
+                    match ch {
+                        ServicingChange::DueDate {
+                            due_date,
+                            new_due_date,
+                            due_day,
+                            ..
+                        } => {
+                            if let (Some(td), Some(nd)) = (Ymd::parse(due_date), Ymd::parse(new_due_date)) {
+                                if td >= eff_d {
+                                    if let Some(pos) = bill_due_dates.iter().position(|&dd| dd == nd) {
+                                        let new_p = crate::servicing::PaymentFrequency::default_semi_monthly_pair(
+                                            due_day.unwrap_or(nd.day),
+                                        );
+                                        for pair_slot in bill_sm_pairs.iter_mut().skip(pos + 1) {
+                                            *pair_slot = new_p;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        ServicingChange::Frequency {
+                            payment_frequency: crate::servicing::PaymentFrequency::SemiMonthly,
+                            first_due_date,
+                            due_days,
+                            ..
+                        } => {
+                            if let Some(fd) = Ymd::parse(first_due_date) {
+                                let new_p = due_days
+                                    .filter(|p| p[0] >= 1 && p[0] < p[1] && p[1] <= 31)
+                                    .unwrap_or_else(|| {
+                                        crate::servicing::PaymentFrequency::default_semi_monthly_pair(fd.day)
+                                    });
+                                for (bi, &dd) in bill_due_dates.iter().enumerate() {
+                                    if dd >= fd {
+                                        bill_sm_pairs[bi] = new_p;
+                                    }
+                                }
+                            }
+                        }
+                        ServicingChange::Modify { first_due_date, .. } => {
+                            if let Some(fd) = Ymd::parse(first_due_date) {
+                                if let Some(pos) = bill_due_dates.iter().position(|&dd| dd >= fd) {
+                                    if bill_freqs[pos] == crate::servicing::PaymentFrequency::SemiMonthly {
+                                        let cur_p = bill_sm_pairs[pos];
+                                        let dim = crate::date::days_in_month(fd.year, fd.month);
+                                        if fd.day != cur_p[0].min(dim) && fd.day != cur_p[1].min(dim) {
+                                            let new_p = crate::servicing::PaymentFrequency::default_semi_monthly_pair(fd.day);
+                                            for pair_slot in bill_sm_pairs.iter_mut().skip(pos) {
+                                                *pair_slot = new_p;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 for &(_, fd, pf) in &freq_changes {
                     if let Some(bi) = bill_due_dates.iter().position(|&dd| dd == fd) {
                         let ps = if bi > 0 { bill_due_dates[bi - 1] } else { schedule_start };
                         let anc = period_anchors.get(bi).copied().unwrap_or(anchor_day);
-                        if ![sm_first, sm_now].iter().any(|&pair| pf.is_whole_period(ps, fd, anc, pair)) {
+                        let pair = bill_sm_pairs.get(bi).copied().unwrap_or(sm_first);
+                        if !pf.is_whole_period(ps, fd, anc, pair) {
                             freq_forced_by_days.insert(bi);
                         }
                     }
@@ -4250,9 +4470,8 @@ fn verify_payoff_invariant(
                         let anc = period_anchors.get(bi).copied().unwrap_or(anchor_day);
                         let bf = bill_freqs.get(bi).copied().unwrap_or(input.payment_frequency);
                         let b_ppy = bf.periods_per_year_u32();
-                        let is_std = [sm_first, sm_now].iter().any(|&pair| {
-                            bf.is_whole_period(period_start, due_d, anc, pair)
-                        });
+                        let pair = bill_sm_pairs.get(bi).copied().unwrap_or(sm_first);
+                        let is_std = bf.is_whole_period(period_start, due_d, anc, pair);
                         let has_open_split = opening_mob_split.is_some() && period_start == opening_mob_anchor;
                         let use_by_days = has_mid_split
                             || (mob_period_by_days && !is_std)
@@ -5979,6 +6198,11 @@ fn verify_modify_frequency_monotonicity(
             | ServicingChange::Cancel { effective_date, entered_date, .. } => {
                 is_known(entered_date) && Ymd::parse(effective_date) == Some(d)
             }
+            ServicingChange::Modify { effective_date, entered_date, unpaid_interest, .. } => {
+                is_known(entered_date)
+                    && *unpaid_interest == ModifyUnpaidInterestRule::Forgive
+                    && Ymd::parse(effective_date) == Some(d)
+            }
             ServicingChange::Skip { due_date, effective_date, entered_date, interest, .. } => {
                 is_known(entered_date)
                     && *interest == SkipInterestRule::Waived
@@ -6570,6 +6794,7 @@ fn verify_daily_accrual_sanity(
             DayCountConvention::Actual360
                 | DayCountConvention::Actual365
                 | DayCountConvention::ActualActual
+                | DayCountConvention::ActualActualIcma
                 | DayCountConvention::Thirty360
                 | DayCountConvention::Thirty360Us
         )
@@ -6619,20 +6844,17 @@ fn verify_daily_accrual_sanity(
     let mut acc_360 = 0i128;
     let mut acc_365 = 0i128;
     let mut acc_366 = 0i128;
+    let mut acc_other_f64 = 0.0f64;
     let last_due = report.bills.last().and_then(|b| Ymd::parse(&b.due_date));
     let mut post_mat_360 = 0i128;
     let mut post_mat_365 = 0i128;
     let mut post_mat_366 = 0i128;
+    let mut post_mat_other_f64 = 0.0f64;
     let is_monthly_or_semi = matches!(
         input.payment_frequency,
         crate::servicing::PaymentFrequency::Monthly
             | crate::servicing::PaymentFrequency::SemiMonthly
     );
-    let first_due_sanity = input
-        .first_due_date
-        .as_deref()
-        .and_then(Ymd::parse)
-        .or_else(|| report.bills.first().and_then(|b| Ymd::parse(&b.due_date)));
     let base_anchor_day = input
         .due_day
         .or_else(|| input.first_due_date.as_deref().and_then(Ymd::parse).map(|d| d.day))
@@ -6649,50 +6871,82 @@ fn verify_daily_accrual_sanity(
     } else {
         is_monthly_or_semi.then_some(base_anchor_day)
     };
-    let us30_p2_anchor = if input.convention == DayCountConvention::Thirty360Us && is_monthly_or_semi {
-        Some(encode_us30_anchor(base_anchor_day, base_anchor_day >= 30))
-    } else {
-        None
-    };
     let mut anchor_transitions: Vec<(Ymd, u8)> = Vec::new();
     if is_monthly_or_semi {
-        if let Some(a0) = anchor_for_daily {
-            anchor_transitions.push((start, a0));
-        }
-        if let (Some(p2), Some(d1)) = (us30_p2_anchor, first_due_sanity) {
-            if anchor_transitions.last().map(|&(_, c)| c) != Some(p2) {
-                anchor_transitions.push((d1, p2));
+        let semi_monthly_daily =
+            input.payment_frequency == crate::servicing::PaymentFrequency::SemiMonthly;
+        let us30_eff_ge_30_daily = |d: Ymd, feb_day: u8, sm_due_date: bool| -> bool {
+            let feb_eom = d.month == 2 && d.day == crate::date::days_in_month(d.year, 2);
+            if sm_due_date || (feb_eom && feb_day > d.day) {
+                feb_day >= 30
+            } else {
+                d.day >= 30
             }
-        }
-        let mut due_moves_daily: Vec<(Ymd, u8)> = Vec::new();
+        };
+        let encode_daily = |from: Ymd, day: u8, is_first: bool| -> u8 {
+            if input.convention == DayCountConvention::Thirty360Us {
+                let clamp_31 = if is_first {
+                    start.day >= 30
+                } else {
+                    us30_eff_ge_30_daily(from, day, semi_monthly_daily)
+                };
+                encode_us30_anchor(day, clamp_31)
+            } else {
+                day
+            }
+        };
+        let mut moved_daily: std::collections::HashMap<Ymd, u8> = std::collections::HashMap::new();
         for ch in &input.changes {
             if let ServicingChange::DueDate {
                 effective_date,
+                entered_date,
+                due_date,
                 new_due_date,
                 due_day,
                 ..
             } = ch
             {
-                if let (Some(eff_d), Some(new_d)) =
-                    (Ymd::parse(effective_date), Ymd::parse(new_due_date))
-                {
-                    if eff_d <= snapshot {
-                        let target_a = due_day.unwrap_or(new_d.day);
-                        let target_code = if input.convention == DayCountConvention::Thirty360Us {
-                            encode_us30_anchor(target_a, target_a >= 30)
-                        } else {
-                            target_a
-                        };
-                        due_moves_daily.push((new_d, target_code));
+                let known = entered_date
+                    .as_deref()
+                    .is_none_or(|ed| Ymd::parse(ed).is_some_and(|d| d <= snapshot));
+                if let (Some(eff_d), Some(td), Some(new_d)) = (
+                    Ymd::parse(effective_date),
+                    Ymd::parse(due_date),
+                    Ymd::parse(new_due_date),
+                ) {
+                    if known && eff_d <= snapshot && td >= eff_d {
+                        moved_daily.insert(new_d, due_day.unwrap_or(new_d.day));
                     }
                 }
             }
         }
-        due_moves_daily.sort_by_key(|&(d, _)| d);
-        for (d, c) in due_moves_daily {
-            anchor_transitions.push((d, c));
+        let dues_daily: Vec<Ymd> = report
+            .bills
+            .iter()
+            .filter_map(|b| Ymd::parse(&b.due_date))
+            .collect();
+        let (days_daily, post_a_daily) =
+            period_due_days(input, &dues_daily, 0, base_anchor_day, base_anchor_day, &moved_daily);
+        if dues_daily.is_empty() {
+            if let Some(a0) = anchor_for_daily {
+                anchor_transitions.push((start, a0));
+            }
+        } else {
+            let mut prev_code: Option<u8> = None;
+            for (k, (&_due, day)) in dues_daily.iter().zip(days_daily.iter().copied()).enumerate() {
+                let from = if k == 0 { start } else { dues_daily[k - 1] };
+                let c = encode_daily(from, day, k == 0);
+                if prev_code != Some(c) {
+                    anchor_transitions.push((from, c));
+                    prev_code = Some(c);
+                }
+            }
+            let last_d = *dues_daily.last().unwrap();
+            let post_code = encode_daily(last_d, post_a_daily, false);
+            if prev_code != Some(post_code) {
+                anchor_transitions.push((last_d, post_code));
+            }
         }
-        anchor_transitions.sort_by_key(|&(d, _)| d);
     }
     let ppy_for_daily = input.payment_frequency.periods_per_year_u32();
     while cur < snapshot {
@@ -6706,13 +6960,45 @@ fn verify_daily_accrual_sanity(
             .find(|&&(d, _)| d <= cur)
             .map(|&(_, c)| c)
             .or(anchor_for_daily);
-        let (num, den) = crate::calendar::year_fraction_with_anchor(
-            cur,
-            next,
-            input.convention,
-            anc_here,
-            ppy_for_daily,
-        );
+        let (num, den) = if input.convention == DayCountConvention::ActualActualIcma {
+            // Independent non-circular ICMA single-day oracle (#205): never calls year_fraction_icma.
+            if ppy_for_daily == 52 || ppy_for_daily == 26 {
+                (1i128, 364i128)
+            } else {
+                let anc = anc_here.unwrap_or(start.day).clamp(1, 31);
+                let cur_dim = crate::date::days_in_month(cur.year, cur.month);
+                let cur_b = Ymd::new(cur.year, cur.month, anc.min(cur_dim)).unwrap_or(cur);
+                let shifted_boundary = |year: i32, month: u8, delta: i32| -> Option<Ymd> {
+                    let total = year.checked_mul(12)?.checked_add(month as i32 - 1)?.checked_add(delta)?;
+                    let y = total.div_euclid(12);
+                    if !(1..=9999).contains(&y) {
+                        return None;
+                    }
+                    let m = (total.rem_euclid(12) + 1) as u8;
+                    let d = anc.min(crate::date::days_in_month(y, m));
+                    Ymd::new(y, m, d)
+                };
+                let period_days = if cur < cur_b {
+                    shifted_boundary(cur.year, cur.month, -1)
+                        .map(|prev_b| prev_b.days_between(cur_b))
+                        .unwrap_or(cur_dim as i64)
+                } else {
+                    shifted_boundary(cur.year, cur.month, 1)
+                        .map(|next_b| cur_b.days_between(next_b))
+                        .unwrap_or(cur_dim as i64)
+                }
+                .max(1) as i128;
+                (1i128, 12i128 * period_days)
+            }
+        } else {
+            crate::calendar::year_fraction_with_anchor(
+                cur,
+                next,
+                input.convention,
+                anc_here,
+                ppy_for_daily,
+            )
+        };
         if bal > 0 && num > 0 && den > 0 {
             let term = (bal as i128) * (rate_m as i128) * num;
             match den {
@@ -6735,9 +7021,11 @@ fn verify_daily_accrual_sanity(
                     }
                 }
                 _ => {
-                    // Fallback exact scaling per-day (rare non-standard den).
-                    let scaled = term / den;
-                    acc_360 += scaled * 360;
+                    let contrib = (term as f64) / ((den as f64) * 1_000_000.0);
+                    acc_other_f64 += contrib;
+                    if last_due.is_some_and(|ld| cur >= ld) {
+                        post_mat_other_f64 += contrib;
+                    }
                 }
             }
         }
@@ -6745,11 +7033,13 @@ fn verify_daily_accrual_sanity(
     }
     let total_daily_cents = ((acc_360 as f64) / (360.0 * 1_000_000.0)
         + (acc_365 as f64) / (365.0 * 1_000_000.0)
-        + (acc_366 as f64) / (366.0 * 1_000_000.0))
+        + (acc_366 as f64) / (366.0 * 1_000_000.0)
+        + acc_other_f64)
         .round() as i64;
     let post_mat_daily_cents = ((post_mat_360 as f64) / (360.0 * 1_000_000.0)
         + (post_mat_365 as f64) / (365.0 * 1_000_000.0)
-        + (post_mat_366 as f64) / (366.0 * 1_000_000.0))
+        + (post_mat_366 as f64) / (366.0 * 1_000_000.0)
+        + post_mat_other_f64)
         .round() as i64;
     let actual_total_int = s
         .total_paid_interest_cents

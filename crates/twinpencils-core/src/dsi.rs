@@ -858,8 +858,9 @@ pub(crate) fn accrue_within_billing_period(
     // Collect all split points in (from, to]: billing due dates + rate changes + anchor changes + `to`
     let mut splits: Vec<(Ymd, bool)> = Vec::new();
     if due_dates.is_empty() {
+        let clean_default = default_anchor_day & 0x3F;
         let mut cursor_due = from;
-        while let Some(nd) = next_due_date_after(cursor_due, default_anchor_day) {
+        while let Some(nd) = next_due_date_after(cursor_due, clean_default) {
             if nd > to {
                 break;
             }
@@ -874,7 +875,8 @@ pub(crate) fn accrue_within_billing_period(
         }
         if let Some(&last_dd) = due_dates.last() {
             if to > last_dd {
-                let tail_anchor = anchor_at(last_dd);
+                let d = anchor_at(last_dd) & 0x3F;
+                let tail_anchor = if d == 0 { default_anchor_day & 0x3F } else { d };
                 let mut cursor_due = last_dd.max(from);
                 while let Some(nd) = next_due_date_after(cursor_due, tail_anchor) {
                     if nd > to {

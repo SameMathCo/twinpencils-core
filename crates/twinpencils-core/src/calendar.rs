@@ -140,6 +140,8 @@ fn shift_ym_anchored(year: i32, month: u8, delta_months: i32, anchor_day: u8) ->
 /// Exact Actual/Actual (ICMA) year fraction anchored to `anchor_day` (e.g. contract due day)
 /// and `periods_per_year` (12 for monthly, 4 quarterly, 2 semi-annual, 1 annual, 24/26/52 sub-monthly).
 /// Every whole payment period equals `1 / periods_per_year` regardless of month length or leap year;
+/// for 24 (semi-monthly) and any non-divisor frequency, a whole month equals `1 / 12` and its
+/// sub-stretches share it by actual days (#205);
 /// fractional stretches divide actual days by the exact length of the enclosing payment period.
 pub fn year_fraction_icma(
     start: Ymd,
@@ -152,9 +154,8 @@ pub fn year_fraction_icma(
     }
     let sign: i128 = if end < start { -1 } else { 1 };
     let (a, b) = if end < start { (end, start) } else { (start, end) };
-    let ppy = periods_per_year.max(1) as i128;
 
-    // Non-month-multiple frequencies (weekly=52, biweekly=26, semi-monthly=24)
+    // Non-month-multiple frequencies (weekly=52, biweekly=26)
     if periods_per_year == 52 {
         let g = gcd_i128(a.days_between(b) as i128, 52 * 7);
         return (sign * (a.days_between(b) as i128) / g, (52 * 7) / g);
@@ -164,14 +165,16 @@ pub fn year_fraction_icma(
         return (sign * (a.days_between(b) as i128) / g, (26 * 14) / g);
     }
 
-    let step_months: i32 = match periods_per_year {
-        12 => 1,
-        6 => 2,
-        4 => 3,
-        3 => 4,
-        2 => 6,
-        1 => 12,
-        _ => 1,
+    let (step_months, ppy): (i32, i128) = match periods_per_year {
+        12 => (1, 12),
+        6 => (2, 6),
+        4 => (3, 4),
+        3 => (4, 3),
+        2 => (6, 2),
+        1 => (12, 1),
+        // Semi-monthly (24) and any non-divisor frequency walk whole months of 1/12 year
+        // and split each month by actual days so 12 whole months always equal 1 year (#205).
+        _ => (1, 12),
     };
     let anchor = anchor_day.clamp(1, 31);
     let a_boundary = Ymd::new(a.year, a.month, anchor.min(days_in_month(a.year, a.month))).unwrap();
@@ -279,6 +282,22 @@ pub(crate) fn decode_us30_anchor(code: u8) -> (u8, bool) {
         (code & 0x3F, false)
     } else {
         (code, code >= 30)
+    }
+}
+
+/// Internal bit-flags packed into `anchor_day` for `ACTUAL_ACTUAL_ICMA` inside multi-stretch
+/// timelines after `FREQUENCY` changes (#205). Never stored in `period_anchor_days` or
+/// `closing_snapshot`. Plain `1..=31` values use the caller's `periods_per_year`.
+pub(crate) const ICMA_MONTH_WALK_BIT: u8 = 0x40;
+pub(crate) const ICMA_DAYS_364_BIT: u8 = 0x80;
+
+#[inline]
+pub(crate) fn encode_icma_anchor(anchor_day: u8, is_364_day_freq: bool) -> u8 {
+    let base = anchor_day & 0x3F;
+    if is_364_day_freq {
+        base | ICMA_DAYS_364_BIT
+    } else {
+        base | ICMA_MONTH_WALK_BIT
     }
 }
 
@@ -402,7 +421,15 @@ pub fn year_fraction_with_anchor(
     periods_per_year: u32,
 ) -> (i128, i128) {
     if conv == DayCountConvention::ActualActualIcma {
-        return year_fraction_icma(start, end, anchor_day.unwrap_or(start.day), periods_per_year);
+        let raw = anchor_day.unwrap_or(start.day);
+        let (anc, ppy) = if (raw & ICMA_DAYS_364_BIT) != 0 {
+            (raw & 0x3F, 52)
+        } else if (raw & ICMA_MONTH_WALK_BIT) != 0 {
+            (raw & 0x3F, 12)
+        } else {
+            (raw, periods_per_year)
+        };
+        return year_fraction_icma(start, end, anc, ppy);
     }
     if let Some(ad) = anchor_day {
         if conv == DayCountConvention::Thirty360 {
