@@ -1072,7 +1072,7 @@ pub fn verify_servicing_report_invariants(
                                             .then_some(due_day.unwrap_or(nd.day))
                                     }
                                     _ => None,
-                                }).last()
+                                }).next_back()
                             };
                             let mut sub_anc = due_move_after_mod(mv_first_due, fb_due).unwrap_or(mod_anc);
                             let mut prev_close = fb.closing_balance_cents;
