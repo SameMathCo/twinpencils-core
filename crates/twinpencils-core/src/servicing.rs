@@ -3788,6 +3788,8 @@ fn mark_due_bills_paid_through(
     }
 }
 
+type MobOpenSplit = (Ymd, i64, Option<i64>, Option<i64>, Option<i64>);
+
 struct MobProjectedPeriodParams<'a> {
     from_d: Ymd,
     due_d: Ymd,
@@ -3795,7 +3797,7 @@ struct MobProjectedPeriodParams<'a> {
     end_prin: i64,
     mods: Vec<(Ymd, i64)>,
     /// Optional hand-off split: `(split_date, pre_dc, pre_wps, sched_prin_opt, stub_prin_opt)`.
-    open_split: Option<(Ymd, i64, Option<i64>, Option<i64>, Option<i64>)>,
+    open_split: Option<MobOpenSplit>,
     pf: PaymentFrequency,
     anc: u8,
     sm_pair: [u8; 2],
