@@ -42,13 +42,13 @@ fn golden_17_servicing_loans_match_every_cent_and_certify() {
             (
                 BillingModel::DailySimpleInterest,
                 DayCountConvention::Actual365,
-                WaterfallScope::PerBill,
+                None,
             )
         } else {
             (
                 BillingModel::Amortized,
                 DayCountConvention::ActualActualIcma,
-                WaterfallScope::AllDueBills,
+                Some(WaterfallScope::AllDueBills),
             )
         };
 

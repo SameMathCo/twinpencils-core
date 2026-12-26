@@ -1,5 +1,5 @@
 //! Canonical day-count calendars (ACTUAL/ACTUAL ISDA cross-year, ACTUAL/ACTUAL ICMA,
-//! ACTUAL/360, ACTUAL/365, 30E/360, 30U/360 US/NASD with Feb EOM, 30/ACTUAL additive)
+//! ACTUAL/360, ACTUAL/365, 30E/360, 30/360 (SIA) with Feb EOM, 30/ACTUAL additive)
 //! and exact rational interest accrual.
 
 use crate::date::{days_in_month, days_in_year, is_leap_year, Ymd};
@@ -53,7 +53,7 @@ pub enum DayCountConvention {
     #[serde(rename = "THIRTY_360")]
     Thirty360,     // 30E/360 (Eurobond)
     #[serde(rename = "THIRTY_360_US")]
-    Thirty360Us,   // 30U/360 (US / NASD Bond Basis with Feb EOM)
+    Thirty360Us,   // 30/360 (SIA, FIX code 2, with Feb EOM; Bond Basis/FIX 1 has no Feb rule)
     ThirtyActual,  // 30E/360 numerator / Actual year denominator
 }
 
@@ -75,7 +75,7 @@ impl DayCountConvention {
             Self::Actual360 => "ACTUAL/360 (Money Market)",
             Self::Actual365 => "ACTUAL/365 (Fixed)",
             Self::Thirty360 => "30E/360 (Eurobond)",
-            Self::Thirty360Us => "30U/360 (US / NASD + Feb EOM)",
+            Self::Thirty360Us => "30/360 (SIA + Feb EOM)",
             Self::ThirtyActual => "30/ACTUAL (30E numerator / Actual year)",
         }
     }
@@ -90,7 +90,8 @@ pub fn days_30e_360(start: Ymd, end: Ymd) -> i64 {
         + (d2 - d1)
 }
 
-/// 30U/360 US / NASD (Bond Basis) day count including the end-of-February rule.
+/// 30/360 (SIA, FIX code 2) day count including the end-of-February rule.
+/// Note: 30/360 Bond Basis (FIX code 1 / ISDA 4.16(f) / MSRB G-33) has no February rule.
 pub fn days_30u_360(start: Ymd, end: Ymd) -> i64 {
     let mut d1 = start.day as i64;
     let mut d2 = end.day as i64;
@@ -301,7 +302,30 @@ pub(crate) fn encode_icma_anchor(anchor_day: u8, is_364_day_freq: bool) -> u8 {
     }
 }
 
-/// Additive anchored 30U/360 count (#42, #54, #166):
+/// Whether the 31st counts as day 30 in the loan period that starts on `from` and ends on `due` (`THIRTY_360_US`).
+/// Yes when the period starts on day 30 (the US rule; the end of February is day 30 too when the bill was due later in the month, #42), and yes when
+/// the loan is due at the end of the month: a due date on the 31st is the same day 30 as one on April 30 or February 28. If only the start decided,
+/// the period up to the 31st would charge a day 31 and the next one would start from day 30: one day too many (#54, #166, #201, #210).
+pub(crate) fn us30_period_clamps_31st(from: Ymd, due: Option<Ymd>, due_day: u8) -> bool {
+    let from_day = if from.is_end_of_february() {
+        from.day.max(due_day)
+    } else {
+        from.day
+    };
+    from_day >= 30 || due_day == 31 || due.is_some_and(|d| d.day == 31)
+}
+
+/// The same for the rest of a period that a new agreement or rhythm cuts on `eff`. `before` is the code the interest up to `eff` was counted with:
+/// signed on a 31st, the rest starts from the day number the first part ended on whenever `due.day != 31` (including when the new schedule's `due_day`
+/// is 31, e.g. `SEMI_MONTHLY [15, 31]` with `firstDueDate: Jun 15`), so that day isn't charged twice (#201, #210).
+pub(crate) fn us30_rest_clamps_31st(before: Option<u8>, eff: Ymd, due: Ymd, due_day: u8) -> bool {
+    match before {
+        Some(code) if eff.day == 31 && due.day != 31 => decode_us30_anchor(code).1,
+        _ => us30_period_clamps_31st(eff, Some(due), due_day),
+    }
+}
+
+/// Additive anchored 30/360 (SIA) count (#42, #54, #166):
 /// Assigns every date a single monotonically non-decreasing position
 /// `P(x) = 360*y + 30*m + d_eff(x)` where:
 /// - Feb EOM becomes `feb_anchor_day.min(30)` when `feb_anchor_day > x.day` (#42; pass `0` to disable for Weekly/BiWeekly, #87);
@@ -324,7 +348,7 @@ pub(crate) fn days_30u_360_with_rules(start: Ymd, end: Ymd, feb_anchor_day: u8, 
     eff_pos(end) - eff_pos(start)
 }
 
-/// Due-day-aware 30U/360 US (NASD Bond Basis) count (#42 + #54 + #166):
+/// Due-day-aware 30/360 (SIA) count (#42 + #54 + #166):
 /// Uses a single date position per anchor so splitting a month on the 31st is strictly additive
 /// (no phantom extra day when a payment falls on the 31st). Plain `anchor_day` values `1..=31`
 /// clamp the 31st to 30 iff `anchor_day >= 30`; internal packed codes may override `feb_anchor_day`

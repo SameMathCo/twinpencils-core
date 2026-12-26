@@ -500,7 +500,7 @@ fn issue_161_delinquency_threshold_multi_model_all_due_late_fees_and_handoff() {
             "deposits": [{ "id": "P1", "effectiveDate": "2026-02-01", "amountCents": 88_848 }]
         }),
     );
-    all_due.waterfall_scope = WaterfallScope::AllDueBills;
+    all_due.waterfall_scope = Some(WaterfallScope::AllDueBills);
     let r_ad = evaluate_servicing_loan(&all_due).unwrap();
     assert_eq!(r_ad.highlights.days_past_due, 1);
     assert_eq!(r_ad.summary.total_past_due_cents, 88_849);

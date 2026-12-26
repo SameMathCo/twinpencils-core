@@ -983,6 +983,7 @@ fn issue_138_exact_nine_row_table_all_models() {
                 period: 7,
                 payment_cents: 450_000,
                 reason: String::new(),
+                ..Default::default()
             }];
             l.skipped_periods = vec![9];
             let (last_td, _, _) = assert_open_bills_close(&l, &format!("#138 D {bm:?}"));

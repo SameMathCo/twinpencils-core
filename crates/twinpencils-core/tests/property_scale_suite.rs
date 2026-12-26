@@ -780,9 +780,29 @@ fn prop_family_4_tila_appendix_j_root_verification() {
             tila.finance_charge_cents
         );
         assert!(tila.annual_percentage_rate_pct > 0.0);
-        // 26 two-week periods hold only 364 days, so with an equal-length year the APR can be a hair under the rate.
-        if orig_fee > 0 && matches!(freq, PaymentFrequency::Monthly | PaymentFrequency::SemiMonthly) {
-            assert!(tila.annual_percentage_rate_bps >= rate_bps);
+        // 26 two-week periods hold only 364 days, and a semi-monthly first period crossing a 31-day month end has
+        // 16 actual days vs 15 days of 30/360 interest (#213), so APR with a tiny fee can sit slightly below rate_bps.
+        if orig_fee > 0 {
+            let mut no_fee_loan = loan.clone();
+            no_fee_loan.origination_fee_cents = 0;
+            let no_fee_rep = evaluate_servicing_loan(&no_fee_loan).unwrap();
+            assert!(
+                tila.annual_percentage_rate_pct > no_fee_rep.tila.annual_percentage_rate_pct,
+                "F4-{i} {freq:?} orig_fee={orig_fee} did not raise APR: {} vs {}",
+                tila.annual_percentage_rate_pct,
+                no_fee_rep.tila.annual_percentage_rate_pct
+            );
+            let first_days = Ymd::parse(&tila.payment_schedule[0].payment_date)
+                .map_or(0, |d| start.days_between(d));
+            if freq == PaymentFrequency::Monthly
+                || (freq == PaymentFrequency::SemiMonthly && first_days <= 15)
+            {
+                assert!(
+                    tila.annual_percentage_rate_bps >= rate_bps,
+                    "F4-{i} {freq:?} start={start} first_days={first_days} orig_fee={orig_fee}: {} < {rate_bps}",
+                    tila.annual_percentage_rate_bps
+                );
+            }
         }
         assert!(!tila.formatted_document.contains("initial APR"));
     }

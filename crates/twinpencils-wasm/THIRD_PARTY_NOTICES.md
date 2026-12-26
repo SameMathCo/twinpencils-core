@@ -16,7 +16,7 @@ Compiled WebAssembly (`twinpencils_wasm_bg.wasm` + `twinpencils_wasm.js`) and na
 ## Algorithm & Standard Attributions (Non-Dependency)
 
 - **`crates/twinpencils-core/src/date.rs` (`to_epoch_days`, `from_epoch_days`):** Implements Howard Hinnant's `days_from_civil` and `civil_from_days` civil-calendar algorithms (published in the public domain by Howard Hinnant, 2013; `http://howardhinnant.github.io/date_algorithms.html`).
-- **`crates/twinpencils-core/src/calendar.rs`, `tila.rs`, `timing.rs`:** Implement standard financial day-count formulas (ISDA ACTUAL/ACTUAL, 30E/360, ISDA 30U/360), Federal Reserve Regulation Z Appendix J actuarial APR bisection, and statutory US federal holiday rules.
+- **`crates/twinpencils-core/src/calendar.rs`, `tila.rs`, `timing.rs`:** Implement standard financial day-count formulas (ISDA ACTUAL/ACTUAL, 30E/360, 30/360 (SIA)), Federal Reserve Regulation Z Appendix J actuarial APR bisection, and statutory US federal holiday rules.
 - **WASM Build Tooling:** JavaScript glue and WebAssembly bindings are generated with `wasm-bindgen` (`MIT OR Apache-2.0`). When built via `wasm-pack` with `wasm-opt` (Binaryen, `Apache-2.0`) present in the build environment, `wasm-pack` applies `-O` bytecode optimization at build time (no Binaryen runtime code is linked into the output `.wasm`, and `wasm-opt` is not required to compile from source).
 
 ## Runtime / Linked Dependencies (`Cargo.lock`)

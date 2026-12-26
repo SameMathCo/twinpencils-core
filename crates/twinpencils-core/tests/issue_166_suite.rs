@@ -159,7 +159,6 @@ fn issue_166_caveat_1_period_1_start_date_and_weekly_biweekly() {
         ("2026-05-31", "2026-07-15", "2026-07-15"),
         ("2026-05-15", "2026-06-30", "2026-06-30"),
         ("2026-01-31", "2026-03-15", "2026-03-15"),
-        ("2026-05-15", "2026-07-31", "2026-07-31"),
     ] {
         let input = loan(snap, &[], json!({"startDate": s, "firstDueDate": fdd}));
         let rep = evaluate_servicing_loan(&input).unwrap();
@@ -180,6 +179,11 @@ fn issue_166_caveat_1_period_1_start_date_and_weekly_biweekly() {
         );
         assert_eq!(certify_servicing_loan(&input).unwrap().status, "CERTIFIED");
     }
+
+    // A due date on the 31st is the end of the month, day 30 (#201, #210): May 15 -> Jul 31 is 75 days = $250.00, not 76 days.
+    let input = loan("2026-07-31", &[], json!({"startDate": "2026-05-15", "firstDueDate": "2026-07-31"}));
+    assert_eq!(evaluate_servicing_loan(&input).unwrap().summary.accrued_interest_to_snapshot_cents, 25_000);
+    assert_eq!(certify_servicing_loan(&input).unwrap().status, "CERTIFIED");
 
     // 2. Weekly & BiWeekly THIRTY_360_US: no Feb-EOM stretch (#87) and additive on the 31st.
     for freq in ["WEEKLY", "BI_WEEKLY"] {

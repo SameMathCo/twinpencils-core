@@ -70,6 +70,7 @@ for (const [label, dir, needsThirdParty] of [
   }
   if (needsThirdParty) {
     assert.ok(fs.existsSync(path.join(dir, 'CALCULATION_SPEC.md')), `${label} missing CALCULATION_SPEC.md`);
+    assert.ok(fs.existsSync(path.join(dir, 'STANDARDS.md')), `${label} missing STANDARDS.md`);
     assert.ok(fs.existsSync(path.join(dir, 'CHANGELOG.md')), `${label} missing CHANGELOG.md`);
     const tp = fs.readFileSync(path.join(dir, 'THIRD_PARTY_NOTICES.md'), 'utf8');
     for (const needle of ['zmij-1.0.23', 'memchr-2.8.4', 'wasm-bindgen-0.2.130', 'unicode-ident-1.0.27', 'Unicode, Inc.', 'Andrew Gallant', 'Alex Crichton', 'Nick Fitzgerald', 'Rust Standard Library']) {
@@ -86,7 +87,9 @@ const textDocs = [
   path.join(aiDocsDir, 'llms-full.txt'),
   path.join(aiDocsDir, 'LLM_INSTRUCTIONS.md'),
   path.join(aiDocsDir, 'INTEGRATION_GUIDE.md'),
+  path.join(aiDocsDir, 'STANDARDS.md'),
   path.join(npmCore, 'README.md'),
+  path.join(npmCore, 'STANDARDS.md'),
   path.join(npmSpecs, 'README.md'),
 ];
 for (const p of textDocs) {

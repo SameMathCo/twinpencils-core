@@ -103,6 +103,16 @@ const EVENTS = {
     ],
   }),
   'due date moved for later bill': d => change('DUE_DATE', plus(d[2], 1), { dueDate: d[4], newDueDate: plus(d[4], 12) }),
+  'planned payment and rate overrides': (d, p) => ({
+    paymentOverrides: [{ period: 2, paymentCents: Math.round(p * 0.9), plannedAtOrigination: true }],
+    rateOverrides: [{ effectiveDate: plus(d[2], 10), annualRatePct: between(6, 16), plannedAtOrigination: true }],
+  }),
+  'weekly MOB multi-bill window': (_d, _p, model) => (model === 'MONTHLY_ON_BALANCE' ? {
+    paymentFrequency: 'WEEKLY',
+    termMonths: 26,
+    contractPaymentCents: 39_671,
+    earlyPaymentWindowDays: 14,
+  } : {}),
   'extra payment then modify or forgive': d => ({
     deposits: [{ id: 'ep', effectiveDate: plus(d[1], between(5, 18)), amountCents: 50000 }],
     changes: [pick([
@@ -163,7 +173,7 @@ const LAWS = {
     const whole = { ...x.loan, deposits: payAsAsked(x, day).deposits };
     const wholeRep = seen(whole, handOver);
     const opening = wholeRep.closingSnapshot;
-    const after = Object.fromEntries(['deposits', 'changes', 'interestAdjustments', 'balanceModifications', 'fees'].filter(k => whole[k]).map(k => [k, whole[k].filter(e => e.effectiveDate > handOver)]));
+    const after = Object.fromEntries(['deposits', 'changes', 'interestAdjustments', 'balanceModifications', 'fees', 'rateOverrides'].filter(k => whole[k]).map(k => [k, whole[k].filter(e => e.effectiveDate > handOver)]));
     // The snapshot carries what is left of the interest-only months, and the payment as it is now.
     const { interestOnlyPeriods, ...rest } = whole, second = { ...rest, ...after, startDate: handOver, opening };
     if (whole.perTermFees) {
@@ -172,14 +182,19 @@ const LAWS = {
         .flatMap((b, i) => whole.perTermFees.filter(f => f.period === b.billNo).map(f => ({ ...f, period: i + 1 })))
         .filter(f => f.feeCents > 0);
     }
+    if (whole.paymentOverrides) {
+      const keptBills = wholeRep.bills.filter(b => b.dueDate > handOver || b.remainingDueCents > 0);
+      second.paymentOverrides = keptBills
+        .flatMap((b, i) => whole.paymentOverrides.filter(p => p.period === b.billNo).map(p => ({ ...p, period: i + 1 })));
+    }
     if (whole.contractPaymentCents) second.contractPaymentCents = opening.regularPaymentCents;
     const switched = (whole.changes ?? []).find(c => c.type === 'FREQUENCY' && c.effectiveDate <= handOver);
     if (switched) second.paymentFrequency = switched.paymentFrequency;
     return differs(facts(seen(second, day), day), facts(seen(whole, day), day), ['payoff', 'principal', 'pastDue', 'daysLate', 'nextBill', 'lastPayment']).map(t => `${t} (handed over ${handOver}, seen ${day})`);
   },
   'A second payment that goes back in full leaves nothing behind': x => {
-    // MONTHLY counts a month as one twelfth, and by days once a refund splits it. Only MONTHLY + 30/360 equals 1/12.
-    if (x.loan.billingModel === 'MONTHLY_ON_BALANCE' && (!x.loan.convention.startsWith('THIRTY') || x.loan.changes?.[0]?.type === 'DUE_DATE' || x.loan.changes?.[0]?.type === 'FREQUENCY')) return [];
+    // MONTHLY counts a month as one twelfth, and splits whole periods by day share (#211).
+    if (x.loan.billingModel === 'MONTHLY_ON_BALANCE' && (x.loan.changes?.[0]?.type === 'DUE_DATE' || x.loan.changes?.[0]?.type === 'FREQUENCY')) return [];
     const paidOn = x.due[between(1, 4)], backOn = plus(paidOn, between(1, 12)), day = plus(backOn, between(0, 45));
     const without = payAsAsked(x, day).deposits, bill = without.find(p => p.effectiveDate === paidOn && p.id[0] === 'P');
     if (!bill) return [];
@@ -291,17 +306,19 @@ const LAWS = {
     if (chs.some(c => c.forgiveRemaining || c.type === 'CANCEL')) return [];
     if (
       x.loan.billingModel === 'MONTHLY_ON_BALANCE'
-      && (x.loan.convention !== 'THIRTY_360' || chs.some(c => c.type === 'DUE_DATE' || c.type === 'FREQUENCY'))
+      && chs.some(c => c.type === 'DUE_DATE' || c.type === 'FREQUENCY' || (c.type === 'MODIFY' && x.loan.convention !== 'THIRTY_360'))
     ) return [];
+    const law9Loan = x.loan.billingModel === 'MONTHLY_ON_BALANCE' ? { ...x.loan, earlyPaymentWindowDays: 0 } : x.loan;
     const paidOn = x.due[between(1, 3)], backOn = plus(paidOn, between(1, 65));
-    const without = payAsAsked(x, backOn).deposits, bill = without.find(p => p.effectiveDate === paidOn && p.id[0] === 'P');
+    if (x.loan.billingModel === 'MONTHLY_ON_BALANCE' && x.loan.interestAdjustmentCreditToPrincipal && (x.loan.interestAdjustments ?? []).some(a => a.effectiveDate === backOn)) return [];
+    const without = payAsAsked({ ...x, loan: law9Loan }, backOn).deposits, bill = without.find(p => p.effectiveDate === paidOn && p.id[0] === 'P');
     if (!bill) return [];
     const backAmt = rnd(2) === 0 ? bill.amountCents : Math.max(100, Math.round(bill.amountCents * 0.4));
     const twice = { ...bill, id: 'again' }, back = [{ id: 'R', effectiveDate: backOn, amountCents: backAmt }];
     const withIt = byDay([...without, twice]);
     const withBack = byDay([...without, { ...twice, refunds: back }]);
-    const kept = seen({ ...x.loan, deposits: withIt }, backOn);
-    const given = seen({ ...x.loan, deposits: withBack }, backOn);
+    const kept = seen({ ...law9Loan, deposits: withIt }, backOn);
+    const given = seen({ ...law9Loan, deposits: withBack }, backOn);
     if (kept.highlights.isPaidInFull || kept.summary.unallocatedOverpaymentCents > 0 || given.summary.unallocatedOverpaymentCents > 0) return [];
     const skipDropped = r => r.warnings.some(w => w.code === 'SKIP_ALREADY_PAID');
     if (skipDropped(kept) !== skipDropped(given)) return [];
@@ -328,6 +345,15 @@ const LAWS = {
       }
     }
     return wrong.slice(0, 2);
+  },
+  'Explicit waterfallScope PER_BILL fails closed on DSI and MOB': x => {
+    if (x.loan.billingModel === 'AMORTIZED') return [];
+    try {
+      tp.evaluateServicingLoan({ ...x.loan, waterfallScope: 'PER_BILL' });
+      return [`${x.loan.billingModel} accepted explicit PER_BILL`];
+    } catch {
+      return [];
+    }
   },
 };
 if (old) LAWS['The same numbers as in the release before'] = x => {

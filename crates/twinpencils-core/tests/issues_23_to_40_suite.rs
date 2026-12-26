@@ -37,9 +37,9 @@ fn issue_23_interest_exceeding_payment_never_overbills_and_ontime_never_past_due
         convention: DayCountConvention::Thirty360,
         rounding_mode: RoundingMode::RoundHalfEven,
         payment_overrides: vec![
-            ServicingPaymentOverride { period: 1, payment_cents: 20_000, reason: "Hardship".into() },
-            ServicingPaymentOverride { period: 2, payment_cents: 20_000, reason: "Hardship".into() },
-            ServicingPaymentOverride { period: 3, payment_cents: 20_000, reason: "Hardship".into() },
+            ServicingPaymentOverride { period: 1, payment_cents: 20_000, reason: "Hardship".into(), ..Default::default() },
+            ServicingPaymentOverride { period: 2, payment_cents: 20_000, reason: "Hardship".into(), ..Default::default() },
+            ServicingPaymentOverride { period: 3, payment_cents: 20_000, reason: "Hardship".into(), ..Default::default() },
         ],
         deposits: vec![
             ServicingDeposit { id: "D1".into(), effective_date: "2026-02-01".into(), amount_cents: 20_000, ..Default::default() },
@@ -858,6 +858,7 @@ fn issue_44_monthly_on_balance_flexible_amortization_all_rules_and_invariance() 
             period: p,
             payment_cents: 47_073,
             reason: "Contract payment".into(),
+            ..Default::default()
         })
         .collect();
     let base = |id: &str, deps: Vec<ServicingDeposit>, mods: Vec<ServicingBalanceMod>| ServicingLoanInput {

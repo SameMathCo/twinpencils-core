@@ -32,6 +32,8 @@ Concise standing instructions for AI agents and contributors working on `twinpen
 ## 2. Design Review, Implementation Review & Gap Analysis (Mandatory)
 
 - **Write the rule before coding:** note its authority/source, one non-trivial worked example, and which alternative readings are wrong. If it can be read in two ways, write a [decision record](./docs/decisions/0000-template.md).
+- Look the rule up in `docs/STANDARDS.md` first. A new or changed rule gets its row there, with a source or a decision record, and its test, in the same pull request.
+- Where the source prints an example, the test uses the source's numbers. Never change a number that comes from a source: if the library differs, that's a bug or a difference to write down.
 - **Review design, implementation, and gaps explicitly before finishing.** Check sibling billing models (`DAILY_SIMPLE_INTEREST`, `MONTHLY_ON_BALANCE`, `AMORTIZED`), sibling code paths (early/on-time/late payments, projections, hand-offs, refund loops, `verify.rs`), and `formal_proofs.rs` using [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md#4-if-you-change-this-also-check-that).
 - **Expand the solution beyond the narrow symptom asked** whenever sibling models, code paths, or invariants share the same gap.
 - **One place per rule.** A dated change gets one function, called from the day loop of every model and from the refund loops. Don't copy a block to where it is also needed.
@@ -55,7 +57,7 @@ Run before opening/updating a PR:
 3. `RUSTFLAGS="-C overflow-checks=off" CARGO_TARGET_DIR=target/test-no-ovf TWINPENCILS_PROP_SCALE=5 cargo test --locked --workspace --release`
 4. Path-remapped `wasm-pack build`, release `twinpencils-cli conformance .`, and `node --test conformance/*.test.mjs`
 5. Pack/unpack all 5 archives into `dist/` and pass all 8 `scripts/ci/*.mjs` checks (`test-declaration-parity.mjs`, `test-binary-paths.mjs`, `test-doc-links.mjs`, `verify-apache2-candidate.mjs`, `test-overflow-boundaries.mjs`, `test-js-runtime-modes.mjs`, `test-installed-bin.mjs`, `test-standalone-crates.mjs`) plus `node scripts/release/release-all.mjs --self-test`
-6. `node scripts/ci/run-reports.mjs --package dist/unpacked/npm-core` (every reporter's test passes) and `SEED=<seed> N=20 TWINPENCILS_PKG=dist/unpacked/npm-core/index.mjs node --test scripts/ci/laws-on-every-event.test.mjs`
+6. `node scripts/ci/run-reports.mjs --package dist/unpacked/npm-core` (every reporter's test passes), `node scripts/ci/check-standards.mjs`, `node scripts/ci/run-reports.mjs --package dist/unpacked/npm-core --reports conformance/standards`, and `SEED=<seed> N=20 TWINPENCILS_PKG=dist/unpacked/npm-core/index.mjs node --test scripts/ci/laws-on-every-event.test.mjs`
 7. Compare random loans against the last published release (`OLD=/path/to/last/index.mjs`): every number that differs has a line in `CHANGELOG.md`
 8. Remove temporary `dist/`, `target/test-no-ovf`, and `target/standalone-check` before committing.
 

@@ -1418,10 +1418,10 @@ fn issue_63_verify_loan_payoff_overpayment_tolerance_and_principal_only() {
     // 1b. MONTHLY_ON_BALANCE payoff 1c over tolerance also passes without throwing (+2c flags diff)
     for (cents, expect_diff) in [(1i64, false), (2, true)] {
         // $5,000 at 12% from 2026-01-15, P1 2026-02-15 ($444.24 -> int $50.00, prin $394.24, bal $4,605.76)
-        // Payoff on 2026-03-02 (15d ACT/365 on 4605.76 = 22.71 -> exact payoff 4628.47)
+        // Payoff on 2026-03-02 (15d of 28d Feb 15..Mar 15 whole-month share, #211 / ADR 0007: 4605.76 * 0.12 * 15 / (28 * 12) = 24.67 -> exact payoff 4630.43)
         let mut rep = HashMap::new();
         rep.insert("P1".into(), post(50.0, 394.24, 4605.76));
-        rep.insert("P2".into(), post(((2271 + cents) as f64) / 100.0, 4605.76, 0.0));
+        rep.insert("P2".into(), post(((2467 + cents) as f64) / 100.0, 4605.76, 0.0));
         let res = verify_loan(
             &LoanCase {
                 loan: Loan {
@@ -1439,7 +1439,7 @@ fn issue_63_verify_loan_payoff_overpayment_tolerance_and_principal_only() {
                         LoanPayment {
                             id: "P2".into(),
                             date: "2026-03-02".into(),
-                            amount: ((462_847 + cents) as f64) / 100.0,
+                            amount: ((463_043 + cents) as f64) / 100.0,
                             principal_only: false,
                         },
                     ],

@@ -259,7 +259,7 @@ mod tests {
 
     #[test]
     fn calendar_conventions_isda_and_leap_year_accuracy() {
-        // ISDA 30U/360 Feb EOM rule: Feb 28 2025 -> Mar 31 2025 = 30 days
+        // 30/360 (SIA) Feb EOM rule: Feb 28 2025 -> Mar 31 2025 = 30 days
         assert_eq!(
             days_30u_360(Ymd::parse("2025-02-28").unwrap(), Ymd::parse("2025-03-31").unwrap()),
             30
@@ -461,7 +461,7 @@ mod tests {
             assert!(row.fraction_additive, "cross-year fraction non-additive {:?}", row.convention);
         }
 
-        // 6. Leap-year 2024 Feb 28 vs Feb 29 in ISDA 30U/360
+        // 6. Leap-year 2024 Feb 28 vs Feb 29 in 30/360 (SIA)
         assert_eq!(
             days_30u_360(Ymd::parse("2024-02-28").unwrap(), Ymd::parse("2024-03-31").unwrap()),
             33 // 2024-02-28 is NOT Feb EOM in leap year 2024!
@@ -1884,7 +1884,7 @@ mod tests {
         assert_eq!(col_rep.summary.accrued_interest_to_snapshot_cents, 8_333);
 
         // C10a (D-08 + Issue #1): THIRTY_360_US NEVER falsely claims INV_CALENDAR_ADDITIVITY passed;
-        // instead it verifies ISDA 30U/360 rules under INV_CALENDAR_ISDA_30U360 and certifies cleanly.
+        // instead it verifies 30/360 (SIA) rules under INV_CALENDAR_ISDA_30U360 and certifies cleanly.
         let mut us30 = mk_loan("US30-NONADD", "2025-02-27", "2025-03-15");
         us30.convention = DayCountConvention::Thirty360Us;
         let us30_cert = certify_servicing_loan(&us30).expect("certify returns report");
@@ -2067,7 +2067,7 @@ mod tests {
         for start in ["2025-01-01", "2025-01-30", "2025-02-27", "2024-06-15"] {
             let cert = certify_servicing_loan(&mk_loan("US30-ISDA", start, DayCountConvention::Thirty360Us))
                 .expect("certify returns structured report");
-            assert_eq!(cert.status, "CERTIFIED", "THIRTY_360_US starting {} should certify under ISDA 30U/360", start);
+            assert_eq!(cert.status, "CERTIFIED", "THIRTY_360_US starting {} should certify under 30/360 (SIA)", start);
             assert!(cert.all_invariants_proved);
             assert!(cert.invariants.iter().all(|i| i.id != "INV_CALENDAR_ADDITIVITY"));
             let cal = cert.invariants.iter().find(|i| i.id == "INV_CALENDAR_ISDA_30U360").unwrap();
@@ -3816,7 +3816,7 @@ mod tests {
         // 8. Large payment override cannot pay off balloon early
         let mut bal_ovr = mk_base(BillingModel::Amortized, "2025-02-01");
         bal_ovr.balloon_payment_cents = Some(400_000);
-        bal_ovr.payment_overrides.push(ServicingPaymentOverride { period: 1, payment_cents: 800_000, reason: "Big".into() });
+        bal_ovr.payment_overrides.push(ServicingPaymentOverride { period: 1, payment_cents: 800_000, reason: "Big".into(), ..Default::default() });
         let r_bal_ovr = evaluate_servicing_loan(&bal_ovr).unwrap();
         assert!(r_bal_ovr.bills[0].closing_balance_cents >= 400_000);
         assert!(r_bal_ovr.bills[11].scheduled_principal_cents >= 400_000);

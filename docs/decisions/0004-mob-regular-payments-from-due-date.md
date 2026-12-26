@@ -12,7 +12,7 @@ Default `'RECEIVED'` preserves existing `MONTHLY_ON_BALANCE` behavior unchanged.
 
 ## Where it comes from
 
-Feature request #178 (pre-computed/due-date-scheduled principal basis for monthly-on-balance contracts where late fees, not daily interest compounding on unpaid billed principal, price delinquency during the term).
+Feature request #178, matching the method described in [official Kansas comment 2 to K.S.A. 16a-2-103](https://www.ksrevisor.gov/statutes/chapters/ch16a/016a_002_0103.html) ("always to be computed based on scheduled due dates"). That comment is from 2010 and concerns home loans, and the subsection it explains is no longer in the statute, so it is cited here as a published example of the method rather than as controlling law.
 
 ## Example, worked by hand
 

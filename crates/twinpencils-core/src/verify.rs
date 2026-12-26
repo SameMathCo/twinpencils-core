@@ -734,6 +734,16 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
 
             // The part of this payment that settles what is overdue, when the rest pays the next bill (#149).
             let mut overdue_part = 0i64;
+            let mut first_early_assessed_bi: Option<usize> = None;
+            let mut settled_or_near_mob = false;
+            let early_win_check = |idx: usize| -> bool {
+                idx < due_dates.len()
+                    && early_window_days > 0
+                    && {
+                        let de = eff.days_between(due_dates[idx]);
+                        de > 0 && de <= early_window_days as i64
+                    }
+            };
             // Issue #49 & #55: Compare against payoff quote BEFORE early-window/regular logic!
             if !paid_early && bal > 0 {
                 let stub_basis = mob_basis(bal, open_billed_prin, next_bi);
@@ -744,7 +754,27 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
                         .find(|(d, _)| *d <= last_assessed)
                         .map(|(_, r)| *r)
                         .unwrap_or(base_rate_m);
-                    accrue_across_rates_exact(
+                    let wps = if next_bi < due_dates.len() {
+                        let p_start = if next_bi == 0 {
+                            start_date
+                        } else {
+                            due_dates[next_bi - 1]
+                        };
+                        let p_due = due_dates[next_bi];
+                        crate::servicing::mob_whole_period_share_at(
+                            last_assessed,
+                            eff,
+                            p_start,
+                            p_due,
+                            crate::servicing::PaymentFrequency::Monthly,
+                            anchor_day,
+                            crate::servicing::PaymentFrequency::default_semi_monthly_pair(anchor_day),
+                            false,
+                        )
+                    } else {
+                        None
+                    };
+                    crate::servicing::mob_accrue_across_rates_and_anchors(
                         stub_basis,
                         last_assessed,
                         eff,
@@ -753,7 +783,9 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
                         convention,
                         rounding_mode,
                         Some(anchor_day),
+                        &[],
                         12,
+                        wps,
                         None,
                         None,
                     )?
@@ -773,13 +805,9 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
                     last_assessed = eff;
                     settled_or_near = true;
                 }
+                settled_or_near_mob = settled_or_near;
                 if !settled_or_near {
-                    let next_due_opt = due_dates.get(next_bi).copied();
-                    let days_early = next_due_opt.map(|nd| eff.days_between(nd)).unwrap_or(0);
-                    let in_early_win = next_due_opt.is_some()
-                        && early_window_days > 0
-                        && days_early > 0
-                        && days_early <= early_window_days as i64;
+                    let in_early_win = early_win_check(next_bi);
                     let overdue_bills: i64 = bill_rem
                         .iter()
                         .zip(due_dates.iter())
@@ -791,6 +819,7 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
                         let due_d = due_dates[bi];
                         next_bi += 1;
                         assess_one(bi, due_d, bal, bill_rem[bi], &mut unpaid_int, &mut last_assessed, &mut open_billed_prin)?;
+                        first_early_assessed_bi = Some(bi);
                     } else if in_early_win {
                         let need = (fees_due_now + unpaid_int.max(0)).max(overdue_bills);
                         if amt_cents > need {
@@ -801,17 +830,42 @@ pub fn reconstruct_loan(loan: &Loan, as_of: &str) -> Result<Vec<ReconstructedPay
             }
 
             let mut rem = if overdue_part > 0 { overdue_part } else { amt_cents };
+            let mut held_cash = if overdue_part > 0 { amt_cents - overdue_part } else { 0i64 };
+            if overdue_part == 0
+                && !settled_or_near_mob
+                && early_win_check(next_bi)
+            {
+                if let Some(bi) = first_early_assessed_bi {
+                    let need_step = (fees_due_now + unpaid_int.max(0)).max(bill_rem[bi]);
+                    if rem > need_step {
+                        held_cash = rem - need_step;
+                        rem = need_step;
+                    }
+                }
+            }
             let (mut alloc_fees, mut alloc_int, mut alloc_prin) = (0i64, 0i64, 0i64);
-            for rest in [false, true] {
-                if rest {
-                    if overdue_part == 0 {
+            let max_steps = due_dates.len() + 2;
+            for step in 0..max_steps {
+                if step > 0 {
+                    if held_cash <= 0 {
                         break;
                     }
-                    rem += amt_cents - overdue_part;
+                    rem += held_cash;
+                    held_cash = 0;
+                    if bal == 0 || settled_or_near_mob || !early_win_check(next_bi) {
+                        break;
+                    }
                     let bi = next_bi;
                     let due_d = due_dates[bi];
                     next_bi += 1;
                     assess_one(bi, due_d, bal, bill_rem[bi], &mut unpaid_int, &mut last_assessed, &mut open_billed_prin)?;
+                    if early_win_check(next_bi) {
+                        let need_step = unpaid_int.max(0).max(bill_rem[bi]);
+                        if rem > need_step {
+                            held_cash = rem - need_step;
+                            rem = need_step;
+                        }
+                    }
                 }
                 for f in &mut fee_states {
                     if rem <= 0 {

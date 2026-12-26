@@ -5,7 +5,7 @@
 
 use crate::calendar::{
     days_across_anchors, days_between_convention, days_between_convention_with_anchor,
-    encode_us30_anchor, resolve_rate_millionths, try_interest_cents_exact,
+    encode_us30_anchor, resolve_rate_millionths, try_interest_cents_exact, us30_period_clamps_31st,
     year_fraction_with_anchor, DayCountConvention, RATE_MILLIONTHS_DENOM,
 };
 use crate::date::{days_in_month, Ymd};
@@ -985,7 +985,13 @@ pub(crate) fn encode_us30_anchor_schedule(
     resolved_due_dates: &[Ymd],
     raw_anchors: &[(Ymd, u8)],
 ) -> (Option<u8>, Vec<(Ymd, u8)>) {
-    let p1_clamp = start.day >= 30;
+    let first_day = raw_anchors
+        .first()
+        .filter(|&&(d, _)| d == start)
+        .map(|&(_, a)| a)
+        .or(due_day_opt)
+        .unwrap_or(0);
+    let p1_clamp = us30_period_clamps_31st(start, resolved_due_dates.first().copied(), first_day);
     if raw_anchors.is_empty() {
         let feb = due_day_opt.unwrap_or(0);
         let p1_code = encode_us30_anchor(feb, p1_clamp);

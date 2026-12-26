@@ -11,7 +11,7 @@ All TwinPencils Core distributions compile from a single deterministic Rust crat
 ```
 crates/twinpencils-core (Rust, exact i128 + BigUint, deps: serde + serde_json)
   ├── crates.io:   twinpencils-core (native Rust library)
-  ├── npm:         @samemathco/twinpencils-core (via crates/twinpencils-wasm, ~3.4 MiB raw / ~822 KiB gzipped WASM)
+  ├── npm:         @samemathco/twinpencils-core (via crates/twinpencils-wasm, ~3.9 MiB raw / ~938 KiB gzipped WASM)
   ├── npm:         @samemathco/specs (draft-07 JSON Schemas, 51 conformance vectors, 43 golden servicing loans, comparator)
   ├── crates.io:   twinpencils-cli (native binary for conformance, eval-log, calculate, benchmark)
   └── Planned:     C ABI (twinpencils-ffi), PyPI (Python), WASI Component (WIT), Go, Java, .NET, PHP, Perl, Ruby, MCP
@@ -25,7 +25,7 @@ Add `twinpencils-core` as a Cargo dependency:
 
 ```toml
 [dependencies]
-twinpencils-core = "0.15"
+twinpencils-core = "0.16"
 ```
 
 ```rust
@@ -142,7 +142,7 @@ const schedule = calculateLoanSchedule('2025-01-01', 1_200_000, 1200, 12);
 
 ---
 
-## Feature Recipes (`v0.15.0`)
+## Feature Recipes (`v0.16.0`)
 
 ### 1. Flexible Amortization (`MONTHLY_ON_BALANCE`), Early-Payment Windows & Partial-Month Payoffs
 Charge exact `1/12` of the annual rate on the real unpaid balance on each due date (day-of-payment invariant between due dates), with loan-wide or per-deposit `earlyPaymentWindowDays` (default `15`; set `0` to disable early billing), `partialMonths: 'WHOLE' | 'BY_DAYS'` (default `'WHOLE'`; set `'BY_DAYS'` to prorate uneven first/last periods and mid-month rate/principal changes using the contract `convention`), and optional `creditUnusedDaysOnPayoff`:
@@ -214,7 +214,7 @@ const report = evaluateServicingLoan({
   allocationStrategy: 'FIFO',
   convention: 'ACTUAL_ACTUAL_ICMA',
   roundingMode: 'ROUND_HALF_UP',
-  waterfallScope: 'PER_BILL',           // or 'ALL_DUE_BILLS'
+  waterfallScope: 'PER_BILL',           // AMORTIZED default; DSI/MOB default 'ALL_DUE_BILLS' and reject 'PER_BILL' (#211)
   earlyInstallments: 'ON_RECEIPT',      // or 'ON_DUE_DATE'
   feesCountTowardDelinquency: false,    // default per FTC 16 CFR § 444.4
   smallBalanceCents: 500,               // write off <= $5.00 residual at maturity
@@ -367,6 +367,12 @@ const withServiceFees = evaluateServicingLoan({
 });
 // Warning codes added in v0.10.0+: PER_TERM_FEE_FINANCE_CHARGE_ASSUMED, RATE_CLAMPED_TO_FLOOR,
 // RATE_CLAMPED_TO_CAP, OPENING_RATE_OVERRIDES_CONTRACT_RATE, PER_TERM_FEES_NOT_CARRIED_AFTER_AGREEMENT (#196).
+// v0.16.0 highlights (#209–#211):
+// - #209: Single-payment TILA APR follows Appendix J (b)(4)(ii)/(b)(5)(v)-(vii); ProofCertificateV1 verifies PV equation independently (±0.01%).
+// - #210: THIRTY_360_US servicing counts month-end due dates on day 30 (360-day year; see ADR 0006). Standalone days_between_convention stays pure US.
+// - #211: waterfallScope defaults by model and rejects PER_BILL on DSI/MOB; MOB multi-bill earlyPaymentWindowDays;
+//         MOB split whole-period day share (ADR 0007); plannedAtOrigination on paymentOverrides & rateOverrides.
+
 // v0.15.1 highlights (#189–#196):
 // - Skipped bills assess $0 `perTermFees` across all 3 models; `MODIFY`/`FREQUENCY` replacing future bills with
 //   `perTermFees` emit `PER_TERM_FEES_NOT_CARRIED_AFTER_AGREEMENT` (use dated `fees` if ongoing fees continue).

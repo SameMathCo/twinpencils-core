@@ -3,7 +3,7 @@
 This document tracks post-`v0.1.x` features (including items raised in [Issue #10](https://github.com/SameMathCo/twinpencils-core/issues/10) and [Issue #40](https://github.com/SameMathCo/twinpencils-core/issues/40)) and clarifies intentional `v1` scope boundaries.
 
 ## Already Shipped in `v0.1.1`
-- **Dated Regulation Z Appendix J APR math** (`tila.rs`, used internally by `evaluateServicingLoan`) across monthly, semi-monthly, bi-weekly, weekly, quarterly, semi-annual, annual, and 4-week schedules.
+- **Dated Regulation Z Appendix J APR math** (`tila.rs`, used internally by `evaluateServicingLoan`) across `MONTHLY`, `SEMI_MONTHLY`, `BI_WEEKLY`, and `WEEKLY` schedules (and internally inside Rust `generate_tila_disclosure_dated` for quarterly, semi-annual, annual, and 4-week schedules as well).
 - **Separate Federal Reserve Bank, Federal Office (OPM), and Custom holiday calendars** (`date.rs` + `customHolidays` in `timing.rs`).
 - **Sub-basis-point rate precision in `verifyLoan` / `verifyPortfolio`** (`10^-9` scale, e.g., `0.07125` = `7.125%`).
 
@@ -31,3 +31,4 @@ This document tracks post-`v0.1.x` features (including items raised in [Issue #1
 2. **Versioned `v2` JSON Schemas:** Formal JSON Schemas (`servicing.v2`, `dsi.v2`) published in `@samemathco/specs`.
 3. **Cross-Language C ABI (Wave 2):** Native C ABI (`twinpencils-ffi`) unlocking Python, .NET, Java, Go, PHP, Perl, and Ruby bindings.
 4. **OIDC Trusted Publishing & External Reference CI:** Automated npm provenance via GitHub Actions OIDC release workflow plus optional external QuantLib/ACTUS cross-checks.
+5. **Source-Observed Optional Rules (`docs/STANDARDS.md`):** Optional `1/30` odd-day partial-month convention (New York, Illinois, Minnesota; rules `M-2`/`M-3`) and percentage-based delinquency threshold (e.g. `90%` bank policy under `65 FR 36903`; rule `L-1`).

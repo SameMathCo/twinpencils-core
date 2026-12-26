@@ -268,6 +268,8 @@ jobs:
           node scripts/ci/verify-apache2-candidate.mjs --repo . --unpacked dist/unpacked --allow-publish-enabled
           node scripts/ci/test-overflow-boundaries.mjs --npm-core dist/unpacked/npm-core --cli-bin "$CLI_BIN"
           node scripts/ci/run-reports.mjs --package dist/unpacked/npm-core
+          node scripts/ci/check-standards.mjs
+          node scripts/ci/run-reports.mjs --package dist/unpacked/npm-core --reports conformance/standards
           SEED=20261224 N=3 TWINPENCILS_PKG="${PWD}/dist/unpacked/npm-core/index.mjs" node --test scripts/ci/laws-on-every-event.test.mjs
 
   # ---------------------------------------------------------------------------
