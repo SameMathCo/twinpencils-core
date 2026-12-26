@@ -16,7 +16,7 @@ await old?.init();
 const SEED = Number(process.env.SEED ?? new Date().toISOString().slice(0, 10).replaceAll('-', ''));
 const N = Number(process.env.N ?? 20); // loans per event and model
 const MODELS = ['DAILY_SIMPLE_INTEREST', 'MONTHLY_ON_BALANCE', 'AMORTIZED'];
-const CONVENTIONS = ['THIRTY_360', 'THIRTY_360_US', 'ACTUAL_365', 'ACTUAL_360'];
+const CONVENTIONS = ['THIRTY_360', 'THIRTY_360_US', 'ACTUAL_365', 'ACTUAL_360', 'ACTUAL_ACTUAL_ICMA'];
 
 // ---- random numbers that can be repeated -------------------------------------------------------------------------------
 let state = 1;
@@ -309,6 +309,25 @@ const LAWS = {
     return Math.abs(jump - backAmt) > 2
       ? [`${usd(backAmt)} back on ${backOn}: payoff ${usd(kept.summary.payoffQuoteCents)} -> ${usd(given.summary.payoffQuoteCents)} (jump ${usd(jump)})`]
       : [];
+  },
+  'A change dated today never alters bills that were due and paid before it': x => {
+    const chs = x.loan.changes ?? [];
+    if (chs.length === 0) return [];
+    const firstEff = chs.reduce((m, c) => (c.effectiveDate < m ? c.effectiveDate : m), chs[0].effectiveDate);
+    if (firstEff <= x.due[0]) return [];
+    const base = { ...x.loan };
+    delete base.changes;
+    const paidDeps = payAsAsked({ ...x, loan: base }, firstEff).deposits.filter(d => d.effectiveDate < firstEff);
+    const beforeRep = seen({ ...base, deposits: paidDeps }, firstEff);
+    const afterRep = seen({ ...x.loan, deposits: paidDeps }, firstEff);
+    const wrong = [];
+    for (const b of beforeRep.bills.filter(b => b.dueDate < firstEff)) {
+      const a = afterRep.bills.find(r => r.billNo === b.billNo);
+      if (!a || a.dueDate !== b.dueDate || a.scheduledInterestCents !== b.scheduledInterestCents || a.scheduledPrincipalCents !== b.scheduledPrincipalCents || a.totalDueCents !== b.totalDueCents) {
+        wrong.push(`bill ${b.dueDate}: ${usd(b.scheduledInterestCents)}/${usd(b.scheduledPrincipalCents)} -> ${a ? `${usd(a.scheduledInterestCents)}/${usd(a.scheduledPrincipalCents)}` : 'missing'} (change eff ${firstEff})`);
+      }
+    }
+    return wrong.slice(0, 2);
   },
 };
 if (old) LAWS['The same numbers as in the release before'] = x => {

@@ -190,7 +190,7 @@ jobs:
   verify-cross-os:
     name: "Release Gate 3: Cross-OS Rust & CLI (${{ matrix.os }})"
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    timeout-minutes: 60
     permissions:
       contents: read
     strategy:

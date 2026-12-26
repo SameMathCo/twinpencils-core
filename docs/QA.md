@@ -20,12 +20,13 @@ They need no expected numbers, so they work on random loans.
 | 10 | Every value of an option gives other numbers in every model, or the input is refused | |
 | 11 | The order of the lists in the input changes nothing | |
 | 12 | The certificate passes on a right loan and fails on one that was tampered with | |
+| 13 | A year of interest only, with every bill paid on its due date, costs exactly the yearly rate, up to half a cent for each bill | `ACTUAL_365`, `ACTUAL_360`, `ACTUAL_ACTUAL`, `THIRTY_ACTUAL`: the days of the year count. 30/360, weekly and every two weeks: 364 days |
 
 ## 2. The example is not the rule
 
 An issue shows one loan. The fix has to hold for its neighbors, and that is where most follow-up bugs were. Test the event:
 
-- in all three models, with `THIRTY_360`, `THIRTY_360_US`, `ACTUAL_365` and `ACTUAL_360`
+- in all three models, with `THIRTY_360`, `THIRTY_360_US`, `ACTUAL_365`, `ACTUAL_360` and `ACTUAL_ACTUAL_ICMA`, across all four payment frequencies (including semi-monthly due-day pairs)
 - the day before a due date, on it, the day after, in the middle of a month, on the 31st and at the end of February
 - before and after a payment, on the same day as one, and with several bills paid ahead
 - between a payment and its refund
@@ -74,6 +75,13 @@ Plain loans hide bugs. A new change type or option gets its line in the random l
 Run the same random loans through the last release and through your branch, and list every number that is different. Each difference is either in the changelog, with its issue, or it is a new bug. This catches what the other tests can't: a fix that moves a second number. `scripts/ci/laws-on-every-event.test.mjs` does it with `OLD=/path/to/index.mjs`.
 
 A refactoring changes nothing, on at least 5,000 loans per model.
+
+Additional standing checks (`#204`):
+
+- **Plain loans first.** Before the random loans, compare a grid of loans in which nothing happens: every start day of a year, every payment frequency with several pairs of due days (e.g. `[1, 15]`, `[15, 30]`, `[15, 31]`, `[16, 31]`), every day count, every model. A difference there is never a side effect. And with 30/360 a year of interest only has to cost exactly the yearly rate.
+- **The models against each other.** When every bill is paid on its due date, `AMORTIZED` has to cost the same as `DAILY_SIMPLE_INTEREST`, whatever else is agreed. The only exceptions are an interest credit, added interest, a credit to principal and interest added to principal.
+- **An agreement that changes nothing.** `FREQUENCY` with the frequency and the first due date the loan already has must not change a cent, also when something else follows (e.g. `SKIP`).
+- **Multi-event certificate stress.** Run every new certificate check on loans with two and three events across all 3 models, not only single-event loans.
 
 ## 6. The certificate
 

@@ -88,8 +88,9 @@ fn rand_date(rng: &mut Rng, min_year: i32, max_year: i32) -> Ymd {
     Ymd::new(y, m, d).unwrap()
 }
 
-const ALL_CONVS: [DayCountConvention; 6] = [
+const ALL_CONVS: [DayCountConvention; 7] = [
     DayCountConvention::ActualActual,
+    DayCountConvention::ActualActualIcma,
     DayCountConvention::Actual360,
     DayCountConvention::Actual365,
     DayCountConvention::Thirty360,
