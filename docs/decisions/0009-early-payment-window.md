@@ -43,4 +43,4 @@ None — documents existing behavior (`earlyPaymentWindowDays` default `15`/`7`/
 
 ## Tests
 
-`crates/twinpencils-core/tests/issues_209_210_211_suite.rs` (`issue_211_2_mob_multi_bill_early_payment_window`), `scripts/ci/test-overflow-boundaries.mjs`, and `scripts/ci/laws-on-every-event.test.mjs` (Laws 4 and 9).
+`crates/twinpencils-core/tests/integration/issues_209_210_211_suite.rs` (`issue_211_2_mob_multi_bill_early_payment_window`), `scripts/ci/test-overflow-boundaries.mjs`, and `scripts/ci/laws-on-every-event.test.mjs` (Laws 4 and 9).

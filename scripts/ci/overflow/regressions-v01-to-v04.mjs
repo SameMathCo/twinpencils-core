@@ -1,0 +1,1601 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+
+export function runRegressionsV01ToV04(ctx) {
+  const { core, rawWasm, args, MAX_MONETARY_CENTS, AUDIT_34T_CENTS, MAX_SAFE, expectThrows, expectThrowsMatching, pass } = ctx;
+// 3f. v6 audit regressions (V6-R2, V6-R8) & D-17b true micro-cent vectors
+{
+  // V6-R2 + Issue #1: THIRTY_360_US must NEVER falsely claim INV_CALENDAR_ADDITIVITY passed;
+  // valid THIRTY_360_US loans verify under INV_CALENDAR_ISDA_30U360 and certify cleanly.
+  for (const startDate of ['2025-01-01', '2025-01-30', '2025-02-27']) {
+    const cert = core.certifyServicingLoan({
+      id: `US30-${startDate}`,
+      name: 'US30',
+      description: 'Verifies under ISDA 30U/360 without claiming additivity',
+      startDate,
+      snapshotDate: startDate,
+      principalCents: 100000,
+      annualRateBps: 1200,
+      termMonths: 12,
+      termExtensionMonths: 0,
+      originationFeeCents: 0,
+      billingModel: 'AMORTIZED',
+      allocationStrategy: 'FIFO',
+      convention: 'THIRTY_360_US',
+      roundingMode: 'ROUND_HALF_EVEN',
+    });
+    assert.equal(cert.status, 'CERTIFIED');
+    assert.equal(cert.allInvariantsProved, true);
+    assert.equal(cert.invariants.find((i) => i.id === 'INV_CALENDAR_ADDITIVITY'), undefined);
+    assert.equal(cert.invariants.find((i) => i.id === 'INV_CALENDAR_ISDA_30U360').passed, true);
+    pass();
+  }
+
+  // Issue #1 WASM regressions: DSI payoff parity, Amortized unpaid interest retention,
+  // Proof Certificate INV_PAYOFF_CONSERVATION, silent typo rejection, and Reg Z Appendix J dated APR.
+  {
+    const baseLoan = {
+      id: 'ISS1-WASM',
+      name: 'Issue 1 WASM Repro',
+      startDate: '2025-01-01',
+      snapshotDate: '2025-07-01',
+      principalCents: 1000000,
+      annualRateBps: 1200,
+      termMonths: 36,
+      billingModel: 'DAILY_SIMPLE_INTEREST',
+      allocationStrategy: 'FIFO',
+      convention: 'ACTUAL_365',
+      roundingMode: 'ROUND_HALF_EVEN',
+    };
+    const dsi0 = core.evaluateServicingLoan({ ...baseLoan, deposits: [] });
+    const dsi1 = core.evaluateServicingLoan({
+      ...baseLoan,
+      deposits: [{ id: 'D1', effectiveDate: '2025-06-30', amountCents: 100 }],
+    });
+    const dsiOracle = core.replayDsiLoan({
+      startDate: '2025-01-01',
+      asOf: '2025-07-01',
+      principalCents: 1000000,
+      annualRateBps: 1200,
+      convention: 'ACTUAL_365',
+      roundingMode: 'ROUND_HALF_EVEN',
+      payments: [{ id: 'D1', date: '2025-06-30', amountCents: 100 }],
+    });
+    assert.equal(dsi0.summary.payoffQuoteCents, 1059507);
+    assert.equal(dsi1.summary.payoffQuoteCents, 1059407);
+    assert.equal(dsi1.summary.payoffQuoteCents, dsiOracle.payoffAsOfCents);
+    const certDsi1 = core.certifyServicingLoan({
+      ...baseLoan,
+      deposits: [{ id: 'D1', effectiveDate: '2025-06-30', amountCents: 100 }],
+    });
+    assert.equal(certDsi1.status, 'CERTIFIED');
+    assert.equal(certDsi1.invariants.find((i) => i.id === 'INV_PAYOFF_CONSERVATION').passed, true);
+    pass();
+
+    // Early payment $332.14 on 2025-01-10 -> 2025-01-11 payoff $9,700.64 (NOT $9,772.99)
+    const dsiEarly = core.evaluateServicingLoan({
+      ...baseLoan,
+      snapshotDate: '2025-01-11',
+      deposits: [{ id: 'D1', effectiveDate: '2025-01-10', amountCents: 33214 }],
+    });
+    assert.equal(dsiEarly.summary.payoffQuoteCents, 970064);
+    pass();
+
+    // Amortized $1 deposit drops payoff by exactly $1 (100 cents), never drops unpaid billed interest
+    const am0 = core.evaluateServicingLoan({ ...baseLoan, billingModel: 'AMORTIZED', deposits: [] });
+    const am1 = core.evaluateServicingLoan({
+      ...baseLoan,
+      billingModel: 'AMORTIZED',
+      deposits: [{ id: 'D1', effectiveDate: '2025-06-30', amountCents: 100 }],
+    });
+    assert.equal(am0.summary.payoffQuoteCents - am1.summary.payoffQuoteCents, 100);
+    pass();
+
+    // Silent typo rejection: unknown field `rateOverides` & typo `INTERST` in customWaterfall
+    expectThrows('evaluateServicingLoan rejects unknown field rateOverides', () =>
+      core.evaluateServicingLoan({ ...baseLoan, rateOverides: [{ effectiveDate: '2025-02-01', annualRateBps: 600 }] }),
+    );
+    expectThrows('evaluateServicingLoan rejects unknown customWaterfall bucket INTERST', () =>
+      core.evaluateServicingLoan({
+        ...baseLoan,
+        allocationStrategy: 'CUSTOM_ORDER',
+        customWaterfall: ['INTERST', 'PRINCIPAL', 'FEES'],
+      }),
+    );
+
+    // Reg Z Appendix J dated APR: $10k @ 12%, 36m, $500 fee, THIRTY_360, +15d odd first period -> 15.5994% (#82 real-date solver)
+    const aprReg = core.evaluateServicingLoan({
+      ...baseLoan,
+      snapshotDate: '2025-01-01',
+      billingModel: 'AMORTIZED',
+      convention: 'THIRTY_360',
+      originationFeeCents: 50000,
+    });
+    const aprLong = core.evaluateServicingLoan({
+      ...baseLoan,
+      snapshotDate: '2025-01-01',
+      billingModel: 'AMORTIZED',
+      convention: 'THIRTY_360',
+      originationFeeCents: 50000,
+      dueDateOverrides: [{ period: 1, dueDate: '2025-02-16', reason: 'Odd first period' }],
+    });
+    assert.equal(aprReg.tila.annualPercentageRatePct, 15.6052);
+    assert.equal(aprLong.tila.annualPercentageRatePct, 15.5994);
+    pass();
+  }
+
+  // Additive conventions (including ActualActual and ThirtyActual across leap boundary) certify cleanly
+  for (const convention of ['ACTUAL_ACTUAL', 'ACTUAL_360', 'ACTUAL_365', 'THIRTY_360', 'THIRTY_ACTUAL']) {
+    const cert = core.certifyServicingLoan({
+      id: `ADD-${convention}`,
+      name: convention,
+      description: 'Additive convention',
+      startDate: '2024-12-20',
+      snapshotDate: '2025-01-15',
+      principalCents: 100000,
+      annualRateBps: 1200,
+      termMonths: 12,
+      termExtensionMonths: 0,
+      originationFeeCents: 0,
+      billingModel: 'AMORTIZED',
+      allocationStrategy: 'FIFO',
+      convention,
+      roundingMode: 'ROUND_HALF_EVEN',
+    });
+    assert.equal(cert.status, 'CERTIFIED');
+    assert.equal(cert.allInvariantsProved, true);
+    pass();
+  }
+
+  // D-17b: True micro-cents (10^6), half-even rounding, leap-year 366 basis, and active effective rate
+  const dsiLeap = core.evaluateDsiThreeView({
+    startDate: '2024-01-01',
+    asOfDate: '2024-01-10',
+    principalCents: 10_000_000,
+    annualRateBps: 1200,
+    termMonths: 12,
+    convention: 'ACTUAL_ACTUAL',
+    roundingMode: 'ROUND_HALF_EVEN',
+    rateChanges: [],
+    payments: [],
+  });
+  const payoffLeap = core.calculatePayoffQuote(
+    10_000_000,
+    1200,
+    '2024-01-01',
+    '2024-02-01',
+    'ACTUAL_ACTUAL',
+    'ROUND_HALF_EVEN',
+    0,
+  );
+  assert.equal(dsiLeap.rows[0].reAmortizedPerDiemMicroCents, 3_278_688_525);
+  assert.equal(dsiLeap.rows[0].reAmortizedPerDiemMicroCents, payoffLeap.perDiemMicroCents);
+  pass();
+
+  const dsiRc = core.evaluateDsiThreeView({
+    startDate: '2024-01-01',
+    asOfDate: '2024-01-10',
+    principalCents: 10_000_000,
+    annualRateBps: 1200,
+    termMonths: 12,
+    convention: 'ACTUAL_ACTUAL',
+    roundingMode: 'ROUND_HALF_EVEN',
+    rateChanges: [{ effectiveDate: '2024-01-15', annualRateBps: 2400 }],
+    payments: [],
+  });
+  assert.equal(dsiRc.rows[0].reAmortizedPerDiemMicroCents, 6_557_377_049);
+  const row2 = dsiRc.rows[2];
+  const payoffRow2 = core.calculatePayoffQuote(
+    row2.reAmortizedStartBalanceCents,
+    2400,
+    row2.periodStart,
+    row2.dueDate,
+    'ACTUAL_ACTUAL',
+    'ROUND_HALF_EVEN',
+    0,
+  );
+  assert.equal(row2.reAmortizedPerDiemMicroCents, payoffRow2.perDiemMicroCents);
+  pass();
+
+  // Exact half-even ties (2.5 -> 2, 7.5 -> 8)
+  const tie2 = core.evaluateDsiThreeView({
+    startDate: '2025-01-01',
+    asOfDate: '2025-01-10',
+    principalCents: 9,
+    annualRateBps: 1,
+    termMonths: 1,
+    convention: 'ACTUAL_360',
+    roundingMode: 'ROUND_HALF_EVEN',
+    rateChanges: [],
+    payments: [],
+  });
+  const tie8 = core.evaluateDsiThreeView({
+    startDate: '2025-01-01',
+    asOfDate: '2025-01-10',
+    principalCents: 27,
+    annualRateBps: 1,
+    termMonths: 1,
+    convention: 'ACTUAL_360',
+    roundingMode: 'ROUND_HALF_EVEN',
+    rateChanges: [],
+    payments: [],
+  });
+  assert.equal(tie2.rows[0].reAmortizedPerDiemMicroCents, 2);
+  assert.equal(tie8.rows[0].reAmortizedPerDiemMicroCents, 8);
+  pass();
+
+  // V6-R8: fee_ledger enforces 0000..=9999 maturity bound
+  const fl9999 = core.replayFeeLedger({
+    version: 'fee-ledger.v1',
+    loanId: 'FL-9999',
+    asOf: '9999-12-31',
+    contract: {
+      startDate: '9999-11-01',
+      principalCents: 100000,
+      annualRateBps: 1200,
+      termMonths: 12,
+      waterfall: 'INTEREST_FEES_PRINCIPAL',
+      feeRules: [],
+    },
+    events: [],
+  });
+  assert.equal(fl9999.status, 'INVALID_INPUT');
+  assert.equal(fl9999.code, 'CONTRACT');
+  pass();
+
+  // Issues #2–#7 WASM regressions
+  const pkgJson = JSON.parse(fs.readFileSync(path.join(args.npmCoreDir, 'package.json'), 'utf8'));
+  assert.ok(
+    core.coreVersion().includes(pkgJson.version),
+    `coreVersion() "${core.coreVersion()}" must include package version ${pkgJson.version}`,
+  );
+  pass();
+
+  // Issue #2: mid-period balance mod & rate override split bill scheduled interest; future cut excluded at earlier snapshot
+  const iss2 = core.evaluateServicingLoan({
+    id: 'ISS2-A',
+    name: 'Mid-period balance mod',
+    startDate: '2025-01-01',
+    snapshotDate: '2025-02-01',
+    principalCents: 1_000_000,
+    annualRateBps: 1200,
+    termMonths: 12,
+    paymentFrequency: 'MONTHLY',
+    billingModel: 'AMORTIZED',
+    allocationStrategy: 'FIFO',
+    convention: 'ACTUAL_365',
+    roundingMode: 'ROUND_HALF_EVEN',
+    balanceModifications: [{ id: 'BM1', effectiveDate: '2025-01-15', amountCents: -500_000, reason: 'Write-down' }],
+  });
+  assert.equal(iss2.bills[0].scheduledInterestCents, 7398);
+  const iss2Early = core.evaluateServicingLoan({
+    id: 'ISS2-B',
+    name: 'Future cut excluded',
+    startDate: '2025-01-01',
+    snapshotDate: '2025-02-01',
+    principalCents: 1_000_000,
+    annualRateBps: 1200,
+    termMonths: 12,
+    paymentFrequency: 'MONTHLY',
+    billingModel: 'AMORTIZED',
+    allocationStrategy: 'FIFO',
+    convention: 'ACTUAL_365',
+    roundingMode: 'ROUND_HALF_EVEN',
+    balanceModifications: [{ id: 'BM2', effectiveDate: '2025-06-01', amountCents: -500_000, reason: 'Future cut' }],
+  });
+  assert.equal(iss2Early.summary.remainingPrincipalCents, 1_000_000);
+  pass();
+
+  // Issue #3: TILA origination-only invariance + quarterly APR
+  const iss3Base = core.evaluateServicingLoan({
+    id: 'ISS3-BASE',
+    name: 'TILA Base',
+    startDate: '2025-01-01',
+    snapshotDate: '2025-02-01',
+    principalCents: 1_000_000,
+    annualRateBps: 1200,
+    termMonths: 12,
+    paymentFrequency: 'MONTHLY',
+    billingModel: 'AMORTIZED',
+    allocationStrategy: 'FIFO',
+    convention: 'THIRTY_360',
+    roundingMode: 'ROUND_HALF_EVEN',
+  });
+  const iss3Late = core.evaluateServicingLoan({
+    id: 'ISS3-LATE',
+    name: 'TILA With Late Fee + Mod',
+    startDate: '2025-01-01',
+    snapshotDate: '2025-02-01',
+    principalCents: 1_000_000,
+    annualRateBps: 1200,
+    termMonths: 12,
+    paymentFrequency: 'MONTHLY',
+    billingModel: 'AMORTIZED',
+    allocationStrategy: 'FIFO',
+    convention: 'THIRTY_360',
+    roundingMode: 'ROUND_HALF_EVEN',
+    perTermFees: [{ period: 1, feeCents: 100_000, label: 'Late fee' }],
+    rateOverrides: [{ effectiveDate: '2025-03-01', annualRateBps: 0, label: 'Mod' }],
+  });
+  assert.equal(iss3Base.tila.annualPercentageRateBps, iss3Late.tila.annualPercentageRateBps);
+  assert.equal(iss3Base.tila.financeChargeCents, iss3Late.tila.financeChargeCents);
+  assert.ok(!iss3Base.tila.formattedDocument.includes('initial APR'));
+  const iss3Semi = core.evaluateServicingLoan({
+    id: 'ISS3-SEMI',
+    name: 'TILA Semi-Monthly',
+    startDate: '2025-01-01',
+    snapshotDate: '2025-02-01',
+    principalCents: 1_000_000,
+    annualRateBps: 1200,
+    termMonths: 12,
+    paymentFrequency: 'SEMI_MONTHLY',
+    billingModel: 'AMORTIZED',
+    allocationStrategy: 'FIFO',
+    convention: 'THIRTY_360',
+    roundingMode: 'ROUND_HALF_EVEN',
+  });
+  assert.ok(
+    Math.abs(iss3Semi.tila.annualPercentageRateBps - 1200) <= 10,
+    `Semi-monthly APR ${iss3Semi.tila.annualPercentageRateBps} expected ~1200`,
+  );
+  pass();
+
+  // Issue #4: fee-ledger missed periods, short/overpaid, partial refund proportionality, grace day boundary
+  const iss4 = core.replayFeeLedger({
+    version: 'fee-ledger.v1',
+    loanId: 'ISS4-WASM',
+    asOf: '2025-03-02',
+    contract: {
+      startDate: '2025-01-01',
+      principalCents: 1_000_000,
+      annualRateBps: 1200,
+      termMonths: 12,
+      waterfall: 'INTEREST_FEES_PRINCIPAL',
+      feeRules: [
+        {
+          code: 'MODIFICATION_FEE',
+          label: 'Mod Fee',
+          category: 'SERVICING',
+          policy: 'PERMIT',
+          calculation: { mode: 'FLAT_CENTS', flatCents: 10000, maxCents: 10000 },
+          capitalizesToPrincipal: true,
+          accruesInterest: true,
+        },
+      ],
+    },
+    events: [
+      { type: 'fee_assess', id: 'E1', sequence: 1, effectiveDate: '2025-01-15', period: 1, feeCode: 'MODIFICATION_FEE', amountCents: 10000 },
+      { type: 'payment', id: 'E2', sequence: 2, effectiveDate: '2025-02-01', period: 1, amountCents: 33214 },
+      { type: 'payment', id: 'E3', sequence: 3, effectiveDate: '2025-03-01', period: 2, amountCents: 33214 },
+      { type: 'fee_refund', id: 'E4', sequence: 4, effectiveDate: '2025-03-02', period: 2, feeId: 'E1', amountCents: 100, mode: 'CREDIT_TO_PRINCIPAL' },
+    ],
+  });
+  assert.equal(iss4.status, 'CALCULATED');
+  assert.equal(iss4.retroactiveAudit.phantomInterestCents, 2);
+  pass();
+
+  // Issue #5: DSI three-view $1 payment not PAID, unpaid interest preserved, due-date boundary
+  const iss5 = core.evaluateDsiThreeView({
+    startDate: '2025-01-01',
+    asOfDate: '2025-03-15',
+    principalCents: 1_000_000,
+    annualRateBps: 1200,
+    termMonths: 12,
+    convention: 'ACTUAL_365',
+    roundingMode: 'ROUND_HALF_EVEN',
+    rateChanges: [],
+    payments: [{ id: 'P1', date: '2025-02-01', amountCents: 100 }],
+  });
+  assert.equal(iss5.rows[0].termStatus, 'DELINQUENT');
+  assert.ok(iss5.endingUnpaidInterestCents > 0);
+  pass();
+
+  // Issue #6: Fed holiday 2026-07-03 open + timing matches DSI replay + neutral wording
+  const iss6 = core.inferPaymentTiming(
+    {
+      originationDate: '2025-01-01',
+      periodEndDate: '2025-02-01',
+      paymentCapturedAt: '2025-01-15T18:30:00-05:00',
+      principalCents: 1_000_000,
+      paymentAmountCents: 100_000,
+      annualRateBps: 1200,
+      cutoffHour: 17,
+      cutoffMinute: 0,
+      accrualStart: 'DAY0_INCLUSIVE_HALF_OPEN',
+      ledgerTzOffsetMinutes: -300,
+    },
+    1_000_000,
+  );
+  assert.ok(!iss6.diagnosis.toLowerCase().includes('unlawful'));
+  const iss6Dsi = core.replayDsiLoan({
+    startDate: '2025-01-01',
+    asOf: '2025-02-01',
+    principalCents: 1_000_000,
+    annualRateBps: 1200,
+    convention: 'ACTUAL_365',
+    roundingMode: 'ROUND_HALF_EVEN',
+    rateChanges: [],
+    payments: [{ id: 'P1', date: '2025-01-15', amountCents: 100_000 }],
+  });
+  assert.equal(
+    iss6.candidates.find((c) => c.rule === 'SAME_DAY_ZEROTH_HOUR').expectedInterestCents,
+    iss6Dsi.totalAccruedInterestCents,
+  );
+  assert.equal(iss6Dsi.totalAccruedInterestCents, 9659);
+  const iss6Hol = core.evaluatePaymentTiming({
+    originationDate: '2026-06-01',
+    periodEndDate: '2026-07-15',
+    paymentCapturedAt: '2026-07-02T18:30:00-04:00',
+    principalCents: 1_000_000,
+    paymentAmountCents: 100_000,
+    annualRateBps: 1200,
+    cutoffHour: 17,
+    cutoffMinute: 0,
+    accrualStart: 'DAY0_INCLUSIVE_HALF_OPEN',
+    ledgerTzOffsetMinutes: -240,
+  });
+  assert.equal(
+    iss6Hol.outcomes.find((o) => o.rule === 'NEXT_BUSINESS_DAY').effectiveDate,
+    '2026-07-03',
+  );
+  pass();
+
+  // Issue #7: sub-basis-point verifyLoan + inferRoundingPolicy extra-values rejection
+  const iss7Verify = core.verifyLoan(
+    {
+      loan: {
+        id: 'ISS7-7125',
+        loanAmount: 10000,
+        annualInterestRate: 0.07125,
+        term: 12,
+        startDate: '2025-01-01',
+        payments: [{ id: 'P1', date: '2025-02-01', amount: 865.84 }],
+      },
+      reported: {
+        P1: { interest: 59.38, fees: 0, principal: 806.46, balance: 9193.54 },
+      },
+    },
+    '2025-02-01',
+  );
+  assert.equal(iss7Verify.firstDifference, undefined);
+  assert.equal(iss7Verify.endingBalanceDelta, 0);
+  expectThrows('inferRoundingPolicy extra observed values', () =>
+    core.inferRoundingPolicy(100_000, 1200, 1, [100, 99]),
+  );
+
+  // Issue #14: unknown fee rule field fails closed + missed-month retroactiveAudit reaches fullyRemediated === true
+  expectThrows('Issue #14: misspelled FeeRuleDefinition field fails closed', () =>
+    core.replayFeeLedger({
+      version: 'fee-ledger.v1',
+      loanId: 'ISS14-TYPO',
+      asOf: '2025-03-01',
+      contract: {
+        startDate: '2025-01-01',
+        principalCents: 1_000_000,
+        annualRateBps: 1200,
+        termMonths: 12,
+        waterfall: 'FEES_INTEREST_PRINCIPAL',
+        feeRules: [
+          {
+            code: 'LATE_FEE',
+            label: 'Late',
+            category: 'DELINQUENCY',
+            policy: 'PERMIT',
+            calculation: { mode: 'FLAT_CENTS', flatCents: 2500 },
+            capitalizesToPrincipal: false,
+            accruesInterest: false,
+            graceDayz: 10,
+          },
+        ],
+      },
+      events: [],
+    }),
+  );
+  const iss14Base = {
+    version: 'fee-ledger.v1',
+    loanId: 'R13B',
+    asOf: '2025-06-20',
+    contract: {
+      startDate: '2025-01-01',
+      principalCents: 1_000_000,
+      annualRateBps: 1200,
+      termMonths: 36,
+      waterfall: 'INTEREST_FEES_PRINCIPAL',
+      feeRules: [
+        {
+          code: 'MODIFICATION_FEE',
+          label: 'Loan Modification Fee',
+          category: 'MODIFICATION',
+          policy: 'PERMIT',
+          calculation: { mode: 'FLAT_CENTS', flatCents: 10000, maxCents: 10000 },
+          capitalizesToPrincipal: true,
+          accruesInterest: true,
+        },
+      ],
+    },
+    events: [
+      { id: 'E1', sequence: 1, effectiveDate: '2025-01-15', period: 1, type: 'fee_assess', feeCode: 'MODIFICATION_FEE', amountCents: 10000 },
+      { id: 'E2', sequence: 2, effectiveDate: '2025-02-01', period: 1, type: 'payment', amountCents: 33214 },
+      { id: 'E3', sequence: 3, effectiveDate: '2025-03-01', period: 2, type: 'payment', amountCents: 33214 },
+      { id: 'E4', sequence: 4, effectiveDate: '2025-03-02', period: 3, type: 'fee_refund', feeId: 'E1', amountCents: 10000, mode: 'CREDIT_TO_PRINCIPAL' },
+    ],
+  };
+  const iss14Pre = core.replayFeeLedger(iss14Base);
+  assert.equal(iss14Pre.status, 'CALCULATED');
+  const iss14Req = iss14Pre.retroactiveAudit.requiredInterestAdjustmentCents;
+  assert.equal(iss14Req, -207);
+  const iss14Audit = core.replayFeeLedger({
+    ...iss14Base,
+    events: [
+      ...iss14Base.events,
+      { id: 'E5', sequence: 5, effectiveDate: '2025-06-15', period: 6, type: 'interest_adjust', amountCents: iss14Req, referenceFeeId: 'E1', reason: 'FEE_REVERSAL_RETRO_INTEREST' },
+    ],
+  });
+  assert.equal(iss14Audit.status, 'CALCULATED');
+  assert.equal(iss14Audit.retroactiveAudit.endingBalanceDriftCents, 0);
+  assert.equal(iss14Audit.retroactiveAudit.fullyRemediated, true);
+  pass();
+
+  // Issue #15: Cases 1-4 (maturity shortfall, zero-bal cursor, amortized prepaid future interest, early payoff closed bills)
+  const iss15Base = {
+    id: 'ISS15',
+    name: 'Issue 15',
+    description: 'Servicing parity',
+    startDate: '2025-01-01',
+    snapshotDate: '2026-02-01',
+    principalCents: 1_000_000,
+    annualRateBps: 1200,
+    termMonths: 12,
+    termExtensionMonths: 0,
+    originationFeeCents: 0,
+    billingModel: 'DAILY_SIMPLE_INTEREST',
+    allocationStrategy: 'FIFO',
+    convention: 'ACTUAL_365',
+    roundingMode: 'ROUND_HALF_EVEN',
+    customWaterfall: [],
+    rateOverrides: [],
+    paymentOverrides: [],
+    balanceModifications: [],
+    perTermFees: [],
+    deposits: [],
+    paymentFrequency: 'MONTHLY',
+    interestOnlyPeriods: 0,
+    balloonPaymentCents: null,
+    rateFloorBps: null,
+    rateCapBps: null,
+    skippedPeriods: [],
+    dueDateOverrides: [],
+    convertExcessToPrincipal: false,
+    preBillDays: 0,
+  };
+  // Case 2: $0 principal -> +$500 balance mod -> 30 days = $504.93
+  const iss15c2 = core.evaluateServicingLoan({
+    ...iss15Base,
+    id: 'ISS15-C2',
+    snapshotDate: '2025-07-01',
+    principalCents: 100_000,
+    deposits: [{ id: 'D1', effectiveDate: '2025-01-01', amountCents: 100_000 }],
+    balanceModifications: [{ id: 'M1', effectiveDate: '2025-06-01', amountCents: 50_000 }],
+  });
+  assert.equal(iss15c2.summary.payoffQuoteCents, 50_493);
+  assert.equal(core.certifyServicingLoan({
+    ...iss15Base,
+    id: 'ISS15-C2',
+    snapshotDate: '2025-07-01',
+    principalCents: 100_000,
+    deposits: [{ id: 'D1', effectiveDate: '2025-01-01', amountCents: 100_000 }],
+    balanceModifications: [{ id: 'M1', effectiveDate: '2025-06-01', amountCents: 50_000 }],
+  }).status, 'CERTIFIED');
+  // Case 3: Amortized $5,000 prepay on day 10 must credit unearned future interest
+  const iss15c3Input = {
+    ...iss15Base,
+    id: 'ISS15-C3',
+    snapshotDate: '2025-01-11',
+    billingModel: 'AMORTIZED',
+    convention: 'THIRTY_360',
+    deposits: [{ id: 'D1', effectiveDate: '2025-01-11', amountCents: 500_000 }],
+  };
+  const iss15c3 = core.evaluateServicingLoan(iss15c3Input);
+  assert.ok(iss15c3.summary.payoffQuoteCents <= 510_000, `Expected <= $5,100, got ${iss15c3.summary.payoffQuoteCents}`);
+  assert.equal(core.certifyServicingLoan(iss15c3Input).status, 'CERTIFIED');
+  // Case 4: Early payoff closes all remaining bills
+  const iss15c4Input = {
+    ...iss15Base,
+    id: 'ISS15-C4',
+    snapshotDate: '2025-02-01',
+    deposits: [{ id: 'D1', effectiveDate: '2025-01-15', amountCents: 1_050_000 }],
+  };
+  const iss15c4 = core.evaluateServicingLoan(iss15c4Input);
+  assert.equal(iss15c4.highlights.isPaidInFull, true);
+  assert.ok(iss15c4.bills.every((b) => b.status === 'PAID' && b.remainingDueCents === 0));
+  assert.equal(core.certifyServicingLoan(iss15c4Input).status, 'CERTIFIED');
+  pass();
+
+  // Issue #16: FIFO catch-up clears delinquency & two partial receipts match replayDsiLoan
+  const iss16Catchup = core.evaluateDsiThreeView({
+    startDate: '2025-01-01',
+    asOfDate: '2025-05-01',
+    principalCents: 1_000_000,
+    annualRateBps: 1200,
+    termMonths: 12,
+    convention: 'ACTUAL_365',
+    roundingMode: 'ROUND_HALF_EVEN',
+    rateChanges: [],
+    payments: [{ id: 'P1', date: '2025-04-01', amountCents: 270_000 }],
+  });
+  assert.equal(iss16Catchup.delinquentTermCount, 0);
+  const iss16TwoPartial = core.evaluateDsiThreeView({
+    startDate: '2025-01-01',
+    asOfDate: '2025-02-01',
+    principalCents: 1_000_000,
+    annualRateBps: 1200,
+    termMonths: 12,
+    convention: 'ACTUAL_365',
+    roundingMode: 'ROUND_HALF_EVEN',
+    rateChanges: [],
+    payments: [
+      { id: 'P1', date: '2025-01-05', amountCents: 70_000 },
+      { id: 'P2', date: '2025-01-28', amountCents: 100 },
+    ],
+  });
+  const iss16Replay = core.replayDsiLoan({
+    startDate: '2025-01-01',
+    asOf: '2025-02-01',
+    principalCents: 1_000_000,
+    annualRateBps: 1200,
+    convention: 'ACTUAL_365',
+    roundingMode: 'ROUND_HALF_EVEN',
+    rateChanges: [],
+    payments: [
+      { id: 'P1', date: '2025-01-05', amountCents: 70_000 },
+      { id: 'P2', date: '2025-01-28', amountCents: 100 },
+    ],
+  });
+  assert.equal(iss16TwoPartial.rows[0].reAmortizedInterestCents, iss16Replay.totalAccruedInterestCents);
+  assert.equal(iss16TwoPartial.rows[0].reAmortizedInterestCents, 9582);
+  pass();
+
+  // Issue #20: AMORTIZED early-payoff overpayment, DSI three-view missed+resumed delinquency, SEMI_MONTHLY month-end anchor
+  const iss20EarlyInput = {
+    ...iss15Base,
+    id: 'ISS20-EARLY',
+    startDate: '2026-01-01',
+    snapshotDate: '2026-03-15',
+    billingModel: 'AMORTIZED',
+    convention: 'THIRTY_360',
+    deposits: [{ id: 'D1', effectiveDate: '2026-02-01', amountCents: 1_040_000 }],
+  };
+  const iss20Early = core.evaluateServicingLoan(iss20EarlyInput);
+  assert.equal(iss20Early.summary.payoffQuoteCents, 0);
+  assert.equal(iss20Early.highlights.paidOffDate, '2026-02-01');
+  assert.equal(iss20Early.summary.unallocatedOverpaymentCents, 30_000);
+  assert.equal(iss20Early.highlights.overpaymentCents, 30_000);
+  assert.equal(iss20Early.highlights.hasOverpayment, true);
+  assert.equal(core.certifyServicingLoan(iss20EarlyInput).status, 'CERTIFIED');
+
+  const iss20Plan = core.calculateLoanSchedule('2025-01-01', 1_000_000, 2400, 36);
+  for (const [missed, expLate] of [
+    [[3, 4], 2],
+    [[3, 4, 5], 3],
+    [[2, 3, 4, 5, 6, 7], 6],
+  ]) {
+    const paid = iss20Plan.schedule
+      .slice(0, 12)
+      .filter((_, idx) => !missed.includes(idx + 1))
+      .map((r) => ({ id: r.dueDate, date: r.dueDate, amountCents: iss20Plan.regularPaymentCents }));
+    const tv = core.evaluateDsiThreeView({
+      startDate: '2025-01-01',
+      asOfDate: '2026-01-15',
+      principalCents: 1_000_000,
+      annualRateBps: 2400,
+      termMonths: 36,
+      convention: 'ACTUAL_365',
+      roundingMode: 'ROUND_HALF_EVEN',
+      rateChanges: [],
+      payments: paid,
+    });
+    assert.equal(tv.delinquentTermCount, expLate);
+  }
+
+  const iss20Semi = core.evaluateServicingLoan({
+    ...iss15Base,
+    id: 'ISS20-SEMI',
+    startDate: '2026-01-31',
+    snapshotDate: '2026-01-31',
+    billingModel: 'AMORTIZED',
+    convention: 'THIRTY_360',
+    paymentFrequency: 'SEMI_MONTHLY',
+    deposits: [],
+  });
+  assert.deepEqual(
+    iss20Semi.bills.slice(0, 8).map((b) => b.dueDate),
+    ['2026-02-16', '2026-02-28', '2026-03-16', '2026-03-31', '2026-04-16', '2026-04-30', '2026-05-16', '2026-05-31'],
+  );
+  pass();
+
+  // Issues #23-#40 (v0.2.0) WASM smoke regressions: ICMA, daily-interest verify, forensics, payoff schedule, batch servicing
+  const icmaLoan = {
+    ...iss15Base,
+    id: 'ISS37-ICMA',
+    startDate: '2026-02-01',
+    snapshotDate: '2026-03-15',
+    billingModel: 'DAILY_SIMPLE_INTEREST',
+    convention: 'ACTUAL_ACTUAL_ICMA',
+    roundingMode: 'ROUND_HALF_UP',
+    deposits: [],
+  };
+  const icmaRep = core.evaluateServicingLoan(icmaLoan);
+  assert.equal(icmaRep.summary.accruedInterestToSnapshotCents, 14_516);
+  assert.equal(core.certifyServicingLoan(icmaLoan).status, 'CERTIFIED');
+  assert.equal(core.certifyServicingLoan(icmaLoan).consistencyScope, 'SELF_CONSISTENT_RUNTIME_INVARIANTS');
+
+  const dsiVerify = core.verifyPortfolio(
+    [
+      {
+        loan: {
+          id: 'V-DSI',
+          loanAmount: 20000,
+          annualInterestRate: 0.24,
+          term: 60,
+          startDate: '2026-01-10',
+          billingModel: 'DAILY_SIMPLE_INTEREST',
+          convention: 'ACTUAL_365',
+          payments: [{ id: 'P1', date: '2026-02-10', amount: 575.36 }],
+        },
+        reported: { P1: { interest: 407.67, fees: 0, principal: 167.69, balance: 19832.31 } },
+      },
+      {
+        loan: { id: 'V-EMPTY', loanAmount: 20000, annualInterestRate: 0.24, term: 60, startDate: '2026-06-10', payments: [] },
+        reported: {},
+      },
+    ],
+    '2026-06-20',
+  );
+  assert.equal(dsiVerify.checked, 2);
+  assert.equal(dsiVerify.matched, 2);
+  assert.equal(dsiVerify.flagged, 0);
+  assert.equal(dsiVerify.errors.length, 0);
+
+  const foren = core.explainLoanDifferences(
+    {
+      loan: {
+        id: 'EX-1',
+        loanAmount: 9265.71,
+        annualInterestRate: 0.12,
+        term: 24,
+        startDate: '2026-03-15',
+        billingModel: 'DAILY_SIMPLE_INTEREST',
+        convention: 'ACTUAL_365',
+        roundingMode: 'ROUND_HALF_UP',
+        payments: [{ id: 'P1', date: '2026-04-15', amount: 470.73 }],
+      },
+      reported: { P1: { fees: 0, interest: 100.53, principal: 370.2, balance: 8895.51 } },
+    },
+    '2026-04-20',
+  );
+  assert.equal(foren.primaryCause, 'PAYMENT_DATE');
+
+  const pSched = core.generatePayoffSchedule(icmaLoan, '2026-03-14', '2026-03-16');
+  assert.equal(pSched.days.length, 3);
+  const sPort = core.evaluateServicingPortfolio([icmaLoan, { ...icmaLoan, id: 'BAD', principalCents: -1 }]);
+  assert.equal(sPort.succeeded, 1);
+  assert.equal(sPort.failed, 1);
+
+  // Issue #41 (dated interestAdjustments), #42 (30/360 Feb-EOM due-day 30), #44 (MONTHLY_ON_BALANCE)
+  const feb30 = core.evaluateServicingLoan({
+    id: 'WASM-42',
+    name: 'WASM-42',
+    startDate: '2025-12-30',
+    snapshotDate: '2025-12-30',
+    principalCents: 1_000_000,
+    annualRateBps: 1200,
+    termMonths: 12,
+    billingModel: 'AMORTIZED',
+    allocationStrategy: 'FIFO',
+    convention: 'THIRTY_360',
+    roundingMode: 'ROUND_HALF_UP',
+  });
+  assert.deepEqual(
+    feb30.bills.slice(0, 4).map((b) => b.scheduledInterestCents),
+    [10000, 9212, 8415, 7611],
+  );
+
+  const mobOverrides = Array.from({ length: 24 }, (_, i) => ({ period: i + 1, paymentCents: 47073 }));
+  const mobBase = {
+    id: 'WASM-44',
+    name: 'WASM-44',
+    startDate: '2026-01-15',
+    snapshotDate: '2026-05-15',
+    principalCents: 1_000_000,
+    annualRateBps: 1200,
+    termMonths: 24,
+    billingModel: 'MONTHLY_ON_BALANCE',
+    allocationStrategy: 'FIFO',
+    convention: 'THIRTY_360',
+    roundingMode: 'ROUND_HALF_UP',
+    paymentOverrides: mobOverrides,
+  };
+  const mobMissed = core.evaluateServicingLoan({
+    ...mobBase,
+    deposits: [
+      { id: 'P1', effectiveDate: '2026-02-15', amountCents: 47073 },
+      { id: 'P2', effectiveDate: '2026-04-20', amountCents: 94146 },
+      { id: 'P3', effectiveDate: '2026-05-15', amountCents: 47073 },
+    ],
+  });
+  assert.deepEqual(
+    mobMissed.depositTraces.map((t) => t.allocatedInterestCents),
+    [10000, 19258, 8880],
+  );
+  assert.equal(core.certifyServicingLoan({
+    ...mobBase,
+    deposits: [
+      { id: 'P1', effectiveDate: '2026-02-15', amountCents: 47073 },
+      { id: 'P2', effectiveDate: '2026-03-28', amountCents: 47073 },
+      { id: 'P3', effectiveDate: '2026-04-15', amountCents: 47073 },
+      { id: 'P4', effectiveDate: '2026-05-12', amountCents: 47073 },
+    ],
+  }).status, 'CERTIFIED');
+
+  const adjLoan = core.evaluateServicingLoan({
+    ...icmaLoan,
+    id: 'WASM-41',
+    snapshotDate: '2026-03-15',
+    interestAdjustments: [{ id: 'A1', effectiveDate: '2026-03-01', amountCents: -2500, reason: 'Credit' }],
+  });
+  assert.equal(adjLoan.summary.totalInterestAdjustmentsCents, -2500);
+
+  // Issues #47-#60 WASM smoke regressions (v0.2.2)
+  // #58 compareInterestMethods exact diff ($556.54 vs $551.75 = $4.79) with omitted id/name defaults
+  const cmp = core.compareInterestMethods({
+    loan: {
+      startDate: '2026-01-01',
+      principalCents: 1_000_000,
+      annualRatePct: 12,
+      termMonths: 12,
+      contractPaymentCents: 88849,
+      allocationStrategy: 'FIFO',
+      roundingMode: 'ROUND_HALF_UP',
+    },
+    deposits: [
+      { id: 'P1', effectiveDate: '2026-02-01', amountCents: 88849 },
+      { id: 'P2', effectiveDate: '2026-03-11', amountCents: 88849 },
+      { id: 'P3', effectiveDate: '2026-04-01', amountCents: 88849 },
+      { id: 'P4', effectiveDate: '2026-05-21', amountCents: 88849 },
+      { id: 'P5', effectiveDate: '2026-06-01', amountCents: 88849 },
+      { id: 'P6', effectiveDate: '2026-07-01', amountCents: 88849 },
+      { id: 'P7', effectiveDate: '2026-08-01', amountCents: 88849 },
+    ],
+    a: { label: 'Daily ACTUAL/365', billingModel: 'DAILY_SIMPLE_INTEREST', convention: 'ACTUAL_365' },
+    b: { label: 'Monthly on balance', billingModel: 'MONTHLY_ON_BALANCE', convention: 'THIRTY_360', earlyPaymentWindowDays: 3 },
+    closeOn: '2026-08-15',
+  });
+  assert.equal(cmp.aTotalInterestCents, 55654);
+  assert.equal(cmp.bTotalInterestCents, 55175);
+  assert.equal(cmp.totalInterestDiffCents, 479);
+  assert.equal(cmp.payments.length, 8);
+
+  // #56 partialMonths: WHOLE ($100.00) vs BY_DAYS ($116.67) on long first period (2026-01-10 -> 2026-02-15)
+  const mobLongBase = {
+    ...mobBase,
+    id: 'WASM-56',
+    startDate: '2026-01-10',
+    snapshotDate: '2026-02-15',
+    convention: 'THIRTY_360',
+    dueDateOverrides: [{ period: 1, dueDate: '2026-02-15', reason: 'long first period' }],
+    deposits: [],
+  };
+  const mobWhole = core.evaluateServicingLoan({ ...mobLongBase, partialMonths: 'WHOLE' });
+  const mobByDays = core.evaluateServicingLoan({ ...mobLongBase, partialMonths: 'BY_DAYS' });
+  assert.equal(mobWhole.summary.accruedInterestToSnapshotCents, 10000);
+  assert.equal(mobByDays.summary.accruedInterestToSnapshotCents, 11667);
+  assert.equal(core.certifyServicingLoan({ ...mobLongBase, partialMonths: 'BY_DAYS' }).status, 'CERTIFIED');
+
+  // #60 heldUntilDueDate & projectedPayoffDate
+  const held = core.evaluateServicingLoan({
+    id: 'WASM-60',
+    name: 'WASM-60',
+    startDate: '2026-01-15',
+    snapshotDate: '2026-02-05',
+    principalCents: 1_000_000,
+    annualRateBps: 1200,
+    termMonths: 12,
+    contractPaymentCents: 88849,
+    billingModel: 'DAILY_SIMPLE_INTEREST',
+    allocationStrategy: 'FIFO',
+    convention: 'ACTUAL_365',
+    roundingMode: 'ROUND_HALF_UP',
+    earlyInstallments: 'ON_DUE_DATE',
+    deposits: [{ id: 'P1', effectiveDate: '2026-02-01', amountCents: 88849 }],
+  });
+  assert.equal(held.depositTraces[0].heldUntilDueDate, '2026-02-15');
+  assert.equal(held.depositTraces[0].allocatedPrincipalCents, 0);
+  assert.equal(held.summary.projectedPayoffDate, '2027-01-15');
+
+  // #55 verifyLoan MONTHLY_ON_BALANCE early-window parity
+  const mobVerify = core.verifyLoan(
+    {
+      loan: {
+        id: 'WASM-55',
+        loanAmount: 10000,
+        annualRatePct: 12,
+        term: 24,
+        startDate: '2026-01-15',
+        billingModel: 'MONTHLY_ON_BALANCE',
+        convention: 'ACTUAL_365',
+        roundingMode: 'ROUND_HALF_UP',
+        payments: [{ id: 'P1', date: '2026-02-10', amount: 470.73 }],
+      },
+      reported: { P1: { fees: 0, interest: 100, principal: 370.73, balance: 9629.27 } },
+    },
+    '2026-02-15',
+  );
+  assert.equal(mobVerify.firstDifference, undefined);
+  assert.equal(mobVerify.endingBalanceDelta, 0);
+
+  // #62 WITHIN_BILLING_PERIOD real due dates across replayDsiLoan, evaluateServicingLoan, and verifyLoan
+  const dsi62 = core.replayDsiLoan({
+    startDate: '2026-01-15',
+    principalCents: 1_000_000,
+    annualRatePct: 17.99,
+    convention: 'ACTUAL_365',
+    roundingMode: 'ROUND_HALF_UP',
+    interestRoundingRule: 'WITHIN_BILLING_PERIOD',
+    dueDay: 28,
+    firstDueDate: '2026-02-28',
+    asOf: '2026-08-10',
+    payments: ['2026-03-03', '2026-04-03', '2026-05-03', '2026-05-24', '2026-06-26', '2026-07-29'].map((date, i) => ({
+      id: `P${i + 1}`,
+      date,
+      amountCents: 36138,
+    })),
+  });
+  assert.deepEqual(
+    dsi62.steps.map((s) => s.appliedInterestCents),
+    [23166, 15081, 14284, 9772, 14927, 14583],
+  );
+  assert.equal(dsi62.payoffAsOfCents, 880160);
+
+  // #63 verifyLoan closing payoff +1c passes, +2c flags P3, and principalOnly passes
+  const base63Loan = {
+    id: 'WASM-63',
+    loanAmount: 5000,
+    annualInterestRate: 0.12,
+    term: 12,
+    startDate: '2026-01-15',
+    billingModel: 'DAILY_SIMPLE_INTEREST',
+    convention: 'ACTUAL_365',
+    roundingMode: 'ROUND_HALF_UP',
+    toleranceCents: 1,
+  };
+  const base63Pmts = [
+    { id: 'P1', date: '2026-02-15', amount: 444.24 },
+    { id: 'P2', date: '2026-03-15', amount: 444.24 },
+  ];
+  const base63Rep = {
+    P1: { interest: 50.96, fees: 0, principal: 393.28, balance: 4606.72 },
+    P2: { interest: 42.41, fees: 0, principal: 401.83, balance: 4204.89 },
+  };
+  const v63Plus1 = core.verifyLoan(
+    {
+      loan: { ...base63Loan, payments: [...base63Pmts, { id: 'P3', date: '2026-04-02', amount: 4229.78 }] },
+      reported: { ...base63Rep, P3: { interest: 24.89, fees: 0, principal: 4204.89, balance: 0 } },
+    },
+    '2026-04-10',
+  );
+  assert.equal(v63Plus1.firstDifference, undefined);
+  const v63Plus2 = core.verifyLoan(
+    {
+      loan: { ...base63Loan, payments: [...base63Pmts, { id: 'P3', date: '2026-04-02', amount: 4229.79 }] },
+      reported: { ...base63Rep, P3: { interest: 24.9, fees: 0, principal: 4204.89, balance: 0 } },
+    },
+    '2026-04-10',
+  );
+  assert.equal(v63Plus2.firstDifference?.id, 'P3');
+  const v63PrinOnly = core.verifyLoan(
+    {
+      loan: {
+        ...base63Loan,
+        payments: [base63Pmts[0], { id: 'X', date: '2026-02-20', amount: 500, principalOnly: true }, base63Pmts[1]],
+      },
+      reported: {
+        P1: base63Rep.P1,
+        X: { interest: 0, fees: 0, principal: 500, balance: 4106.72 },
+        P2: { interest: 38.62, fees: 0, principal: 405.62, balance: 3701.1 },
+      },
+    },
+    '2026-04-10',
+  );
+  assert.equal(v63PrinOnly.firstDifference, undefined);
+  pass();
+
+  // Issues #65-#78 WASM smoke regressions (v0.2.3)
+  // #65 Order-independent overlapping rate + accrual suspension
+  const i65ChangesA = [
+    { type: 'RATE', id: 'R1', effectiveDate: '2026-02-01', annualRatePct: 6, until: '2026-04-01' },
+    { type: 'ACCRUAL_SUSPEND', id: 'S1', effectiveDate: '2026-02-15' },
+    { type: 'ACCRUAL_RESUME', id: 'S2', effectiveDate: '2026-03-15' },
+  ];
+  const i65A = core.evaluateServicingLoan({
+    id: 'WASM-65',
+    name: 'WASM-65',
+    startDate: '2026-01-01',
+    snapshotDate: '2026-05-01',
+    principalCents: 1_000_000,
+    annualRatePct: 12,
+    termMonths: 12,
+    billingModel: 'DAILY_SIMPLE_INTEREST',
+    allocationStrategy: 'FIFO',
+    convention: 'ACTUAL_365',
+    roundingMode: 'ROUND_HALF_UP',
+    changes: i65ChangesA,
+  });
+  const i65B = core.evaluateServicingLoan({
+    id: 'WASM-65',
+    name: 'WASM-65',
+    startDate: '2026-01-01',
+    snapshotDate: '2026-05-01',
+    principalCents: 1_000_000,
+    annualRatePct: 12,
+    termMonths: 12,
+    billingModel: 'DAILY_SIMPLE_INTEREST',
+    allocationStrategy: 'FIFO',
+    convention: 'ACTUAL_365',
+    roundingMode: 'ROUND_HALF_UP',
+    changes: [...i65ChangesA].reverse(),
+  });
+  assert.equal(i65A.summary.accruedInterestToSnapshotCents, i65B.summary.accruedInterestToSnapshotCents);
+  assert.equal(i65A.summary.accruedInterestToSnapshotCents, 25151);
+
+  // #67 totalPastDueCents <= payoffQuoteCents after curtailment
+  const i67In = {
+    id: 'WASM-67',
+    name: 'WASM-67',
+    startDate: '2026-01-01',
+    snapshotDate: '2026-05-05',
+    principalCents: 1_000_000,
+    annualRatePct: 12,
+    termMonths: 12,
+    contractPaymentCents: 88849,
+    billingModel: 'DAILY_SIMPLE_INTEREST',
+    allocationStrategy: 'FIFO',
+    convention: 'ACTUAL_365',
+    roundingMode: 'ROUND_HALF_UP',
+    deposits: [
+      { id: 'P1', effectiveDate: '2026-02-01', amountCents: 88849 },
+      { id: 'P2', effectiveDate: '2026-03-01', amountCents: 88849 },
+      { id: 'CURT', effectiveDate: '2026-03-10', amountCents: 800000, applyTo: ['PRINCIPAL'] },
+    ],
+  };
+  const i67 = core.evaluateServicingLoan(i67In);
+  assert.ok(i67.summary.totalPastDueCents <= i67.summary.payoffQuoteCents);
+  assert.equal(core.certifyServicingLoan(i67In).status, 'CERTIFIED');
+
+  // #68 live TERM RECALCULATE & #69/#76.4 exact mid-month DSI handoff (0c drift)
+  const i69Base = {
+    id: 'WASM-69',
+    name: 'WASM-69',
+    startDate: '2026-01-01',
+    snapshotDate: '2026-02-15',
+    principalCents: 1_000_000,
+    annualRatePct: 12,
+    termMonths: 12,
+    contractPaymentCents: 88849,
+    billingModel: 'DAILY_SIMPLE_INTEREST',
+    allocationStrategy: 'FIFO',
+    convention: 'ACTUAL_365',
+    roundingMode: 'ROUND_HALF_UP',
+    deposits: [{ id: 'P1', effectiveDate: '2026-02-01', amountCents: 88849 }],
+  };
+  const i69Snap = core.evaluateServicingLoan(i69Base).closingSnapshot;
+  assert.ok(i69Snap.accrualCarryExactNum && i69Snap.accrualCarryExactDen);
+  const i69Whole = core.evaluateServicingLoan({
+    ...i69Base,
+    snapshotDate: '2026-03-01',
+    deposits: [...i69Base.deposits, { id: 'P2', effectiveDate: '2026-03-01', amountCents: 88849 }],
+  });
+  const i69Resumed = core.evaluateServicingLoan({
+    ...i69Base,
+    snapshotDate: '2026-03-01',
+    opening: i69Snap,
+    deposits: [{ id: 'P2', effectiveDate: '2026-03-01', amountCents: 88849 }],
+  });
+  assert.equal(i69Resumed.summary.remainingPrincipalCents, i69Whole.summary.remainingPrincipalCents);
+
+  // #70 verifyLoan AMORTIZED early payoff passes cleanly
+  const v70 = core.verifyLoan(
+    {
+      loan: {
+        id: 'WASM-70',
+        loanAmount: 10000,
+        annualInterestRate: 0.12,
+        term: 12,
+        startDate: '2026-01-01',
+        billingModel: 'AMORTIZED',
+        convention: 'THIRTY_360',
+        roundingMode: 'ROUND_HALF_UP',
+        payments: [
+          { id: 'P1', date: '2026-02-01', amount: 888.49 },
+          { id: 'P2', date: '2026-02-16', amount: 9257.57 },
+        ],
+      },
+      reported: {
+        P1: { interest: 100.0, fees: 0, principal: 788.49, balance: 9211.51 },
+        P2: { interest: 46.06, fees: 0, principal: 9211.51, balance: 0 },
+      },
+    },
+    '2026-02-20',
+  );
+  assert.equal(v70.firstDifference, undefined);
+  assert.equal(v70.endingBalanceDelta, 0);
+
+  // #74 creditUnusedDaysOnPayoff reduces quote & reports unusedInterestCreditCents
+  const i74In = {
+    id: 'WASM-74',
+    name: 'WASM-74',
+    startDate: '2026-01-01',
+    snapshotDate: '2026-02-25',
+    principalCents: 1_000_000,
+    annualRatePct: 12,
+    termMonths: 12,
+    contractPaymentCents: 88849,
+    billingModel: 'MONTHLY_ON_BALANCE',
+    allocationStrategy: 'FIFO',
+    convention: 'THIRTY_360',
+    roundingMode: 'ROUND_HALF_UP',
+    creditUnusedDaysOnPayoff: true,
+    deposits: [
+      { id: 'P1', effectiveDate: '2026-02-01', amountCents: 88849 },
+      { id: 'P2', effectiveDate: '2026-02-20', amountCents: 88849 },
+    ],
+  };
+  const i74 = core.evaluateServicingLoan(i74In);
+  assert.equal(i74.summary.payoffQuoteCents, 839831);
+  assert.equal(i74.summary.unusedInterestCreditCents, 1683);
+  assert.equal(core.certifyServicingLoan(i74In).status, 'CERTIFIED');
+
+  // #75 held early payments in MONTHLY_ON_BALANCE & AMORTIZED + #77 separate partialMonths + #78 DUE_DATE.dueDay
+  const i75Mob = core.evaluateServicingLoan({
+    id: 'WASM-75',
+    name: 'WASM-75',
+    startDate: '2026-01-15',
+    snapshotDate: '2026-02-05',
+    principalCents: 1_000_000,
+    annualRatePct: 12,
+    termMonths: 12,
+    contractPaymentCents: 88849,
+    billingModel: 'MONTHLY_ON_BALANCE',
+    allocationStrategy: 'FIFO',
+    convention: 'THIRTY_360',
+    roundingMode: 'ROUND_HALF_UP',
+    earlyInstallments: 'ON_DUE_DATE',
+    deposits: [{ id: 'P1', effectiveDate: '2026-02-01', amountCents: 88849 }],
+  });
+  assert.equal(i75Mob.depositTraces[0].heldUntilDueDate, '2026-02-15');
+  assert.equal(i75Mob.summary.heldEarlyPaymentsCents, 88849);
+
+  const i77 = core.evaluateServicingLoan({
+    id: 'WASM-77',
+    name: 'WASM-77',
+    startDate: '2026-01-10',
+    snapshotDate: '2026-02-15',
+    principalCents: 1_000_000,
+    annualRatePct: 12,
+    termMonths: 12,
+    billingModel: 'MONTHLY_ON_BALANCE',
+    allocationStrategy: 'FIFO',
+    convention: 'THIRTY_360',
+    roundingMode: 'ROUND_HALF_UP',
+    dueDateOverrides: [{ period: 1, dueDate: '2026-02-15' }],
+    partialMonths: { periodLength: 'BY_DAYS', extraPrincipal: 'WHOLE' },
+    deposits: [{ id: 'X', effectiveDate: '2026-01-25', amountCents: 200_000, applyTo: ['PRINCIPAL'], extraPrincipalRule: 'WHOLE' }],
+  });
+  assert.equal(i77.summary.accruedInterestToSnapshotCents, 9333);
+
+  const i78 = core.evaluateServicingLoan({
+    id: 'WASM-78',
+    name: 'WASM-78',
+    startDate: '2026-01-15',
+    snapshotDate: '2026-05-01',
+    principalCents: 1_000_000,
+    annualRatePct: 12,
+    termMonths: 6,
+    billingModel: 'DAILY_SIMPLE_INTEREST',
+    allocationStrategy: 'FIFO',
+    convention: 'ACTUAL_365',
+    roundingMode: 'ROUND_HALF_UP',
+    changes: [{ type: 'DUE_DATE', id: 'DD', effectiveDate: '2026-02-01', dueDate: '2026-02-15', newDueDate: '2026-02-28', dueDay: 31 }],
+  });
+  assert.deepEqual(i78.bills.slice(0, 4).map((b) => b.dueDate), ['2026-02-28', '2026-03-31', '2026-04-30', '2026-05-31']);
+
+  // #76.1 excessive deposit refunds fail closed
+  expectThrows('Issue #76.1: deposit refunds exceeding deposit amount fail closed', () =>
+    core.evaluateServicingLoan({
+      ...i69Base,
+      deposits: [
+        {
+          id: 'P1',
+          effectiveDate: '2026-02-01',
+          amountCents: 10_000,
+          refunds: [
+            { id: 'R1', effectiveDate: '2026-02-02', amountCents: 6_000 },
+            { id: 'R2', effectiveDate: '2026-02-03', amountCents: 6_000 },
+          ],
+        },
+      ],
+    }),
+  );
+  pass();
+
+  // 3h. Issues #79-#100 & #102-#104 (v0.3.0) WASM surface checks
+  // #89 monthEndTotals & monthEndPortfolioTotals
+  const meLoan = {
+    id: 'ME-WASM',
+    name: 'ME',
+    startDate: '2026-01-15',
+    snapshotDate: '2026-03-31',
+    principalCents: 1_200_000,
+    annualRatePct: 18,
+    termMonths: 36,
+    contractPaymentCents: 43_383,
+    billingModel: 'DAILY_SIMPLE_INTEREST',
+    allocationStrategy: 'FIFO',
+    convention: 'THIRTY_360',
+    roundingMode: 'ROUND_HALF_UP',
+    deposits: [
+      { id: 'P1', effectiveDate: '2026-02-15', amountCents: 43_383 },
+      { id: 'P2', effectiveDate: '2026-03-15', amountCents: 43_383 },
+    ],
+  };
+  const me = core.monthEndTotals({ loan: meLoan, from: '2026-01-31', through: '2026-03-31' });
+  assert.equal(me.principal.openingCents, 1_200_000);
+  assert.equal(me.principal.closingCents, 1_148_853);
+  const mePort = core.monthEndPortfolioTotals({
+    loans: [meLoan],
+    from: '2026-01-31',
+    through: '2026-03-31',
+  });
+  assert.equal(mePort.succeeded, 1);
+  assert.equal(mePort.failed, 0);
+  assert.equal(mePort.principal.closingCents, 1_148_853);
+
+  // #90 include projection & portfolio totals + #103 per-loan JSON error isolation
+  const port90 = core.evaluateServicingPortfolio(
+    [
+      {
+        id: 'OK-1',
+        name: 'OK',
+        startDate: '2026-01-15',
+        snapshotDate: '2026-02-15',
+        principalCents: 1_000_000,
+        annualRatePct: 12,
+        termMonths: 12,
+        billingModel: 'DAILY_SIMPLE_INTEREST',
+        allocationStrategy: 'FIFO',
+        convention: 'THIRTY_360',
+        roundingMode: 'ROUND_HALF_UP',
+      },
+      {
+        id: 'BAD-1',
+        name: 'BAD',
+        startDate: '2026-01-15',
+        snapshotDate: '2026-02-15',
+        principalCents: 100_000,
+        annualRateBps: 1200,
+        termMonths: 12,
+        billingModel: 'DAILY_SIMPLE_INTEREST',
+        allocationStrategy: 'FIFO',
+        convention: 'THIRTY_360',
+        roundingMode: 'ROUND_HALF_UP',
+        unknownBadField: 42,
+      },
+    ],
+    { include: ['SUMMARY'] },
+  );
+  assert.equal(port90.succeeded, 1);
+  assert.equal(port90.failed, 1);
+  assert.equal(port90.items[0].status, 'OK');
+  assert.equal(Object.prototype.hasOwnProperty.call(port90.items[0].report, 'bills'), false);
+  assert.equal(port90.items[1].status, 'ERROR');
+  assert.equal(port90.items[1].loanId, 'BAD-1');
+  assert.match(port90.items[1].error, /unknownBadField/);
+  assert.equal(port90.totals.loanCount, 1);
+  assert.equal(port90.totals.remainingPrincipalCents, 1_000_000);
+
+  // #92 lateFeeRule + #96 ADD_TO_PRINCIPAL / SET_ASIDE + #99 MODIFY & findModificationTerms
+  const lf = core.evaluateServicingLoan({
+    id: 'LF-WASM',
+    name: 'LF',
+    startDate: '2026-01-15',
+    snapshotDate: '2026-03-01',
+    principalCents: 1_000_000,
+    annualRatePct: 12,
+    termMonths: 12,
+    billingModel: 'DAILY_SIMPLE_INTEREST',
+    allocationStrategy: 'FIFO',
+    convention: 'THIRTY_360',
+    roundingMode: 'ROUND_HALF_UP',
+    lateFeeRule: { graceDays: 10, calculation: { mode: 'FLAT_CENTS', flatCents: 2500 }, applyToLoan: true },
+  });
+  assert.equal(lf.lateFees.length, 1);
+  assert.equal(lf.lateFees[0].expectedFeeCents, 2500);
+  assert.equal(lf.summary.unpaidFeesCents, 2500);
+
+  const modTerms = core.findModificationTerms({
+    loan: meLoan,
+    effectiveDate: '2026-07-20',
+    firstDueDate: '2026-09-15',
+    targetPaymentCents: 30_000,
+    minAnnualRatePct: 6,
+    maxAddedPayments: 24,
+    maxSetAsideCents: 400_000,
+    unpaidInterest: 'ADD_TO_PRINCIPAL',
+    pastDueBills: 'CLEAR',
+  });
+  assert.equal(modTerms.reachedTarget, true);
+  assert.ok(modTerms.achievedPaymentCents <= 30_000);
+
+  // #94 splitBetweenOwners
+  const split94 = core.splitBetweenOwners({
+    payments: [
+      { depositId: 'P1', effectiveDate: '2026-02-15', feesCents: 0, interestCents: 1000, principalCents: 2000 },
+      { depositId: 'P2', effectiveDate: '2026-03-15', feesCents: 0, interestCents: 1000, principalCents: 2000 },
+    ],
+    owners: [
+      { id: 'A', shareBps: 5000 },
+      { id: 'B', shareBps: 5000 },
+    ],
+  });
+  assert.equal(split94.ownerTotals.length, 2);
+  assert.equal(split94.ownerTotals[0].totalCents, 3000);
+
+  // #93 verifyLoan accepting full ServicingLoanInput
+  const v93 = core.verifyLoan(
+    {
+      servicingLoan: {
+        id: 'V93-WASM',
+        name: 'V93',
+        startDate: '2026-01-15',
+        snapshotDate: '2026-03-20',
+        principalCents: 1_000_000,
+        annualRatePct: 12,
+        termMonths: 12,
+        billingModel: 'DAILY_SIMPLE_INTEREST',
+        allocationStrategy: 'FIFO',
+        convention: 'THIRTY_360',
+        roundingMode: 'ROUND_HALF_UP',
+        deposits: [{ id: 'P1', effectiveDate: '2026-02-15', amountCents: 88_849 }],
+      },
+      posted: [{ depositId: 'P1', feesCents: 0, interestCents: 10_000, principalCents: 78_849, balanceCents: 921_151 }],
+    },
+    '2026-03-20',
+  );
+  assert.equal(v93.firstDifference, undefined);
+  assert.equal(v93.endingBalanceDelta, 0);
+
+  // #102 duplicate ID fails closed & #104 sub-bp annualRatePct on positional exports + OPM holiday calendar
+  expectThrows('Issue #102: duplicate deposit IDs fail closed', () =>
+    core.evaluateServicingLoan({
+      ...i69Base,
+      deposits: [
+        { id: 'DUP', effectiveDate: '2026-02-01', amountCents: 10_000 },
+        { id: 'DUP', effectiveDate: '2026-02-02', amountCents: 10_000 },
+      ],
+    }),
+  );
+  const subBpSched = core.calculateLoanSchedule('2026-01-15', 1_000_000, 0, 12, 6.125);
+  assert.equal(subBpSched.schedule.length, 12);
+  const subBpPayoff = core.calculatePayoffQuote(1_000_000, 0, '2026-01-15', '2026-02-15', 'THIRTY_360', 'ROUND_HALF_UP', 0, 6.125);
+  assert.equal(subBpPayoff.accruedInterestCents, 5104);
+  const subBpCal = core.compareCalendars('2026-01-15', '2026-02-15', 1_000_000, 0, 'ROUND_HALF_UP', 6.125);
+  assert.equal(subBpCal.rows.length, 7);
+  const opmTiming = core.evaluatePaymentTiming({
+    originationDate: '2026-07-01',
+    periodEndDate: '2026-08-01',
+    principalCents: 1_000_000,
+    annualRatePct: 12,
+    paymentAmountCents: 100_000,
+    paymentCapturedAt: '2026-07-02T18:00:00Z',
+    ledgerTzOffsetMinutes: 0,
+    cutoffHour: 17,
+    cutoffMinute: 0,
+    accrualStart: 'DAY0_INCLUSIVE_HALF_OPEN',
+    convention: 'ACTUAL_365',
+    holidayCalendar: 'FEDERAL_OFFICE_OPM',
+  });
+  assert.equal(opmTiming.outcomes.find((r) => r.rule === 'CUTOFF_TIME_ROLLOVER').effectiveDate, '2026-07-06');
+  pass();
+
+  // Issues #105–#108 (v0.4.0): live WASM regressions across all 3 billing models + ProofCertificate
+  const v04Day = (n) => `${2026 + Math.floor(n / 12)}-${String((n % 12) + 1).padStart(2, '0')}-01`;
+  const v04Pay = (id, effectiveDate, amountCents = 88_849, applyTo = undefined) => ({
+    id,
+    effectiveDate,
+    amountCents,
+    ...(applyTo ? { applyTo } : {}),
+  });
+  const v04Base = (billingModel) => ({
+    id: 'V04',
+    name: 'V04',
+    startDate: '2026-01-01',
+    snapshotDate: '2026-05-01',
+    principalCents: 1_000_000,
+    annualRatePct: 12,
+    termMonths: 12,
+    contractPaymentCents: 88_849,
+    billingModel,
+    allocationStrategy: 'FIFO',
+    convention: 'THIRTY_360',
+    roundingMode: 'ROUND_HALF_UP',
+    changes: [],
+    deposits: [],
+  });
+  const v04AssertClosesAtZero = (label, loan) => {
+    const rep = core.evaluateServicingLoan(loan);
+    const open = rep.bills.filter((b) => b.remainingDueCents > 0);
+    if (open.length === 0) {
+      assert.equal(rep.summary.payoffQuoteCents, 0, `${label}: no open bills but payoff > 0`);
+      return rep;
+    }
+    const lastDue = open.reduce((mx, b) => (b.dueDate > mx ? b.dueDate : mx), loan.snapshotDate);
+    const closeDeps = open.map((b, i) =>
+      v04Pay(`CLOSE-${i}-${b.billNo}`, b.dueDate < loan.snapshotDate ? loan.snapshotDate : b.dueDate, b.remainingDueCents),
+    );
+    const end = core.evaluateServicingLoan({
+      ...loan,
+      snapshotDate: lastDue,
+      deposits: [...loan.deposits, ...closeDeps],
+    });
+    assert.equal(end.summary.payoffQuoteCents, 0, `${label}: payoff after paying open bills`);
+    assert.equal(
+      end.summary.unallocatedOverpaymentCents,
+      rep.summary.unallocatedOverpaymentCents,
+      `${label}: extra overpayment after paying open bills`,
+    );
+    assert.equal(core.certifyServicingLoan(loan).status, 'CERTIFIED', `${label}: cert`);
+    return rep;
+  };
+
+  // #105: all 4 exact table cases
+  const i105Cases = [
+    ['1', { type: 'RATE', id: 'C', effectiveDate: '2026-04-16', annualRatePct: 6, payment: 'RECALCULATE' }, null, [86_908, 86_908, 86_908, 86_908, 86_908, 86_908, 86_908, 86_908, 86_910]],
+    ['2', { type: 'RATE', id: 'C', effectiveDate: '2026-04-16', annualRatePct: 6, payment: 'RECALCULATE' }, '2026-04-05', [0, 86_588, 86_588, 86_588, 86_588, 86_588, 86_588, 86_588, 86_591]],
+    ['3', { type: 'TERM', id: 'C', effectiveDate: '2026-04-10', addPayments: 12, payment: 'RECALCULATE' }, '2026-04-05', [0, 0, 32_234, ...Array(17).fill(40_267), 40_268]],
+    ['4', { type: 'TERM', id: 'C', effectiveDate: '2026-04-01', addPayments: 12, payment: 'RECALCULATE' }, null, [...Array(20).fill(40_361), 40_352]],
+  ];
+  for (const [cid, change, early, expected] of i105Cases) {
+    const deps = [1, 2, 3].map((m) => v04Pay(`p${m}`, v04Day(m)));
+    if (early) deps.push(v04Pay('pe', early));
+    const asked = [];
+    for (let n = 4; ; n += 1) {
+      const l = { ...v04Base('DAILY_SIMPLE_INTEREST'), snapshotDate: v04Day(n), changes: [change], deposits: deps };
+      const r = core.evaluateServicingLoan(l);
+      assert.equal(core.certifyServicingLoan(l).status, 'CERTIFIED', `#105 case ${cid} m${n}`);
+      const due = r.bills[n - 1].remainingDueCents;
+      asked.push(due);
+      if (due > 0) deps.push(v04Pay(`p${n}`, v04Day(n), due));
+      if (n === r.bills.length) break;
+    }
+    assert.deepEqual(asked, expected, `#105 case ${cid}`);
+  }
+  // #105: temporary rate future `until` viewed on 04-01 ($882.01)
+  const i105Temp = {
+    ...v04Base('DAILY_SIMPLE_INTEREST'),
+    snapshotDate: '2026-04-01',
+    deposits: [v04Pay('1', '2026-02-01'), v04Pay('2', '2026-03-01'), v04Pay('3', '2026-04-01')],
+    changes: [{ type: 'RATE', id: 'T', effectiveDate: '2026-04-01', until: '2026-07-01', annualRatePct: 6, payment: 'RECALCULATE' }],
+  };
+  assert.equal(v04AssertClosesAtZero('#105 temp until', i105Temp).bills.at(-1).totalDueCents, 88_201);
+  // #105: balanceModifications after change (AMORTIZED certifies & bill4 open > $8,300; fixed=null ends at $962.92)
+  const i105BmAm = {
+    ...v04Base('AMORTIZED'),
+    snapshotDate: '2026-05-01',
+    changes: [{ type: 'RATE', id: 'C', effectiveDate: '2026-02-01', annualRatePct: 6, payment: 'RECALCULATE' }],
+    balanceModifications: [{ id: 'M', effectiveDate: '2026-03-16', amountCents: 100_000, reason: 'Draw' }],
+    deposits: [v04Pay('1', '2026-02-01'), v04Pay('2', '2026-03-01', 86_274), v04Pay('3', '2026-04-01', 86_274)],
+  };
+  assert.ok(v04AssertClosesAtZero('#105 balMod AMORTIZED', i105BmAm).bills[3].openingBalanceCents > 830_000);
+  const i105BmAuto = {
+    ...v04Base('DAILY_SIMPLE_INTEREST'),
+    contractPaymentCents: undefined,
+    snapshotDate: '2026-05-01',
+    changes: [{ type: 'RATE', id: 'C', effectiveDate: '2026-02-01', annualRatePct: 6, payment: 'RECALCULATE' }],
+    balanceModifications: [{ id: 'M', effectiveDate: '2026-03-16', amountCents: 100_000, reason: 'Draw' }],
+    deposits: [v04Pay('1', '2026-02-01'), v04Pay('2', '2026-03-01', 86_274), v04Pay('3', '2026-04-01', 96_551)],
+  };
+  assert.equal(v04AssertClosesAtZero('#105 balMod auto', i105BmAuto).bills.at(-1).totalDueCents, 96_292);
+  // #105: mid-period handoff (05-05) + TERM +12 on 05-10 -> June interest 6798
+  const hoSnap = core.evaluateServicingLoan({
+    ...v04Base('DAILY_SIMPLE_INTEREST'),
+    snapshotDate: '2026-05-05',
+    deposits: [1, 2, 3, 4].map((m) => v04Pay(`p${m}`, v04Day(m))),
+  }).closingSnapshot;
+  const hoRep = v04AssertClosesAtZero('#105 handoff', {
+    ...v04Base('DAILY_SIMPLE_INTEREST'),
+    startDate: '2026-05-05',
+    snapshotDate: '2026-05-15',
+    opening: hoSnap,
+    changes: [{ type: 'TERM', id: 'T', effectiveDate: '2026-05-10', addPayments: 12, payment: 'RECALCULATE' }],
+  });
+  assert.equal(hoRep.bills.find((b) => b.dueDate === '2026-06-01').scheduledInterestCents, 6_798);
+
+  // #106: temporary rate overrides permanent rate until `until` (both orders + same-day tie)
+  const i106T = { type: 'RATE', id: 'T', effectiveDate: '2026-04-01', until: '2026-07-01', annualRatePct: 6, payment: 'KEEP' };
+  const i106P = { type: 'RATE', id: 'P', effectiveDate: '2026-05-01', annualRatePct: 9, payment: 'KEEP' };
+  for (const changes of [[i106T, i106P], [i106P, i106T]]) {
+    const intAt = (d) =>
+      core.evaluateServicingLoan({ ...v04Base('DAILY_SIMPLE_INTEREST'), snapshotDate: d, changes }).summary.accruedInterestToSnapshotCents;
+    assert.equal(intAt('2026-05-01') - intAt('2026-04-01'), 5_000);
+    assert.equal(intAt('2026-06-01') - intAt('2026-05-01'), 5_000);
+    assert.equal(intAt('2026-07-01') - intAt('2026-06-01'), 5_000);
+    assert.equal(intAt('2026-08-01') - intAt('2026-07-01'), 7_500);
+  }
+  const i106TieAt = (d) =>
+    core.evaluateServicingLoan({
+      ...v04Base('DAILY_SIMPLE_INTEREST'),
+      snapshotDate: d,
+      changes: [i106T, { ...i106P, effectiveDate: '2026-04-01' }],
+    }).summary.accruedInterestToSnapshotCents;
+  assert.equal(i106TieAt('2026-07-01') - i106TieAt('2026-04-01'), 15_000);
+  assert.equal(i106TieAt('2026-08-01') - i106TieAt('2026-07-01'), 7_500);
+
+  // #107: MONTHLY_ON_BALANCE mid-period rate drop (WHOLE=8415, BY_DAYS=6312) + 3 suspend/resume cases
+  for (const [partialMonths, expInt, expRem] of [['WHOLE', 8_415, 761_080], ['BY_DAYS', 6_312, 758_977]]) {
+    const mobBase = {
+      ...v04Base('MONTHLY_ON_BALANCE'),
+      partialMonths,
+      snapshotDate: '2026-04-01',
+      changes: [{ type: 'RATE', id: 'R', effectiveDate: '2026-03-16', annualRatePct: 6, payment: 'KEEP' }],
+      deposits: [v04Pay('1', '2026-02-01'), v04Pay('2', '2026-03-01')],
+    };
+    const b4 = core.evaluateServicingLoan(mobBase);
+    assert.equal(b4.bills[2].scheduledInterestCents, expInt, `#107 ${partialMonths} bill`);
+    assert.equal(b4.summary.accruedInterestToSnapshotCents, expInt, `#107 ${partialMonths} quote`);
+    const aft = v04AssertClosesAtZero(`#107 ${partialMonths}`, { ...mobBase, deposits: [...mobBase.deposits, v04Pay('3', '2026-04-01')] });
+    assert.equal(aft.depositTraces.at(-1).allocatedInterestCents, expInt);
+    assert.equal(aft.summary.remainingPrincipalCents, expRem);
+    assert.equal(aft.bills[3].openingBalanceCents, expRem);
+  }
+  for (const [changes, expInt] of [
+    [[{ type: 'ACCRUAL_SUSPEND', id: 'S', effectiveDate: '2026-03-06' }], 1_403],
+    [[{ type: 'ACCRUAL_SUSPEND', id: 'S', effectiveDate: '2026-03-06' }, { type: 'ACCRUAL_RESUME', id: 'G', effectiveDate: '2026-03-16' }], 5_611],
+    [[{ type: 'ACCRUAL_SUSPEND', id: 'S', effectiveDate: '2026-03-01' }, { type: 'ACCRUAL_RESUME', id: 'G', effectiveDate: '2026-03-06' }], 7_013],
+  ]) {
+    const sr = {
+      ...v04Base('MONTHLY_ON_BALANCE'),
+      partialMonths: 'WHOLE',
+      snapshotDate: '2026-04-01',
+      changes,
+      deposits: [v04Pay('1', '2026-02-01'), v04Pay('2', '2026-03-01'), v04Pay('3', '2026-04-01')],
+    };
+    const r = v04AssertClosesAtZero(`#107 suspend ${expInt}`, sr);
+    assert.equal(r.bills[2].scheduledInterestCents, expInt);
+    assert.equal(r.depositTraces.at(-1).allocatedInterestCents, expInt);
+  }
+
+  // #108: all 4 exact histories across models closing at exact $0.00
+  const i108Paid = (ms, dd) => ms.map((m) => v04Pay(`p${m}`, `2026-${String(m).padStart(2, '0')}-${dd}`));
+  const i108H1 = [...i108Paid([2, 3, 4, 5, 6, 7], '01'), v04Pay('ex', '2026-03-01', 50_000, ['PRINCIPAL'])];
+  const i108H2 = [...i108Paid([2, 3, 4, 5, 7], '01'), v04Pay('ex', '2026-03-01', 300_000, ['PRINCIPAL'])];
+  const i108H3 = i108Paid([2, 3, 4, 5, 6, 7], '06');
+  const i108H4 = i108Paid([1, 2, 3, 4, 5, 6], '26');
+  for (const [label, deps, model, expDue, expCents] of [
+    ['c1 DSI', i108H1, 'DAILY_SIMPLE_INTEREST', '2027-01-01', 33_616],
+    ['c1 MOB', i108H1, 'MONTHLY_ON_BALANCE', '2027-01-01', 33_616],
+    ['c1 AM', i108H1, 'AMORTIZED', '2027-01-01', 38_847],
+    ['c2 DSI', i108H2, 'DAILY_SIMPLE_INTEREST', '2026-10-01', 29_817],
+    ['c2 MOB', i108H2, 'MONTHLY_ON_BALANCE', '2026-10-01', 29_387],
+    ['c2 AM', i108H2, 'AMORTIZED', '2026-10-01', 50_150],
+    ['c3 DSI', i108H3, 'DAILY_SIMPLE_INTEREST', '2027-01-01', 89_801],
+    ['c4 DSI', i108H4, 'DAILY_SIMPLE_INTEREST', '2027-01-01', 87_886],
+  ]) {
+    const r = v04AssertClosesAtZero(`#108 ${label}`, { ...v04Base(model), snapshotDate: '2026-07-15', deposits: deps });
+    const lastOpen = r.bills.filter((b) => b.remainingDueCents > 0).at(-1);
+    assert.equal(lastOpen.dueDate, expDue, `#108 ${label} dueDate`);
+    assert.equal(lastOpen.remainingDueCents, expCents, `#108 ${label} cents`);
+  }
+  pass();
+
+}
+}

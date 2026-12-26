@@ -47,4 +47,4 @@ None — documents existing options (`PER_PAYMENT` default, `WITHIN_BILLING_PERI
 
 ## Tests
 
-`crates/twinpencils-core/tests/issues_23_to_40_suite.rs`, `crates/twinpencils-core/tests/issues_47_to_60_suite.rs`, `crates/twinpencils-core/tests/issues_147_148_149_and_145_suite.rs`, and `crates/twinpencils-core/src/lib.rs`.
+`crates/twinpencils-core/tests/integration/issues_23_to_40_suite.rs`, `crates/twinpencils-core/tests/integration/issues_47_to_60_suite.rs`, `crates/twinpencils-core/tests/integration/issues_147_148_149_and_145_suite.rs`, and `crates/twinpencils-core/src/lib.rs`.

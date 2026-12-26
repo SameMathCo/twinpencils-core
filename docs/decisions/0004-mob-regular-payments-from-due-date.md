@@ -37,4 +37,4 @@ No existing loan changes (default is `'RECEIVED'`). Opt-in via `regularPaymentsC
 
 ## Tests
 
-`tests/reports/late-bill-costs-no-extra-interest.test.mjs`, `crates/twinpencils-core/tests/issue_178_suite.rs`, and `laws-on-every-event.test.mjs`.
+`tests/reports/late-bill-costs-no-extra-interest.test.mjs`, `crates/twinpencils-core/tests/integration/issue_178_suite.rs`, and `laws-on-every-event.test.mjs`.

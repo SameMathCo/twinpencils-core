@@ -46,4 +46,4 @@ Mid-month hand-offs after advances, early payments, rate changes, stopped intere
 
 ## Tests
 
-Law 2, `tests/reports/hand-off-after-a-change.test.mjs`, `tests/reports/agreed-before-the-hand-off.test.mjs`, `tests/reports/skip-extra-money-hand-over.test.mjs`, `tests/reports/advance-and-the-new-payment.test.mjs`, `tests/reports/hand-over-with-a-later-due-date-or-a-temporary-rate.test.mjs`, `crates/twinpencils-core/tests/issue_168_169_suite.rs`, `crates/twinpencils-core/tests/issue_193_suite.rs`, and `crates/twinpencils-core/tests/issues_194_195_suite.rs`.
+Law 2, `tests/reports/hand-off-after-a-change.test.mjs`, `tests/reports/agreed-before-the-hand-off.test.mjs`, `tests/reports/skip-extra-money-hand-over.test.mjs`, `tests/reports/advance-and-the-new-payment.test.mjs`, `tests/reports/hand-over-with-a-later-due-date-or-a-temporary-rate.test.mjs`, `crates/twinpencils-core/tests/integration/issue_168_169_suite.rs`, `crates/twinpencils-core/tests/integration/issue_193_suite.rs`, and `crates/twinpencils-core/tests/integration/issues_194_195_suite.rs`.

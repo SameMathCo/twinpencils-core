@@ -43,4 +43,4 @@ None — documents existing deterministic ordering across all three billing mode
 
 ## Tests
 
-`crates/twinpencils-core/tests/issues_79_to_104_suite.rs`, `crates/twinpencils-core/tests/issues_131_132_134_suite.rs`, `crates/twinpencils-core/tests/issue_170_171_172_174_175_179_suite.rs`, `crates/twinpencils-core/tests/issues_200_to_204_suite.rs`, and `scripts/ci/laws-on-every-event.test.mjs`.
+`crates/twinpencils-core/tests/integration/issues_79_to_104_suite.rs`, `crates/twinpencils-core/tests/integration/issues_131_132_134_suite.rs`, `crates/twinpencils-core/tests/integration/issue_170_171_172_174_175_179_suite.rs`, `crates/twinpencils-core/tests/integration/issues_200_to_204_suite.rs`, and `scripts/ci/laws-on-every-event.test.mjs`.
