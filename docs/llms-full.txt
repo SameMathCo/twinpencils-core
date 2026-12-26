@@ -54,47 +54,47 @@ All Rust enums serialize as `SCREAMING_SNAKE_CASE` JSON strings:
   `FEDERAL_RESERVE` (default), `FEDERAL_OFFICE_OPM`
 - **`DsiInterestRoundingRule`** (`dsi.rs`):
   `PER_PAYMENT` (default), `WITHIN_BILLING_PERIOD` (exact rational accumulator reset on real due dates via `firstDueDate`/`dueDates`/`dueDateOverrides`/servicing bills, or monthly `dueDay`), `KEEP_FRACTION` (carries exact unrounded fractional interest across payment boundaries without truncating)
-- **`RefundMode`** (`servicing.rs`):
+- **`RefundMode`** (`servicing/types.rs`):
   `CASH_REFUND` (default, forward-dated on `refund.effectiveDate`), `REVERSAL` (legacy back-dated reversal to original payment date)
-- **`OriginationFeeRebateMethod`** (`servicing.rs`):
+- **`OriginationFeeRebateMethod`** (`servicing/types.rs`):
   `NONE` (default), `PRO_RATA_TIME`, `RULE_OF_78`
-- **`BillingModel`** (`servicing.rs`):
+- **`BillingModel`** (`servicing/types.rs`):
   `AMORTIZED`, `DAILY_SIMPLE_INTEREST`, `MONTHLY_ON_BALANCE`
-- **`PartialMonthMode`** (`servicing.rs`):
+- **`PartialMonthMode`** (`servicing/types.rs`):
   `WHOLE` (default), `BY_DAYS`
-- **`PartialMonthRule`** (`servicing.rs`):
+- **`PartialMonthRule`** (`servicing/types.rs`):
   `'WHOLE' | 'BY_DAYS' | { periodLength?: 'WHOLE' | 'BY_DAYS', extraPrincipal?: 'WHOLE' | 'BY_DAYS' }` (separate rules for odd period lengths vs mid-month extra principal, #77; also overridable per deposit via `deposit.extraPrincipalRule`)
-- **`AllocationStrategy`** (`servicing.rs`):
+- **`AllocationStrategy`** (`servicing/types.rs`):
   `FIFO`, `LIFO`, `CUSTOM_ORDER`, `EQUAL_DISTRIBUTION`
-- **`PaymentFrequency`** (`servicing.rs`):
+- **`PaymentFrequency`** (`servicing/types.rs`):
   `MONTHLY`, `SEMI_MONTHLY`, `BI_WEEKLY`, `WEEKLY`
-- **`WaterfallScope`** (`servicing.rs`):
+- **`WaterfallScope`** (`servicing/types.rs`):
   `PER_BILL` (`AMORTIZED` default, horizontal), `ALL_DUE_BILLS` (`DSI`/`MOB` default, vertical across all due bills; explicit `PER_BILL` fails closed on `DSI` and `MOB`, `#211`)
-- **`EarlyInstallmentRule`** (`servicing.rs`):
+- **`EarlyInstallmentRule`** (`servicing/types.rs`):
   `ON_RECEIPT` (default), `ON_DUE_DATE` (hold early regular installment until next due date when `<= snapshotDate`)
-- **`DepositExcessPolicy`** (`servicing.rs`):
+- **`DepositExcessPolicy`** (`servicing/types.rs`):
   `PRINCIPAL`, `NEXT_BILLS`
-- **`DatedFeeKind`** (`servicing.rs`):
+- **`DatedFeeKind`** (`servicing/types.rs`):
   `LATE`, `RETURNED_PAYMENT`, `OTHER`
-- **`LateFeeCalcMode`** (`servicing.rs`):
+- **`LateFeeCalcMode`** (`servicing/types.rs`):
   `FLAT_CENTS`, `PERCENT_OF_INSTALLMENT`, `PERCENT_OF_UNPAID_INSTALLMENT`, `PERCENT_OF_PRINCIPAL`
-- **`SetAsideDueOn`** (`servicing.rs`):
+- **`SetAsideDueOn`** (`servicing/types.rs`):
   `LAST_BILL`
-- **`ModifyUnpaidInterestRule`** (`servicing.rs`):
+- **`ModifyUnpaidInterestRule`** (`servicing/types.rs`):
   `KEEP`, `ADD_TO_PRINCIPAL`, `FORGIVE`
-- **`ModifyPastDueBillsRule`** (`servicing.rs`):
+- **`ModifyPastDueBillsRule`** (`servicing/types.rs`):
   `KEEP`, `CLEAR`
-- **`ServicingReportSection`** (`servicing.rs`):
+- **`ServicingReportSection`** (`servicing/types.rs`):
   `SUMMARY`, `HIGHLIGHTS`, `TILA`, `BILLS`, `DEPOSIT_TRACES`, `FEE_LEDGER`, `INTEREST_ADJUSTMENTS`, `ACCRUAL_LINES`, `CLOSING_SNAPSHOT`, `MARKDOWN`, `LATE_FEES`, `MODIFICATIONS`, `WARNINGS`
-- **`RegularPaymentCountRule`** (`servicing.rs`, `verify.rs`, `#178`):
+- **`RegularPaymentCountRule`** (`servicing/types.rs`, `verify.rs`, `#178`):
   `RECEIVED` (default), `DUE_DATE` (`MONTHLY_ON_BALANCE` only: billed principal steps out of the interest basis on its due date; rejected fail-closed on `DAILY_SIMPLE_INTEREST` and `AMORTIZED`)
-- **`ServicingChange.type`** (`servicing.rs` tagged union, 14 variants):
+- **`ServicingChange.type`** (`servicing/types.rs` tagged union, 14 variants):
   `SKIP`, `DUE_DATE`, `PAYMENT`, `RATE`, `TERM`, `FREQUENCY`, `ACCRUAL_SUSPEND`, `ACCRUAL_RESUME`, `FORGIVE`, `RE_AGE`, `ADD_TO_PRINCIPAL`, `SET_ASIDE`, `MODIFY`, `CANCEL`
-- **`SkipInterestRule`** (`servicing.rs`):
+- **`SkipInterestRule`** (`servicing/types.rs`):
   `NEXT_PAYMENTS`, `NEXT_BILL`, `AT_END`, `WAIVED`
-- **`RateChangePaymentRule`** (`servicing.rs`):
+- **`RateChangePaymentRule`** (`servicing/types.rs`):
   `RECALCULATE`, `KEEP`, `REDUCE_BY_INTEREST_SAVED` (SCRA `50 U.S.C. § 3937(a)`)
-- **`TermChangePaymentRule`** (`servicing.rs`):
+- **`TermChangePaymentRule`** (`servicing/types.rs`):
   `KEEP`, `RECALCULATE`
 - **`DifferenceCause.code`** (`verify.rs` forensics):
   `DAY_COUNT`, `PAYMENT_DATE`, `RATE_CHANGE_DATE`, `WRONG_RATE`, `RATE_CHANGE_MISSED`, `BOTH_ENDPOINTS_INCLUSIVE`, `DUPLICATE_PAYMENT`, `INTEREST_CAPITALIZED`, `SPLIT_REVERSED`, `FEE_SKIPPED`, `ROUNDING_MODE`, `INPUT_LIMITATION`
