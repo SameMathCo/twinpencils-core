@@ -1205,7 +1205,7 @@ impl<'a> ScheduleState<'a> {
                 (ctx.real_principal - unpaid_due_billed_prin + paid_ahead_prin - billed_before_first).max(0)
             };
             {
-                let mut arm = &mut self.amort_refund_moves;
+                let arm = &mut self.amort_refund_moves;
                 if self.input.billing_model == BillingModel::Amortized && ledger.is_none() && !arm.is_empty() {
                     let p_start_fut = if first_fut > 0 {
                         bd_list[first_fut - 1].1
@@ -1223,7 +1223,7 @@ impl<'a> ScheduleState<'a> {
                     }
                     arm.retain(|&(_, amt)| amt != 0);
                 }
-                self.principal_moves.append(&mut arm);
+                self.principal_moves.append(arm);
             }
             // Use only bills/skips/rates known on `ev_date` during the trial solve (#105, #111).
             let added_after = self.added_on.iter().filter(|&&d| d > ev_date).count();

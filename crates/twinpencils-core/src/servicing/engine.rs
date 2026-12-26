@@ -5860,7 +5860,7 @@ pub(super) fn evaluate_servicing_loan_inner(
                             .find(|&&(_, bd)| bd <= fe.eff)
                             .map(|&(_, bd)| bd)
                             .or_else(|| opening_parsed.as_ref().and_then(|po| po.current_period_start))
-                            .or_else(|| sched.opening_charged_through)
+                            .or(sched.opening_charged_through)
                             .unwrap_or(schedule_start);
                         let fps_rf = sched.last_agreement
                             .map(|(ad, _)| ad)
@@ -6736,7 +6736,7 @@ pub(super) fn evaluate_servicing_loan_inner(
                                                    split_out: Option<&mut Option<(Ymd, i64, Option<i64>)>>|
          -> Result<i64, String> {
             if !in_waived_month(sched, from_d, to_d) {
-                return mob_interest_by_days(&sched, 
+                return mob_interest_by_days(sched, 
                     from_d, to_d, prin_at_to, mod_hist, cap_whole_period_ppy, whole_period_share, lines_opt, note, split_out,
                 );
             }
@@ -6753,7 +6753,7 @@ pub(super) fn evaluate_servicing_loan_inner(
                         .filter(|m| m.2 && m.0 > a && m.0 <= to_d)
                         .map(|m| m.1)
                         .fold(0i64, i64::saturating_add);
-                    let charged = mob_interest_by_days(&sched, 
+                    let charged = mob_interest_by_days(sched, 
                         cur,
                         a,
                         prin_at_to.saturating_sub(later).max(0),
@@ -10941,7 +10941,7 @@ pub(super) fn evaluate_servicing_loan_inner(
                             .take_while(|&&(_, dd)| dd <= agreed)
                             .last()
                             .map(|&(_, dd)| dd)
-                            .or_else(|| sched.opening_charged_through)
+                            .or(sched.opening_charged_through)
                             .or_else(|| opening_parsed.as_ref().and_then(|po| po.current_period_start))
                             .unwrap_or(schedule_start);
                         if agreed > first_ps {
@@ -13467,7 +13467,7 @@ pub(super) fn evaluate_servicing_loan_inner(
     }
 
     // Drain agreement warnings emitted during schedule rebuilds before post-loop stages.
-    warnings.extend(sched.agreement_warnings.drain(..));
+    warnings.append(&mut sched.agreement_warnings);
     let ctx = PostLoopContext {
         input,
         skip_projection,
