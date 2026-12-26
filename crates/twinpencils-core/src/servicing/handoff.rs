@@ -1,0 +1,970 @@
+use super::engine::evaluate_servicing_loan_inner;
+use super::helpers::*;
+use super::post_loop::*;
+use super::types::*;
+use crate::calendar::{encode_icma_anchor, DayCountConvention};
+use crate::date::Ymd;
+use crate::rounding::round_rational;
+use crate::dsi::{accrue_across_rates_and_anchors, accrue_across_rates_exact};
+use crate::{checked_add_i64, checked_sub_i64, i128_to_i64_checked};
+use std::collections::HashSet;
+
+pub(super) fn build_closing_handoff(
+    ctx: &PostLoopContext<'_>,
+    state: &mut PostLoopMut<'_>,
+    dsi: &mut DsiClosingState,
+    mob: &MobClosingState,
+    amort: &AmortClosingState,
+    cls: &ClassifyBillsOutput,
+) -> Result<ServicingOpeningState, String> {
+    // Build closing handoff snapshot in the exact `ServicingOpeningState` shape (#35, #52, #68, #69, #76)
+    // Computed BEFORE any extra-principal future-bill trimming so `paymentsLeft` keeps all contractual periods (#68)!
+    let closing_unpaid_bills: Vec<ServicingOpeningUnpaidBill> = if cls.is_paid_in_full {
+        Vec::new()
+    } else {
+        state.bills
+            .iter()
+            .zip(ctx.bill_dates.iter())
+            .enumerate()
+            .filter(|(_, (b, &(_, d)))| b.remaining_due_cents > 0 && d <= ctx.snapshot)
+            .map(|(i, (b, &(_, due)))| {
+                // A late payment pays more interest than its bill lists, and a refund gives principal back first.
+                // Neither part can be more than what is still due on the bill, or the next `opening` refuses this snapshot (#158).
+                let interest = (b.scheduled_interest_cents - b.paid_interest_cents).clamp(0, b.remaining_due_cents);
+                let principal = (b.scheduled_principal_cents - b.paid_principal_cents).clamp(0, b.remaining_due_cents - interest);
+                ServicingOpeningUnpaidBill {
+                    due_date: b.due_date.clone(),
+                    remaining_cents: b.remaining_due_cents,
+                    remaining_principal_cents: Some(principal),
+                    remaining_interest_cents: Some(interest),
+                    past_due_since: ctx.bill_reopen_due_floor
+                        .get(i)
+                        .and_then(|day| *day)
+                        .filter(|&day| day > due)
+                        .map(|day| day.to_iso()),
+                }
+            })
+            .collect()
+    };
+
+    // A skip that is agreed but not due yet travels in `pendingChanges`. The next `opening` has to start at its bill at the
+    // latest: money paid ahead lies on the bills behind it, and those come back through `paidAheadCents` (#193).
+    let first_pending_skip: Option<usize> = ctx.parsed_changes
+        .iter()
+        .filter(|c| c.eff <= ctx.snapshot && !cls.is_paid_in_full && ctx.agreement_days.last().is_none_or(|&a| c.eff > a))
+        .filter_map(|c| match c.change {
+            ServicingChange::Skip { id, due_date, .. }
+                if !state.warnings
+                    .iter()
+                    .any(|w| w.code == "SKIP_ALREADY_PAID" && w.id.as_deref() == Some(id.as_str())) =>
+            {
+                state.bills
+                    .iter()
+                    .zip(ctx.bill_dates.iter())
+                    .position(|(b, &(_, d))| d > ctx.snapshot && b.due_date == *due_date)
+            }
+            _ => None,
+        })
+        .min();
+    let mob_assessed_cutoff = mob.mob_closing_last_assessed.unwrap_or(ctx.snapshot);
+    let first_open_bill_idx: Option<usize> = if cls.is_paid_in_full {
+        None
+    } else if ctx.input.billing_model == BillingModel::MonthlyOnBalance {
+        // Issue #69 Case 1: NEVER advance `nextDueDate` past a bill whose monthly interest hasn't been assessed yet!
+        state.bills
+            .iter()
+            .zip(ctx.bill_dates.iter())
+            .position(|(b, &(_, d))| d > ctx.snapshot && (d > mob_assessed_cutoff || b.remaining_due_cents > 0))
+    } else {
+        // Prefer the first unpaid future bill; if all future bills are $0 (e.g. termMonths: 24, #68), keep first d > snapshot!
+        state.bills
+            .iter()
+            .zip(ctx.bill_dates.iter())
+            .position(|(b, &(_, d))| d > ctx.snapshot && b.remaining_due_cents > 0)
+            .or_else(|| {
+                state.bills
+                    .iter()
+                    .zip(ctx.bill_dates.iter())
+                    .position(|(_, &(_, d))| d > ctx.snapshot)
+            })
+    };
+    let first_future_bill_idx = match (first_open_bill_idx, first_pending_skip) {
+        (Some(open), Some(skip)) => Some(open.min(skip)),
+        (open, _) => open,
+    };
+
+    // Issue #69 Case 4: When stopped after the last bill (`first_future_bill_idx.is_none()`),
+    // emit `nextDueDate: ""` and `paymentsLeft: 0` instead of repeating a past due date!
+    let closing_next_due = first_future_bill_idx
+        .map(|idx| state.bills[idx].due_date.clone())
+        .unwrap_or_default();
+    let closing_payments_left = if cls.is_paid_in_full {
+        0u32
+    } else if let Some(fi) = first_future_bill_idx {
+        (state.bills.len().saturating_sub(fi)) as u32
+    } else {
+        0u32
+    };
+    let closing_paid_ahead = if cls.is_paid_in_full {
+        0
+    } else if let Some(fi) = first_future_bill_idx {
+        state.bills[fi..]
+            .iter()
+            .map(|b| b.total_paid_cents)
+            .fold(0i64, i64::saturating_add)
+    } else {
+        0
+    };
+
+    // Issue #69 Case 5 & 6: Preserve active contract rate, permanent rate, temporary rate expiry, and suspension!
+    let (snap_contract_rate_m, snap_temp_until, _, _) = ctx.rate_timeline.contract_rate_at(ctx.snapshot);
+    let (_, snap_perm_rate_m, _) = ctx.rate_timeline.permanent_rate_at(ctx.snapshot);
+    let closing_current_rate_pct = Some((snap_contract_rate_m as f64) / 10_000.0);
+    let closing_perm_rate_pct = Some((snap_perm_rate_m as f64) / 10_000.0);
+    let closing_temp_until = snap_temp_until.map(|d| d.to_iso());
+    let closing_accrual_suspended = ctx.accrual_suspended_as_of_snapshot;
+
+    // Issue #69 Case 7: Preserve ICMA due day and current period start / anchor day across handoffs!
+    let (closing_due_day, closing_current_period_start, closing_current_period_anchor_day) =
+        if let Some(fi) = first_future_bill_idx {
+            let cur_anc = ctx.period_anchor_days.get(fi).copied().unwrap_or(ctx.effective_first_anchor);
+            let next_anc = ((fi + 1)..ctx.period_anchor_days.len())
+                .find(|&k| !ctx.overridden_bill_dates.contains(&ctx.bill_dates[k].1))
+                .map(|k| ctx.period_anchor_days[k])
+                .unwrap_or(ctx.post_last_bill_anchor);
+            (
+                Some(next_anc),
+                Some(state.bills[fi].period_start.clone()),
+                Some(cur_anc),
+            )
+        } else {
+            let last_start = ctx.active_due_dates
+                .last()
+                .map(|d| d.to_iso())
+                .or_else(|| Some(ctx.schedule_start.to_iso()));
+            (Some(ctx.post_last_bill_anchor), last_start, Some(ctx.post_last_bill_anchor))
+        };
+
+    // Balance changes that already happened inside the open month, up to the snapshot. One on the due date that starts it counts here too (#145, #168).
+    let closing_advances_this_period = |fi: usize| -> i64 {
+        let Some(ps) = Ymd::parse(&state.bills[fi].period_start) else {
+            return 0;
+        };
+        // #194: A bill rebuilt after an advance already carries that advance in its opening balance.
+        let mod_src = if ctx.live_recalc_occurred {
+            ctx.bal_mods_as_of_snapshot
+        } else {
+            ctx.bal_mods
+        };
+        let in_period: Vec<(Ymd, i64)> = mod_src
+            .iter()
+            .copied()
+            .filter(|&(d, _)| d >= ps && d < ctx.bill_dates[fi].1)
+            .collect();
+        split_period_mods(&in_period, state.bills[fi].balance_mod_cents)
+            .1
+            .iter()
+            .filter(|&&(d, _)| d <= ctx.snapshot)
+            .map(|&(_, a)| a)
+            .fold(0i64, i64::saturating_add)
+    };
+    // Issue #69 Case 3, #168, #193: Preserve contractual scheduled balance for future bills across all 3 models!
+    let closing_scheduled_principal_cents = if ctx.input.billing_model == BillingModel::Amortized && !cls.is_paid_in_full {
+        first_future_bill_idx.map(|fi| {
+            state.bills[fi]
+                .opening_balance_cents
+                .saturating_add(closing_advances_this_period(fi))
+                .max(0)
+        })
+    } else if !cls.is_paid_in_full {
+        let unpaid_bills_prin_sum: i64 = closing_unpaid_bills
+            .iter()
+            .map(|b| match (b.remaining_principal_cents, b.remaining_interest_cents) {
+                (Some(rp), _) => rp,
+                (None, Some(ri)) => (b.remaining_cents - ri).max(0),
+                (None, None) => b.remaining_cents,
+            })
+            .fold(0i64, i64::saturating_add);
+        let default_sched_prin = (cls.remaining_principal - unpaid_bills_prin_sum).max(0);
+        first_future_bill_idx.and_then(|fi| {
+            let plan = state.bills[fi]
+                .opening_balance_cents
+                .saturating_add(closing_advances_this_period(fi))
+                .max(0);
+            (plan != default_sched_prin).then_some(plan)
+        })
+    } else {
+        None
+    };
+    let closing_current_period_annual_rate_pct = match mob.mob_closing_last_assessed {
+        Some(from)
+            if ctx.input.billing_model == BillingModel::MonthlyOnBalance
+                && !cls.is_paid_in_full
+                && from < ctx.snapshot
+                && !ctx.input.partial_months.period_length_is_by_days() =>
+        {
+            let own_rate_m = ctx.rate_timeline.contract_rate_at(from).0;
+            (own_rate_m != snap_perm_rate_m).then_some((own_rate_m as f64) / 10_000.0)
+        }
+        _ => None,
+    };
+    // Interest that starts again on the snapshot day: nothing was earned in the open month before it (#168).
+    // Guarded by `!accrual_suspended_as_of_snapshot` so a same-day resume+suspend does not emit a false split.
+    let restarts_today = !cls.is_paid_in_full
+        && !ctx.accrual_suspended_as_of_snapshot
+        && cls.accrued_interest_to_snapshot_cents == 0
+        && ctx.parsed_changes
+            .iter()
+            .any(|c| c.eff == ctx.snapshot && matches!(c.change, ServicingChange::AccrualResume { .. }));
+    // With an `AT_END` skip of the open month that interest waits for the end already. The next `opening` moves it there itself, so
+    // it travels as this month's interest: otherwise a customer who also owes older interest would have it moved twice (#193).
+    let open_month_waits = ctx.at_end_skip_intervals
+        .iter()
+        .any(|&(a, b)| a <= ctx.snapshot && ctx.snapshot < b);
+    let closing_current_period_unpaid_interest_cents = first_future_bill_idx
+        .filter(|_| ctx.input.billing_model == BillingModel::DailySimpleInterest && !cls.is_paid_in_full)
+        .and_then(|fi| Ymd::parse(&state.bills[fi].period_start))
+        .filter(|&ps| ps < ctx.snapshot)
+        .map(|ps| {
+            let own = state.accrual_lines
+                .iter()
+                .filter_map(|l| {
+                    let from_d = Ymd::parse(&l.from_date)?;
+                    let to_d = Ymd::parse(&l.to_date)?;
+                    if from_d >= ps {
+                        Some(l.interest_cents)
+                    } else if to_d > ps {
+                        // #204 #1: Include the `[ps, to_d]` portion of a straddling accrual line
+                        // (e.g. a paid-ahead IO stretch spanning a due date without a payment on `ps`).
+                        let pre_int = accrue_across_rates_and_anchors(
+                            l.principal_cents,
+                            from_d,
+                            ps,
+                            ctx.effective_base_rate_m,
+                            ctx.rate_overrides_m,
+                            ctx.input.convention,
+                            ctx.input.rounding_mode,
+                            ctx.effective_anchor_opt,
+                            ctx.anchor_schedule,
+                            ctx.ppy_u32,
+                            None,
+                            None,
+                        )
+                        .ok()
+                        .map(|(v, _)| v)?;
+                        Some((l.interest_cents - pre_int).max(0))
+                    } else {
+                        None
+                    }
+                })
+                .fold(0i64, i64::saturating_add);
+            if open_month_waits {
+                let own = own.min(*state.closing_at_end_int_for_snap);
+                *state.closing_at_end_int_for_snap = state.closing_at_end_int_for_snap.saturating_sub(own);
+                dsi.dsi_closing_unpaid_interest = dsi.dsi_closing_unpaid_interest.saturating_add(own);
+                own
+            } else {
+                // #204 #4: Negative interest adjustments (credits) must not mask current-period accrued interest.
+                own.min(
+                    dsi.dsi_closing_unpaid_interest
+                        .saturating_add(ctx.closing_next_bill_paid_int)
+                        .saturating_add(dsi.dsi_neg_int_adj_credits),
+                )
+            }
+        })
+        .filter(|&own| own > 0);
+    let closing_current_period_scheduled_interest_cents =
+        if ctx.input.billing_model == BillingModel::Amortized && !cls.is_paid_in_full {
+            first_future_bill_idx.and_then(|fi| {
+                if ctx.is_io_bill.get(fi).copied().unwrap_or(false) {
+                    return None;
+                }
+                let due_fi = ctx.bill_dates[fi].1;
+                let pa = ctx.bill_period_accrued_by_due.get(&due_fi).copied()?;
+                let ps_fi = Ymd::parse(&state.bills[fi].period_start)?;
+                let anc_opt = if ctx.use_anchor_for_conv {
+                    ctx.period_anchor_days.get(fi).copied()
+                } else {
+                    None
+                };
+                let flat_unsplit = accrue_across_rates_exact(
+                    state.bills[fi]
+                        .opening_balance_cents
+                        .saturating_add(closing_advances_this_period(fi))
+                        .max(0),
+                    ps_fi,
+                    due_fi,
+                    snap_contract_rate_m,
+                    &[],
+                    ctx.input.convention,
+                    ctx.input.rounding_mode,
+                    anc_opt,
+                    ctx.ppy_u32,
+                    None,
+                    None,
+                )
+                .ok()
+                .map(|(v, _)| v)?;
+                (pa != flat_unsplit).then_some(pa)
+            })
+        } else if !cls.is_paid_in_full {
+            first_future_bill_idx.and_then(|fi| {
+                if fi + 1 >= state.bills.len() || ctx.is_io_bill.get(fi).copied().unwrap_or(false) {
+                    return None;
+                }
+                let due_fi = ctx.bill_dates[fi].1;
+                let ps_fi = Ymd::parse(&state.bills[fi].period_start)?;
+                let plan = state.bills[fi]
+                    .opening_balance_cents
+                    .saturating_add(closing_advances_this_period(fi))
+                    .max(0);
+                let freq_fi = ctx.period_freqs
+                    .get(fi)
+                    .copied()
+                    .unwrap_or(ctx.active_freq);
+                let ppy_fi = freq_fi.periods_per_year_u32();
+                let anc_fi = ctx.period_anchor_days.get(fi).copied().unwrap_or(ctx.effective_first_anchor);
+                let default_int = if ctx.input.billing_model == BillingModel::MonthlyOnBalance
+                    && !ctx.input.partial_months.period_length_is_by_days()
+                    && freq_fi.is_whole_period(
+                        ps_fi,
+                        due_fi,
+                        anc_fi,
+                        ctx.period_sm_pairs.get(fi).copied().unwrap_or(ctx.active_sm_pair),
+                    )
+                {
+                    let num = (plan as i128).checked_mul(snap_contract_rate_m as i128)?;
+                    let den = (ppy_fi as i128) * 1_000_000i128;
+                    i128_to_i64_checked(
+                        round_rational(num, den, ctx.input.rounding_mode),
+                        "closingCurSchedInt",
+                    )
+                    .ok()?
+                } else {
+                    let anc_opt = if ctx.input.convention == DayCountConvention::ActualActualIcma {
+                        Some(encode_icma_anchor(anc_fi, is_364_freq(freq_fi)))
+                    } else if ctx.use_anchor_for_conv {
+                        Some(anc_fi)
+                    } else {
+                        None
+                    };
+                    accrue_across_rates_exact(
+                        plan,
+                        ps_fi,
+                        due_fi,
+                        snap_contract_rate_m,
+                        &[],
+                        ctx.input.convention,
+                        ctx.input.rounding_mode,
+                        anc_opt,
+                        ppy_fi,
+                        None,
+                        None,
+                    )
+                    .ok()
+                    .map(|(v, _)| v)?
+                };
+                let target_i = if ctx.skipped_set.contains(&state.bills[fi].bill_no) {
+                    ctx.bill_period_accrued_by_due.get(&due_fi).copied()?
+                } else if state.bills[fi].scheduled_interest_cents >= *state.closing_next_bill_int {
+                    state.bills[fi].scheduled_interest_cents - *state.closing_next_bill_int
+                } else {
+                    return None;
+                };
+                let has_mob_split =
+                    ctx.input.billing_model == BillingModel::MonthlyOnBalance && mob.mob_closing_split.is_some();
+                (target_i != default_int || has_mob_split).then_some(target_i)
+            })
+        } else {
+            None
+        };
+
+    let mut closing_added_interest_cents: Option<i64> = None;
+    let (closing_principal, closing_unpaid_int, closing_accrued_stub, closing_charged_through) = if cls.is_paid_in_full {
+        (0, 0, 0, Some(ctx.snapshot.to_iso()))
+    } else {
+        match ctx.input.billing_model {
+            BillingModel::DailySimpleInterest => (
+                cls.remaining_principal,
+                dsi.dsi_closing_unpaid_interest,
+                0,
+                Some(ctx.snapshot.to_iso()),
+            ),
+            BillingModel::MonthlyOnBalance => (
+                cls.remaining_principal,
+                mob.mob_closing_billed_unpaid_interest,
+                mob.mob_closing_stub_interest,
+                mob.mob_closing_last_assessed.map(|d| d.to_iso()),
+            ),
+            BillingModel::Amortized => {
+                if let Some((np_d, np_p, np_i)) = amort.amort_post_near_payoff_final {
+                    *state.closing_at_end_int_for_snap = ctx.closing_at_end_int;
+                    (
+                        np_p,
+                        np_i - ctx.closing_at_end_int,
+                        (cls.accrued_interest_to_snapshot_cents - np_i).max(0),
+                        Some(np_d.to_iso()),
+                    )
+                } else {
+                    // Issue #69 Case 2 & #117: Do NOT include unpaid interest already inside `closing_unpaid_bills`
+                    // (otherwise `opening` charges that interest twice!). Carry `NEXT_PAYMENTS` deferred interest in
+                    // `unpaidInterestCents`, `NEXT_BILL` in `nextBillDeferredInterestCents`, and `AT_END` in
+                    // `atEndDeferredInterestCents`.
+                    // The next `opening` pays the bills from `first_future_bill_idx` on again with `paidAheadCents`, so what waits
+                    // for them is carried in full. What the bills before it asked for is paid (#193).
+                    let last_billed_idx = match first_future_bill_idx {
+                        Some(fi) => fi.checked_sub(1),
+                        None => ctx.bill_dates.len().checked_sub(1),
+                    };
+                    let mut def_np = last_billed_idx.map_or(ctx.opening_deferred_int, |li| {
+                        ctx.deferred_carried_after.get(li).copied().unwrap_or(0)
+                    });
+                    let mut def_nb = last_billed_idx.map_or(ctx.opening_next_bill_int, |li| {
+                        ctx.next_bill_carried_after.get(li).copied().unwrap_or(0)
+                    });
+                    let mut def_ae = last_billed_idx.map_or(ctx.opening_at_end_int, |li| {
+                        ctx.at_end_carried_after.get(li).copied().unwrap_or(0)
+                    });
+                    let mut future_prepaid_int: i64 = amort.amort_io_overpaid_credit_final;
+                    for bucket in [&mut def_np, &mut def_nb, &mut def_ae] {
+                        if *bucket > 0 && future_prepaid_int > 0 {
+                            let off = (*bucket).min(future_prepaid_int);
+                            *bucket -= off;
+                            future_prepaid_int -= off;
+                        }
+                    }
+                    let open_int_for_billed =
+                        if closing_payments_left > 0 && amort.amort_opening_int_remaining > 0 {
+                            closing_added_interest_cents = Some(amort.amort_opening_int_remaining);
+                            0i64
+                        } else {
+                            amort.amort_opening_int_remaining
+                        };
+                    let mut billed_unpaid_int = checked_add_i64(
+                        open_int_for_billed,
+                        def_np,
+                        "closingBilledInt",
+                    )?;
+                    billed_unpaid_int = checked_sub_i64(
+                        billed_unpaid_int,
+                        amort.amort_unapplied_int_credit_final,
+                        "closingBilledInt",
+                    )?;
+                    *state.closing_next_bill_int = def_nb;
+                    *state.closing_at_end_int_for_snap = checked_add_i64(
+                        def_ae,
+                        amort.amort_fee_pushed_int_final,
+                        "closingAtEndFeePushedInt",
+                    )?;
+                    // Issue #69 Case 3: `interestChargedThrough` for AMORTIZED is the `period_start` of the
+                    // first future bill (or last bill due date if stopped past maturity), never advancing past
+                    // a partially paid future bill so its scheduled interest builds identically on handoff!
+                    let last_charged_due = if let Some(fi) = first_future_bill_idx {
+                        Ymd::parse(&state.bills[fi].period_start)
+                            .or_else(|| if fi > 0 { Some(ctx.bill_dates[fi - 1].1) } else { None })
+                            .or_else(|| ctx.opening_charged_through)
+                            .unwrap_or(ctx.schedule_start)
+                    } else {
+                        ctx.bill_dates
+                            .last()
+                            .map(|&(_, d)| d)
+                            .or_else(|| ctx.opening_charged_through)
+                            .unwrap_or(ctx.schedule_start)
+                    };
+                    let unpaid_bills_int_sum: i64 = closing_unpaid_bills
+                        .iter()
+                        .map(|ub| ub.remaining_interest_cents.unwrap_or(0))
+                        .sum();
+                    let stub_only = amort.amort_closing_stub_earned.unwrap_or_else(|| {
+                        (cls.accrued_interest_to_snapshot_cents
+                            - billed_unpaid_int.max(0)
+                            - closing_added_interest_cents.unwrap_or(0)
+                            - unpaid_bills_int_sum
+                            - def_nb
+                            - *state.closing_at_end_int_for_snap)
+                            .max(0)
+                    });
+                    (
+                        cls.amort_ledger_principal_for_handoff,
+                        billed_unpaid_int,
+                        stub_only,
+                        Some(last_charged_due.to_iso()),
+                    )
+                }
+            }
+        }
+    };
+
+    let closing_io_left = if cls.is_paid_in_full {
+        0u32
+    } else if let Some(fi) = first_future_bill_idx {
+        ctx.is_io_bill.get(fi..).map(|sl| sl.iter().filter(|&&b| b).count() as u32).unwrap_or(0)
+    } else {
+        0u32
+    };
+    let closing_due_days = if ctx.active_freq == PaymentFrequency::SemiMonthly {
+        Some(ctx.active_sm_pair)
+    } else {
+        None
+    };
+
+    // #168 Case 8: Carry all fully-paid future AMORTIZED bills across handoffs (including double handoffs).
+    let closing_prepaid_future_periods: Vec<ServicingOpeningPrepaidPeriod> =
+        if ctx.input.billing_model == BillingModel::Amortized && !cls.is_paid_in_full {
+            // Interest of a skipped month that bill `i` asked for on top of its own. It's earned, so it's no prepaid interest (#193).
+            let waited = |i: usize| -> i64 {
+                let after = |v: &[i64], opening: i64, i: Option<usize>| {
+                    i.map_or(opening, |i| v.get(i).copied().unwrap_or(0))
+                };
+                let left = |i: Option<usize>| {
+                    after(&ctx.deferred_carried_after, ctx.opening_deferred_int, i)
+                        .saturating_add(after(&ctx.next_bill_carried_after, ctx.opening_next_bill_int, i))
+                        .saturating_add(after(&ctx.at_end_carried_after, ctx.opening_at_end_int, i))
+                };
+                left(i.checked_sub(1)).saturating_sub(left(Some(i))).max(0)
+            };
+            let mut list: Vec<ServicingOpeningPrepaidPeriod> = state.bills
+                .iter()
+                .zip(ctx.bill_dates.iter())
+                .enumerate()
+                .take(first_future_bill_idx.unwrap_or(state.bills.len()))
+                .filter(|(_, (b, &(_, d)))| {
+                    d > ctx.snapshot && b.remaining_due_cents == 0 && b.paid_interest_cents > 0
+                })
+                .map(|(i, (b, _))| ServicingOpeningPrepaidPeriod {
+                    period_start: b.period_start.clone(),
+                    due_date: b.due_date.clone(),
+                    opening_balance_cents: b.opening_balance_cents,
+                    paid_interest_cents: b.paid_interest_cents.saturating_sub(waited(i)).max(0),
+                })
+                .collect();
+            if let Some(op) = ctx.input.opening.as_ref() {
+                for prev in &op.prepaid_future_periods {
+                    if Ymd::parse(&prev.due_date).is_some_and(|d| d > ctx.snapshot)
+                        && !list.iter().any(|x| x.due_date == prev.due_date)
+                    {
+                        list.push(prev.clone());
+                    }
+                }
+            }
+            list.sort_by(|a, b| a.due_date.cmp(&b.due_date));
+            list
+        } else {
+            Vec::new()
+        };
+
+    let mob_forced_open_split = mob.mob_closing_last_assessed.filter(|&la| {
+        la <= ctx.snapshot
+            && first_future_bill_idx.is_some_and(|fi| ctx.mob_forced_by_days.contains(&state.bills[fi].bill_no))
+    });
+    let closing_current_period_payment_frequency = if !cls.is_paid_in_full {
+        first_future_bill_idx.and_then(|fi| {
+            let pf = ctx.period_freqs.get(fi).copied()?;
+            (pf != ctx.active_freq).then_some(pf)
+        })
+    } else {
+        None
+    };
+    let closing_snapshot = ServicingOpeningState {
+        as_of: ctx.snapshot.to_iso(),
+        principal_cents: closing_principal,
+        unpaid_interest_cents: closing_unpaid_int,
+        accrued_since_due_date_cents: closing_accrued_stub,
+        interest_charged_through: closing_charged_through,
+        paid_ahead_cents: closing_paid_ahead,
+        unpaid_fees_cents: cls.unpaid_fees_now,
+        unpaid_bills: closing_unpaid_bills,
+        next_due_date: closing_next_due,
+        payments_left: closing_payments_left,
+        current_annual_rate_pct: closing_current_rate_pct,
+        permanent_annual_rate_pct: closing_perm_rate_pct,
+        temporary_rate_until: closing_temp_until,
+        accrual_suspended: closing_accrual_suspended,
+        due_day: closing_due_day,
+        current_period_start: closing_current_period_start,
+        current_period_anchor_day: closing_current_period_anchor_day,
+        scheduled_principal_cents: closing_scheduled_principal_cents,
+        accrual_carry_exact_num: dsi.dsi_closing_carry.map(|c| c.rem_num.to_string()),
+        accrual_carry_exact_den: dsi.dsi_closing_carry.map(|c| c.rem_den.to_string()),
+        accrual_carry_booked_cents: dsi.dsi_closing_carry.map(|c| c.booked_cents).unwrap_or(0),
+        interest_only_periods_left: if closing_io_left > 0 { Some(closing_io_left) } else { None },
+        due_days: closing_due_days,
+        set_aside_cents: if cls.is_paid_in_full { 0 } else { *state.set_aside_cents },
+        next_bill_deferred_interest_cents: if cls.is_paid_in_full { 0 } else { *state.closing_next_bill_int },
+        at_end_deferred_interest_cents: if cls.is_paid_in_full { 0 } else { *state.closing_at_end_int_for_snap },
+        current_period_split_date: if cls.is_paid_in_full {
+            None
+        } else {
+            match ctx.input.billing_model {
+                BillingModel::MonthlyOnBalance => mob.mob_closing_split
+                    .map(|(d, _, _)| d.to_iso())
+                    .or_else(|| restarts_today.then(|| ctx.snapshot.to_iso()))
+                    .or_else(|| mob_forced_open_split.map(|d| d.to_iso())),
+                BillingModel::Amortized => amort.amort_closing_split
+                    .map(|(d, _, _)| d.to_iso())
+                    .or_else(|| restarts_today.then(|| ctx.snapshot.to_iso())),
+                BillingModel::DailySimpleInterest => None,
+            }
+        },
+        current_period_pre_split_interest_cents: if cls.is_paid_in_full {
+            None
+        } else {
+            match ctx.input.billing_model {
+                BillingModel::MonthlyOnBalance => mob.mob_closing_split
+                    .map(|(_, psi, _)| psi)
+                    .or(restarts_today.then_some(0))
+                    .or(mob_forced_open_split.map(|_| 0)),
+                BillingModel::Amortized => amort.amort_closing_split
+                    .map(|(_, psi, _)| psi)
+                    .or(restarts_today.then_some(0)),
+                BillingModel::DailySimpleInterest => None,
+            }
+        },
+        current_period_pre_split_whole_share_interest_cents: if cls.is_paid_in_full {
+            None
+        } else if ctx.input.billing_model == BillingModel::MonthlyOnBalance {
+            match (mob.mob_closing_split, mob.mob_closing_split_wps) {
+                (Some((d_dc, psi_dc, _)), Some((d_wps, psi_wps, _)))
+                    if d_dc == d_wps && psi_wps != psi_dc =>
+                {
+                    Some(psi_wps)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        },
+        current_period_stub_principal_cents: if cls.is_paid_in_full {
+            None
+        } else {
+            match ctx.input.billing_model {
+                BillingModel::Amortized => amort.amort_closing_split.and_then(|(_, _, sp)| sp),
+                BillingModel::MonthlyOnBalance => mob.mob_closing_split.and_then(|(_, _, sp)| sp),
+                _ => None,
+            }
+        },
+        regular_payment_cents: if cls.is_paid_in_full || ctx.closing_regular_pmt <= 0 {
+            None
+        } else {
+            Some(ctx.closing_regular_pmt)
+        },
+        current_period_scheduled_interest_cents: closing_current_period_scheduled_interest_cents,
+        current_period_annual_rate_pct: closing_current_period_annual_rate_pct,
+        current_period_unpaid_interest_cents: closing_current_period_unpaid_interest_cents,
+        prepaid_future_periods: closing_prepaid_future_periods,
+        pending_changes: Vec::new(),
+        open_billed_principal_cents: (ctx.input.billing_model == BillingModel::MonthlyOnBalance
+            && ctx.input.regular_payments_count_from == RegularPaymentCountRule::DueDate
+            && !cls.is_paid_in_full
+            && closing_payments_left > 0
+            && mob.mob_closing_open_billed_prin > 0)
+            .then_some(mob.mob_closing_open_billed_prin),
+        added_interest_cents: if cls.is_paid_in_full {
+            None
+        } else {
+            closing_added_interest_cents
+        },
+        current_period_payment_frequency: closing_current_period_payment_frequency,
+        payment_frequency: Some(ctx.active_freq),
+        current_period_forced_by_days: !cls.is_paid_in_full
+            && ctx.input.billing_model == BillingModel::MonthlyOnBalance
+            && (mob_forced_open_split.is_some()
+                || first_future_bill_idx.is_some_and(|fi| {
+                    Ymd::parse(&state.bills[fi].period_start)
+                        .is_some_and(|ps_fi| ctx.rate_timeline.has_suspension_in(ps_fi, ctx.bill_dates[fi].1))
+                })
+                || (ctx.input.partial_months.period_length_is_by_days()
+                    && first_future_bill_idx.is_some_and(|fi| {
+                        let pair_fi = ctx.period_sm_pairs
+                            .get(fi)
+                            .copied()
+                            .unwrap_or(ctx.active_sm_pair);
+                        if pair_fi == ctx.active_sm_pair {
+                            return false;
+                        }
+                        let freq_fi = ctx.period_freqs
+                            .get(fi)
+                            .copied()
+                            .unwrap_or(ctx.active_freq);
+                        let anc_fi = ctx.period_anchor_days
+                            .get(fi)
+                            .copied()
+                            .unwrap_or(ctx.effective_first_anchor);
+                        let due_fi = ctx.bill_dates[fi].1;
+                        Ymd::parse(&state.bills[fi].period_start).is_some_and(|ps_fi| {
+                            !freq_fi.is_whole_period(ps_fi, due_fi, anc_fi, pair_fi)
+                                && freq_fi.is_whole_period(ps_fi, due_fi, anc_fi, ctx.active_sm_pair)
+                        })
+                    }))),
+    };
+    // #169, #195: Carry agreements dated `<= snapshot` whose effect falls after `snapshot`
+    // (`SKIP`, `TERM`, `PAYMENT`, `RATE` with `payment: Recalculate` and a future `firstDueDate`,
+    // an active temporary `RATE`, a deferred permanent `RATE`, and `DUE_DATE` for a bill after `nextDueDate`).
+    let after_snapshot = |d: &str| Ymd::parse(d).is_some_and(|d| d > ctx.snapshot);
+    let pending: Vec<&ServicingChange> = ctx.parsed_changes
+        .iter()
+        .filter(|c| c.eff <= ctx.snapshot && !cls.is_paid_in_full)
+        // #191: A new agreement (`MODIFY`, `FREQUENCY`) replaced what was agreed before it.
+        .filter(|c| ctx.agreement_days.last().is_none_or(|&a| c.eff > a))
+        .map(|c| c.change)
+        .filter(|c| match c {
+            ServicingChange::Skip { id, due_date, .. } => {
+                after_snapshot(due_date)
+                    && !state.warnings
+                        .iter()
+                        .any(|w| w.code == "SKIP_ALREADY_PAID" && w.id.as_deref() == Some(id.as_str()))
+                    && state.bills.iter().any(|b| b.due_date == *due_date)
+            }
+            ServicingChange::Term {
+                first_due_date: Some(first),
+                ..
+            } => after_snapshot(first),
+            ServicingChange::Payment { last_due_date, .. } => {
+                last_due_date.as_deref().is_none_or(&after_snapshot)
+            }
+            ServicingChange::Rate {
+                payment: RateChangePaymentRule::Recalculate,
+                first_due_date: Some(first),
+                until,
+                ..
+            } if after_snapshot(first) => until.as_deref().is_none_or(&after_snapshot),
+            // #195: A temporary rate still in force carries its start date and payment rule.
+            ServicingChange::Rate { until: Some(until), .. } => after_snapshot(until),
+            // #195/#106: A permanent rate deferred until an active temporary rate ends.
+            ServicingChange::Rate {
+                until: None,
+                effective_date,
+                ..
+            } => Ymd::parse(effective_date)
+                .and_then(|d| ctx.rate_timeline.contract_rate_at(d).1)
+                .is_some_and(|u| u > ctx.snapshot),
+            // #195: A due date moved for a bill strictly after `nextDueDate`.
+            ServicingChange::DueDate { id, due_date, .. } => {
+                after_snapshot(due_date)
+                    && first_future_bill_idx.is_some_and(|fi| {
+                        !state.bills[fi].change_ids.contains(id)
+                            && state.bills[fi + 1..].iter().any(|b| b.change_ids.contains(id))
+                    })
+            }
+            _ => false,
+        })
+        .collect();
+    let rate_in_force = |c: &ServicingChange| match c {
+        ServicingChange::Rate {
+            until: Some(_),
+            payment,
+            first_due_date,
+            ..
+        } => {
+            *payment != RateChangePaymentRule::Recalculate
+                || !first_due_date.as_deref().is_some_and(&after_snapshot)
+        }
+        ServicingChange::Rate {
+            until: None,
+            first_due_date,
+            ..
+        } => !first_due_date.as_deref().is_some_and(&after_snapshot),
+        _ => false,
+    };
+    let first_moved_due_date = pending
+        .iter()
+        .filter_map(|c| match c {
+            ServicingChange::DueDate { due_date, .. } => Ymd::parse(due_date),
+            _ => None,
+        })
+        .min();
+    let closing_snapshot = if pending.is_empty() {
+        closing_snapshot
+    } else {
+        // Pending `SKIP` stays in the snapshot run so `first_future_bill_idx` and `paidAheadCents` align;
+        // subtract extending skips from `paymentsLeft`. Drop a pending `SKIP` only when it targets a bill
+        // created by a dropped pending `TERM` (#193) or falls on/after a pending `DUE_DATE` (#195).
+        let skips_that_extend = pending
+            .iter()
+            .filter(|c| matches!(c, ServicingChange::Skip { extend_term: true, .. }))
+            .count() as u32;
+        let dropped_term_ids: HashSet<&str> = pending
+            .iter()
+            .filter_map(|c| match c {
+                ServicingChange::Term { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        let mut without = ctx.input.clone();
+        let mut without_modified = false;
+        let mut next_changes: Vec<ServicingChange> = Vec::with_capacity(without.changes.len());
+        for mut c in without.changes {
+            let is_pending = pending.iter().any(|p| p.id() == c.id());
+            let before_the_move = first_moved_due_date.is_some_and(|moved| {
+                match &c {
+                    ServicingChange::Skip { due_date: d, .. }
+                    | ServicingChange::Payment { first_due_date: d, .. }
+                    | ServicingChange::Term { first_due_date: Some(d), .. }
+                    | ServicingChange::Rate { first_due_date: Some(d), .. } => Ymd::parse(d),
+                    _ => None,
+                }
+                .is_some_and(|d| d < moved)
+            });
+            if !is_pending || rate_in_force(&c) {
+                next_changes.push(c);
+                continue;
+            }
+            match &mut c {
+                ServicingChange::Payment { .. } => {
+                    if first_moved_due_date.is_none() || before_the_move {
+                        next_changes.push(c);
+                    } else {
+                        without_modified = true;
+                    }
+                }
+                ServicingChange::Skip { due_date, .. } => {
+                    let targets_dropped_term_bill = !dropped_term_ids.is_empty()
+                        && state.bills.iter().any(|b| {
+                            b.due_date == *due_date
+                                && b.change_ids
+                                    .iter()
+                                    .any(|cid| dropped_term_ids.contains(cid.as_str()))
+                        });
+                    let on_or_after_move = first_moved_due_date
+                        .is_some_and(|moved| Ymd::parse(due_date).is_some_and(|d| d >= moved));
+                    if targets_dropped_term_bill || on_or_after_move {
+                        without_modified = true;
+                    } else {
+                        next_changes.push(c);
+                    }
+                }
+                ServicingChange::Rate {
+                    payment,
+                    first_due_date,
+                    ..
+                } => {
+                    // Rewrite in-place to Keep / None so the new rate stays active while preserving
+                    // pre-recalculation regularPaymentCents (#169 audit expansion, #195).
+                    *payment = RateChangePaymentRule::Keep;
+                    *first_due_date = None;
+                    without_modified = true;
+                    next_changes.push(c);
+                }
+                _ => {
+                    // Pending TERM or DUE_DATE: drop from `without`.
+                    without_modified = true;
+                }
+            }
+        }
+        if let Some(op_mut) = without.opening.as_mut() {
+            op_mut
+                .pending_changes
+                .retain(|c| next_changes.iter().any(|k| k.id() == c.id()));
+        }
+        without.changes = next_changes;
+        let mut snap = if !without_modified {
+            ServicingOpeningState {
+                payments_left: closing_snapshot.payments_left.saturating_sub(skips_that_extend),
+                ..closing_snapshot
+            }
+        } else {
+            let pre_snap =
+                evaluate_servicing_loan_inner(&without, true, None, None, None)?.closing_snapshot;
+            let pending_term_added: u32 = pending
+                .iter()
+                .filter_map(|c| match c {
+                    ServicingChange::Term { add_payments, .. } => Some(*add_payments),
+                    _ => None,
+                })
+                .fold(0u32, u32::saturating_add);
+            let pending_alters_regular_pmt = pending.iter().any(|c| match c {
+                ServicingChange::Term { .. } => true,
+                ServicingChange::Rate {
+                    payment: RateChangePaymentRule::Recalculate,
+                    first_due_date: Some(fd),
+                    ..
+                } => after_snapshot(fd),
+                _ => false,
+            });
+            ServicingOpeningState {
+                payments_left: closing_snapshot
+                    .payments_left
+                    .saturating_sub(skips_that_extend.saturating_add(pending_term_added)),
+                regular_payment_cents: if pending_alters_regular_pmt {
+                    pre_snap.regular_payment_cents
+                } else {
+                    closing_snapshot.regular_payment_cents
+                },
+                due_day: if first_moved_due_date.is_some() {
+                    pre_snap.due_day
+                } else {
+                    closing_snapshot.due_day
+                },
+                due_days: if first_moved_due_date.is_some() {
+                    pre_snap.due_days
+                } else {
+                    closing_snapshot.due_days
+                },
+                ..closing_snapshot
+            }
+        };
+        let has_pending_term = pending.iter().any(|c| matches!(c, ServicingChange::Term { .. }));
+        snap.pending_changes = pending
+            .into_iter()
+            .map(|c| match c {
+                ServicingChange::Rate {
+                    id,
+                    effective_date,
+                    payment: RateChangePaymentRule::Recalculate,
+                    first_due_date: Some(first),
+                    until: None,
+                    ..
+                } if !has_pending_term && ctx.active_regular_pmt > 0 => ServicingChange::Payment {
+                    id: id.clone(),
+                    effective_date: effective_date.clone(),
+                    entered_date: None,
+                    payment_cents: ctx.active_regular_pmt,
+                    first_due_date: first.clone(),
+                    last_due_date: None,
+                },
+                ServicingChange::Rate {
+                    effective_date,
+                    until: Some(_),
+                    payment: RateChangePaymentRule::ReduceByInterestSaved,
+                    ..
+                } if Ymd::parse(effective_date).is_some_and(|te| {
+                    ctx.parsed_changes.iter().any(|later| {
+                        later.eff > te
+                            && later.eff <= ctx.snapshot
+                            && match later.change {
+                                ServicingChange::Term {
+                                    payment: TermChangePaymentRule::Recalculate,
+                                    first_due_date: ref fd,
+                                    ..
+                                } => fd.as_deref().is_none_or(|d| !after_snapshot(d)),
+                                ServicingChange::Rate {
+                                    payment: RateChangePaymentRule::Recalculate,
+                                    first_due_date: ref fd,
+                                    ..
+                                } => {
+                                    ctx.rate_timeline
+                                        .contract_rate_at(later.eff)
+                                        .1
+                                        .is_none_or(|u| u <= ctx.snapshot)
+                                        && fd.as_deref().is_none_or(|d| !after_snapshot(d))
+                                }
+                                ServicingChange::Modify { .. } => true,
+                                _ => false,
+                            }
+                    })
+                }) => {
+                    let mut rewritten = c.clone();
+                    if let ServicingChange::Rate { payment, .. } = &mut rewritten {
+                        *payment = RateChangePaymentRule::Recalculate;
+                    }
+                    rewritten
+                }
+                other => other.clone(),
+            })
+            .collect();
+        snap
+    };
+
+
+    Ok(closing_snapshot)
+}
