@@ -462,13 +462,13 @@ pub(super) fn build_closing_handoff(
                     let last_charged_due = if let Some(fi) = first_future_bill_idx {
                         Ymd::parse(&state.bills[fi].period_start)
                             .or_else(|| if fi > 0 { Some(ctx.bill_dates[fi - 1].1) } else { None })
-                            .or_else(|| ctx.opening_charged_through)
+                            .or(ctx.opening_charged_through)
                             .unwrap_or(ctx.schedule_start)
                     } else {
                         ctx.bill_dates
                             .last()
                             .map(|&(_, d)| d)
-                            .or_else(|| ctx.opening_charged_through)
+                            .or(ctx.opening_charged_through)
                             .unwrap_or(ctx.schedule_start)
                     };
                     let unpaid_bills_int_sum: i64 = closing_unpaid_bills
@@ -517,9 +517,9 @@ pub(super) fn build_closing_handoff(
                     i.map_or(opening, |i| v.get(i).copied().unwrap_or(0))
                 };
                 let left = |i: Option<usize>| {
-                    after(&ctx.deferred_carried_after, ctx.opening_deferred_int, i)
-                        .saturating_add(after(&ctx.next_bill_carried_after, ctx.opening_next_bill_int, i))
-                        .saturating_add(after(&ctx.at_end_carried_after, ctx.opening_at_end_int, i))
+                    after(ctx.deferred_carried_after, ctx.opening_deferred_int, i)
+                        .saturating_add(after(ctx.next_bill_carried_after, ctx.opening_next_bill_int, i))
+                        .saturating_add(after(ctx.at_end_carried_after, ctx.opening_at_end_int, i))
                 };
                 left(i.checked_sub(1)).saturating_sub(left(Some(i))).max(0)
             };
