@@ -179,7 +179,7 @@ pub(super) fn run_mob_engine(
         if !mob_due_date_mode || next_bi >= total_bills {
             prin
         } else {
-            (prin - mob_open_billed_prin).max(0)
+            mob_unbilled_principal(prin, mob_open_billed_prin)
         }
     };
     let push_mob_basis_delta = |mod_hist: &mut Vec<(Ymd, i64, bool)>,
@@ -715,7 +715,7 @@ pub(super) fn run_mob_engine(
         }
         let mut assessed_mi = 0i64;
         let basis = if mob_due_date_mode {
-            (prin - *mob_open_billed_prin).max(0)
+            mob_unbilled_principal(prin, *mob_open_billed_prin)
         } else {
             prin
         };
