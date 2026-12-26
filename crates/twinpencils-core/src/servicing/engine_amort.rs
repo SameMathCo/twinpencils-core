@@ -142,7 +142,7 @@ pub(super) fn run_amort_engine(
                     *np_d,
                     md,
                     effective_base_rate_m,
-                    &rate_overrides_m,
+                    rate_overrides_m,
                     input.convention,
                     input.rounding_mode,
                     Some(effective_first_anchor),
@@ -213,7 +213,7 @@ pub(super) fn run_amort_engine(
                         *open_int_rem,
                         fee_pushed_int,
                         io_credit,
-                        &bal_mods_as_of_snapshot,
+                        bal_mods_as_of_snapshot,
                         total_paid_prin_r,
                         forg_prin,
                         *int_credit_to_prin,
@@ -233,7 +233,7 @@ pub(super) fn run_amort_engine(
                         opening_at_end_int,
                         df_list,
                         effective_base_rate_m,
-                        &rate_overrides_m,
+                        rate_overrides_m,
                         input.convention,
                         input.rounding_mode,
                         effective_anchor_opt,
@@ -332,7 +332,7 @@ pub(super) fn run_amort_engine(
                             np_d,
                             fd,
                             effective_base_rate_m,
-                            &rate_overrides_m,
+                            rate_overrides_m,
                             input.convention,
                             input.rounding_mode,
                             Some(effective_first_anchor),
@@ -366,7 +366,7 @@ pub(super) fn run_amort_engine(
                         *open_int_rem,
                         *fee_pushed_int,
                         *io_credit,
-                        &bal_mods_as_of_snapshot,
+                        bal_mods_as_of_snapshot,
                         total_paid_prin_r,
                         *forg_prin,
                         *int_credit_to_prin,
@@ -386,7 +386,7 @@ pub(super) fn run_amort_engine(
                         opening_at_end_int,
                         df_list,
                         effective_base_rate_m,
-                        &rate_overrides_m,
+                        rate_overrides_m,
                         input.convention,
                         input.rounding_mode,
                         effective_anchor_opt,
@@ -583,7 +583,7 @@ pub(super) fn run_amort_engine(
     let amort_lifecycle_dates = collect_lifecycle_dates(
         snapshot,
         forgive_events.iter().map(|&(d, ..)| d),
-        &parsed_int_adjs,
+        parsed_int_adjs,
         !forgive_events.is_empty(),
         true,
         &dated_fees,
@@ -689,7 +689,7 @@ pub(super) fn run_amort_engine(
         if let Some((np_d, np_p, np_i)) = *post_np {
             let stub = if cd > np_d && np_p > 0 {
                 accrue_across_rates_and_anchors(
-                    np_p, np_d, cd, effective_base_rate_m, &rate_overrides_m,
+                    np_p, np_d, cd, effective_base_rate_m, rate_overrides_m,
                     input.convention, input.rounding_mode, Some(effective_first_anchor),
                     &sched.anchor_schedule, ppy_u32, None, None,
                 )?
@@ -704,7 +704,7 @@ pub(super) fn run_amort_engine(
             }
             if cd > np_d && np_p > 0 {
                 let _ = accrue_across_rates_and_anchors(
-                    np_p, np_d, cd, effective_base_rate_m, &rate_overrides_m,
+                    np_p, np_d, cd, effective_base_rate_m, rate_overrides_m,
                     input.convention, input.rounding_mode, Some(effective_first_anchor),
                     &sched.anchor_schedule, ppy_u32, Some(lines),
                     Some("Amortized post-near-payoff credit-payoff accrual"),
@@ -749,7 +749,7 @@ pub(super) fn run_amort_engine(
             *open_int_rem,
             *fee_pushed_int,
             *io_credit,
-            &bal_mods_as_of_snapshot,
+            bal_mods_as_of_snapshot,
             total_paid_prin_r,
             forg_prin,
             int_credit_to_prin,
@@ -769,7 +769,7 @@ pub(super) fn run_amort_engine(
             opening_at_end_int,
             df_list,
             effective_base_rate_m,
-            &rate_overrides_m,
+            rate_overrides_m,
             input.convention,
             input.rounding_mode,
             effective_anchor_opt,
@@ -800,7 +800,7 @@ pub(super) fn run_amort_engine(
             *open_int_rem,
             *fee_pushed_int,
             *io_credit,
-            &bal_mods_as_of_snapshot,
+            bal_mods_as_of_snapshot,
             total_paid_prin_r,
             forg_prin,
             int_credit_to_prin,
@@ -820,7 +820,7 @@ pub(super) fn run_amort_engine(
             opening_at_end_int,
             df_list,
             effective_base_rate_m,
-            &rate_overrides_m,
+            rate_overrides_m,
             input.convention,
             input.rounding_mode,
             effective_anchor_opt,
@@ -919,7 +919,7 @@ pub(super) fn run_amort_engine(
                     checked_add_i64(running_loan_principal, amt, "runningLoanPrincipalCents")?.max(0);
                 amort_prin_timeline.push((md, running_loan_principal));
                 earliest_lc_d = Some(earliest_lc_d.map_or(md, |e| e.min(md)));
-                apply_bal_mod_to_amort_np(&sched, md, amt, &mut amort_post_near_payoff, &mut accrual_lines)?;
+                apply_bal_mod_to_amort_np(sched, md, amt, &mut amort_post_near_payoff, accrual_lines)?;
                 if amt > 0 && running_loan_principal > 0 {
                     let was_po = amort_paid_off || amort_settled_on.is_some() && running_loan_principal == amt;
                     let po_prev = amort_settled_on.or(paid_off_date);
@@ -933,17 +933,17 @@ pub(super) fn run_amort_engine(
                                 sd, md, amt, 0, true, false, active_regular_pmt,
                                 input.billing_model, input.convention, input.rounding_mode,
                                 use_anchor_for_conv, effective_first_anchor,
-                                effective_base_rate_m, &rate_overrides_m, &sched.anchor_schedule,
-                                &period_anchor_days, &sched.period_freqs, &sched.period_sm_pairs, sched.active_freq,
-                                active_sm_pair, false, &mut bills, &bill_dates,
-                                &mut deposit_traces, &mut bill_reopen_due_floor, &rate_timeline,
+                                effective_base_rate_m, rate_overrides_m, &sched.anchor_schedule,
+                                period_anchor_days, &sched.period_freqs, &sched.period_sm_pairs, sched.active_freq,
+                                active_sm_pair, false, bills, bill_dates,
+                                deposit_traces, bill_reopen_due_floor, rate_timeline,
                             )?;
                         }
                     }
                 }
             }
             let prev_p_lc = running_loan_principal;
-            apply_amort_forgive_up_to(&mut sched, 
+            apply_amort_forgive_up_to(sched, 
                 d,
                 false,
                 &mut am_forgive_idx,
@@ -964,19 +964,19 @@ pub(super) fn run_amort_engine(
                 &mut amort_paid_off,
                 &mut paid_off_date,
                 &mut amort_post_near_payoff,
-                &mut bills,
-                &bill_dates,
-                &deferred_carried_after,
-                &next_bill_carried_after,
-                &at_end_carried_after,
-                &is_io_bill,
-                &amort_prin_timeline,
-                &mut dated_fees,
+                bills,
+                bill_dates,
+                deferred_carried_after,
+                next_bill_carried_after,
+                at_end_carried_after,
+                is_io_bill,
+                amort_prin_timeline,
+                dated_fees,
             )?;
             if amort_paid_off && amort_settled_on.is_none() {
                 amort_settled_on = paid_off_date;
             }
-            apply_amort_int_adjs_up_to(&mut sched, 
+            apply_amort_int_adjs_up_to(sched, 
                 d,
                 &mut am_int_adj_idx,
                 &mut amort_opening_int_remaining,
@@ -991,27 +991,27 @@ pub(super) fn run_amort_engine(
                 set_aside_cents,
                 total_capitalized_principal_cents,
                 total_set_aside_from_principal_cents,
-                &bills,
-                &bill_dates,
-                &deferred_carried_after,
-                &next_bill_carried_after,
-                &at_end_carried_after,
-                &dated_fees,
-                &is_io_bill,
-                &amort_prin_timeline,
+                bills,
+                bill_dates,
+                deferred_carried_after,
+                next_bill_carried_after,
+                at_end_carried_after,
+                dated_fees,
+                is_io_bill,
+                amort_prin_timeline,
             )?;
-            let _ = try_close_amort_by_credit_on(&sched, 
+            let _ = try_close_amort_by_credit_on(sched, 
                 d, &mut running_loan_principal, total_paid_prin_running,
                 &mut amort_opening_int_remaining, &mut amort_fee_pushed_int,
                 &mut amort_io_overpaid_credit, amort_forgiven_prin, amort_int_credit_to_prin,
                 &mut set_aside_cents, total_capitalized_principal_cents,
                 total_set_aside_from_principal_cents, &mut amort_unapplied_int_credit,
                 &mut unused_interest_credit_cents, &mut amort_paid_off, &mut paid_off_date,
-                &mut amort_settled_on, &mut amort_post_near_payoff, &mut bills, &bill_dates,
-                &deferred_carried_after, &next_bill_carried_after, &at_end_carried_after,
-                &dated_fees, &is_io_bill, &mut amort_prin_timeline, &mut accrual_lines, &mut warnings,
+                &mut amort_settled_on, &mut amort_post_near_payoff, bills, bill_dates,
+                deferred_carried_after, next_bill_carried_after, at_end_carried_after,
+                dated_fees, is_io_bill, amort_prin_timeline, accrual_lines, warnings,
             )?;
-            apply_amort_cap_and_set_aside_up_to(&mut sched, 
+            apply_amort_cap_and_set_aside_up_to(sched, 
                 d,
                 false,
                 &mut am_cap_idx,
@@ -1023,9 +1023,9 @@ pub(super) fn run_amort_engine(
                 &mut total_capitalized_principal_cents,
                 &mut total_set_aside_from_principal_cents,
                 &mut total_set_aside_from_interest_cents,
-                &mut bills,
-                &bill_dates,
-                &mut dated_fees,
+                bills,
+                bill_dates,
+                dated_fees,
             )?;
             if running_loan_principal != prev_p_lc {
                 amort_prin_timeline.push((d, running_loan_principal));
@@ -1033,16 +1033,16 @@ pub(super) fn run_amort_engine(
             }
             if let Some(cd) = earliest_lc_d {
                 let reclass_lc = sched.refresh_io_bills(
-                    &amort_prin_timeline,
+                    amort_prin_timeline,
                     Some(cd),
                     true,
-                    &mut bills,
-                    &bill_dates,
-                    &mut deferred_carried_after,
-                    &mut next_bill_carried_after,
-                    &mut at_end_carried_after,
-                    &is_io_bill,
-                    &period_anchor_days,
+                    bills,
+                    bill_dates,
+                    deferred_carried_after,
+                    next_bill_carried_after,
+                    at_end_carried_after,
+                    is_io_bill,
+                    period_anchor_days,
                 )?;
                 apply_io_reclass(
                     reclass_lc,
@@ -1053,14 +1053,14 @@ pub(super) fn run_amort_engine(
             sched.apply_re_age_up_to(
                 d,
                 &mut re_age_idx,
-                &mut bills,
-                &mut bill_dates,
-                &mut deferred_carried_after,
-                &mut next_bill_carried_after,
-                &mut at_end_carried_after,
-                &mut period_anchor_days,
-                &mut is_io_bill,
-                &mut warnings,
+                bills,
+                bill_dates,
+                deferred_carried_after,
+                next_bill_carried_after,
+                at_end_carried_after,
+                period_anchor_days,
+                is_io_bill,
+                warnings,
                 post_last_bill_anchor,
                 active_sm_pair,
             )?;
@@ -1121,13 +1121,13 @@ pub(super) fn run_amort_engine(
                         },
                         dsi_carry: None,
                     },
-                    &mut bills,
-                    &bill_dates,
-                    &mut deferred_carried_after,
-                    &mut next_bill_carried_after,
-                    &mut at_end_carried_after,
-                    &period_anchor_days,
-                    &is_io_bill,
+                    bills,
+                    bill_dates,
+                    deferred_carried_after,
+                    next_bill_carried_after,
+                    at_end_carried_after,
+                    period_anchor_days,
+                    is_io_bill,
                 )?;
                 if let Some(before) = paid_before_lr {
                     let principal_before_interest = input.allocation_strategy == AllocationStrategy::CustomOrder
@@ -1138,9 +1138,9 @@ pub(super) fn run_amort_engine(
                         &before,
                         input.fees_count_toward_delinquency,
                         principal_before_interest,
-                        &mut bills,
-                        &bill_dates,
-                        &mut deposit_traces,
+                        bills,
+                        bill_dates,
+                        deposit_traces,
                         &mut total_overpayment_cents,
                     )?;
                     amort_opening_prin_reclass = checked_add_i64(
@@ -1182,7 +1182,7 @@ pub(super) fn run_amort_engine(
                     amort_opening_int_remaining,
                     amort_fee_pushed_int,
                     amort_io_overpaid_credit,
-                    &bal_mods_as_of_snapshot,
+                    bal_mods_as_of_snapshot,
                     total_paid_prin_running,
                     amort_forgiven_prin,
                     amort_int_credit_to_prin,
@@ -1192,24 +1192,24 @@ pub(super) fn run_amort_engine(
                     amort_unapplied_int_credit,
                     &sched.principal_moves,
                     &sched.amort_refund_moves,
-                    &bills,
-                    &bill_dates,
-                    &deferred_carried_after,
-                    &next_bill_carried_after,
-                    &at_end_carried_after,
+                    bills,
+                    bill_dates,
+                    deferred_carried_after,
+                    next_bill_carried_after,
+                    at_end_carried_after,
                     sched.opening_deferred_int,
                     opening_next_bill_int,
                     opening_at_end_int,
-                    &dated_fees,
+                    dated_fees,
                     effective_base_rate_m,
-                    &rate_overrides_m,
+                    rate_overrides_m,
                     input.convention,
                     input.rounding_mode,
                     effective_anchor_opt,
                     &sched.anchor_schedule,
                     ppy_u32,
-                    &is_io_bill,
-                    &amort_prin_timeline,
+                    is_io_bill,
+                    amort_prin_timeline,
                     Some(&mut accrual_lines),
                 )?;
                 if q_pre.stub_earned > 0 {
@@ -1226,9 +1226,9 @@ pub(super) fn run_amort_engine(
                     running_loan_principal,
                     Some(amort_opening_int_remaining),
                     Some(&mut sched.opening_prepaid_periods),
-                    &bills,
-                    &bill_dates,
-                    &mut deposit_traces,
+                    bills,
+                    bill_dates,
+                    deposit_traces,
                     &mut sched.bill_gap_credits,
                 )?;
                 if sched.opening_charged_through.is_some_and(|ct| ct > agreed) {
@@ -1261,14 +1261,14 @@ pub(super) fn run_amort_engine(
                 &mut total_set_aside_from_principal_cents,
                 &mut total_set_aside_from_interest_cents,
                 &mut active_regular_pmt,
-                &mut bills,
-                &mut bill_dates,
-                &mut deferred_carried_after,
-                &mut next_bill_carried_after,
-                &mut at_end_carried_after,
-                &mut period_anchor_days,
-                &mut is_io_bill,
-                &mut modifications_records,
+                bills,
+                bill_dates,
+                deferred_carried_after,
+                next_bill_carried_after,
+                at_end_carried_after,
+                period_anchor_days,
+                is_io_bill,
+                modifications_records,
                 &mut post_last_bill_anchor,
                 &mut active_sm_pair,
             )?;
@@ -1298,7 +1298,7 @@ pub(super) fn run_amort_engine(
                         amort_opening_int_remaining,
                         amort_fee_pushed_int,
                         amort_io_overpaid_credit,
-                        &bal_mods_as_of_snapshot,
+                        bal_mods_as_of_snapshot,
                         total_paid_prin_running,
                         amort_forgiven_prin,
                         amort_int_credit_to_prin,
@@ -1308,24 +1308,24 @@ pub(super) fn run_amort_engine(
                         amort_unapplied_int_credit,
                         &sched.principal_moves,
                         &sched.amort_refund_moves,
-                        &bills,
-                        &bill_dates,
-                        &deferred_carried_after,
-                        &next_bill_carried_after,
-                        &at_end_carried_after,
+                        bills,
+                        bill_dates,
+                        deferred_carried_after,
+                        next_bill_carried_after,
+                        at_end_carried_after,
                         sched.opening_deferred_int,
                         opening_next_bill_int,
                         opening_at_end_int,
-                        &dated_fees,
+                        dated_fees,
                         effective_base_rate_m,
-                        &rate_overrides_m,
+                        rate_overrides_m,
                         input.convention,
                         input.rounding_mode,
                         effective_anchor_opt,
                         &sched.anchor_schedule,
                         ppy_u32,
-                        &is_io_bill,
-                        &amort_prin_timeline,
+                        is_io_bill,
+                        amort_prin_timeline,
                         None,
                     )?
                     .stub_earned
@@ -1337,9 +1337,9 @@ pub(super) fn run_amort_engine(
                     running_loan_principal,
                     Some(amort_opening_int_remaining),
                     Some(&mut sched.opening_prepaid_periods),
-                    &bills,
-                    &bill_dates,
-                    &mut deposit_traces,
+                    bills,
+                    bill_dates,
+                    deposit_traces,
                     &mut sched.bill_gap_credits,
                 )?;
                 if sched.opening_charged_through.is_some_and(|ct| ct > agreed) {
@@ -1425,13 +1425,13 @@ pub(super) fn run_amort_engine(
                 set_aside_cents,
                 None,
                 &mut active_regular_pmt,
-                &mut bills,
-                &mut bill_dates,
-                &mut deferred_carried_after,
-                &mut next_bill_carried_after,
-                &mut at_end_carried_after,
-                &mut period_anchor_days,
-                &mut is_io_bill,
+                bills,
+                bill_dates,
+                deferred_carried_after,
+                next_bill_carried_after,
+                at_end_carried_after,
+                period_anchor_days,
+                is_io_bill,
                 &mut post_last_bill_anchor,
                 &mut active_sm_pair,
             )? {
@@ -1566,7 +1566,7 @@ pub(super) fn run_amort_engine(
             });
             if let Some(d) = next_lc.filter(|&d| next_rf.is_none_or(|ri| d < counts_on(ri))) {
                 amort_lc_idx += 1;
-                run_amort_lifecycle_day(d, false, &mut sched, &mut am_mod_idx, &mut am_forgive_idx, &mut am_int_adj_idx, &mut am_cap_idx, &mut am_sa_idx, &mut re_age_idx, &mut modify_idx, &mut frequency_idx, &mut live_recalc_idx, &mut live_recalc_occurred, &mut running_loan_principal, &mut amort_paid_off, &mut amort_settled_on, &mut paid_off_date, &mut settled_on_any, &mut reopened_on_any, &mut total_paid_prin_running, &mut amort_forgiven_prin, &mut amort_forgiven_int, &mut amort_int_credit_to_prin, &mut amort_opening_int_remaining, &mut amort_opening_prin_reclass, &mut amort_unapplied_int_credit, &mut amort_fee_pushed_int, &mut amort_io_overpaid_credit, &mut amort_post_near_payoff, &mut amort_prin_timeline, &mut opening_deferred_int, &mut set_aside_cents, &mut total_capitalized_principal_cents, &mut total_set_aside_from_principal_cents, &mut total_set_aside_from_interest_cents, &mut total_forgiven_cents, &mut total_overpayment_cents, &mut unused_interest_credit_cents, &mut active_regular_pmt, &mut active_sm_pair, &mut post_last_bill_anchor, &mut bills, &mut bill_dates, &mut bill_reopen_due_floor, &mut deferred_carried_after, &mut next_bill_carried_after, &mut at_end_carried_after, &mut period_anchor_days, &mut is_io_bill, &mut dated_fees, &mut accrual_lines, &mut deposit_traces, &mut modifications_records, &mut warnings)?;
+                run_amort_lifecycle_day(d, false, sched, &mut am_mod_idx, &mut am_forgive_idx, &mut am_int_adj_idx, &mut am_cap_idx, &mut am_sa_idx, &mut re_age_idx, &mut modify_idx, &mut frequency_idx, &mut live_recalc_idx, &mut live_recalc_occurred, &mut running_loan_principal, &mut amort_paid_off, &mut amort_settled_on, &mut paid_off_date, &mut settled_on_any, &mut reopened_on_any, &mut total_paid_prin_running, &mut amort_forgiven_prin, &mut amort_forgiven_int, &mut amort_int_credit_to_prin, &mut amort_opening_int_remaining, &mut amort_opening_prin_reclass, &mut amort_unapplied_int_credit, &mut amort_fee_pushed_int, &mut amort_io_overpaid_credit, &mut amort_post_near_payoff, &mut amort_prin_timeline, &mut opening_deferred_int, &mut set_aside_cents, &mut total_capitalized_principal_cents, &mut total_set_aside_from_principal_cents, &mut total_set_aside_from_interest_cents, &mut total_forgiven_cents, &mut total_overpayment_cents, &mut unused_interest_credit_cents, &mut active_regular_pmt, &mut active_sm_pair, &mut post_last_bill_anchor, &mut bills, &mut bill_dates, &mut bill_reopen_due_floor, &mut deferred_carried_after, &mut next_bill_carried_after, &mut at_end_carried_after, &mut period_anchor_days, &mut is_io_bill, &mut dated_fees, &mut accrual_lines, &mut deposit_traces, &mut modifications_records, &mut warnings)?;
             } else if let Some(ri) = next_rf {
                 processed_fwd_refund[ri] = true;
 
@@ -1701,7 +1701,7 @@ pub(super) fn run_amort_engine(
                     if let Some((np_d, np_p, np_i)) = amort_post_near_payoff {
                         let acc = if ref_d > np_d && np_p > 0 {
                             accrue_across_rates_and_anchors(
-                                np_p, np_d, ref_d, effective_base_rate_m, &rate_overrides_m,
+                                np_p, np_d, ref_d, effective_base_rate_m, rate_overrides_m,
                                 input.convention, input.rounding_mode, effective_anchor_opt,
                                 &sched.anchor_schedule, ppy_u32, None, None,
                             )?.0
@@ -1722,10 +1722,10 @@ pub(super) fn run_amort_engine(
                             sched.paid_ahead_for_refund(rf_ev.linked_dep_id.as_deref()), active_regular_pmt,
                             input.billing_model, input.convention, input.rounding_mode,
                             use_anchor_for_conv, effective_first_anchor,
-                            effective_base_rate_m, &rate_overrides_m, &sched.anchor_schedule,
+                            effective_base_rate_m, rate_overrides_m, &sched.anchor_schedule,
                             &period_anchor_days, &sched.period_freqs, &sched.period_sm_pairs, sched.active_freq,
                             active_sm_pair, false, &mut bills, &bill_dates,
-                            &mut deposit_traces, &mut bill_reopen_due_floor, &rate_timeline,
+                            &mut deposit_traces, &mut bill_reopen_due_floor, rate_timeline,
                         )?;
                     }
                 }
@@ -1784,7 +1784,7 @@ pub(super) fn run_amort_engine(
                 running_loan_principal = checked_add_i64(running_loan_principal, amt, "runningLoanPrincipalCents")?.max(0);
                 amort_prin_timeline.push((md, running_loan_principal));
                 earliest_bm_date = Some(earliest_bm_date.map_or(md, |e| e.min(md)));
-                apply_bal_mod_to_amort_np(&sched, md, amt, &mut amort_post_near_payoff, &mut accrual_lines)?;
+                apply_bal_mod_to_amort_np(sched, md, amt, &mut amort_post_near_payoff, &mut accrual_lines)?;
                 if amt > 0 && running_loan_principal > 0 {
                     let was_po = amort_paid_off || amort_settled_on.is_some() && running_loan_principal == amt;
                     let po_prev = amort_settled_on.or(paid_off_date);
@@ -1798,10 +1798,10 @@ pub(super) fn run_amort_engine(
                                 sd, md, amt, 0, true, false, active_regular_pmt,
                                 input.billing_model, input.convention, input.rounding_mode,
                                 use_anchor_for_conv, effective_first_anchor,
-                                effective_base_rate_m, &rate_overrides_m, &sched.anchor_schedule,
+                                effective_base_rate_m, rate_overrides_m, &sched.anchor_schedule,
                                 &period_anchor_days, &sched.period_freqs, &sched.period_sm_pairs, sched.active_freq,
                                 active_sm_pair, false, &mut bills, &bill_dates,
-                                &mut deposit_traces, &mut bill_reopen_due_floor, &rate_timeline,
+                                &mut deposit_traces, &mut bill_reopen_due_floor, rate_timeline,
                             )?;
                         }
                     }
@@ -1867,7 +1867,7 @@ pub(super) fn run_amort_engine(
 
         // Same-day partial FORGIVE (forgiveRemaining: false), ADD_TO_PRINCIPAL, SET_ASIDE and RE_AGE come before today's payment (#134).
         let prin_before_changes = running_loan_principal;
-        apply_amort_forgive_up_to(&mut sched, 
+        apply_amort_forgive_up_to(sched, 
             *eff,
             true,
             &mut am_forgive_idx,
@@ -1900,7 +1900,7 @@ pub(super) fn run_amort_engine(
         if amort_paid_off && amort_settled_on.is_none() {
             amort_settled_on = paid_off_date;
         }
-        apply_amort_cap_and_set_aside_up_to(&mut sched, 
+        apply_amort_cap_and_set_aside_up_to(sched, 
             *eff,
             false,
             &mut am_cap_idx,
@@ -1978,7 +1978,7 @@ pub(super) fn run_amort_engine(
 
         // Issue #150 (CALCULATION_SPEC steps 5 & 6): dated interestAdjustments apply BEFORE same-day deposits in AMORTIZED too.
         let prin_before_ia = running_loan_principal;
-        apply_amort_int_adjs_up_to(&mut sched, 
+        apply_amort_int_adjs_up_to(sched, 
             *eff,
             &mut am_int_adj_idx,
             &mut amort_opening_int_remaining,
@@ -2022,7 +2022,7 @@ pub(super) fn run_amort_engine(
                 &mut amort_io_overpaid_credit,
             )?;
         }
-        let _ = try_close_amort_by_credit_on(&sched, 
+        let _ = try_close_amort_by_credit_on(sched, 
             *eff, &mut running_loan_principal, total_paid_prin_running,
             &mut amort_opening_int_remaining, &mut amort_fee_pushed_int,
             &mut amort_io_overpaid_credit, amort_forgiven_prin, amort_int_credit_to_prin,
@@ -2079,7 +2079,7 @@ pub(super) fn run_amort_engine(
                     np_d,
                     *eff,
                     effective_base_rate_m,
-                    &rate_overrides_m,
+                    rate_overrides_m,
                     input.convention,
                     input.rounding_mode,
                     Some(effective_first_anchor),
@@ -2291,7 +2291,7 @@ pub(super) fn run_amort_engine(
             amort_opening_int_remaining,
             amort_fee_pushed_int,
             amort_io_overpaid_credit,
-            &bal_mods_as_of_snapshot,
+            bal_mods_as_of_snapshot,
             total_paid_prin_running,
             amort_forgiven_prin,
             amort_int_credit_to_prin,
@@ -2311,7 +2311,7 @@ pub(super) fn run_amort_engine(
             opening_at_end_int,
             &dated_fees,
             effective_base_rate_m,
-            &rate_overrides_m,
+            rate_overrides_m,
             input.convention,
             input.rounding_mode,
             effective_anchor_opt,
@@ -3569,7 +3569,7 @@ pub(super) fn run_amort_engine(
             .filter(|&d| d <= snapshot);
         if let Some(d) = next_lc.filter(|&d| next_rf.is_none_or(|ri| d < counts_on(ri))) {
             amort_lc_idx += 1;
-            run_amort_lifecycle_day(d, true, &mut sched, &mut am_mod_idx, &mut am_forgive_idx, &mut am_int_adj_idx, &mut am_cap_idx, &mut am_sa_idx, &mut re_age_idx, &mut modify_idx, &mut frequency_idx, &mut live_recalc_idx, &mut live_recalc_occurred, &mut running_loan_principal, &mut amort_paid_off, &mut amort_settled_on, &mut paid_off_date, &mut settled_on_any, &mut reopened_on_any, &mut total_paid_prin_running, &mut amort_forgiven_prin, &mut amort_forgiven_int, &mut amort_int_credit_to_prin, &mut amort_opening_int_remaining, &mut amort_opening_prin_reclass, &mut amort_unapplied_int_credit, &mut amort_fee_pushed_int, &mut amort_io_overpaid_credit, &mut amort_post_near_payoff, &mut amort_prin_timeline, &mut opening_deferred_int, &mut set_aside_cents, &mut total_capitalized_principal_cents, &mut total_set_aside_from_principal_cents, &mut total_set_aside_from_interest_cents, &mut total_forgiven_cents, &mut total_overpayment_cents, &mut unused_interest_credit_cents, &mut active_regular_pmt, &mut active_sm_pair, &mut post_last_bill_anchor, &mut bills, &mut bill_dates, &mut bill_reopen_due_floor, &mut deferred_carried_after, &mut next_bill_carried_after, &mut at_end_carried_after, &mut period_anchor_days, &mut is_io_bill, &mut dated_fees, &mut accrual_lines, &mut deposit_traces, &mut modifications_records, &mut warnings)?;
+            run_amort_lifecycle_day(d, true, sched, &mut am_mod_idx, &mut am_forgive_idx, &mut am_int_adj_idx, &mut am_cap_idx, &mut am_sa_idx, &mut re_age_idx, &mut modify_idx, &mut frequency_idx, &mut live_recalc_idx, &mut live_recalc_occurred, &mut running_loan_principal, &mut amort_paid_off, &mut amort_settled_on, &mut paid_off_date, &mut settled_on_any, &mut reopened_on_any, &mut total_paid_prin_running, &mut amort_forgiven_prin, &mut amort_forgiven_int, &mut amort_int_credit_to_prin, &mut amort_opening_int_remaining, &mut amort_opening_prin_reclass, &mut amort_unapplied_int_credit, &mut amort_fee_pushed_int, &mut amort_io_overpaid_credit, &mut amort_post_near_payoff, &mut amort_prin_timeline, &mut opening_deferred_int, &mut set_aside_cents, &mut total_capitalized_principal_cents, &mut total_set_aside_from_principal_cents, &mut total_set_aside_from_interest_cents, &mut total_forgiven_cents, &mut total_overpayment_cents, &mut unused_interest_credit_cents, &mut active_regular_pmt, &mut active_sm_pair, &mut post_last_bill_anchor, &mut bills, &mut bill_dates, &mut bill_reopen_due_floor, &mut deferred_carried_after, &mut next_bill_carried_after, &mut at_end_carried_after, &mut period_anchor_days, &mut is_io_bill, &mut dated_fees, &mut accrual_lines, &mut deposit_traces, &mut modifications_records, &mut warnings)?;
         } else if let Some(ri) = next_rf {
             processed_fwd_refund[ri] = true;
 
@@ -3694,7 +3694,7 @@ pub(super) fn run_amort_engine(
                 if let Some((np_d, np_p, np_i)) = amort_post_near_payoff {
                     let acc = if ref_d > np_d && np_p > 0 {
                         accrue_across_rates_and_anchors(
-                            np_p, np_d, ref_d, effective_base_rate_m, &rate_overrides_m,
+                            np_p, np_d, ref_d, effective_base_rate_m, rate_overrides_m,
                             input.convention, input.rounding_mode, effective_anchor_opt,
                             &sched.anchor_schedule, ppy_u32, None, None,
                         )?.0
@@ -3715,10 +3715,10 @@ pub(super) fn run_amort_engine(
                         sched.paid_ahead_for_refund(rf_ev.linked_dep_id.as_deref()), active_regular_pmt,
                         input.billing_model, input.convention, input.rounding_mode,
                         use_anchor_for_conv, effective_first_anchor,
-                        effective_base_rate_m, &rate_overrides_m, &sched.anchor_schedule,
+                        effective_base_rate_m, rate_overrides_m, &sched.anchor_schedule,
                         &period_anchor_days, &sched.period_freqs, &sched.period_sm_pairs, sched.active_freq,
                         active_sm_pair, false, &mut bills, &bill_dates,
-                        &mut deposit_traces, &mut bill_reopen_due_floor, &rate_timeline,
+                        &mut deposit_traces, &mut bill_reopen_due_floor, rate_timeline,
                     )?;
                 }
             }
@@ -3735,7 +3735,7 @@ pub(super) fn run_amort_engine(
         running_loan_principal = checked_add_i64(running_loan_principal, amt, "runningLoanPrincipalCents")?.max(0);
         amort_prin_timeline.push((md, running_loan_principal));
         earliest_end_bm = Some(earliest_end_bm.map_or(md, |e| e.min(md)));
-        apply_bal_mod_to_amort_np(&sched, md, amt, &mut amort_post_near_payoff, &mut accrual_lines)?;
+        apply_bal_mod_to_amort_np(sched, md, amt, &mut amort_post_near_payoff, &mut accrual_lines)?;
         if amt > 0 && running_loan_principal > 0 {
             let was_po = amort_paid_off || amort_settled_on.is_some() && running_loan_principal == amt;
             let po_prev = amort_settled_on.or(paid_off_date);
@@ -3749,10 +3749,10 @@ pub(super) fn run_amort_engine(
                         sd, md, amt, 0, true, false, active_regular_pmt,
                         input.billing_model, input.convention, input.rounding_mode,
                         use_anchor_for_conv, effective_first_anchor,
-                        effective_base_rate_m, &rate_overrides_m, &sched.anchor_schedule,
+                        effective_base_rate_m, rate_overrides_m, &sched.anchor_schedule,
                         &period_anchor_days, &sched.period_freqs, &sched.period_sm_pairs, sched.active_freq,
                         active_sm_pair, false, &mut bills, &bill_dates,
-                        &mut deposit_traces, &mut bill_reopen_due_floor, &rate_timeline,
+                        &mut deposit_traces, &mut bill_reopen_due_floor, rate_timeline,
                     )?;
                 }
             }

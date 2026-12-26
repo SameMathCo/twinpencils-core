@@ -224,7 +224,7 @@ pub(super) fn run_dsi_engine(
                     from,
                     to,
                     effective_base_rate_m,
-                    &rate_overrides_m,
+                    rate_overrides_m,
                     input.convention,
                     input.rounding_mode,
                     effective_first_anchor,
@@ -242,7 +242,7 @@ pub(super) fn run_dsi_engine(
                     from,
                     to,
                     effective_base_rate_m,
-                    &rate_overrides_m,
+                    rate_overrides_m,
                     input.convention,
                     input.rounding_mode,
                     effective_anchor_opt,
@@ -296,7 +296,7 @@ pub(super) fn run_dsi_engine(
                     cur,
                     seg_end,
                     effective_base_rate_m,
-                    &rate_overrides_m,
+                    rate_overrides_m,
                     input.convention,
                     input.rounding_mode,
                     effective_first_anchor,
@@ -313,7 +313,7 @@ pub(super) fn run_dsi_engine(
                     cur,
                     seg_end,
                     effective_base_rate_m,
-                    &rate_overrides_m,
+                    rate_overrides_m,
                     input.convention,
                     input.rounding_mode,
                     effective_anchor_opt,
@@ -644,7 +644,7 @@ pub(super) fn run_dsi_engine(
     let dsi_lifecycle_dates = collect_lifecycle_dates(
         snapshot,
         forgive_events.iter().map(|&(d, ..)| d),
-        &parsed_int_adjs,
+        parsed_int_adjs,
         !forgive_events.is_empty(),
         false,
         &dated_fees,
@@ -842,25 +842,25 @@ pub(super) fn run_dsi_engine(
         let mut post_last_bill_anchor = *__ref_post_last_bill_anchor;
         #[allow(clippy::redundant_closure_call)]
         let __lifecycle_res: Result<(), String> = (|| {
-            apply_forgiveness_up_to(&mut bal_mod_reopens_dsi, &mut sched, 
+            apply_forgiveness_up_to(bal_mod_reopens_dsi, sched, 
                 d, false, &mut forgive_idx, &mut int_adj_idx, &mut dsi_principal, &mut dsi_unpaid_interest,
                 &mut dsi_at_end_deferred_int, &mut dsi_at_end_released, &mut dsi_cursor, &mut dsi_bal_mod_idx,
-                &mut dsi_wbp_state, &mut dsi_stretch_carry, &bill_dates, &mut total_forgiven_cents,
-                &mut paid_off_date, &mut dated_fees, &mut bills, &mut dsi_prin_timeline, &mut set_aside_cents,
-                &mut accrual_lines,
+                dsi_wbp_state, &mut dsi_stretch_carry, bill_dates, &mut total_forgiven_cents,
+                &mut paid_off_date, dated_fees, bills, dsi_prin_timeline, &mut set_aside_cents,
+                accrual_lines,
             )?;
-            apply_dsi_cap_and_set_aside_up_to(&mut bal_mod_reopens_dsi, &mut sched, 
+            apply_dsi_cap_and_set_aside_up_to(bal_mod_reopens_dsi, sched, 
                 d, false, &mut cap_idx, &mut sa_idx, &mut int_adj_idx, &mut dsi_principal, &mut dsi_unpaid_interest,
                 &mut dsi_at_end_deferred_int, &mut dsi_at_end_released, &mut set_aside_cents,
                 &mut total_capitalized_principal_cents, &mut total_set_aside_from_principal_cents,
                 &mut total_set_aside_from_interest_cents, &mut dsi_cursor, &mut dsi_bal_mod_idx,
-                &mut dsi_wbp_state, &mut dsi_stretch_carry, &bill_dates, &mut bills, &mut dsi_prin_timeline,
-                &mut dated_fees, &mut accrual_lines,
+                dsi_wbp_state, &mut dsi_stretch_carry, bill_dates, bills, dsi_prin_timeline,
+                dated_fees, accrual_lines,
             )?;
             sched.apply_re_age_up_to(
-                d, &mut re_age_idx, &mut bills, &mut bill_dates, &mut deferred_carried_after,
-                &mut next_bill_carried_after, &mut at_end_carried_after,
-                &mut period_anchor_days, &mut is_io_bill, &mut warnings, post_last_bill_anchor, active_sm_pair,
+                d, &mut re_age_idx, bills, bill_dates, deferred_carried_after,
+                next_bill_carried_after, at_end_carried_after,
+                period_anchor_days, is_io_bill, warnings, post_last_bill_anchor, active_sm_pair,
             )?;
             let lr_ctx = if live_recalc_idx < live_recalc_batches.len()
                 && live_recalc_batches[live_recalc_idx].ev_date <= d
@@ -876,9 +876,9 @@ pub(super) fn run_dsi_engine(
                 let mut ptl_tmp = Vec::new();
                 let mut lines_tmp = Vec::new();
                 if d >= cur_tmp {
-                    advance_dsi_to(&mut bal_mod_reopens_dsi, &mut sched, 
+                    advance_dsi_to(bal_mod_reopens_dsi, sched, 
                         d, &mut p_tmp, &mut ui_tmp, &mut ae_tmp, &mut aer_tmp, &mut cur_tmp,
-                        &mut bm_tmp, &mut wbp_tmp, &mut carry_tmp, &bill_dates, &mut ptl_tmp,
+                        &mut bm_tmp, &mut wbp_tmp, &mut carry_tmp, bill_dates, &mut ptl_tmp,
                         &mut lines_tmp,
                     )?;
                 }
@@ -922,17 +922,17 @@ pub(super) fn run_dsi_engine(
             };
             sched.apply_live_recalc_up_to(
                 d, false, &mut live_recalc_idx, &mut live_recalc_occurred, &mut active_regular_pmt,
-                lr_ctx, &mut bills, &bill_dates, &mut deferred_carried_after,
-                &mut next_bill_carried_after, &mut at_end_carried_after,
-                &period_anchor_days, &is_io_bill,
+                lr_ctx, bills, bill_dates, deferred_carried_after,
+                next_bill_carried_after, at_end_carried_after,
+                period_anchor_days, is_io_bill,
             )?;
             if modify_idx < modify_events.len() && modify_events[modify_idx].eff <= d {
                 if d >= dsi_cursor {
-                    advance_dsi_to(&mut bal_mod_reopens_dsi, &mut sched, 
+                    advance_dsi_to(bal_mod_reopens_dsi, sched, 
                         d, &mut dsi_principal, &mut dsi_unpaid_interest, &mut dsi_at_end_deferred_int,
                         &mut dsi_at_end_released, &mut dsi_cursor, &mut dsi_bal_mod_idx,
-                        &mut dsi_wbp_state, &mut dsi_stretch_carry, &bill_dates, &mut dsi_prin_timeline,
-                        &mut accrual_lines,
+                        dsi_wbp_state, &mut dsi_stretch_carry, bill_dates, dsi_prin_timeline,
+                        accrual_lines,
                     )?;
                 }
                 apply_int_adjs_up_to(d, &mut int_adj_idx, &mut dsi_principal, &mut dsi_unpaid_interest)?;
@@ -942,9 +942,9 @@ pub(super) fn run_dsi_engine(
                         dsi_principal,
                         None,
                         None,
-                        &bills,
-                        &bill_dates,
-                        &mut deposit_traces,
+                        bills,
+                        bill_dates,
+                        deposit_traces,
                         &mut sched.bill_gap_credits,
                     )?;
                     dsi_principal = (dsi_principal - moved_p).max(0);
@@ -954,9 +954,9 @@ pub(super) fn run_dsi_engine(
                     Some(&mut dsi_at_end_deferred_int), None,
                     &mut set_aside_cents, &mut total_forgiven_cents, &mut total_capitalized_principal_cents,
                     &mut total_set_aside_from_principal_cents, &mut total_set_aside_from_interest_cents,
-                    &mut active_regular_pmt, &mut bills, &mut bill_dates, &mut deferred_carried_after,
-                    &mut next_bill_carried_after, &mut at_end_carried_after,
-                    &mut period_anchor_days, &mut is_io_bill, &mut modifications_records,
+                    &mut active_regular_pmt, bills, bill_dates, deferred_carried_after,
+                    next_bill_carried_after, at_end_carried_after,
+                    period_anchor_days, is_io_bill, modifications_records,
                     &mut post_last_bill_anchor, &mut active_sm_pair,
                 )? {
                     sched.sm_pair = active_sm_pair;
@@ -966,11 +966,11 @@ pub(super) fn run_dsi_engine(
             }
             if frequency_idx < frequency_events.len() && frequency_events[frequency_idx].eff <= d {
                 if d >= dsi_cursor {
-                    advance_dsi_to(&mut bal_mod_reopens_dsi, &mut sched, 
+                    advance_dsi_to(bal_mod_reopens_dsi, sched, 
                         d, &mut dsi_principal, &mut dsi_unpaid_interest, &mut dsi_at_end_deferred_int,
                         &mut dsi_at_end_released, &mut dsi_cursor, &mut dsi_bal_mod_idx,
-                        &mut dsi_wbp_state, &mut dsi_stretch_carry, &bill_dates, &mut dsi_prin_timeline,
-                        &mut accrual_lines,
+                        dsi_wbp_state, &mut dsi_stretch_carry, bill_dates, dsi_prin_timeline,
+                        accrual_lines,
                     )?;
                 }
                 apply_int_adjs_up_to(d, &mut int_adj_idx, &mut dsi_principal, &mut dsi_unpaid_interest)?;
@@ -980,9 +980,9 @@ pub(super) fn run_dsi_engine(
                         dsi_principal,
                         None,
                         None,
-                        &bills,
-                        &bill_dates,
-                        &mut deposit_traces,
+                        bills,
+                        bill_dates,
+                        deposit_traces,
                         &mut sched.bill_gap_credits,
                     )?;
                     if moved_p > 0 {
@@ -993,9 +993,9 @@ pub(super) fn run_dsi_engine(
                 if sched.apply_frequency_up_to(
                     d, false, &mut frequency_idx, dsi_principal, &mut dsi_unpaid_interest, Some(&mut dsi_at_end_deferred_int), set_aside_cents,
                     Some(dsi_cursor),
-                    &mut active_regular_pmt, &mut bills, &mut bill_dates, &mut deferred_carried_after,
-                    &mut next_bill_carried_after, &mut at_end_carried_after,
-                    &mut period_anchor_days, &mut is_io_bill,
+                    &mut active_regular_pmt, bills, bill_dates, deferred_carried_after,
+                    next_bill_carried_after, at_end_carried_after,
+                    period_anchor_days, is_io_bill,
                     &mut post_last_bill_anchor, &mut active_sm_pair,
                 )? {
                     sched.sm_pair = active_sm_pair;
@@ -1021,7 +1021,7 @@ pub(super) fn run_dsi_engine(
                                     s,
                                     e,
                                     effective_base_rate_m,
-                                    &rate_overrides_m,
+                                    rate_overrides_m,
                                     input.convention,
                                     input.rounding_mode,
                                     effective_anchor_opt,
@@ -1042,33 +1042,33 @@ pub(super) fn run_dsi_engine(
                                 .filter(|&&(_, _, a)| a.amount_cents < 0)
                                 .map(|&(_, _, a)| -a.amount_cents)
                                 .fold(0i64, i64::saturating_add);
-                            let own = pre_skip_own(iv.0, d, &accrual_lines)
+                            let own = pre_skip_own(iv.0, d, accrual_lines)
                                 .min(dsi_unpaid_interest.saturating_add(neg_cr).max(0));
                             dsi_unpaid_interest = checked_sub_i64(dsi_unpaid_interest, own, "dsiFreqWaivedPreInt")?;
                         }
                     }
                     for iv in sched.at_end_skip_intervals.iter().copied() {
                         if iv.0 < d && iv.1 > d && dsi_pre_freq_skip_done.insert(iv) {
-                            let own = pre_skip_own(iv.0, d, &accrual_lines).min(dsi_unpaid_interest.max(0));
+                            let own = pre_skip_own(iv.0, d, accrual_lines).min(dsi_unpaid_interest.max(0));
                             dsi_unpaid_interest -= own;
                             dsi_at_end_deferred_int = checked_add_i64(dsi_at_end_deferred_int, own, "dsiFreqAtEndPreInt")?;
                         }
                     }
                 }
             }
-            let closed_by_cr = try_close_dsi_by_credit_on(&mut bal_mod_reopens_dsi, &mut sched, 
+            let closed_by_cr = try_close_dsi_by_credit_on(bal_mod_reopens_dsi, sched, 
                 d, &mut dsi_principal, &mut dsi_unpaid_interest, &mut dsi_at_end_deferred_int,
                 &mut dsi_at_end_released, &mut dsi_cursor, &mut dsi_bal_mod_idx, &mut int_adj_idx,
-                &mut dsi_wbp_state, &mut dsi_stretch_carry, &mut set_aside_cents,
-                &mut unused_interest_credit_cents, &mut paid_off_date, &mut dsi_prin_timeline,
-                &mut bills, &bill_dates, &dated_fees, &mut accrual_lines, &mut warnings,
+                dsi_wbp_state, &mut dsi_stretch_carry, &mut set_aside_cents,
+                &mut unused_interest_credit_cents, &mut paid_off_date, dsi_prin_timeline,
+                bills, bill_dates, dated_fees, accrual_lines, warnings,
             )?;
             if !closed_by_cr {
-                apply_dsi_principal_spilling_int_adjs_on(&mut bal_mod_reopens_dsi, &mut sched, 
+                apply_dsi_principal_spilling_int_adjs_on(bal_mod_reopens_dsi, sched, 
                     d, &mut dsi_principal, &mut dsi_unpaid_interest, &mut dsi_at_end_deferred_int,
                     &mut dsi_at_end_released, &mut dsi_cursor, &mut dsi_bal_mod_idx, &mut int_adj_idx,
-                    &mut dsi_wbp_state, &mut dsi_stretch_carry, &paid_off_date, &mut dsi_prin_timeline,
-                    &bill_dates, &mut accrual_lines,
+                    dsi_wbp_state, &mut dsi_stretch_carry, &paid_off_date, dsi_prin_timeline,
+                    bill_dates, accrual_lines,
                 )?;
             }
             Ok(())
@@ -1168,7 +1168,7 @@ pub(super) fn run_dsi_engine(
                 let d = dsi_lifecycle_dates[dsi_rf_lc_idx];
                 dsi_rf_lc_idx += 1;
                 if d >= dsi_cursor {
-                    advance_dsi_to(&mut bal_mod_reopens_dsi, &mut sched, 
+                    advance_dsi_to(&mut bal_mod_reopens_dsi, sched, 
                         d, &mut dsi_principal, &mut dsi_unpaid_interest, &mut dsi_at_end_deferred_int,
                         &mut dsi_at_end_released, &mut dsi_cursor, &mut dsi_bal_mod_idx,
                         &mut dsi_wbp_state, &mut dsi_stretch_carry, &bill_dates, &mut dsi_prin_timeline,
@@ -1185,7 +1185,7 @@ pub(super) fn run_dsi_engine(
                     && !forgive_events[forgive_idx].5
                 {
                     let fd = forgive_events[forgive_idx].0;
-                    apply_forgiveness_up_to(&mut bal_mod_reopens_dsi, &mut sched, 
+                    apply_forgiveness_up_to(&mut bal_mod_reopens_dsi, sched, 
                         fd, true, &mut forgive_idx, &mut int_adj_idx, &mut dsi_principal, &mut dsi_unpaid_interest,
                         &mut dsi_at_end_deferred_int, &mut dsi_at_end_released, &mut dsi_cursor, &mut dsi_bal_mod_idx,
                         &mut dsi_wbp_state, &mut dsi_stretch_carry, &bill_dates, &mut total_forgiven_cents,
@@ -1193,7 +1193,7 @@ pub(super) fn run_dsi_engine(
                         &mut accrual_lines,
                     )?;
                 }
-                apply_dsi_cap_and_set_aside_up_to(&mut bal_mod_reopens_dsi, &mut sched, 
+                apply_dsi_cap_and_set_aside_up_to(&mut bal_mod_reopens_dsi, sched, 
                     d, false, &mut cap_idx, &mut sa_idx, &mut int_adj_idx, &mut dsi_principal, &mut dsi_unpaid_interest,
                     &mut dsi_at_end_deferred_int, &mut dsi_at_end_released, &mut set_aside_cents,
                     &mut total_capitalized_principal_cents, &mut total_set_aside_from_principal_cents,
@@ -1206,7 +1206,7 @@ pub(super) fn run_dsi_engine(
                         break;
                     }
                     if d >= dsi_cursor {
-                        advance_dsi_to(&mut bal_mod_reopens_dsi, &mut sched, 
+                        advance_dsi_to(&mut bal_mod_reopens_dsi, sched, 
                             d, &mut dsi_principal, &mut dsi_unpaid_interest, &mut dsi_at_end_deferred_int,
                             &mut dsi_at_end_released, &mut dsi_cursor, &mut dsi_bal_mod_idx,
                             &mut dsi_wbp_state, &mut dsi_stretch_carry, &bill_dates, &mut dsi_prin_timeline,
@@ -1229,7 +1229,7 @@ pub(super) fn run_dsi_engine(
                 }
             }
             if ref_d >= dsi_cursor {
-                advance_dsi_to(&mut bal_mod_reopens_dsi, &mut sched, 
+                advance_dsi_to(&mut bal_mod_reopens_dsi, sched, 
                     ref_d, &mut dsi_principal, &mut dsi_unpaid_interest, &mut dsi_at_end_deferred_int,
                     &mut dsi_at_end_released, &mut dsi_cursor, &mut dsi_bal_mod_idx,
                     &mut dsi_wbp_state, &mut dsi_stretch_carry, &bill_dates, &mut dsi_prin_timeline,
@@ -1245,10 +1245,10 @@ pub(super) fn run_dsi_engine(
                         po_d, md, amt, 0, true, false, active_regular_pmt,
                         input.billing_model, input.convention, input.rounding_mode,
                         use_anchor_for_conv, effective_first_anchor,
-                        effective_base_rate_m, &rate_overrides_m, &sched.anchor_schedule,
+                        effective_base_rate_m, rate_overrides_m, &sched.anchor_schedule,
                         &period_anchor_days, &sched.period_freqs, &sched.period_sm_pairs, sched.active_freq,
                         active_sm_pair, false, &mut bills, &bill_dates,
-                        &mut deposit_traces, &mut bill_reopen_due_floor, &rate_timeline,
+                        &mut deposit_traces, &mut bill_reopen_due_floor, rate_timeline,
                     )?;
                 }
             }
@@ -1296,13 +1296,13 @@ pub(super) fn run_dsi_engine(
                         sched.paid_ahead_for_refund(rf_ev.linked_dep_id.as_deref()), active_regular_pmt,
                         input.billing_model, input.convention, input.rounding_mode,
                         use_anchor_for_conv, effective_first_anchor,
-                        effective_base_rate_m, &rate_overrides_m, &sched.anchor_schedule,
+                        effective_base_rate_m, rate_overrides_m, &sched.anchor_schedule,
                         &period_anchor_days, &sched.period_freqs, &sched.period_sm_pairs, sched.active_freq,
                         active_sm_pair, false, &mut bills, &bill_dates,
-                        &mut deposit_traces, &mut bill_reopen_due_floor, &rate_timeline,
+                        &mut deposit_traces, &mut bill_reopen_due_floor, rate_timeline,
                     )?;
                 } else if rev_prin > 0 {
-                    refresh_dsi_io_bills(&mut sched, &dsi_prin_timeline, &mut bills, &bill_dates, &is_io_bill, &period_anchor_days)?;
+                    refresh_dsi_io_bills(sched, &dsi_prin_timeline, &mut bills, &bill_dates, &is_io_bill, &period_anchor_days)?;
                 }
             }
             if on_due_date_mode && wake_held_deposit(&mut dep_queue, &bills, &bill_dates, ref_d) {
@@ -1397,10 +1397,10 @@ pub(super) fn run_dsi_engine(
             let d = dsi_lifecycle_dates[dsi_lc_idx];
             dsi_lc_idx += 1;
             dsi_rf_lc_idx = dsi_rf_lc_idx.max(dsi_lc_idx);
-            run_dsi_lifecycle_day(d, &mut sched, &mut bal_mod_reopens_dsi, &mut forgive_idx, &mut int_adj_idx, &mut cap_idx, &mut sa_idx, &mut re_age_idx, &mut modify_idx, &mut frequency_idx, &mut live_recalc_idx, &mut live_recalc_occurred, &mut dsi_principal, &mut dsi_unpaid_interest, &mut dsi_at_end_deferred_int, &mut dsi_at_end_released, &mut dsi_cursor, &mut dsi_bal_mod_idx, &mut dsi_wbp_state, &mut dsi_stretch_carry, &mut set_aside_cents, &mut total_capitalized_principal_cents, &mut total_set_aside_from_principal_cents, &mut total_set_aside_from_interest_cents, &mut total_forgiven_cents, &mut unused_interest_credit_cents, &mut paid_off_date, &mut active_regular_pmt, &mut active_sm_pair, &mut post_last_bill_anchor, &mut bills, &mut bill_dates, &mut deferred_carried_after, &mut next_bill_carried_after, &mut at_end_carried_after, &mut period_anchor_days, &mut is_io_bill, &mut dsi_prin_timeline, &mut dated_fees, &mut accrual_lines, &mut deposit_traces, &mut modifications_records, &mut warnings)?;
+            run_dsi_lifecycle_day(d, sched, &mut bal_mod_reopens_dsi, &mut forgive_idx, &mut int_adj_idx, &mut cap_idx, &mut sa_idx, &mut re_age_idx, &mut modify_idx, &mut frequency_idx, &mut live_recalc_idx, &mut live_recalc_occurred, &mut dsi_principal, &mut dsi_unpaid_interest, &mut dsi_at_end_deferred_int, &mut dsi_at_end_released, &mut dsi_cursor, &mut dsi_bal_mod_idx, &mut dsi_wbp_state, &mut dsi_stretch_carry, &mut set_aside_cents, &mut total_capitalized_principal_cents, &mut total_set_aside_from_principal_cents, &mut total_set_aside_from_interest_cents, &mut total_forgiven_cents, &mut unused_interest_credit_cents, &mut paid_off_date, &mut active_regular_pmt, &mut active_sm_pair, &mut post_last_bill_anchor, &mut bills, &mut bill_dates, &mut deferred_carried_after, &mut next_bill_carried_after, &mut at_end_carried_after, &mut period_anchor_days, &mut is_io_bill, &mut dsi_prin_timeline, &mut dated_fees, &mut accrual_lines, &mut deposit_traces, &mut modifications_records, &mut warnings)?;
         }
         // Same-day partial FORGIVE (forgiveRemaining: false), ADD_TO_PRINCIPAL and SET_ASIDE come before today's payment (#134).
-        apply_forgiveness_up_to(&mut bal_mod_reopens_dsi, &mut sched, 
+        apply_forgiveness_up_to(&mut bal_mod_reopens_dsi, sched, 
             *eff, true, &mut forgive_idx, &mut int_adj_idx, &mut dsi_principal, &mut dsi_unpaid_interest,
             &mut dsi_at_end_deferred_int, &mut dsi_at_end_released, &mut dsi_cursor, &mut dsi_bal_mod_idx,
             &mut dsi_wbp_state, &mut dsi_stretch_carry, &bill_dates, &mut total_forgiven_cents,
@@ -1408,7 +1408,7 @@ pub(super) fn run_dsi_engine(
             &mut accrual_lines,
         )?;
         // Same-day ADD_TO_PRINCIPAL and SET_ASIDE come before today's payment too (#134).
-        apply_dsi_cap_and_set_aside_up_to(&mut bal_mod_reopens_dsi, &mut sched, 
+        apply_dsi_cap_and_set_aside_up_to(&mut bal_mod_reopens_dsi, sched, 
             *eff, false, &mut cap_idx, &mut sa_idx, &mut int_adj_idx, &mut dsi_principal, &mut dsi_unpaid_interest,
             &mut dsi_at_end_deferred_int, &mut dsi_at_end_released, &mut set_aside_cents,
             &mut total_capitalized_principal_cents, &mut total_set_aside_from_principal_cents,
@@ -1440,7 +1440,7 @@ pub(super) fn run_dsi_engine(
         }
 
         if effective_accrual_date >= dsi_cursor {
-            advance_dsi_to(&mut bal_mod_reopens_dsi, &mut sched, 
+            advance_dsi_to(&mut bal_mod_reopens_dsi, sched, 
                 effective_accrual_date,
                 &mut dsi_principal,
                 &mut dsi_unpaid_interest,
@@ -1472,7 +1472,7 @@ pub(super) fn run_dsi_engine(
             dsi_prin_timeline.push((effective_accrual_date, dsi_principal));
             sched.principal_moves.push((effective_accrual_date, -(before_dep_adj_p - dsi_principal)));
         }
-        let _ = try_close_dsi_by_credit_on(&mut bal_mod_reopens_dsi, &mut sched, 
+        let _ = try_close_dsi_by_credit_on(&mut bal_mod_reopens_dsi, sched, 
             effective_accrual_date, &mut dsi_principal, &mut dsi_unpaid_interest, &mut dsi_at_end_deferred_int,
             &mut dsi_at_end_released, &mut dsi_cursor, &mut dsi_bal_mod_idx, &mut int_adj_idx,
             &mut dsi_wbp_state, &mut dsi_stretch_carry, &mut set_aside_cents,
@@ -1489,14 +1489,14 @@ pub(super) fn run_dsi_engine(
                     po_d, md, amt, 0, true, false, active_regular_pmt,
                     input.billing_model, input.convention, input.rounding_mode,
                     use_anchor_for_conv, effective_first_anchor,
-                    effective_base_rate_m, &rate_overrides_m, &sched.anchor_schedule,
+                    effective_base_rate_m, rate_overrides_m, &sched.anchor_schedule,
                     &period_anchor_days, &sched.period_freqs, &sched.period_sm_pairs, sched.active_freq,
                     active_sm_pair, false, &mut bills, &bill_dates,
-                    &mut deposit_traces, &mut bill_reopen_due_floor, &rate_timeline,
+                    &mut deposit_traces, &mut bill_reopen_due_floor, rate_timeline,
                 )?;
             }
         }
-        refresh_dsi_io_bills(&mut sched, &dsi_prin_timeline, &mut bills, &bill_dates, &is_io_bill, &period_anchor_days)?;
+        refresh_dsi_io_bills(sched, &dsi_prin_timeline, &mut bills, &bill_dates, &is_io_bill, &period_anchor_days)?;
 
         // Snapshot bill remaining balances BEFORE this deposit for #48 fee-gap check
         let bill_rem_before: Vec<i64> = bills.iter().map(|b| b.remaining_due_cents).collect();
@@ -2008,7 +2008,7 @@ pub(super) fn run_dsi_engine(
             let d = dsi_lifecycle_dates[dsi_rf_lc_idx];
             dsi_rf_lc_idx += 1;
             if d >= dsi_cursor {
-                advance_dsi_to(&mut bal_mod_reopens_dsi, &mut sched, 
+                advance_dsi_to(&mut bal_mod_reopens_dsi, sched, 
                     d, &mut dsi_principal, &mut dsi_unpaid_interest, &mut dsi_at_end_deferred_int,
                     &mut dsi_at_end_released, &mut dsi_cursor, &mut dsi_bal_mod_idx,
                     &mut dsi_wbp_state, &mut dsi_stretch_carry, &bill_dates, &mut dsi_prin_timeline,
@@ -2022,7 +2022,7 @@ pub(super) fn run_dsi_engine(
                 && !forgive_events[forgive_idx].5
             {
                 let fd = forgive_events[forgive_idx].0;
-                apply_forgiveness_up_to(&mut bal_mod_reopens_dsi, &mut sched, 
+                apply_forgiveness_up_to(&mut bal_mod_reopens_dsi, sched, 
                     fd, true, &mut forgive_idx, &mut int_adj_idx, &mut dsi_principal, &mut dsi_unpaid_interest,
                     &mut dsi_at_end_deferred_int, &mut dsi_at_end_released, &mut dsi_cursor, &mut dsi_bal_mod_idx,
                     &mut dsi_wbp_state, &mut dsi_stretch_carry, &bill_dates, &mut total_forgiven_cents,
@@ -2030,7 +2030,7 @@ pub(super) fn run_dsi_engine(
                     &mut accrual_lines,
                 )?;
             }
-            apply_dsi_cap_and_set_aside_up_to(&mut bal_mod_reopens_dsi, &mut sched, 
+            apply_dsi_cap_and_set_aside_up_to(&mut bal_mod_reopens_dsi, sched, 
                 d, false, &mut cap_idx, &mut sa_idx, &mut int_adj_idx, &mut dsi_principal, &mut dsi_unpaid_interest,
                 &mut dsi_at_end_deferred_int, &mut dsi_at_end_released, &mut set_aside_cents,
                 &mut total_capitalized_principal_cents, &mut total_set_aside_from_principal_cents,
@@ -2043,7 +2043,7 @@ pub(super) fn run_dsi_engine(
                     break;
                 }
                 if d >= dsi_cursor {
-                    advance_dsi_to(&mut bal_mod_reopens_dsi, &mut sched, 
+                    advance_dsi_to(&mut bal_mod_reopens_dsi, sched, 
                         d, &mut dsi_principal, &mut dsi_unpaid_interest, &mut dsi_at_end_deferred_int,
                         &mut dsi_at_end_released, &mut dsi_cursor, &mut dsi_bal_mod_idx,
                         &mut dsi_wbp_state, &mut dsi_stretch_carry, &bill_dates, &mut dsi_prin_timeline,
@@ -2160,7 +2160,7 @@ pub(super) fn run_dsi_engine(
             }
         }
         if ref_d >= dsi_cursor {
-            advance_dsi_to(&mut bal_mod_reopens_dsi, &mut sched, 
+            advance_dsi_to(&mut bal_mod_reopens_dsi, sched, 
                 ref_d, &mut dsi_principal, &mut dsi_unpaid_interest, &mut dsi_at_end_deferred_int,
                 &mut dsi_at_end_released, &mut dsi_cursor, &mut dsi_bal_mod_idx,
                 &mut dsi_wbp_state, &mut dsi_stretch_carry, &bill_dates, &mut dsi_prin_timeline,
@@ -2176,10 +2176,10 @@ pub(super) fn run_dsi_engine(
                     po_d, md, amt, 0, true, false, active_regular_pmt,
                     input.billing_model, input.convention, input.rounding_mode,
                     use_anchor_for_conv, effective_first_anchor,
-                    effective_base_rate_m, &rate_overrides_m, &sched.anchor_schedule,
+                    effective_base_rate_m, rate_overrides_m, &sched.anchor_schedule,
                     &period_anchor_days, &sched.period_freqs, &sched.period_sm_pairs, sched.active_freq,
                     active_sm_pair, false, &mut bills, &bill_dates,
-                    &mut deposit_traces, &mut bill_reopen_due_floor, &rate_timeline,
+                    &mut deposit_traces, &mut bill_reopen_due_floor, rate_timeline,
                 )?;
             }
         }
@@ -2227,20 +2227,20 @@ pub(super) fn run_dsi_engine(
                     sched.paid_ahead_for_refund(rf_ev.linked_dep_id.as_deref()), active_regular_pmt,
                     input.billing_model, input.convention, input.rounding_mode,
                     use_anchor_for_conv, effective_first_anchor,
-                    effective_base_rate_m, &rate_overrides_m, &sched.anchor_schedule,
+                    effective_base_rate_m, rate_overrides_m, &sched.anchor_schedule,
                     &period_anchor_days, &sched.period_freqs, &sched.period_sm_pairs, sched.active_freq,
                     active_sm_pair, false, &mut bills, &bill_dates,
-                    &mut deposit_traces, &mut bill_reopen_due_floor, &rate_timeline,
+                    &mut deposit_traces, &mut bill_reopen_due_floor, rate_timeline,
                 )?;
             } else if rev_prin > 0 {
-                refresh_dsi_io_bills(&mut sched, &dsi_prin_timeline, &mut bills, &bill_dates, &is_io_bill, &period_anchor_days)?;
+                refresh_dsi_io_bills(sched, &dsi_prin_timeline, &mut bills, &bill_dates, &is_io_bill, &period_anchor_days)?;
             }
         }
     }
     while dsi_lc_idx < dsi_lifecycle_dates.len() && dsi_lifecycle_dates[dsi_lc_idx] <= snapshot {
         let d = dsi_lifecycle_dates[dsi_lc_idx];
         dsi_lc_idx += 1;
-        run_dsi_lifecycle_day(d, &mut sched, &mut bal_mod_reopens_dsi, &mut forgive_idx, &mut int_adj_idx, &mut cap_idx, &mut sa_idx, &mut re_age_idx, &mut modify_idx, &mut frequency_idx, &mut live_recalc_idx, &mut live_recalc_occurred, &mut dsi_principal, &mut dsi_unpaid_interest, &mut dsi_at_end_deferred_int, &mut dsi_at_end_released, &mut dsi_cursor, &mut dsi_bal_mod_idx, &mut dsi_wbp_state, &mut dsi_stretch_carry, &mut set_aside_cents, &mut total_capitalized_principal_cents, &mut total_set_aside_from_principal_cents, &mut total_set_aside_from_interest_cents, &mut total_forgiven_cents, &mut unused_interest_credit_cents, &mut paid_off_date, &mut active_regular_pmt, &mut active_sm_pair, &mut post_last_bill_anchor, &mut bills, &mut bill_dates, &mut deferred_carried_after, &mut next_bill_carried_after, &mut at_end_carried_after, &mut period_anchor_days, &mut is_io_bill, &mut dsi_prin_timeline, &mut dated_fees, &mut accrual_lines, &mut deposit_traces, &mut modifications_records, &mut warnings)?;
+        run_dsi_lifecycle_day(d, sched, &mut bal_mod_reopens_dsi, &mut forgive_idx, &mut int_adj_idx, &mut cap_idx, &mut sa_idx, &mut re_age_idx, &mut modify_idx, &mut frequency_idx, &mut live_recalc_idx, &mut live_recalc_occurred, &mut dsi_principal, &mut dsi_unpaid_interest, &mut dsi_at_end_deferred_int, &mut dsi_at_end_released, &mut dsi_cursor, &mut dsi_bal_mod_idx, &mut dsi_wbp_state, &mut dsi_stretch_carry, &mut set_aside_cents, &mut total_capitalized_principal_cents, &mut total_set_aside_from_principal_cents, &mut total_set_aside_from_interest_cents, &mut total_forgiven_cents, &mut unused_interest_credit_cents, &mut paid_off_date, &mut active_regular_pmt, &mut active_sm_pair, &mut post_last_bill_anchor, &mut bills, &mut bill_dates, &mut deferred_carried_after, &mut next_bill_carried_after, &mut at_end_carried_after, &mut period_anchor_days, &mut is_io_bill, &mut dsi_prin_timeline, &mut dated_fees, &mut accrual_lines, &mut deposit_traces, &mut modifications_records, &mut warnings)?;
     }
 
     if let Some(hook) = late_fee_hook {
@@ -2278,7 +2278,7 @@ pub(super) fn run_dsi_engine(
                 let mut sc = dsi_stretch_carry;
                 if d >= cur {
                     pr_lines.clear();
-                    advance_dsi_to(&mut bal_mod_reopens_dsi, &mut sched, 
+                    advance_dsi_to(&mut bal_mod_reopens_dsi, sched, 
                         d, &mut p, &mut ui, &mut ae, &mut ae_rel, &mut cur, &mut bm,
                         &mut wbp, &mut sc, &bill_dates, &mut pr_tl, &mut pr_lines,
                     )?;
@@ -2306,7 +2306,7 @@ pub(super) fn run_dsi_engine(
         }
     }
     if snapshot >= dsi_cursor {
-        advance_dsi_to(&mut bal_mod_reopens_dsi, &mut sched, 
+        advance_dsi_to(&mut bal_mod_reopens_dsi, sched, 
             snapshot,
             &mut dsi_principal,
             &mut dsi_unpaid_interest,
@@ -2336,14 +2336,14 @@ pub(super) fn run_dsi_engine(
                 po_d, md, amt, 0, true, false, active_regular_pmt,
                 input.billing_model, input.convention, input.rounding_mode,
                 use_anchor_for_conv, effective_first_anchor,
-                effective_base_rate_m, &rate_overrides_m, &sched.anchor_schedule,
+                effective_base_rate_m, rate_overrides_m, &sched.anchor_schedule,
                 &period_anchor_days, &sched.period_freqs, &sched.period_sm_pairs, sched.active_freq,
                 active_sm_pair, false, &mut bills, &bill_dates,
-                &mut deposit_traces, &mut bill_reopen_due_floor, &rate_timeline,
+                &mut deposit_traces, &mut bill_reopen_due_floor, rate_timeline,
             )?;
         }
     }
-    refresh_dsi_io_bills(&mut sched, &dsi_prin_timeline, &mut bills, &bill_dates, &is_io_bill, &period_anchor_days)?;
+    refresh_dsi_io_bills(sched, &dsi_prin_timeline, &mut bills, &bill_dates, &is_io_bill, &period_anchor_days)?;
     // Preserve unsplit stretch origin for non-additive THIRTY_360_US PER_PAYMENT projection (#108).
     // Valid only when nothing broke the stretch after the last deposit, or after the start when nothing was paid yet.
     let crossed_skip_window = sched.waived_skip_intervals
