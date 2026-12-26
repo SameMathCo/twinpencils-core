@@ -8,7 +8,7 @@ For people and agents who change the engine. Users of the library need [`INTEGRA
 
 | File in `crates/twinpencils-core/src` | What it holds |
 |---|---|
-| `servicing.rs` | A loan over its whole life: bills, payments, changes, payoff, hand-off, late fees |
+| `servicing/` | A loan over its whole life: `mod.rs` (re-exports), `types.rs`, `helpers.rs`, `rate_timeline.rs`, `late_fees.rs`, `engine.rs`, `refunds_and_reopen.rs`, `analytics.rs` |
 | `formal_proofs.rs` | The certificate (`certifyServicingLoan`) and the Kani harnesses |
 | `dsi.rs` | A second, separate daily-interest calculator (`replayDsiLoan`) |
 | `calendar.rs`, `date.rs` | Day counts and dates |
@@ -18,7 +18,7 @@ For people and agents who change the engine. Users of the library need [`INTEGRA
 
 ## 2. The stages of `evaluate_servicing_loan_inner`
 
-One function in `servicing.rs`. Search for the text below; line numbers move with every release, these comments don't.
+One function in `servicing/engine.rs`. Search for the text below; line numbers move with every release, these comments don't.
 
 | Stage | Search for |
 |---|---|
