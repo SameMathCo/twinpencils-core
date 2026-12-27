@@ -4,6 +4,25 @@ All notable changes to `twinpencils-core`, `twinpencils-wasm`, `twinpencils-cli`
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.17.0] - 2026-12-27
+
+### Behavioral & Numeric Changes (Before vs. After per #95)
+
+| Area | Example Input | Prior (`v0.16.0`) Behavior | `v0.17.0` Behavior | PR |
+| --- | --- | --- | --- | --- |
+| Existing `v0.16.0` loans & `ProofCertificateV1` | All 30 golden installment fixtures, 21 fixed-monthly vectors, 43 golden servicing loans, and 7-invariant `ProofCertificateV1` | Baseline | **Unchanged** (zero numeric/behavioral changes to existing `v0.16.0` loans; `ProofCertificateV1.invariants.len() == 7`) | `#218`–`#233` |
+
+### Added
+- **Phase A — Closed-End Completeness & 21/21 Reg Z Appendix J (`#229`, ADR `0012`):** `calculateDatedApr` (all 21/21 Appendix J examples including `(c)(7)(ii)` = `32.04%`), `calculatePeriodInterest` (`M-3` NY/MN odd-days placement, `D-4` `ignoreLeapDay`, `DAILY`/`MONTHLY`/`SEMI_ANNUAL` compounding), `calculatePrecomputedRebate` (`ACTUARIAL` & `RULE_OF_78` with `RULE_OF_78_PROHIBITED_OVER_61_MONTHS` warning over 61 months), and Rule `L-1` `delinquencyThresholdPctBps` (90% rule, mutually exclusive with non-zero `delinquencyThresholdCents`). Bundled `tests/fixtures/appendix-j.json` inside standalone crate.
+- **Phase B — Mortgage Servicing (`#230`, ADR `0013`):** `analyzeRespaEscrow` (12 CFR § 1024.17 aggregate escrow analysis, 2-month cushion cap, `$50+` surplus refund flag), `evaluatePmiSchedule` (HPA 80%/78%/midpoint cancellation & FHA MIP), `evaluateArmSchedule` (`5/1/5`, `2/2/5` caps, floor, rounding, neg-amort recast), `evaluateBuydownSchedule` (`2-1`/`3-2-1`/`1-0` subsidy ledger), and `certifyMortgageServicing` (`H-1`–`H-4`).
+- **Phase C — Revolving Credit & HELOC (`#231`, ADR `0014`):** `evaluateRevolvingCycle` (multi-bucket `AVERAGE_DAILY_BALANCE`/`DAILY_BALANCE`/`ADJUSTED_BALANCE`/`PREVIOUS_BALANCE`, grace & trailing interest, CARD Act 15 U.S.C. § 1666c / 12 CFR § 1026.53 excess-to-highest-APR allocation), `evaluateHelocSchedule` (draw → repayment transition with credit-limit enforcement), and `certifyRevolvingAccount` (`C-1`–`C-3`).
+- **Phase D — Commercial Credit Facilities, MCA & ASC 842 / IFRS 16 Leasing (`#232`, ADR `0015`):** `evaluateCreditFacility` (commitment cap, undrawn fee, funded interest reserve auto-draw, senior-first tranche waterfall), `evaluateMcaFactorLoan` (factor rate, payback, finance charge, imputed Appendix J APR), and `evaluateLeaseSchedule` (`FINANCE`/`OPERATING` liability & ROU asset convergence to `0`), all supporting `currencyMinorUnits` (`0` JPY/KRW, `2` USD/EUR/GBP, `3` KWD/BHD/OMR) and checked arithmetic under `overflow-checks = false` (`K-1`–`K-3`).
+- **Phase E — Hardening, Oracles, Cross-OS FFI & `v2` Schemas (`#233`):** `coverage_fuzz_suite.rs`, independent pure-Python stdlib math oracles (`scripts/ci/verify-math-oracles.py` wired into `G8`), cross-OS `G9` FFI matrix (`macos-15-intel` + `windows-latest`), and non-breaking draft-07 JSON Schemas under `contracts/v2/` (`closed-end`, `mortgage`, `revolving`, `commercial`). `@samemathco/specs` remains unchanged at `0.1.0`.
+- **Hardened C ABI & 7 In-Repo FFI SDKs (`#225`–`#228`, unpublished):** `crates/twinpencils-ffi` (`publish = false`, ABI v1, **48** `extern "C"` symbols = **43** core APIs + 3 metadata/lifecycle + 2 pointer-ABI helpers) and in-repo SDKs under `bindings/{python,go,java,dotnet,ruby,php,perl}/`, all CI-verified in `G8`/`G9`.
+
+### Changed (Internal Architecture — Zero Behavioral Change)
+- **Modularization & Test Consolidation (`#218`–`#224`):** Consolidated 44 integration test binaries into 2, split `servicing.rs` into `src/servicing/` submodules with typed `ScheduleState` (zero `RefCell`/`Cell`), and split `formal_proofs.rs` into `src/formal_proofs/`.
+
 ## [0.16.0] - 2026-12-26
 
 ### Behavioral & Numeric Changes (Before vs. After per #95)
