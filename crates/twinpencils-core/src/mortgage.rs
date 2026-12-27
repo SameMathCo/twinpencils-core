@@ -359,7 +359,7 @@ pub fn evaluate_pmi_schedule(input: &PmiScheduleInput) -> Result<PmiScheduleRepo
         }
     };
 
-    let midpoint_period = (input.term_months + 1) / 2;
+    let midpoint_period = input.term_months.div_ceil(2);
     let life_of_loan_mip = input.pmi_type == PmiType::FhaMip && orig_ltv_bps > 9_000;
     let fha_11yr_cap = input.term_months.min(132);
 
@@ -604,7 +604,7 @@ pub fn evaluate_arm_schedule(input: &ArmScheduleInput) -> Result<ArmScheduleRepo
     if input.adjustment_interval_periods == 0 || input.adjustment_interval_periods > 120 {
         return Err("adjustmentIntervalPeriods must be 1..=120".into());
     }
-    if input.margin_bps < 0 || input.margin_bps > 5_000 {
+    if !(0..=5_000).contains(&input.margin_bps) {
         return Err("marginBps must be 0..=5000".into());
     }
     if input.initial_cap_bps < 0 || input.periodic_cap_bps < 0 || input.lifetime_cap_bps < 0 {
@@ -876,7 +876,7 @@ pub fn evaluate_buydown_schedule(
         let due_date = start.add_months(p as i32, Some(start.day)).to_iso();
         let yr = ((p - 1) / 12) as usize;
         let red_bps = input.yearly_reductions_bps.get(yr).copied().unwrap_or(0);
-        if red_bps < 0 || red_bps > 2_000 {
+        if !(0..=2_000).contains(&red_bps) {
             return Err("yearlyReductionsBps entries must be 0..=2000".into());
         }
         let eff_m = (note_m - red_bps * 100).max(0);
