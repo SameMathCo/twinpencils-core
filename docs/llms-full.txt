@@ -152,6 +152,9 @@ All Rust enums serialize as `SCREAMING_SNAKE_CASE` JSON strings:
 | Revolving / Card Cycle | `revolving::evaluate_revolving_cycle(&input)` | `evaluate_revolving_cycle_json(input)` | `evaluateRevolvingCycle(input)` |
 | HELOC Draw -> Repay | `revolving::evaluate_heloc_schedule(&input)` | `evaluate_heloc_schedule_json(input)` | `evaluateHelocSchedule(input)` |
 | Revolving Certification | `revolving::certify_revolving_account(&input)` | `certify_revolving_account_json(input)` | `certifyRevolvingAccount(input)` |
+| Commercial Credit Facility | `commercial::evaluate_credit_facility(&input)` | `evaluate_credit_facility_json(input)` | `evaluateCreditFacility(input)` |
+| MCA / Factor-Rate Loan | `commercial::evaluate_mca_factor_loan(&input)` | `evaluate_mca_factor_loan_json(input)` | `evaluateMcaFactorLoan(input)` |
+| ASC 842 / IFRS 16 Lease | `commercial::evaluate_lease_schedule(&input)` | `evaluate_lease_schedule_json(input)` | `evaluateLeaseSchedule(input)` |
 
 Additional Rust-only primitives in `twinpencils-core` (not separately exposed in WASM):
 - `bigint::BigUint` (arbitrary-precision unsigned integer arithmetic for high-term rational powers)

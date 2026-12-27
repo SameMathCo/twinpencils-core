@@ -325,4 +325,15 @@ final class TwinPencils
     public static function certifyRevolvingAccount(mixed $input): mixed {
         return self::callRaw('certify_revolving_account_json', ['input' => self::normalizeArg($input)]);
     }
+
+    // 9e. Commercial Credit Facilities, MCA & ASC 842 / IFRS 16 Leasing (3)
+    public static function evaluateCreditFacility(mixed $input): mixed {
+        return self::callRaw('evaluate_credit_facility_json', ['input' => self::normalizeArg($input)]);
+    }
+    public static function evaluateMcaFactorLoan(mixed $input): mixed {
+        return self::callRaw('evaluate_mca_factor_loan_json', ['input' => self::normalizeArg($input)]);
+    }
+    public static function evaluateLeaseSchedule(mixed $input): mixed {
+        return self::callRaw('evaluate_lease_schedule_json', ['input' => self::normalizeArg($input)]);
+    }
 }

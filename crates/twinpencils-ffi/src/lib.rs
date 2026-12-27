@@ -1,6 +1,6 @@
 //! Hardened C ABI (`cdylib` / `staticlib` / `rlib`) boundary for `twinpencils-core` `v0.16.0`.
 //!
-//! Exports 45 `extern "C"` symbols (3 metadata/lifecycle + 40 core APIs matching
+//! Exports 48 `extern "C"` symbols (3 metadata/lifecycle + 43 core APIs matching
 //! `crates/twinpencils-wasm/src/lib.rs` + 2 pointer-ABI dispatch helpers).
 //!
 //! Safety & Security Guarantees:
@@ -24,6 +24,10 @@ use twinpencils_core::calendar::{
 use twinpencils_core::closed_end::{
     calculate_period_interest, calculate_precomputed_rebate, PeriodInterestInput,
     PrecomputedRebateInput,
+};
+use twinpencils_core::commercial::{
+    evaluate_credit_facility, evaluate_lease_schedule, evaluate_mca_factor_loan,
+    CreditFacilityInput, LeaseScheduleInput, McaFactorLoanInput,
 };
 use twinpencils_core::date::Ymd;
 use twinpencils_core::dsi::{evaluate_dsi_three_view, replay_dsi_loan, DsiInput, DsiReamortInput};
@@ -1067,6 +1071,55 @@ pub unsafe extern "C" fn twinpencils_certify_revolving_account_json(
 }
 
 // =============================================================================
+// 9e. Commercial Credit Facilities, MCA & ASC 842 / IFRS 16 Leasing (3 additive symbols)
+// =============================================================================
+
+/// # Safety
+/// Caller must uphold the `(ptr, len)` contract documented in `twinpencils_ffi.h`.
+#[no_mangle]
+pub unsafe extern "C" fn twinpencils_evaluate_credit_facility_json(
+    input_ptr: *const u8,
+    input_len: usize,
+) -> TwinPencilsResult {
+    ffi_guard(|| {
+        let input_s = read_utf8_arg(input_ptr, input_len, "input")?;
+        let input: CreditFacilityInput = parse_json!(input_s)?;
+        let out = evaluate_credit_facility(&input).map_err(FfiErr::engine)?;
+        to_json!(&out)
+    })
+}
+
+/// # Safety
+/// Caller must uphold the `(ptr, len)` contract documented in `twinpencils_ffi.h`.
+#[no_mangle]
+pub unsafe extern "C" fn twinpencils_evaluate_mca_factor_loan_json(
+    input_ptr: *const u8,
+    input_len: usize,
+) -> TwinPencilsResult {
+    ffi_guard(|| {
+        let input_s = read_utf8_arg(input_ptr, input_len, "input")?;
+        let input: McaFactorLoanInput = parse_json!(input_s)?;
+        let out = evaluate_mca_factor_loan(&input).map_err(FfiErr::engine)?;
+        to_json!(&out)
+    })
+}
+
+/// # Safety
+/// Caller must uphold the `(ptr, len)` contract documented in `twinpencils_ffi.h`.
+#[no_mangle]
+pub unsafe extern "C" fn twinpencils_evaluate_lease_schedule_json(
+    input_ptr: *const u8,
+    input_len: usize,
+) -> TwinPencilsResult {
+    ffi_guard(|| {
+        let input_s = read_utf8_arg(input_ptr, input_len, "input")?;
+        let input: LeaseScheduleInput = parse_json!(input_s)?;
+        let out = evaluate_lease_schedule(&input).map_err(FfiErr::engine)?;
+        to_json!(&out)
+    })
+}
+
+// =============================================================================
 // 10. Pointer-ABI Dispatch Helpers (2 additive symbols; ABI v1 compatible)
 // =============================================================================
 
@@ -1399,6 +1452,21 @@ fn dispatch_op_json(op: &str, args: &Value) -> Result<String, FfiErr> {
         "certify_revolving_account_json" => {
             let input: RevolvingCertificationInput = parse_val!(obj_req(obj, "input")?)?;
             let out = certify_revolving_account(&input).map_err(FfiErr::engine)?;
+            to_json!(&out)
+        }
+        "evaluate_credit_facility_json" => {
+            let input: CreditFacilityInput = parse_val!(obj_req(obj, "input")?)?;
+            let out = evaluate_credit_facility(&input).map_err(FfiErr::engine)?;
+            to_json!(&out)
+        }
+        "evaluate_mca_factor_loan_json" => {
+            let input: McaFactorLoanInput = parse_val!(obj_req(obj, "input")?)?;
+            let out = evaluate_mca_factor_loan(&input).map_err(FfiErr::engine)?;
+            to_json!(&out)
+        }
+        "evaluate_lease_schedule_json" => {
+            let input: LeaseScheduleInput = parse_val!(obj_req(obj, "input")?)?;
+            let out = evaluate_lease_schedule(&input).map_err(FfiErr::engine)?;
             to_json!(&out)
         }
         _ => Err(FfiErr::engine(format!("Unknown twinpencils_call_json operation `{}`", op))),

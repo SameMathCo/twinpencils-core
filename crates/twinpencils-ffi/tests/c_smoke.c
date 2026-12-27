@@ -183,6 +183,22 @@ int main(void) {
     assert(rev_r.status == TWINPENCILS_OK && rev_r.data != NULL && strstr(rev_r.data, "\"excessPaymentAllocatedCents\":45000") != NULL);
     twinpencils_result_free(rev_r);
 
+    /* 10. Phase D commercial facilities, MCA & ASC 842 leasing */
+    const char *fac_in = "{\"startDate\":\"2026-01-01\",\"commitmentMinorUnits\":100000000,\"termMonths\":6,\"annualRateBps\":800,\"undrawnFeeBps\":50,\"interestReserveMinorUnits\":1000000,\"draws\":[{\"period\":1,\"amountMinorUnits\":40000000}],\"repayments\":[{\"period\":5,\"amountMinorUnits\":40000000}]}";
+    TwinPencilsResult fac_r = twinpencils_evaluate_credit_facility_json((const uint8_t *)fac_in, strlen(fac_in));
+    assert(fac_r.status == TWINPENCILS_OK && fac_r.data != NULL && strstr(fac_r.data, "\"endingDrawnMinorUnits\":0") != NULL);
+    twinpencils_result_free(fac_r);
+
+    const char *mca_in = "{\"startDate\":\"2026-01-01\",\"advanceAmountMinorUnits\":10000000,\"factorRateMillionths\":1250000,\"paymentCount\":100,\"paymentFrequencyDays\":7}";
+    TwinPencilsResult mca_r = twinpencils_evaluate_mca_factor_loan_json((const uint8_t *)mca_in, strlen(mca_in));
+    assert(mca_r.status == TWINPENCILS_OK && mca_r.data != NULL && strstr(mca_r.data, "\"paybackAmountMinorUnits\":12500000") != NULL);
+    twinpencils_result_free(mca_r);
+
+    const char *lease_in = "{\"startDate\":\"2026-01-01\",\"termMonths\":36,\"monthlyLeasePaymentMinorUnits\":100000,\"discountRateBps\":600,\"classification\":\"FINANCE\"}";
+    TwinPencilsResult lease_r = twinpencils_evaluate_lease_schedule_json((const uint8_t *)lease_in, strlen(lease_in));
+    assert(lease_r.status == TWINPENCILS_OK && lease_r.data != NULL && strstr(lease_r.data, "\"closingLiabilityMinorUnits\":0") != NULL);
+    twinpencils_result_free(lease_r);
+
     printf("PASS c_smoke: all hardened C ABI checks passed\n");
     return 0;
 }

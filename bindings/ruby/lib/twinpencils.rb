@@ -386,6 +386,19 @@ module TwinPencils
       call_raw("certify_revolving_account_json", { "input" => normalize_json_arg(input) })
     end
 
+    # 9e. Commercial Credit Facilities, MCA & ASC 842 / IFRS 16 Leasing (3)
+    def evaluate_credit_facility(input)
+      call_raw("evaluate_credit_facility_json", { "input" => normalize_json_arg(input) })
+    end
+
+    def evaluate_mca_factor_loan(input)
+      call_raw("evaluate_mca_factor_loan_json", { "input" => normalize_json_arg(input) })
+    end
+
+    def evaluate_lease_schedule(input)
+      call_raw("evaluate_lease_schedule_json", { "input" => normalize_json_arg(input) })
+    end
+
     private
 
     def normalize_json_arg(value)

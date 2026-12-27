@@ -368,6 +368,50 @@ class TestTwinPencilsConformance(unittest.TestCase):
         rcert = tp.certify_revolving_account({"cycle": rev_in, "heloc": heloc_in})
         self.assertEqual(rcert["status"], "CERTIFIED")
 
+        # Phase D commercial facilities, MCA & ASC 842 leasing
+        fac = tp.evaluate_credit_facility(
+            {
+                "startDate": "2026-01-01",
+                "commitmentMinorUnits": 100_000_000,
+                "currencyMinorUnits": 2,
+                "termMonths": 6,
+                "annualRateBps": 800,
+                "undrawnFeeBps": 50,
+                "interestReserveMinorUnits": 1_000_000,
+                "draws": [{"period": 1, "amountMinorUnits": 40_000_000}],
+                "repayments": [{"period": 5, "amountMinorUnits": 40_000_000}],
+                "tranches": [
+                    {"id": "senior", "priority": 1, "principalMinorUnits": 30_000_000},
+                    {"id": "mezz", "priority": 2, "principalMinorUnits": 10_000_000},
+                ],
+            }
+        )
+        self.assertEqual(fac["endingDrawnMinorUnits"], 0)
+        mca = tp.evaluate_mca_factor_loan(
+            {
+                "startDate": "2026-01-01",
+                "advanceAmountMinorUnits": 10_000_000,
+                "factorRateMillionths": 1_250_000,
+                "paymentCount": 100,
+                "paymentFrequencyDays": 7,
+                "originationFeeMinorUnits": 300_000,
+            }
+        )
+        self.assertEqual(mca["paybackAmountMinorUnits"], 12_500_000)
+        self.assertGreater(mca["imputedAprPct"], 20.0)
+        lease = tp.evaluate_lease_schedule(
+            {
+                "startDate": "2026-01-01",
+                "termMonths": 36,
+                "monthlyLeasePaymentMinorUnits": 100_000,
+                "discountRateBps": 600,
+                "classification": "OPERATING",
+                "currencyMinorUnits": 3,
+            }
+        )
+        self.assertEqual(lease["periods"][-1]["closingLiabilityMinorUnits"], 0)
+        self.assertEqual(lease["periods"][-1]["closingRouAssetMinorUnits"], 0)
+
     def test_negative_and_adversarial_guards(self) -> None:
         # Embedded NUL rejected before FFI call
         with self.assertRaises(tp.InvalidUtf8Error):

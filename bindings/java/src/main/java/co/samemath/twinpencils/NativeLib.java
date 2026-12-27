@@ -84,6 +84,9 @@ final class NativeLib {
     final MethodHandle evaluateRevolvingCycleJson;
     final MethodHandle evaluateHelocScheduleJson;
     final MethodHandle certifyRevolvingAccountJson;
+    final MethodHandle evaluateCreditFacilityJson;
+    final MethodHandle evaluateMcaFactorLoanJson;
+    final MethodHandle evaluateLeaseScheduleJson;
 
     private NativeLib(SymbolLookup lookup) {
         abiVersion = downcall(lookup, "twinpencils_abi_version",
@@ -176,6 +179,9 @@ final class NativeLib {
         evaluateRevolvingCycleJson = bytes1(lookup, "twinpencils_evaluate_revolving_cycle_json");
         evaluateHelocScheduleJson = bytes1(lookup, "twinpencils_evaluate_heloc_schedule_json");
         certifyRevolvingAccountJson = bytes1(lookup, "twinpencils_certify_revolving_account_json");
+        evaluateCreditFacilityJson = bytes1(lookup, "twinpencils_evaluate_credit_facility_json");
+        evaluateMcaFactorLoanJson = bytes1(lookup, "twinpencils_evaluate_mca_factor_loan_json");
+        evaluateLeaseScheduleJson = bytes1(lookup, "twinpencils_evaluate_lease_schedule_json");
     }
 
     private static MethodHandle downcall(SymbolLookup lookup, String name, FunctionDescriptor desc) {

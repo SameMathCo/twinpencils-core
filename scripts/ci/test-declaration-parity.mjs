@@ -581,6 +581,55 @@ assertObjectMatchesFields(revCertOut.invariants[0], ifaces.RevolvingInvariantChe
 assert.equal(revCertOut.status, 'CERTIFIED');
 testedFunctions.add('certifyRevolvingAccount');
 
+// Phase D commercial credit facilities, MCA & ASC 842 / IFRS 16 leasing
+const facIn = {
+  startDate: '2026-01-01',
+  commitmentMinorUnits: 100_000_000,
+  currencyMinorUnits: 2,
+  termMonths: 6,
+  annualRateBps: 800,
+  undrawnFeeBps: 50,
+  interestReserveMinorUnits: 1_000_000,
+  draws: [{ period: 1, amountMinorUnits: 40_000_000 }],
+  repayments: [{ period: 5, amountMinorUnits: 40_000_000 }],
+  tranches: [
+    { id: 'senior', priority: 1, principalMinorUnits: 30_000_000 },
+    { id: 'mezz', priority: 2, principalMinorUnits: 10_000_000 },
+  ],
+};
+const facOut = core.evaluateCreditFacility(facIn);
+assertObjectMatchesFields(facOut, ifaces.CreditFacilityReport.fields, 'evaluateCreditFacility');
+assertObjectMatchesFields(facOut.periods[0], ifaces.CreditFacilityPeriodRow.fields, 'evaluateCreditFacility.periods[0]');
+assertObjectMatchesFields(facOut.periods[4].trancheAllocations[0], ifaces.TrancheAllocation.fields, 'evaluateCreditFacility.periods[4].trancheAllocations[0]');
+testedFunctions.add('evaluateCreditFacility');
+
+const mcaIn = {
+  startDate: '2026-01-01',
+  advanceAmountMinorUnits: 10_000_000,
+  factorRateMillionths: 1_250_000,
+  paymentCount: 100,
+  paymentFrequencyDays: 7,
+  originationFeeMinorUnits: 300_000,
+  currencyMinorUnits: 2,
+};
+const mcaOut = core.evaluateMcaFactorLoan(mcaIn);
+assertObjectMatchesFields(mcaOut, ifaces.McaFactorLoanReport.fields, 'evaluateMcaFactorLoan');
+assertObjectMatchesFields(mcaOut.schedule[0], ifaces.McaPaymentRow.fields, 'evaluateMcaFactorLoan.schedule[0]');
+testedFunctions.add('evaluateMcaFactorLoan');
+
+const leaseIn = {
+  startDate: '2026-01-01',
+  termMonths: 36,
+  monthlyLeasePaymentMinorUnits: 100_000,
+  discountRateBps: 600,
+  classification: 'FINANCE',
+  currencyMinorUnits: 2,
+};
+const leaseOut = core.evaluateLeaseSchedule(leaseIn);
+assertObjectMatchesFields(leaseOut, ifaces.LeaseScheduleReport.fields, 'evaluateLeaseSchedule');
+assertObjectMatchesFields(leaseOut.periods[0], ifaces.LeasePeriodRow.fields, 'evaluateLeaseSchedule.periods[0]');
+testedFunctions.add('evaluateLeaseSchedule');
+
 // Issue #57 & #159 CI gate: parse EVERY published string-literal enum from index.d.ts and send EVERY value to the live WASM engine,
 // plus verify omitted optional opening fields and positional TypeError guards!
 const testedEnumTypes = new Set();
@@ -862,6 +911,11 @@ for (const kind of parseStringEnum(dts, 'RevolvingTxKind')) {
   assert.ok(r.closingTotalCents >= 0);
   enumValuesVerified += 1;
 }
+for (const classification of parseStringEnum(dts, 'LeaseClassification')) {
+  const r = core.evaluateLeaseSchedule({ ...leaseIn, classification });
+  assert.equal(r.classification, classification);
+  enumValuesVerified += 1;
+}
 // Auto-audit (#159): ensure EVERY string-literal union enum type in index.d.ts is tested against live WASM.
 const outputOnlyEnums = new Set([
   'FixedMonthlyErrorCode',
@@ -905,7 +959,7 @@ assert.throws(
   /annualInterestRate is a fraction: use 0\.12 for 12%/,
 );
 
-assert.equal(testedFunctions.size, 40);
+assert.equal(testedFunctions.size, 43);
 
 console.log(
   JSON.stringify(

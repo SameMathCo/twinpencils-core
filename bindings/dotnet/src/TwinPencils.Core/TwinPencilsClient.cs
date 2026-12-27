@@ -339,4 +339,24 @@ public static class TwinPencilsClient
         byte[] inp = NativeMethods.EncodeUtf8(inputJson, nameof(inputJson));
         return NativeMethods.Consume(NativeMethods.twinpencils_certify_revolving_account_json(inp, (nuint)inp.Length));
     }
+
+    // 9e. Commercial Credit Facilities, MCA & ASC 842 / IFRS 16 Leasing (3)
+
+    public static string EvaluateCreditFacilityJson(string inputJson)
+    {
+        byte[] inp = NativeMethods.EncodeUtf8(inputJson, nameof(inputJson));
+        return NativeMethods.Consume(NativeMethods.twinpencils_evaluate_credit_facility_json(inp, (nuint)inp.Length));
+    }
+
+    public static string EvaluateMcaFactorLoanJson(string inputJson)
+    {
+        byte[] inp = NativeMethods.EncodeUtf8(inputJson, nameof(inputJson));
+        return NativeMethods.Consume(NativeMethods.twinpencils_evaluate_mca_factor_loan_json(inp, (nuint)inp.Length));
+    }
+
+    public static string EvaluateLeaseScheduleJson(string inputJson)
+    {
+        byte[] inp = NativeMethods.EncodeUtf8(inputJson, nameof(inputJson));
+        return NativeMethods.Consume(NativeMethods.twinpencils_evaluate_lease_schedule_json(inp, (nuint)inp.Length));
+    }
 }

@@ -6,7 +6,7 @@ import java.lang.foreign.SegmentAllocator;
 import java.lang.invoke.MethodHandle;
 
 /**
- * Public Java 22+ API wrapping all 29 TwinPencils Core v0.16.0 functions plus ABI metadata.
+ * Public Java 22+ API wrapping all 43 TwinPencils Core functions plus ABI metadata.
  */
 public final class TwinPencils {
     private TwinPencils() {}
@@ -373,5 +373,19 @@ public final class TwinPencils {
 
     public static String certifyRevolvingAccountJson(String inputJson) {
         return call1(NativeLib.get().certifyRevolvingAccountJson, inputJson, "input");
+    }
+
+    // 9e. Commercial Credit Facilities, MCA & ASC 842 / IFRS 16 Leasing (3)
+
+    public static String evaluateCreditFacilityJson(String inputJson) {
+        return call1(NativeLib.get().evaluateCreditFacilityJson, inputJson, "input");
+    }
+
+    public static String evaluateMcaFactorLoanJson(String inputJson) {
+        return call1(NativeLib.get().evaluateMcaFactorLoanJson, inputJson, "input");
+    }
+
+    public static String evaluateLeaseScheduleJson(String inputJson) {
+        return call1(NativeLib.get().evaluateLeaseScheduleJson, inputJson, "input");
     }
 }

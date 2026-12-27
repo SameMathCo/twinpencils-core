@@ -232,6 +232,17 @@ TwinPencilsResult twinpencils_certify_revolving_account_json(
     const uint8_t *input_ptr, size_t input_len
 );
 
+/* 9e. Commercial Credit Facilities, MCA & ASC 842 / IFRS 16 Leasing (3 additive symbols; ABI v1 compatible) */
+TwinPencilsResult twinpencils_evaluate_credit_facility_json(
+    const uint8_t *input_ptr, size_t input_len
+);
+TwinPencilsResult twinpencils_evaluate_mca_factor_loan_json(
+    const uint8_t *input_ptr, size_t input_len
+);
+TwinPencilsResult twinpencils_evaluate_lease_schedule_json(
+    const uint8_t *input_ptr, size_t input_len
+);
+
 /* 10. Pointer-ABI Dispatch Helpers (2 additive symbols; ABI v1 compatible)
  * Intended for dynamic-language FFIs (Ruby Fiddle, Perl FFI::Platypus, PHP ext-ffi)
  * where passing struct pointers is more portable than returning structs by value.

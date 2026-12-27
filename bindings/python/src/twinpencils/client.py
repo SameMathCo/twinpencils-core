@@ -444,6 +444,29 @@ def certify_revolving_account(cert_input: JsonLike) -> Any:
     return consume_result(lib, lib.twinpencils_certify_revolving_account_json(b, n))
 
 
+# 9e. Commercial Credit Facilities, MCA & ASC 842 / IFRS 16 Leasing (3)
+
+def evaluate_credit_facility(facility_input: JsonLike) -> Any:
+    """Evaluate a multi-draw credit facility with undrawn fees, interest reserve, and tranche waterfall."""
+    lib = get_lib()
+    b, n = encode_json_arg(facility_input, "input")
+    return consume_result(lib, lib.twinpencils_evaluate_credit_facility_json(b, n))
+
+
+def evaluate_mca_factor_loan(mca_input: JsonLike) -> Any:
+    """Evaluate a factor-rate / MCA schedule and compute its true imputed APR."""
+    lib = get_lib()
+    b, n = encode_json_arg(mca_input, "input")
+    return consume_result(lib, lib.twinpencils_evaluate_mca_factor_loan_json(b, n))
+
+
+def evaluate_lease_schedule(lease_input: JsonLike) -> Any:
+    """Evaluate an ASC 842 / IFRS 16 finance or operating lease schedule."""
+    lib = get_lib()
+    b, n = encode_json_arg(lease_input, "input")
+    return consume_result(lib, lib.twinpencils_evaluate_lease_schedule_json(b, n))
+
+
 __all__: List[str] = [
     "abi_version",
     "max_monetary_cents",
@@ -487,4 +510,7 @@ __all__: List[str] = [
     "evaluate_revolving_cycle",
     "evaluate_heloc_schedule",
     "certify_revolving_account",
+    "evaluate_credit_facility",
+    "evaluate_mca_factor_loan",
+    "evaluate_lease_schedule",
 ]

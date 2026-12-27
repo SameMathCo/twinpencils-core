@@ -639,5 +639,34 @@ func CertifyRevolvingAccountJSON(inputJSON string) (string, error) {
 	return consumeRaw(C.twinpencils_certify_revolving_account_json(ip, in))
 }
 
+// 9e. Commercial Credit Facilities, MCA & ASC 842 / IFRS 16 Leasing (3)
+
+func EvaluateCreditFacilityJSON(inputJSON string) (string, error) {
+	ip, in, ic, err := cBytes(inputJSON, "input")
+	if err != nil {
+		return "", err
+	}
+	defer ic()
+	return consumeRaw(C.twinpencils_evaluate_credit_facility_json(ip, in))
+}
+
+func EvaluateMcaFactorLoanJSON(inputJSON string) (string, error) {
+	ip, in, ic, err := cBytes(inputJSON, "input")
+	if err != nil {
+		return "", err
+	}
+	defer ic()
+	return consumeRaw(C.twinpencils_evaluate_mca_factor_loan_json(ip, in))
+}
+
+func EvaluateLeaseScheduleJSON(inputJSON string) (string, error) {
+	ip, in, ic, err := cBytes(inputJSON, "input")
+	if err != nil {
+		return "", err
+	}
+	defer ic()
+	return consumeRaw(C.twinpencils_evaluate_lease_schedule_json(ip, in))
+}
+
 // Suppress unused import if unsafe is kept for future direct helpers.
 var _ = unsafe.Sizeof(0)

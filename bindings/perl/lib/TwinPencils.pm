@@ -219,4 +219,9 @@ sub evaluate_revolving_cycle   { my ($in) = @_; return _call_raw('evaluate_revol
 sub evaluate_heloc_schedule    { my ($in) = @_; return _call_raw('evaluate_heloc_schedule_json', { input => _normalize_json_arg($in) }); }
 sub certify_revolving_account  { my ($in) = @_; return _call_raw('certify_revolving_account_json', { input => _normalize_json_arg($in) }); }
 
+# 9e. Commercial Credit Facilities, MCA & ASC 842 / IFRS 16 Leasing (3)
+sub evaluate_credit_facility   { my ($in) = @_; return _call_raw('evaluate_credit_facility_json', { input => _normalize_json_arg($in) }); }
+sub evaluate_mca_factor_loan   { my ($in) = @_; return _call_raw('evaluate_mca_factor_loan_json', { input => _normalize_json_arg($in) }); }
+sub evaluate_lease_schedule    { my ($in) = @_; return _call_raw('evaluate_lease_schedule_json', { input => _normalize_json_arg($in) }); }
+
 1;
