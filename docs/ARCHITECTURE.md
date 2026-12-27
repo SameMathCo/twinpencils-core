@@ -4,7 +4,7 @@ For people and agents who change the engine. Users of the library need [`INTEGRA
 
 ## 1. How a call gets to the engine
 
-`packages/twinpencils-core/index.mjs` → `crates/twinpencils-wasm` (JSON in, JSON out) → `crates/twinpencils-core`. The CLI calls the same core. There is no math outside `twinpencils-core`.
+`packages/twinpencils-core/index.mjs` → `crates/twinpencils-wasm` (JSON in, JSON out) → `crates/twinpencils-core`. The CLI (`crates/twinpencils-cli`) and C ABI shared library (`crates/twinpencils-ffi`, 32 `extern "C"` symbols matching all 29 core APIs + metadata/lifecycle) call the same core. There is no math outside `twinpencils-core`.
 
 | File in `crates/twinpencils-core/src` | What it holds |
 |---|---|

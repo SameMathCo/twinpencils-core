@@ -4,6 +4,7 @@ members = [
     "crates/twinpencils-core",
     "crates/twinpencils-wasm",
     "crates/twinpencils-cli",
+    "crates/twinpencils-ffi",
 ]
 
 [profile.release]
