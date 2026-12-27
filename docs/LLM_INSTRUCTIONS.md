@@ -42,9 +42,10 @@ Drop this snippet into `AGENTS.md`, `CLAUDE.md`, `.cursor/rules/`, or an agent s
    - **Accounting rollforwards, investor splits, hardship term solver & method comparison:** `monthEndTotals` / `monthEndPortfolioTotals` (telescoping monthly rollforwards), `splitBetweenOwners` (multi-owner cash-flow splits with balance-day servicing-fee carryover, exact reversal restoration, `servicingFeeConvention?`, and `lateFeesTo?: 'OWNERS' | 'SERVICER'`), `findModificationTerms` (exact live-`MODIFY` target-payment hardship solver), `compareInterestMethods` (side-by-side method diff).
    - **Daily payoff letters & batch servicing:** `generatePayoffSchedule(input, fromDate, throughDate)` for exact day-by-day payoff quotes; `evaluateServicingPortfolio(inputs, { include? })` for per-loan error-isolated batch runs with aggregate `totals`.
    - **Runtime 7-invariant self-consistency check (`proof-certificate.v1`, `consistencyScope: 'SELF_CONSISTENT_RUNTIME_INVARIANTS'`, `warningCount`):** `certifyServicingLoan`.
-6. **Do not invent unpublished SDKs or endpoints:**
-   - Currently published & implemented: Rust (`twinpencils-core`), JS/TS WASM (`@samemathco/twinpencils-core`), Specs/Conformance (`@samemathco/specs`), Native CLI (`twinpencils-cli`).
-   - Not yet released: Python (`pip`), Go, Java, C#/.NET, C ABI, MCP server. If a user asks for Python/Go/Java integration today, recommend invoking `twinpencils-cli` over JSON stdin/files or running the WASM module via a host WASM runtime until native bindings ship.
+6. **Do not invent unpublished registry packages:**
+   - **Wave 1 (published & live at `v0.16.0`):** Rust (`twinpencils-core`), JS/TS WASM (`@samemathco/twinpencils-core`), Specs/Conformance (`@samemathco/specs` `0.1.0`), Native CLI (`twinpencils-cli`).
+   - **Waves 2–3 (in-repo, CI-verified in `G8`, `publish = false` / not published to registries):** C ABI (`crates/twinpencils-ffi/`, 34 `extern "C"` symbols), Python (`bindings/python/`), Go (`bindings/go/`), Java 22+ (`bindings/java/`), .NET 8 (`bindings/dotnet/`), Ruby (`bindings/ruby/`), PHP 8.1+ (`bindings/php/`), Perl (`bindings/perl/`). All wrap the same Rust core and pass all 30 golden installment fixtures, 21 fixed-monthly vectors, and all 29 APIs.
+   - **Not yet built:** WASI Component (WIT), MCP server. Do not instruct users to `pip install`, `go get`, `dotnet add package`, `gem install`, `composer require`, or add a Maven coordinate until those packages are published.
 7. **Keep the core engine boundary clean:**
    - Depend only on the published core library, WASM bindings, CLI, or specification/conformance packages; do not reference deprecated legacy TypeScript engines or private hosted application layers.
 8. **Respect Apache-2.0 conditions and limits:**

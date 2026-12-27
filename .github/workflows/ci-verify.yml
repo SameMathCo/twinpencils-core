@@ -430,3 +430,32 @@ jobs:
         env:
           TWINPENCILS_LIB_PATH: ${{ github.workspace }}/target/ffi-dist/release/libtwinpencils_ffi.so
         run: dotnet test bindings/dotnet/TwinPencils.sln --verbosity normal
+
+      - name: Setup Ruby 3.3 (for stdlib Fiddle SDK)
+        uses: ruby/setup-ruby@34b365e1e32b15356c6b9ac5c747c8bcfc9ffd5b # v1.353.0
+        with:
+          ruby-version: "3.3"
+
+      - name: Run Ruby Fiddle SDK conformance suite (zero external gems)
+        env:
+          TWINPENCILS_LIB_PATH: ${{ github.workspace }}/target/ffi-dist/release/libtwinpencils_ffi.so
+        run: ruby -Ibindings/ruby/lib bindings/ruby/test/conformance_test.rb
+
+      - name: Setup PHP 8.3 with ext-ffi
+        uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
+        with:
+          php-version: "8.3"
+          extensions: ffi
+
+      - name: Run PHP ext-ffi SDK conformance suite (zero runtime deps)
+        env:
+          TWINPENCILS_LIB_PATH: ${{ github.workspace }}/target/ffi-dist/release/libtwinpencils_ffi.so
+        run: php -d ffi.enable=1 bindings/php/tests/conformance_test.php
+
+      - name: Install libffi-platypus-perl and run Perl FFI::Platypus conformance suite
+        env:
+          TWINPENCILS_LIB_PATH: ${{ github.workspace }}/target/ffi-dist/release/libtwinpencils_ffi.so
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libffi-platypus-perl
+          prove -v -Ibindings/perl/lib bindings/perl/t/conformance.t

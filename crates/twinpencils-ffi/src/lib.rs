@@ -875,6 +875,349 @@ pub unsafe extern "C" fn twinpencils_find_modification_terms_json(
     })
 }
 
+// =============================================================================
+// 10. Pointer-ABI Dispatch Helpers (2 additive symbols; ABI v1 compatible)
+// =============================================================================
+
+fn obj_req<'a>(obj: &'a serde_json::Map<String, Value>, key: &str) -> Result<&'a Value, FfiErr> {
+    obj.get(key)
+        .ok_or_else(|| FfiErr::invalid_json(format!("Missing required argument `{}`", key)))
+}
+
+fn obj_req_str<'a>(obj: &'a serde_json::Map<String, Value>, key: &str) -> Result<&'a str, FfiErr> {
+    obj_req(obj, key)?
+        .as_str()
+        .ok_or_else(|| FfiErr::invalid_json(format!("Argument `{}` must be a string", key)))
+}
+
+fn obj_req_i64(obj: &serde_json::Map<String, Value>, key: &str) -> Result<i64, FfiErr> {
+    obj_req(obj, key)?
+        .as_i64()
+        .ok_or_else(|| FfiErr::invalid_json(format!("Argument `{}` must be an integer (i64)", key)))
+}
+
+fn obj_opt_i64(obj: &serde_json::Map<String, Value>, key: &str) -> Result<Option<i64>, FfiErr> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_i64()
+            .map(Some)
+            .ok_or_else(|| FfiErr::invalid_json(format!("Argument `{}` must be an integer (i64) or null", key))),
+    }
+}
+
+fn obj_req_u32(obj: &serde_json::Map<String, Value>, key: &str) -> Result<u32, FfiErr> {
+    let n = obj_req(obj, key)?
+        .as_u64()
+        .ok_or_else(|| FfiErr::invalid_json(format!("Argument `{}` must be a non-negative integer (u32)", key)))?;
+    u32::try_from(n)
+        .map_err(|_| FfiErr::engine(format!("Argument `{}` out of u32 range", key)))
+}
+
+fn obj_opt_f64(obj: &serde_json::Map<String, Value>, key: &str) -> Result<Option<f64>, FfiErr> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let f = v
+                .as_f64()
+                .ok_or_else(|| FfiErr::invalid_json(format!("Argument `{}` must be a finite number or null", key)))?;
+            if !f.is_finite() {
+                return Err(FfiErr::engine(format!("Argument `{}` must be finite", key)));
+            }
+            Ok(Some(f))
+        }
+    }
+}
+
+macro_rules! parse_val {
+    ($v:expr) => {
+        serde_json::from_value($v.clone()).map_err(FfiErr::invalid_json)
+    };
+}
+
+fn dispatch_op_json(op: &str, args: &Value) -> Result<String, FfiErr> {
+    let empty_map = serde_json::Map::new();
+    let obj = match args {
+        Value::Object(m) => m,
+        Value::Null if op == "core_version" => &empty_map,
+        _ => {
+            return Err(FfiErr::invalid_json(
+                "args_json must be a JSON object",
+            ))
+        }
+    };
+
+    match op {
+        "core_version" => Ok(format!("twinpencils-core {} (Rust/FFI)", env!("CARGO_PKG_VERSION"))),
+        "calculate_fixed_monthly_json" => {
+            let req = obj_req(obj, "request")?;
+            to_json!(&calculate_fixed_monthly_value(req))
+        }
+        "calculate_loan_schedule_json" => {
+            let start_s = obj_req_str(obj, "startDate")?;
+            let start = Ymd::parse(start_s).ok_or_else(|| FfiErr::engine("Invalid startDate"))?;
+            let p = obj_req_i64(obj, "principalCents")?;
+            let bps = obj_req_i64(obj, "annualRateBps")?;
+            let term = obj_req_u32(obj, "termMonths")?;
+            let rate_pct = obj_opt_f64(obj, "annualRatePct")?;
+            let sched = try_build_fixed_monthly_schedule_with_rate_pct(start, p, bps, rate_pct, term)
+                .map_err(FfiErr::engine)?;
+            to_json!(&sched)
+        }
+        "validate_transaction_log_json" => {
+            let log = obj_req(obj, "log")?;
+            let catalog = obj_req(obj, "catalog")?;
+            to_json!(&validate_transaction_log(log, catalog))
+        }
+        "verify_loan_json" => {
+            let case = obj_req(obj, "case")?;
+            let as_of = obj_req_str(obj, "asOf")?;
+            let out = verify_loan_value(case, as_of).map_err(FfiErr::engine)?;
+            to_json!(&out)
+        }
+        "verify_portfolio_json" => {
+            let cases: Vec<Value> = parse_val!(obj_req(obj, "cases")?)?;
+            let as_of = obj_req_str(obj, "asOf")?;
+            let out = verify_portfolio_values(&cases, as_of).map_err(FfiErr::engine)?;
+            to_json!(&out)
+        }
+        "explain_loan_differences_json" => {
+            let case = obj_req(obj, "case")?;
+            let as_of = obj_req_str(obj, "asOf")?;
+            let out = explain_loan_differences_value(case, as_of).map_err(FfiErr::engine)?;
+            to_json!(&out)
+        }
+        "explain_portfolio_differences_json" => {
+            let cases: Vec<Value> = parse_val!(obj_req(obj, "cases")?)?;
+            let as_of = obj_req_str(obj, "asOf")?;
+            let out = explain_portfolio_differences_values(&cases, as_of).map_err(FfiErr::engine)?;
+            to_json!(&out)
+        }
+        "replay_fee_ledger_json" => {
+            let input: FeeLedgerInput = parse_val!(obj_req(obj, "input")?)?;
+            to_json!(&replay_fee_ledger(&input))
+        }
+        "compare_fee_ledger_json" => {
+            let result = obj_req(obj, "result")?;
+            let statement: Option<ServicerFeeStatement> = match obj.get("statement") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(parse_val!(v)?),
+            };
+            to_json!(&compare_fee_ledger(result, statement.as_ref()))
+        }
+        "compare_calendars_json" => {
+            let start_s = obj_req_str(obj, "startDate")?;
+            let end_s = obj_req_str(obj, "endDate")?;
+            let p = obj_req_i64(obj, "principalCents")?;
+            let bps = obj_req_i64(obj, "annualRateBps")?;
+            let mode: RoundingMode = match obj.get("roundingMode") {
+                None | Some(Value::Null) => RoundingMode::RoundHalfUp,
+                Some(v) => parse_val!(v)?,
+            };
+            let rate_pct = obj_opt_f64(obj, "annualRatePct")?;
+            let out = compare_calendars_with_rate_pct(start_s, end_s, p, bps, rate_pct, mode)
+                .map_err(FfiErr::engine)?;
+            to_json!(&out)
+        }
+        "check_calendar_additivity_json" => {
+            let s = obj_req_str(obj, "startDate")?;
+            let m = obj_req_str(obj, "midDate")?;
+            let e = obj_req_str(obj, "endDate")?;
+            let out = check_calendar_additivity(s, m, e).map_err(FfiErr::engine)?;
+            to_json!(&out)
+        }
+        "calculate_payoff_quote_json" => {
+            let p = obj_req_i64(obj, "principalCents")?;
+            let bps = obj_req_i64(obj, "annualRateBps")?;
+            let lp = obj_req_str(obj, "lastPaymentDate")?;
+            let po = obj_req_str(obj, "payoffDate")?;
+            let conv: DayCountConvention = match obj.get("convention") {
+                None | Some(Value::Null) => DayCountConvention::Actual365,
+                Some(v) => parse_val!(v)?,
+            };
+            let mode: RoundingMode = match obj.get("roundingMode") {
+                None | Some(Value::Null) => RoundingMode::RoundHalfUp,
+                Some(v) => parse_val!(v)?,
+            };
+            let fees = obj_opt_i64(obj, "unpaidFeesCents")?.unwrap_or(0);
+            let rate_pct = obj_opt_f64(obj, "annualRatePct")?;
+            let out = calculate_payoff_quote_with_rate_pct(p, bps, rate_pct, lp, po, conv, mode, fees)
+                .map_err(FfiErr::engine)?;
+            to_json!(&out)
+        }
+        "compare_rounding_modes_json" => {
+            let dec = obj_req_str(obj, "inputDecimal")?;
+            let decimals = match obj.get("decimals") {
+                None | Some(Value::Null) => 2,
+                Some(_) => obj_req_u32(obj, "decimals")?,
+            };
+            let out = compare_all_rounding_modes(dec, decimals).map_err(FfiErr::engine)?;
+            to_json!(&out)
+        }
+        "simulate_rounding_lifecycle_json" => {
+            let input: RoundingSimulationInput = parse_val!(obj_req(obj, "input")?)?;
+            let out = simulate_rounding_lifecycle(&input).map_err(FfiErr::engine)?;
+            to_json!(&out)
+        }
+        "infer_rounding_policy_json" => {
+            let p = obj_req_i64(obj, "principalCents")?;
+            let bps = obj_req_i64(obj, "annualRateBps")?;
+            let term = obj_req_u32(obj, "termMonths")?;
+            let obs: Vec<i64> = parse_val!(obj_req(obj, "observedInterestCents")?)?;
+            let rate_pct = obj_opt_f64(obj, "annualRatePct")?;
+            let cp = obj_opt_i64(obj, "contractPaymentCents")?;
+            let out = infer_rounding_policy_with_options(p, bps, rate_pct, term, &obs, cp)
+                .map_err(FfiErr::engine)?;
+            to_json!(&out)
+        }
+        "evaluate_payment_timing_json" => {
+            let input: TimingEvaluationInput = parse_val!(obj_req(obj, "input")?)?;
+            let out = evaluate_payment_timing(&input).map_err(FfiErr::engine)?;
+            to_json!(&out)
+        }
+        "infer_payment_timing_json" => {
+            let input: TimingEvaluationInput = parse_val!(obj_req(obj, "input")?)?;
+            let obs = obj_req_i64(obj, "observedInterestCents")?;
+            let out = infer_payment_timing_rule(&input, obs).map_err(FfiErr::engine)?;
+            to_json!(&out)
+        }
+        "replay_dsi_loan_json" => {
+            let input: DsiInput = parse_val!(obj_req(obj, "input")?)?;
+            let out = replay_dsi_loan(&input).map_err(FfiErr::engine)?;
+            to_json!(&out)
+        }
+        "evaluate_dsi_three_view_json" => {
+            let input: DsiReamortInput = parse_val!(obj_req(obj, "input")?)?;
+            let out = evaluate_dsi_three_view(&input).map_err(FfiErr::engine)?;
+            to_json!(&out)
+        }
+        "evaluate_servicing_loan_json" => {
+            let val = obj_req(obj, "input")?;
+            let lid = loan_id_from_value(val, "loan");
+            let input: ServicingLoanInput =
+                diagnose_json_value_error(val, lid).map_err(FfiErr::invalid_json)?;
+            let out = evaluate_servicing_loan(&input).map_err(FfiErr::engine)?;
+            to_json!(&out)
+        }
+        "certify_servicing_loan_json" => {
+            let val = obj_req(obj, "input")?;
+            let lid = loan_id_from_value(val, "loan");
+            let input: ServicingLoanInput =
+                diagnose_json_value_error(val, lid).map_err(FfiErr::invalid_json)?;
+            let out = certify_servicing_loan(&input).map_err(FfiErr::engine)?;
+            to_json!(&out)
+        }
+        "generate_payoff_schedule_json" => {
+            let val = obj_req(obj, "input")?;
+            let from_s = obj_req_str(obj, "fromDate")?;
+            let through_s = obj_req_str(obj, "throughDate")?;
+            let lid = loan_id_from_value(val, "loan");
+            let input: ServicingLoanInput =
+                diagnose_json_value_error(val, lid).map_err(FfiErr::invalid_json)?;
+            let out = generate_payoff_schedule(&input, from_s, through_s).map_err(FfiErr::engine)?;
+            to_json!(&out)
+        }
+        "evaluate_servicing_portfolio_json" => {
+            let vals: Vec<Value> = parse_val!(obj_req(obj, "inputs")?)?;
+            let opts: Option<ServicingPortfolioOptions> = match obj.get("options") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(parse_val!(v)?),
+            };
+            to_json!(&evaluate_servicing_portfolio_values(&vals, opts.as_ref()))
+        }
+        "compare_interest_methods_json" => {
+            let input_val = obj_req(obj, "input")?;
+            let input_s = serde_json::to_string(input_val).map_err(FfiErr::invalid_json)?;
+            let out = compare_interest_methods_from_json(&input_s).map_err(FfiErr::engine)?;
+            to_json!(&out)
+        }
+        "month_end_totals_json" => {
+            let val = obj_req(obj, "input")?;
+            let input: MonthEndTotalsInput =
+                diagnose_json_value_error(val, "monthEndTotals").map_err(FfiErr::invalid_json)?;
+            let out = month_end_totals(&input).map_err(FfiErr::engine)?;
+            to_json!(&out)
+        }
+        "month_end_portfolio_totals_json" => {
+            let input: MonthEndPortfolioTotalsInput = parse_val!(obj_req(obj, "input")?)?;
+            let out = month_end_portfolio_totals(&input).map_err(FfiErr::engine)?;
+            to_json!(&out)
+        }
+        "split_between_owners_json" => {
+            let input: SplitBetweenOwnersInput = parse_val!(obj_req(obj, "input")?)?;
+            let out = split_between_owners(&input).map_err(FfiErr::engine)?;
+            to_json!(&out)
+        }
+        "find_modification_terms_json" => {
+            let val = obj_req(obj, "input")?;
+            let input: FindModificationTermsInput =
+                diagnose_json_value_error(val, "findModificationTerms").map_err(FfiErr::invalid_json)?;
+            let out = find_modification_terms(&input).map_err(FfiErr::engine)?;
+            to_json!(&out)
+        }
+        _ => Err(FfiErr::engine(format!("Unknown twinpencils_call_json operation `{}`", op))),
+    }
+}
+
+/// Pointer-ABI dispatcher for dynamic-language FFIs (Ruby Fiddle, Perl FFI::Platypus, PHP ext-ffi).
+/// Writes the resulting `TwinPencilsResult` into `*out_result` and returns `out_result->status`.
+///
+/// # Safety
+/// `out_result` must either be NULL (returns `TWINPENCILS_ERR_NULL_POINTER`) or point to a valid,
+/// properly aligned, writable `TwinPencilsResult`. String arguments must uphold the `(ptr, len)`
+/// contract documented in `twinpencils_ffi.h`.
+#[no_mangle]
+pub unsafe extern "C" fn twinpencils_call_json(
+    op_ptr: *const u8,
+    op_len: usize,
+    args_json_ptr: *const u8,
+    args_json_len: usize,
+    out_result: *mut TwinPencilsResult,
+) -> i32 {
+    if out_result.is_null() {
+        return TWINPENCILS_ERR_NULL_POINTER;
+    }
+    let res = ffi_guard(|| {
+        let op = read_utf8_arg(op_ptr, op_len, "op")?;
+        let args_s = read_utf8_arg(args_json_ptr, args_json_len, "args_json")?;
+        let args: Value = if args_s.trim().is_empty() {
+            Value::Object(serde_json::Map::new())
+        } else {
+            parse_json_value(args_s)?
+        };
+        dispatch_op_json(op, &args)
+    });
+    let status = res.status;
+    ptr::write(out_result, res);
+    status
+}
+
+/// Frees buffers owned by `*result` and zeroes all fields. Safe no-op if `result` is NULL.
+///
+/// # Safety
+/// When non-NULL, `result` must point to a valid, writable `TwinPencilsResult` whose `data` and
+/// `error` fields are either NULL or unfreed allocations previously produced by this library.
+#[no_mangle]
+pub unsafe extern "C" fn twinpencils_result_clear(result: *mut TwinPencilsResult) {
+    if result.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let owned = ptr::read(result);
+        twinpencils_result_free(owned);
+        ptr::write(
+            result,
+            TwinPencilsResult {
+                status: 0,
+                data: ptr::null_mut(),
+                data_len: 0,
+                error: ptr::null_mut(),
+                error_len: 0,
+            },
+        );
+    }));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1141,6 +1484,55 @@ mod tests {
             .collect();
         for h in handles {
             h.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn pointer_abi_dispatch_and_clear_work() {
+        unsafe {
+            assert_eq!(
+                twinpencils_call_json(b"core_version".as_ptr(), 12, ptr::null(), 0, ptr::null_mut()),
+                TWINPENCILS_ERR_NULL_POINTER
+            );
+            twinpencils_result_clear(ptr::null_mut());
+
+            let mut out = TwinPencilsResult {
+                status: 0,
+                data: ptr::null_mut(),
+                data_len: 0,
+                error: ptr::null_mut(),
+                error_len: 0,
+            };
+            assert_eq!(
+                twinpencils_call_json(b"core_version".as_ptr(), 12, ptr::null(), 0, &mut out),
+                TWINPENCILS_OK
+            );
+            let ver = CStr::from_ptr(out.data).to_str().unwrap().to_string();
+            assert!(ver.contains("Rust/FFI"));
+            twinpencils_result_clear(&mut out);
+            assert!(out.data.is_null() && out.error.is_null() && out.status == 0);
+
+            let args = r#"{"startDate":"2025-01-01","principalCents":1200000,"annualRateBps":1200,"termMonths":12}"#;
+            assert_eq!(
+                twinpencils_call_json(
+                    b"calculate_loan_schedule_json".as_ptr(),
+                    28,
+                    args.as_ptr(),
+                    args.len(),
+                    &mut out
+                ),
+                TWINPENCILS_OK
+            );
+            let v: Value = serde_json::from_str(CStr::from_ptr(out.data).to_str().unwrap()).unwrap();
+            assert_eq!(v["regularPaymentCents"], 106_619);
+            twinpencils_result_clear(&mut out);
+
+            assert_eq!(
+                twinpencils_call_json(b"unknown_op".as_ptr(), 10, ptr::null(), 0, &mut out),
+                TWINPENCILS_ERR_ENGINE
+            );
+            assert!(out.data.is_null() && !out.error.is_null());
+            twinpencils_result_clear(&mut out);
         }
     }
 }

@@ -17,7 +17,7 @@
     2. `verify::{verify_loan, verify_portfolio, reconstruct_loan, explain_loan_differences, explain_portfolio_differences}` accept/emit USD dollar `f64` values for compatibility with portfolio variance reports, strictly validating whole-cent inputs via `usd_to_cents` before running all math in exact integer cents.
 - **What it is NOT:**
   - Not third-party legal/regulatory certification; synthetic product rules (`synthetic-relief.v1`, `synthetic-locked.v1`) are reference conformance profiles.
-  - Does NOT yet include released native Python (PyO3/PyPI), Go, Java, .NET, C ABI, PHP, Perl, Ruby, or MCP server packages (see Section 8).
+  - Wave 1 is live on crates.io & npm (`v0.16.0`); Waves 2–3 (`crates/twinpencils-ffi` + `bindings/{python,go,java,dotnet,ruby,php,perl}/`) are **in-repo and CI-verified (`G8`) but unpublished** (`publish = false`). WASI and MCP server packages are not yet built (see Section 8).
   - Any older legacy TypeScript reference engines are retired and excluded from public core distribution.
 
 ---

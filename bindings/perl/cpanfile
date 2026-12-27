@@ -1,0 +1,5 @@
+requires 'FFI::Platypus', '>= 1.00';
+requires 'JSON::PP';
+on test => sub {
+    requires 'Test::More';
+};

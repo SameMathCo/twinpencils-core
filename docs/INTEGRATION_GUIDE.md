@@ -10,11 +10,12 @@ All TwinPencils Core distributions compile from a single deterministic Rust crat
 
 ```
 crates/twinpencils-core (Rust, exact i128 + BigUint, deps: serde + serde_json)
-  ├── crates.io:   twinpencils-core (native Rust library)
-  ├── npm:         @samemathco/twinpencils-core (via crates/twinpencils-wasm, ~3.9 MiB raw / ~938 KiB gzipped WASM)
-  ├── npm:         @samemathco/specs (draft-07 JSON Schemas, 51 conformance vectors, 43 golden servicing loans, comparator)
-  ├── crates.io:   twinpencils-cli (native binary for conformance, eval-log, calculate, benchmark)
-  └── Planned:     C ABI (twinpencils-ffi), PyPI (Python), WASI Component (WIT), Go, Java, .NET, PHP, Perl, Ruby, MCP
+  ├── crates.io:   twinpencils-core (Wave 1 live, v0.16.0 — native Rust library)
+  ├── npm:         @samemathco/twinpencils-core (Wave 1 live, v0.16.0 — via crates/twinpencils-wasm, ~3.9 MiB raw / ~938 KiB gzipped WASM)
+  ├── npm:         @samemathco/specs (Wave 1 live, v0.1.0 — draft-07 JSON Schemas, 51 conformance vectors, 43 golden servicing loans, comparator)
+  ├── crates.io:   twinpencils-cli (Wave 1 live, v0.16.0 — native binary for conformance, eval-log, calculate, benchmark)
+  ├── In-repo (unpublished, CI G8): crates/twinpencils-ffi (ABI v1, 34 extern "C" symbols), bindings/python (ctypes), bindings/go (cgo), bindings/java (FFM 22+), bindings/dotnet (P/Invoke net8.0), bindings/ruby (Fiddle), bindings/php (ext-ffi), bindings/perl (FFI::Platypus)
+  └── Planned:     Registry publication for Waves 2–3, WASI Component (WIT), MCP server
 ```
 
 ---
