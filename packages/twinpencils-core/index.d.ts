@@ -2278,5 +2278,159 @@ export declare function evaluateArmSchedule(input: ArmScheduleInput): ArmSchedul
 export declare function evaluateBuydownSchedule(input: BuydownScheduleInput): BuydownScheduleReport;
 export declare function certifyMortgageServicing(input: MortgageCertificationInput): MortgageCertificationReport;
 
+// --- Phase C: Revolving Credit, Credit Cards & HELOCs ---
+
+export type RevolvingBalanceMethod =
+  | 'AVERAGE_DAILY_BALANCE'
+  | 'DAILY_BALANCE'
+  | 'ADJUSTED_BALANCE'
+  | 'PREVIOUS_BALANCE';
+
+export type RevolvingBucketKind = 'PURCHASE' | 'CASH_ADVANCE' | 'BALANCE_TRANSFER' | 'PROMO';
+export type RevolvingTxKind = 'CHARGE' | 'PAYMENT' | 'FEE' | 'CREDIT';
+
+export interface RevolvingBucketInput {
+  id: string;
+  kind?: RevolvingBucketKind;
+  openingBalanceCents?: number;
+  annualRateBps?: number;
+  annualRatePct?: number | null;
+  graceEligible?: boolean | null;
+}
+
+export interface RevolvingTransaction {
+  date: string;
+  kind: RevolvingTxKind;
+  amountCents: number;
+  bucketId?: string | null;
+}
+
+export interface RevolvingCycleInput {
+  cycleStartDate: string;
+  cycleEndDate: string;
+  balanceMethod?: RevolvingBalanceMethod;
+  yearBasisDays?: number | null;
+  creditLimitCents?: number | null;
+  priorStatementBalanceCents?: number;
+  priorMinPaymentDueCents?: number;
+  priorStatementPaidInFull?: boolean;
+  minPaymentFloorCents?: number | null;
+  minPaymentPctBps?: number | null;
+  roundingMode?: RoundingMode;
+  buckets: RevolvingBucketInput[];
+  transactions?: RevolvingTransaction[];
+}
+
+export interface RevolvingBucketResult {
+  id: string;
+  kind: RevolvingBucketKind;
+  annualRateBps: number;
+  graceEligible: boolean;
+  graceApplied: boolean;
+  openingBalanceCents: number;
+  chargesCents: number;
+  feesCents: number;
+  creditsCents: number;
+  paymentsMinimumCents: number;
+  paymentsExcessCents: number;
+  totalPaymentsCents: number;
+  averageDailyBalanceCents: number;
+  interestCents: number;
+  closingBalanceCents: number;
+}
+
+export interface RevolvingCycleReport {
+  cycleStartDate: string;
+  cycleEndDate: string;
+  cycleDays: number;
+  balanceMethod: RevolvingBalanceMethod;
+  gracePeriodSatisfied: boolean;
+  trailingInterestActive: boolean;
+  openingTotalCents: number;
+  totalChargesCents: number;
+  totalFeesCents: number;
+  totalCreditsCents: number;
+  totalPaymentsCents: number;
+  minimumPaymentAllocatedCents: number;
+  excessPaymentAllocatedCents: number;
+  totalInterestCents: number;
+  closingTotalCents: number;
+  newMinimumPaymentDueCents: number;
+  lateFeeTriggered: boolean;
+  overLimit: boolean;
+  buckets: RevolvingBucketResult[];
+}
+
+export interface HelocDraw {
+  period: number;
+  amountCents: number;
+}
+
+export interface HelocRateReset {
+  effectivePeriod: number;
+  annualRateBps?: number;
+  annualRatePct?: number | null;
+}
+
+export interface HelocScheduleInput {
+  startDate: string;
+  creditLimitCents: number;
+  openingBalanceCents?: number;
+  drawMonths: number;
+  repaymentMonths: number;
+  annualRateBps?: number;
+  annualRatePct?: number | null;
+  drawMinPctBps?: number | null;
+  draws?: HelocDraw[];
+  rateResets?: HelocRateReset[];
+  roundingMode?: RoundingMode;
+}
+
+export interface HelocPeriodRow {
+  period: number;
+  dueDate: string;
+  phase: string;
+  annualRateBps: number;
+  openingBalanceCents: number;
+  drawCents: number;
+  interestCents: number;
+  principalCents: number;
+  paymentCents: number;
+  closingBalanceCents: number;
+}
+
+export interface HelocScheduleReport {
+  creditLimitCents: number;
+  drawMonths: number;
+  repaymentMonths: number;
+  peakBalanceCents: number;
+  balanceAtRepaymentStartCents: number;
+  totalDrawsCents: number;
+  totalInterestCents: number;
+  totalPaymentCents: number;
+  periods: HelocPeriodRow[];
+}
+
+export interface RevolvingInvariantCheck {
+  id: string;
+  passed: boolean;
+  detail: string;
+}
+
+export interface RevolvingCertificationInput {
+  cycle?: RevolvingCycleInput | null;
+  heloc?: HelocScheduleInput | null;
+}
+
+export interface RevolvingCertificationReport {
+  status: string;
+  allInvariantsProved: boolean;
+  invariants: RevolvingInvariantCheck[];
+}
+
+export declare function evaluateRevolvingCycle(input: RevolvingCycleInput): RevolvingCycleReport;
+export declare function evaluateHelocSchedule(input: HelocScheduleInput): HelocScheduleReport;
+export declare function certifyRevolvingAccount(input: RevolvingCertificationInput): RevolvingCertificationReport;
+
 export declare const BUILT_IN_FEE_CATALOG: readonly FeeRuleDefinition[];
 export declare function mergeFeeRules(overrides?: FeeRuleDefinition[]): FeeRuleDefinition[];

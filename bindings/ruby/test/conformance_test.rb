@@ -183,6 +183,19 @@ class TwinPencilsConformanceTest < Minitest::Test
     }
     assert_equal 0, TwinPencils.evaluate_buydown_schedule(bd_in)["endingSubsidyBalanceCents"]
     assert_equal "CERTIFIED", TwinPencils.certify_mortgage_servicing({ "escrow" => esc_in, "buydown" => bd_in })["status"]
+
+    # Phase C revolving credit & HELOC
+    rev_in = {
+      "cycleStartDate" => "2026-01-01", "cycleEndDate" => "2026-01-30",
+      "priorStatementBalanceCents" => 100_000, "priorMinPaymentDueCents" => 5_000,
+      "buckets" => [
+        { "id" => "p", "kind" => "PURCHASE", "openingBalanceCents" => 100_000, "annualRateBps" => 1_800 },
+        { "id" => "c", "kind" => "CASH_ADVANCE", "openingBalanceCents" => 50_000, "annualRateBps" => 2_800 }
+      ],
+      "transactions" => [{ "date" => "2026-01-01", "kind" => "PAYMENT", "amountCents" => 50_000 }]
+    }
+    assert_equal 45_000, TwinPencils.evaluate_revolving_cycle(rev_in)["excessPaymentAllocatedCents"]
+    assert_equal "CERTIFIED", TwinPencils.certify_revolving_account({ "cycle" => rev_in })["status"]
   end
 
   def test_negative_and_adversarial_guards

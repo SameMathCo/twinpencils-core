@@ -221,6 +221,17 @@ TwinPencilsResult twinpencils_certify_mortgage_servicing_json(
     const uint8_t *input_ptr, size_t input_len
 );
 
+/* 9d. Revolving Credit, Credit Cards & HELOCs (3 additive symbols; ABI v1 compatible) */
+TwinPencilsResult twinpencils_evaluate_revolving_cycle_json(
+    const uint8_t *input_ptr, size_t input_len
+);
+TwinPencilsResult twinpencils_evaluate_heloc_schedule_json(
+    const uint8_t *input_ptr, size_t input_len
+);
+TwinPencilsResult twinpencils_certify_revolving_account_json(
+    const uint8_t *input_ptr, size_t input_len
+);
+
 /* 10. Pointer-ABI Dispatch Helpers (2 additive symbols; ABI v1 compatible)
  * Intended for dynamic-language FFIs (Ruby Fiddle, Perl FFI::Platypus, PHP ext-ffi)
  * where passing struct pointers is more portable than returning structs by value.

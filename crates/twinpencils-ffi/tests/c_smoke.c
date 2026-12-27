@@ -177,6 +177,12 @@ int main(void) {
     assert(bd_r.status == TWINPENCILS_OK && bd_r.data != NULL && strstr(bd_r.data, "\"endingSubsidyBalanceCents\":0") != NULL);
     twinpencils_result_free(bd_r);
 
+    /* 9. Phase C revolving credit & HELOC */
+    const char *rev_in = "{\"cycleStartDate\":\"2026-01-01\",\"cycleEndDate\":\"2026-01-30\",\"priorStatementBalanceCents\":100000,\"priorMinPaymentDueCents\":5000,\"buckets\":[{\"id\":\"p\",\"kind\":\"PURCHASE\",\"openingBalanceCents\":100000,\"annualRateBps\":1800},{\"id\":\"c\",\"kind\":\"CASH_ADVANCE\",\"openingBalanceCents\":50000,\"annualRateBps\":2800}],\"transactions\":[{\"date\":\"2026-01-01\",\"kind\":\"PAYMENT\",\"amountCents\":50000}]}";
+    TwinPencilsResult rev_r = twinpencils_evaluate_revolving_cycle_json((const uint8_t *)rev_in, strlen(rev_in));
+    assert(rev_r.status == TWINPENCILS_OK && rev_r.data != NULL && strstr(rev_r.data, "\"excessPaymentAllocatedCents\":45000") != NULL);
+    twinpencils_result_free(rev_r);
+
     printf("PASS c_smoke: all hardened C ABI checks passed\n");
     return 0;
 }

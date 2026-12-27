@@ -373,6 +373,19 @@ module TwinPencils
       call_raw("certify_mortgage_servicing_json", { "input" => normalize_json_arg(input) })
     end
 
+    # 9d. Revolving Credit, Credit Cards & HELOCs (3)
+    def evaluate_revolving_cycle(input)
+      call_raw("evaluate_revolving_cycle_json", { "input" => normalize_json_arg(input) })
+    end
+
+    def evaluate_heloc_schedule(input)
+      call_raw("evaluate_heloc_schedule_json", { "input" => normalize_json_arg(input) })
+    end
+
+    def certify_revolving_account(input)
+      call_raw("certify_revolving_account_json", { "input" => normalize_json_arg(input) })
+    end
+
     private
 
     def normalize_json_arg(value)

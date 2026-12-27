@@ -23,6 +23,10 @@ use twinpencils_core::mortgage::{
     evaluate_buydown_schedule, evaluate_pmi_schedule, ArmScheduleInput, BuydownScheduleInput,
     MortgageCertificationInput, PmiScheduleInput, RespaEscrowInput,
 };
+use twinpencils_core::revolving::{
+    certify_revolving_account, evaluate_heloc_schedule, evaluate_revolving_cycle,
+    HelocScheduleInput, RevolvingCertificationInput, RevolvingCycleInput,
+};
 use twinpencils_core::rounding::{
     compare_all_rounding_modes, infer_rounding_policy_with_options, simulate_rounding_lifecycle,
     RoundingMode, RoundingSimulationInput,
@@ -438,6 +442,27 @@ pub fn evaluate_buydown_schedule_json(input_json: &str) -> Result<String, JsValu
 pub fn certify_mortgage_servicing_json(input_json: &str) -> Result<String, JsValue> {
     let input: MortgageCertificationInput = serde_json::from_str(input_json).map_err(to_js_err)?;
     let out = certify_mortgage_servicing(&input).map_err(to_js_err)?;
+    serde_json::to_string(&out).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn evaluate_revolving_cycle_json(input_json: &str) -> Result<String, JsValue> {
+    let input: RevolvingCycleInput = serde_json::from_str(input_json).map_err(to_js_err)?;
+    let out = evaluate_revolving_cycle(&input).map_err(to_js_err)?;
+    serde_json::to_string(&out).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn evaluate_heloc_schedule_json(input_json: &str) -> Result<String, JsValue> {
+    let input: HelocScheduleInput = serde_json::from_str(input_json).map_err(to_js_err)?;
+    let out = evaluate_heloc_schedule(&input).map_err(to_js_err)?;
+    serde_json::to_string(&out).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn certify_revolving_account_json(input_json: &str) -> Result<String, JsValue> {
+    let input: RevolvingCertificationInput = serde_json::from_str(input_json).map_err(to_js_err)?;
+    let out = certify_revolving_account(&input).map_err(to_js_err)?;
     serde_json::to_string(&out).map_err(to_js_err)
 }
 

@@ -31,7 +31,7 @@ public final class ConformanceMain {
         testAllRemainingCoreApis();
         testNegativeGuards();
         testConcurrency();
-        System.out.println("PASS java-ffm: metadata + 30 installments + 21 fixed-monthly + 37 APIs + guards + 8x20 concurrency");
+        System.out.println("PASS java-ffm: metadata + 30 installments + 21 fixed-monthly + 40 APIs + guards + 8x20 concurrency");
     }
 
     private static void testMetadata() {
@@ -161,6 +161,12 @@ public final class ConformanceMain {
         Map<String, Object> mCert = (Map<String, Object>) parseJson(
                 TwinPencils.certifyMortgageServicingJson("{\"escrow\":" + escIn + ",\"buydown\":" + bdIn + "}"));
         assertEq("CERTIFIED", mCert.get("status"), "mortgage cert status");
+
+        // Phase C revolving credit & HELOC
+        String revIn = "{\"cycleStartDate\":\"2026-01-01\",\"cycleEndDate\":\"2026-01-30\",\"priorStatementBalanceCents\":100000,\"priorMinPaymentDueCents\":5000,\"buckets\":[{\"id\":\"p\",\"kind\":\"PURCHASE\",\"openingBalanceCents\":100000,\"annualRateBps\":1800},{\"id\":\"c\",\"kind\":\"CASH_ADVANCE\",\"openingBalanceCents\":50000,\"annualRateBps\":2800}],\"transactions\":[{\"date\":\"2026-01-01\",\"kind\":\"PAYMENT\",\"amountCents\":50000}]}";
+        Map<String, Object> rCert = (Map<String, Object>) parseJson(
+                TwinPencils.certifyRevolvingAccountJson("{\"cycle\":" + revIn + "}"));
+        assertEq("CERTIFIED", rCert.get("status"), "revolving cert status");
     }
 
     private static void testNegativeGuards() {

@@ -319,4 +319,24 @@ public static class TwinPencilsClient
         byte[] inp = NativeMethods.EncodeUtf8(inputJson, nameof(inputJson));
         return NativeMethods.Consume(NativeMethods.twinpencils_certify_mortgage_servicing_json(inp, (nuint)inp.Length));
     }
+
+    // 9d. Revolving Credit, Credit Cards & HELOCs (3)
+
+    public static string EvaluateRevolvingCycleJson(string inputJson)
+    {
+        byte[] inp = NativeMethods.EncodeUtf8(inputJson, nameof(inputJson));
+        return NativeMethods.Consume(NativeMethods.twinpencils_evaluate_revolving_cycle_json(inp, (nuint)inp.Length));
+    }
+
+    public static string EvaluateHelocScheduleJson(string inputJson)
+    {
+        byte[] inp = NativeMethods.EncodeUtf8(inputJson, nameof(inputJson));
+        return NativeMethods.Consume(NativeMethods.twinpencils_evaluate_heloc_schedule_json(inp, (nuint)inp.Length));
+    }
+
+    public static string CertifyRevolvingAccountJson(string inputJson)
+    {
+        byte[] inp = NativeMethods.EncodeUtf8(inputJson, nameof(inputJson));
+        return NativeMethods.Consume(NativeMethods.twinpencils_certify_revolving_account_json(inp, (nuint)inp.Length));
+    }
 }

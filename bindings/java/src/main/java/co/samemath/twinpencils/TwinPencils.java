@@ -360,4 +360,18 @@ public final class TwinPencils {
     public static String certifyMortgageServicingJson(String inputJson) {
         return call1(NativeLib.get().certifyMortgageServicingJson, inputJson, "input");
     }
+
+    // 9d. Revolving Credit, Credit Cards & HELOCs (3)
+
+    public static String evaluateRevolvingCycleJson(String inputJson) {
+        return call1(NativeLib.get().evaluateRevolvingCycleJson, inputJson, "input");
+    }
+
+    public static String evaluateHelocScheduleJson(String inputJson) {
+        return call1(NativeLib.get().evaluateHelocScheduleJson, inputJson, "input");
+    }
+
+    public static String certifyRevolvingAccountJson(String inputJson) {
+        return call1(NativeLib.get().certifyRevolvingAccountJson, inputJson, "input");
+    }
 }

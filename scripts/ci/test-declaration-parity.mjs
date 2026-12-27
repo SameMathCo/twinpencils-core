@@ -544,6 +544,43 @@ assertObjectMatchesFields(mortCertOut.invariants[0], ifaces.MortgageInvariantChe
 assert.equal(mortCertOut.status, 'CERTIFIED');
 testedFunctions.add('certifyMortgageServicing');
 
+// Phase C revolving credit & HELOC
+const revIn = {
+  cycleStartDate: '2026-01-01',
+  cycleEndDate: '2026-01-30',
+  priorStatementBalanceCents: 100_000,
+  priorMinPaymentDueCents: 5_000,
+  buckets: [
+    { id: 'purch', kind: 'PURCHASE', openingBalanceCents: 100_000, annualRateBps: 1800 },
+    { id: 'cash', kind: 'CASH_ADVANCE', openingBalanceCents: 50_000, annualRateBps: 2800 },
+  ],
+  transactions: [{ date: '2026-01-01', kind: 'PAYMENT', amountCents: 50_000 }],
+};
+const revOut = core.evaluateRevolvingCycle(revIn);
+assertObjectMatchesFields(revOut, ifaces.RevolvingCycleReport.fields, 'evaluateRevolvingCycle');
+assertObjectMatchesFields(revOut.buckets[0], ifaces.RevolvingBucketResult.fields, 'evaluateRevolvingCycle.buckets[0]');
+testedFunctions.add('evaluateRevolvingCycle');
+
+const helocIn = {
+  startDate: '2026-01-01',
+  creditLimitCents: 10_000_000,
+  openingBalanceCents: 2_000_000,
+  drawMonths: 12,
+  repaymentMonths: 60,
+  annualRateBps: 800,
+  draws: [{ period: 6, amountCents: 3_000_000 }],
+};
+const helocOut = core.evaluateHelocSchedule(helocIn);
+assertObjectMatchesFields(helocOut, ifaces.HelocScheduleReport.fields, 'evaluateHelocSchedule');
+assertObjectMatchesFields(helocOut.periods[0], ifaces.HelocPeriodRow.fields, 'evaluateHelocSchedule.periods[0]');
+testedFunctions.add('evaluateHelocSchedule');
+
+const revCertOut = core.certifyRevolvingAccount({ cycle: revIn, heloc: helocIn });
+assertObjectMatchesFields(revCertOut, ifaces.RevolvingCertificationReport.fields, 'certifyRevolvingAccount');
+assertObjectMatchesFields(revCertOut.invariants[0], ifaces.RevolvingInvariantCheck.fields, 'certifyRevolvingAccount.invariants[0]');
+assert.equal(revCertOut.status, 'CERTIFIED');
+testedFunctions.add('certifyRevolvingAccount');
+
 // Issue #57 & #159 CI gate: parse EVERY published string-literal enum from index.d.ts and send EVERY value to the live WASM engine,
 // plus verify omitted optional opening fields and positional TypeError guards!
 const testedEnumTypes = new Set();
@@ -803,6 +840,28 @@ for (const pmiType of parseStringEnum(dts, 'PmiType')) {
   assert.equal(r.pmiType, pmiType);
   enumValuesVerified += 1;
 }
+for (const balanceMethod of parseStringEnum(dts, 'RevolvingBalanceMethod')) {
+  const r = core.evaluateRevolvingCycle({ ...revIn, balanceMethod });
+  assert.equal(r.balanceMethod, balanceMethod);
+  enumValuesVerified += 1;
+}
+for (const kind of parseStringEnum(dts, 'RevolvingBucketKind')) {
+  const r = core.evaluateRevolvingCycle({
+    ...revIn,
+    buckets: [{ id: 'b', kind, openingBalanceCents: 10_000, annualRateBps: 1800 }],
+    transactions: [],
+  });
+  assert.equal(r.buckets[0].kind, kind);
+  enumValuesVerified += 1;
+}
+for (const kind of parseStringEnum(dts, 'RevolvingTxKind')) {
+  const r = core.evaluateRevolvingCycle({
+    ...revIn,
+    transactions: [{ date: '2026-01-05', kind, amountCents: 1000, ...(kind === 'PAYMENT' ? {} : { bucketId: 'purch' }) }],
+  });
+  assert.ok(r.closingTotalCents >= 0);
+  enumValuesVerified += 1;
+}
 // Auto-audit (#159): ensure EVERY string-literal union enum type in index.d.ts is tested against live WASM.
 const outputOnlyEnums = new Set([
   'FixedMonthlyErrorCode',
@@ -846,7 +905,7 @@ assert.throws(
   /annualInterestRate is a fraction: use 0\.12 for 12%/,
 );
 
-assert.equal(testedFunctions.size, 37);
+assert.equal(testedFunctions.size, 40);
 
 console.log(
   JSON.stringify(
