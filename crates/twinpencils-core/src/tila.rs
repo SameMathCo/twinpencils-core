@@ -774,20 +774,11 @@ pub fn calculate_dated_apr(input: &DatedAprInput) -> Result<DatedAprReport, Stri
 mod tests {
     use super::*;
     use serde_json::Value;
-    use std::fs;
-    use std::path::PathBuf;
 
     #[test]
     fn calculate_dated_apr_matches_all_21_appendix_j_examples() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .to_path_buf();
-        let raw = fs::read_to_string(root.join("reference-data/appendix-j.json"))
-            .expect("read reference-data/appendix-j.json");
-        let doc: Value = serde_json::from_str(&raw).unwrap();
+        let raw = include_str!("../tests/fixtures/appendix-j.json");
+        let doc: Value = serde_json::from_str(raw).unwrap();
         let examples = doc["examples"].as_array().unwrap();
         assert_eq!(examples.len(), 21);
 
