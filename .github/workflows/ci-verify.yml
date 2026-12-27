@@ -408,10 +408,18 @@ jobs:
           distribution: temurin
           java-version: "22"
 
-      - name: Run Java 22 FFM SDK conformance suite
+      - name: Run Java 22 FFM SDK conformance suite (zero external deps)
         env:
           TWINPENCILS_LIB_PATH: ${{ github.workspace }}/target/ffi-dist/release/libtwinpencils_ffi.so
-        run: mvn -B -f bindings/java/pom.xml test
+        run: |
+          rm -rf target/java-ffi-classes
+          mkdir -p target/java-ffi-classes
+          javac --release 22 -Xlint:all,-restricted -Werror -d target/java-ffi-classes \
+            bindings/java/src/main/java/co/samemath/twinpencils/*.java \
+            bindings/java/src/test/java/co/samemath/twinpencils/ConformanceMain.java
+          java --enable-native-access=ALL-UNNAMED \
+            -cp target/java-ffi-classes \
+            co.samemath.twinpencils.ConformanceMain
 
       - name: Setup .NET 8 SDK (for P/Invoke SDK)
         uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
