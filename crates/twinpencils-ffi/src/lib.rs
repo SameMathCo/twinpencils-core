@@ -1,6 +1,6 @@
 //! Hardened C ABI (`cdylib` / `staticlib` / `rlib`) boundary for `twinpencils-core` `v0.16.0`.
 //!
-//! Exports 37 `extern "C"` symbols (3 metadata/lifecycle + 32 core APIs matching
+//! Exports 42 `extern "C"` symbols (3 metadata/lifecycle + 37 core APIs matching
 //! `crates/twinpencils-wasm/src/lib.rs` + 2 pointer-ABI dispatch helpers).
 //!
 //! Safety & Security Guarantees:
@@ -34,6 +34,11 @@ use twinpencils_core::fixed_monthly::{
     calculate_fixed_monthly_value, try_build_fixed_monthly_schedule_with_rate_pct,
 };
 use twinpencils_core::formal_proofs::certify_servicing_loan;
+use twinpencils_core::mortgage::{
+    analyze_respa_escrow, certify_mortgage_servicing, evaluate_arm_schedule,
+    evaluate_buydown_schedule, evaluate_pmi_schedule, ArmScheduleInput, BuydownScheduleInput,
+    MortgageCertificationInput, PmiScheduleInput, RespaEscrowInput,
+};
 use twinpencils_core::rounding::{
     compare_all_rounding_modes, infer_rounding_policy_with_options, simulate_rounding_lifecycle,
     RoundingMode, RoundingSimulationInput,
@@ -930,6 +935,85 @@ pub unsafe extern "C" fn twinpencils_calculate_precomputed_rebate_json(
 }
 
 // =============================================================================
+// 9c. Mortgage Servicing (5 additive symbols; ABI v1 compatible)
+// =============================================================================
+
+/// # Safety
+/// Caller must uphold the `(ptr, len)` contract documented in `twinpencils_ffi.h`.
+#[no_mangle]
+pub unsafe extern "C" fn twinpencils_analyze_respa_escrow_json(
+    input_ptr: *const u8,
+    input_len: usize,
+) -> TwinPencilsResult {
+    ffi_guard(|| {
+        let input_s = read_utf8_arg(input_ptr, input_len, "input")?;
+        let input: RespaEscrowInput = parse_json!(input_s)?;
+        let out = analyze_respa_escrow(&input).map_err(FfiErr::engine)?;
+        to_json!(&out)
+    })
+}
+
+/// # Safety
+/// Caller must uphold the `(ptr, len)` contract documented in `twinpencils_ffi.h`.
+#[no_mangle]
+pub unsafe extern "C" fn twinpencils_evaluate_pmi_schedule_json(
+    input_ptr: *const u8,
+    input_len: usize,
+) -> TwinPencilsResult {
+    ffi_guard(|| {
+        let input_s = read_utf8_arg(input_ptr, input_len, "input")?;
+        let input: PmiScheduleInput = parse_json!(input_s)?;
+        let out = evaluate_pmi_schedule(&input).map_err(FfiErr::engine)?;
+        to_json!(&out)
+    })
+}
+
+/// # Safety
+/// Caller must uphold the `(ptr, len)` contract documented in `twinpencils_ffi.h`.
+#[no_mangle]
+pub unsafe extern "C" fn twinpencils_evaluate_arm_schedule_json(
+    input_ptr: *const u8,
+    input_len: usize,
+) -> TwinPencilsResult {
+    ffi_guard(|| {
+        let input_s = read_utf8_arg(input_ptr, input_len, "input")?;
+        let input: ArmScheduleInput = parse_json!(input_s)?;
+        let out = evaluate_arm_schedule(&input).map_err(FfiErr::engine)?;
+        to_json!(&out)
+    })
+}
+
+/// # Safety
+/// Caller must uphold the `(ptr, len)` contract documented in `twinpencils_ffi.h`.
+#[no_mangle]
+pub unsafe extern "C" fn twinpencils_evaluate_buydown_schedule_json(
+    input_ptr: *const u8,
+    input_len: usize,
+) -> TwinPencilsResult {
+    ffi_guard(|| {
+        let input_s = read_utf8_arg(input_ptr, input_len, "input")?;
+        let input: BuydownScheduleInput = parse_json!(input_s)?;
+        let out = evaluate_buydown_schedule(&input).map_err(FfiErr::engine)?;
+        to_json!(&out)
+    })
+}
+
+/// # Safety
+/// Caller must uphold the `(ptr, len)` contract documented in `twinpencils_ffi.h`.
+#[no_mangle]
+pub unsafe extern "C" fn twinpencils_certify_mortgage_servicing_json(
+    input_ptr: *const u8,
+    input_len: usize,
+) -> TwinPencilsResult {
+    ffi_guard(|| {
+        let input_s = read_utf8_arg(input_ptr, input_len, "input")?;
+        let input: MortgageCertificationInput = parse_json!(input_s)?;
+        let out = certify_mortgage_servicing(&input).map_err(FfiErr::engine)?;
+        to_json!(&out)
+    })
+}
+
+// =============================================================================
 // 10. Pointer-ABI Dispatch Helpers (2 additive symbols; ABI v1 compatible)
 // =============================================================================
 
@@ -1222,6 +1306,31 @@ fn dispatch_op_json(op: &str, args: &Value) -> Result<String, FfiErr> {
         "calculate_precomputed_rebate_json" => {
             let input: PrecomputedRebateInput = parse_val!(obj_req(obj, "input")?)?;
             let out = calculate_precomputed_rebate(&input).map_err(FfiErr::engine)?;
+            to_json!(&out)
+        }
+        "analyze_respa_escrow_json" => {
+            let input: RespaEscrowInput = parse_val!(obj_req(obj, "input")?)?;
+            let out = analyze_respa_escrow(&input).map_err(FfiErr::engine)?;
+            to_json!(&out)
+        }
+        "evaluate_pmi_schedule_json" => {
+            let input: PmiScheduleInput = parse_val!(obj_req(obj, "input")?)?;
+            let out = evaluate_pmi_schedule(&input).map_err(FfiErr::engine)?;
+            to_json!(&out)
+        }
+        "evaluate_arm_schedule_json" => {
+            let input: ArmScheduleInput = parse_val!(obj_req(obj, "input")?)?;
+            let out = evaluate_arm_schedule(&input).map_err(FfiErr::engine)?;
+            to_json!(&out)
+        }
+        "evaluate_buydown_schedule_json" => {
+            let input: BuydownScheduleInput = parse_val!(obj_req(obj, "input")?)?;
+            let out = evaluate_buydown_schedule(&input).map_err(FfiErr::engine)?;
+            to_json!(&out)
+        }
+        "certify_mortgage_servicing_json" => {
+            let input: MortgageCertificationInput = parse_val!(obj_req(obj, "input")?)?;
+            let out = certify_mortgage_servicing(&input).map_err(FfiErr::engine)?;
             to_json!(&out)
         }
         _ => Err(FfiErr::engine(format!("Unknown twinpencils_call_json operation `{}`", op))),

@@ -323,3 +323,35 @@ test('E-1 15 U.S.C. 1615(b): RULE_OF_78 emits warning over 61 months and matches
   assert.deepEqual(long78.warnings, ['RULE_OF_78_PROHIBITED_OVER_61_MONTHS']);
   assert.deepEqual([act.earnedInterestCents, act.unearnedRebateCents], [10000, 56185]);
 });
+
+// --- Phase B: Mortgage servicing (H-1..H-4)
+test('H-1 12 CFR 1024.17 aggregate escrow caps cushion at 2 months and flags $50+ surplus', () => {
+  const base = { disbursements: [{ month: 6, amountCents: 180000 }, { month: 12, amountCents: 180000 }] };
+  const exact = tp.analyzeRespaEscrow({ ...base, startingBalanceCents: 60000 });
+  assert.deepEqual([exact.baseMonthlyDepositCents, exact.requiredStartingBalanceCents, exact.shortageCents], [30000, 60000, 0]);
+  const surplus = tp.analyzeRespaEscrow({ ...base, startingBalanceCents: 70000 });
+  assert.equal(surplus.surplusRefundRequired, true);
+  assert.throws(() => tp.analyzeRespaEscrow({ ...base, startingBalanceCents: 60000, cushionMonths: 3 }), /cushionMonths/);
+});
+
+test('H-2 12 U.S.C. 4902 HPA PMI terminates by 78% LTV or midpoint; FHA MIP life-of-loan >90% vs 11yr', () => {
+  const conv = tp.evaluatePmiSchedule({ startDate: '2026-01-01', originalPropertyValueCents: 50000000, originalLoanAmountCents: 45000000, annualRateBps: 650, termMonths: 360, pmiAnnualRateBps: 50 });
+  assert.ok(conv.borrowerRequest80Period < conv.autoTermination78Period && conv.autoTermination78Period < conv.midpointPeriod);
+  const fhaLife = tp.evaluatePmiSchedule({ startDate: '2026-01-01', originalPropertyValueCents: 50000000, originalLoanAmountCents: 48250000, annualRateBps: 600, termMonths: 360, pmiAnnualRateBps: 55, pmiType: 'FHA_MIP' });
+  assert.equal(fhaLife.lifeOfLoanMip, true);
+  const fha11 = tp.evaluatePmiSchedule({ startDate: '2026-01-01', originalPropertyValueCents: 50000000, originalLoanAmountCents: 45000000, annualRateBps: 600, termMonths: 360, pmiAnnualRateBps: 50, pmiType: 'FHA_MIP' });
+  assert.equal(fha11.effectiveAutoTerminationPeriod, 132);
+});
+
+test('H-3 12 CFR 1026.19(b) ARM 5/1/5 caps clamp resets to lifetime ceiling and amortize to zero', () => {
+  const arm = tp.evaluateArmSchedule({ startDate: '2026-01-01', principalCents: 40000000, termMonths: 360, initialAnnualRateBps: 500, fixedPeriods: 60, adjustmentIntervalPeriods: 12, marginBps: 275, indexRatesBps: [{ effectivePeriod: 61, indexBps: 900 }], initialCapBps: 500, periodicCapBps: 100, lifetimeCapBps: 500 });
+  assert.equal(arm.maxRateBps, 1000);
+  assert.equal(arm.periods.at(-1).closingBalanceCents, 0);
+});
+
+test('H-4 temporary 2-1 buydown conserves subsidy escrow to zero and passes certification', () => {
+  const bd = { startDate: '2026-01-01', principalCents: 40000000, termMonths: 360, noteAnnualRateBps: 700, yearlyReductionsBps: [200, 100] };
+  const rep = tp.evaluateBuydownSchedule(bd);
+  assert.equal(rep.endingSubsidyBalanceCents, 0);
+  assert.equal(tp.certifyMortgageServicing({ buydown: bd }).status, 'CERTIFIED');
+});

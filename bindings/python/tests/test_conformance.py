@@ -291,6 +291,55 @@ class TestTwinPencilsConformance(unittest.TestCase):
         )
         self.assertIn("RULE_OF_78_PROHIBITED_OVER_61_MONTHS", reb["warnings"])
 
+        # Phase B mortgage servicing
+        esc_in = {
+            "startingBalanceCents": 60_000,
+            "disbursements": [
+                {"month": 6, "amountCents": 180_000},
+                {"month": 12, "amountCents": 180_000},
+            ],
+        }
+        esc = tp.analyze_respa_escrow(esc_in)
+        self.assertEqual(esc["shortageCents"], 0)
+        pmi_in = {
+            "startDate": "2026-01-01",
+            "originalPropertyValueCents": 50_000_000,
+            "originalLoanAmountCents": 45_000_000,
+            "annualRateBps": 650,
+            "termMonths": 360,
+            "pmiAnnualRateBps": 50,
+        }
+        pmi = tp.evaluate_pmi_schedule(pmi_in)
+        self.assertLess(pmi["borrowerRequest80Period"], pmi["autoTermination78Period"])
+        arm_in = {
+            "startDate": "2026-01-01",
+            "principalCents": 40_000_000,
+            "termMonths": 360,
+            "initialAnnualRateBps": 500,
+            "fixedPeriods": 60,
+            "adjustmentIntervalPeriods": 12,
+            "marginBps": 275,
+            "indexRatesBps": [{"effectivePeriod": 61, "indexBps": 900}],
+            "initialCapBps": 500,
+            "periodicCapBps": 100,
+            "lifetimeCapBps": 500,
+        }
+        arm = tp.evaluate_arm_schedule(arm_in)
+        self.assertEqual(arm["maxRateBps"], 1_000)
+        bd_in = {
+            "startDate": "2026-01-01",
+            "principalCents": 40_000_000,
+            "termMonths": 360,
+            "noteAnnualRateBps": 700,
+            "yearlyReductionsBps": [200, 100],
+        }
+        bd = tp.evaluate_buydown_schedule(bd_in)
+        self.assertEqual(bd["endingSubsidyBalanceCents"], 0)
+        mcert = tp.certify_mortgage_servicing(
+            {"escrow": esc_in, "pmi": pmi_in, "arm": arm_in, "buydown": bd_in}
+        )
+        self.assertEqual(mcert["status"], "CERTIFIED")
+
     def test_negative_and_adversarial_guards(self) -> None:
         # Embedded NUL rejected before FFI call
         with self.assertRaises(tp.InvalidUtf8Error):

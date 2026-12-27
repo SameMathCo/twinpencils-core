@@ -384,6 +384,43 @@ def calculate_precomputed_rebate(rebate_input: JsonLike) -> Any:
     return consume_result(lib, lib.twinpencils_calculate_precomputed_rebate_json(b, n))
 
 
+# 9c. Mortgage Servicing (5)
+
+def analyze_respa_escrow(escrow_input: JsonLike) -> Any:
+    """Run a 12-month RESPA aggregate escrow analysis (12 CFR 1024.17)."""
+    lib = get_lib()
+    b, n = encode_json_arg(escrow_input, "input")
+    return consume_result(lib, lib.twinpencils_analyze_respa_escrow_json(b, n))
+
+
+def evaluate_pmi_schedule(pmi_input: JsonLike) -> Any:
+    """Evaluate HPA PMI cancellation (80%/78%/midpoint) or FHA MIP schedule."""
+    lib = get_lib()
+    b, n = encode_json_arg(pmi_input, "input")
+    return consume_result(lib, lib.twinpencils_evaluate_pmi_schedule_json(b, n))
+
+
+def evaluate_arm_schedule(arm_input: JsonLike) -> Any:
+    """Evaluate an ARM schedule with caps, floor, rounding, and neg-amort recast."""
+    lib = get_lib()
+    b, n = encode_json_arg(arm_input, "input")
+    return consume_result(lib, lib.twinpencils_evaluate_arm_schedule_json(b, n))
+
+
+def evaluate_buydown_schedule(buydown_input: JsonLike) -> Any:
+    """Evaluate a temporary rate buydown (2-1, 3-2-1, 1-0) and subsidy escrow ledger."""
+    lib = get_lib()
+    b, n = encode_json_arg(buydown_input, "input")
+    return consume_result(lib, lib.twinpencils_evaluate_buydown_schedule_json(b, n))
+
+
+def certify_mortgage_servicing(cert_input: JsonLike) -> Any:
+    """Verify conservation and regulatory bounds across mortgage modules."""
+    lib = get_lib()
+    b, n = encode_json_arg(cert_input, "input")
+    return consume_result(lib, lib.twinpencils_certify_mortgage_servicing_json(b, n))
+
+
 __all__: List[str] = [
     "abi_version",
     "max_monetary_cents",
@@ -419,4 +456,9 @@ __all__: List[str] = [
     "calculate_dated_apr",
     "calculate_period_interest",
     "calculate_precomputed_rebate",
+    "analyze_respa_escrow",
+    "evaluate_pmi_schedule",
+    "evaluate_arm_schedule",
+    "evaluate_buydown_schedule",
+    "certify_mortgage_servicing",
 ]

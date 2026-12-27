@@ -166,6 +166,17 @@ int main(void) {
     assert(reb_r.status == TWINPENCILS_OK && reb_r.data != NULL && strstr(reb_r.data, "RULE_OF_78_PROHIBITED_OVER_61_MONTHS") != NULL);
     twinpencils_result_free(reb_r);
 
+    /* 8. Phase B mortgage servicing */
+    const char *esc_in = "{\"startingBalanceCents\":60000,\"disbursements\":[{\"month\":6,\"amountCents\":180000},{\"month\":12,\"amountCents\":180000}]}";
+    TwinPencilsResult esc_r = twinpencils_analyze_respa_escrow_json((const uint8_t *)esc_in, strlen(esc_in));
+    assert(esc_r.status == TWINPENCILS_OK && esc_r.data != NULL && strstr(esc_r.data, "\"shortageCents\":0") != NULL);
+    twinpencils_result_free(esc_r);
+
+    const char *bd_in = "{\"startDate\":\"2026-01-01\",\"principalCents\":40000000,\"termMonths\":360,\"noteAnnualRateBps\":700,\"yearlyReductionsBps\":[200,100]}";
+    TwinPencilsResult bd_r = twinpencils_evaluate_buydown_schedule_json((const uint8_t *)bd_in, strlen(bd_in));
+    assert(bd_r.status == TWINPENCILS_OK && bd_r.data != NULL && strstr(bd_r.data, "\"endingSubsidyBalanceCents\":0") != NULL);
+    twinpencils_result_free(bd_r);
+
     printf("PASS c_smoke: all hardened C ABI checks passed\n");
     return 0;
 }

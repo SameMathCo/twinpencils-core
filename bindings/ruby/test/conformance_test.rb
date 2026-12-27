@@ -167,6 +167,22 @@ class TwinPencilsConformanceTest < Minitest::Test
       "totalMonths" => 72, "elapsedMonths" => 12, "method" => "RULE_OF_78"
     })
     assert_includes reb["warnings"], "RULE_OF_78_PROHIBITED_OVER_61_MONTHS"
+
+    # Phase B mortgage servicing
+    esc_in = {
+      "startingBalanceCents" => 60_000,
+      "disbursements" => [
+        { "month" => 6, "amountCents" => 180_000 },
+        { "month" => 12, "amountCents" => 180_000 }
+      ]
+    }
+    assert_equal 0, TwinPencils.analyze_respa_escrow(esc_in)["shortageCents"]
+    bd_in = {
+      "startDate" => "2026-01-01", "principalCents" => 40_000_000,
+      "termMonths" => 360, "noteAnnualRateBps" => 700, "yearlyReductionsBps" => [200, 100]
+    }
+    assert_equal 0, TwinPencils.evaluate_buydown_schedule(bd_in)["endingSubsidyBalanceCents"]
+    assert_equal "CERTIFIED", TwinPencils.certify_mortgage_servicing({ "escrow" => esc_in, "buydown" => bd_in })["status"]
   end
 
   def test_negative_and_adversarial_guards

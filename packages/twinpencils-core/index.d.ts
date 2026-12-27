@@ -2082,5 +2082,201 @@ export declare function calculateDatedApr(input: DatedAprInput): DatedAprReport;
 export declare function calculatePeriodInterest(input: PeriodInterestInput): PeriodInterestReport;
 export declare function calculatePrecomputedRebate(input: PrecomputedRebateInput): PrecomputedRebateReport;
 
+// --- Phase B: Mortgage Servicing (RESPA Escrow, HPA PMI/MIP, ARM, Buydowns) ---
+
+export interface EscrowDisbursement {
+  month: number;
+  amountCents: number;
+  label?: string;
+}
+
+export interface RespaEscrowInput {
+  startingBalanceCents: number;
+  monthlyDepositCents?: number | null;
+  cushionMonths?: number | null;
+  startMonth?: number | null;
+  disbursements: EscrowDisbursement[];
+  shortageSpreadMonths?: number | null;
+  roundingMode?: RoundingMode;
+}
+
+export interface RespaEscrowMonthRow {
+  step: number;
+  month: number;
+  trialBalanceCents: number;
+  targetBalanceCents: number;
+  openingBalanceCents: number;
+  depositCents: number;
+  disbursementCents: number;
+  endingBalanceCents: number;
+}
+
+export interface RespaEscrowReport {
+  startMonth: number;
+  cushionMonths: number;
+  annualDisbursementsCents: number;
+  baseMonthlyDepositCents: number;
+  targetCushionCents: number;
+  lowestTrialBalanceCents: number;
+  requiredStartingBalanceCents: number;
+  actualStartingBalanceCents: number;
+  varianceCents: number;
+  shortageCents: number;
+  surplusCents: number;
+  deficiencyCents: number;
+  surplusRefundRequired: boolean;
+  shortageMonthlyRecoveryCents: number;
+  recommendedMonthlyPaymentCents: number;
+  months: RespaEscrowMonthRow[];
+}
+
+export type PmiType = 'BORROWER_PAID_CONVENTIONAL' | 'FHA_MIP';
+
+export interface PmiScheduleInput {
+  startDate: string;
+  originalPropertyValueCents: number;
+  originalLoanAmountCents: number;
+  annualRateBps?: number;
+  annualRatePct?: number | null;
+  termMonths: number;
+  pmiAnnualRateBps: number;
+  pmiType?: PmiType;
+  fhaUpfrontMipBps?: number | null;
+  roundingMode?: RoundingMode;
+}
+
+export interface PmiPeriodRow {
+  period: number;
+  dueDate: string;
+  openingBalanceCents: number;
+  closingBalanceCents: number;
+  ltvBps: number;
+  pmiActive: boolean;
+  monthlyPmiCents: number;
+}
+
+export interface PmiScheduleReport {
+  pmiType: PmiType;
+  originalLtvBps: number;
+  upfrontMipCents: number;
+  borrowerRequest80Period: number | null;
+  borrowerRequest80Date: string | null;
+  autoTermination78Period: number | null;
+  autoTermination78Date: string | null;
+  midpointPeriod: number;
+  effectiveAutoTerminationPeriod: number | null;
+  effectiveAutoTerminationDate: string | null;
+  lifeOfLoanMip: boolean;
+  totalPmiPaidCents: number;
+  periods: PmiPeriodRow[];
+}
+
+export interface ArmIndexObservation {
+  effectivePeriod: number;
+  indexBps: number;
+}
+
+export interface ArmScheduleInput {
+  startDate: string;
+  principalCents: number;
+  termMonths: number;
+  initialAnnualRateBps?: number;
+  initialAnnualRatePct?: number | null;
+  fixedPeriods: number;
+  adjustmentIntervalPeriods: number;
+  marginBps: number;
+  indexRatesBps?: ArmIndexObservation[];
+  initialCapBps: number;
+  periodicCapBps: number;
+  lifetimeCapBps: number;
+  lifetimeFloorBps?: number;
+  rateRoundingIncrementPct?: number | null;
+  paymentCapBps?: number | null;
+  negAmortCapPct?: number | null;
+  roundingMode?: RoundingMode;
+}
+
+export interface ArmPeriodRow {
+  period: number;
+  dueDate: string;
+  annualRateBps: number;
+  isReset: boolean;
+  recastReason: string | null;
+  openingBalanceCents: number;
+  interestCents: number;
+  principalCents: number;
+  paymentCents: number;
+  closingBalanceCents: number;
+}
+
+export interface ArmScheduleReport {
+  initialAnnualRateBps: number;
+  lifetimeCeilingBps: number;
+  lifetimeFloorBps: number;
+  totalInterestCents: number;
+  totalPaymentCents: number;
+  maxRateBps: number;
+  minRateBps: number;
+  peakBalanceCents: number;
+  negAmortRecastPeriods: number[];
+  periods: ArmPeriodRow[];
+}
+
+export interface BuydownScheduleInput {
+  startDate: string;
+  principalCents: number;
+  termMonths: number;
+  noteAnnualRateBps?: number;
+  noteAnnualRatePct?: number | null;
+  yearlyReductionsBps: number[];
+  roundingMode?: RoundingMode;
+}
+
+export interface BuydownPeriodRow {
+  period: number;
+  dueDate: string;
+  noteRateBps: number;
+  effectiveRateBps: number;
+  notePaymentCents: number;
+  borrowerPaymentCents: number;
+  subsidyDrawCents: number;
+  subsidyBalanceAfterCents: number;
+}
+
+export interface BuydownScheduleReport {
+  noteAnnualRateBps: number;
+  noteMonthlyPaymentCents: number;
+  totalSubsidyEscrowCents: number;
+  totalBorrowerPaymentsCents: number;
+  totalNotePaymentsCents: number;
+  endingSubsidyBalanceCents: number;
+  periods: BuydownPeriodRow[];
+}
+
+export interface MortgageInvariantCheck {
+  id: string;
+  passed: boolean;
+  detail: string;
+}
+
+export interface MortgageCertificationInput {
+  escrow?: RespaEscrowInput | null;
+  pmi?: PmiScheduleInput | null;
+  arm?: ArmScheduleInput | null;
+  buydown?: BuydownScheduleInput | null;
+}
+
+export interface MortgageCertificationReport {
+  status: string;
+  allInvariantsProved: boolean;
+  invariants: MortgageInvariantCheck[];
+}
+
+export declare function analyzeRespaEscrow(input: RespaEscrowInput): RespaEscrowReport;
+export declare function evaluatePmiSchedule(input: PmiScheduleInput): PmiScheduleReport;
+export declare function evaluateArmSchedule(input: ArmScheduleInput): ArmScheduleReport;
+export declare function evaluateBuydownSchedule(input: BuydownScheduleInput): BuydownScheduleReport;
+export declare function certifyMortgageServicing(input: MortgageCertificationInput): MortgageCertificationReport;
+
 export declare const BUILT_IN_FEE_CATALOG: readonly FeeRuleDefinition[];
 export declare function mergeFeeRules(overrides?: FeeRuleDefinition[]): FeeRuleDefinition[];

@@ -36,6 +36,11 @@ import wasmInit, {
   calculate_dated_apr_json,
   calculate_period_interest_json,
   calculate_precomputed_rebate_json,
+  analyze_respa_escrow_json,
+  evaluate_pmi_schedule_json,
+  evaluate_arm_schedule_json,
+  evaluate_buydown_schedule_json,
+  certify_mortgage_servicing_json,
 } from './wasm/twinpencils_wasm.js';
 
 export const FEE_LEDGER_VERSION = 'fee-ledger.v1';
@@ -382,6 +387,31 @@ export function calculatePeriodInterest(input) {
 export function calculatePrecomputedRebate(input) {
   assertReady();
   return JSON.parse(calculate_precomputed_rebate_json(JSON.stringify(input)));
+}
+
+export function analyzeRespaEscrow(input) {
+  assertReady();
+  return JSON.parse(analyze_respa_escrow_json(JSON.stringify(input)));
+}
+
+export function evaluatePmiSchedule(input) {
+  assertReady();
+  return JSON.parse(evaluate_pmi_schedule_json(JSON.stringify(input)));
+}
+
+export function evaluateArmSchedule(input) {
+  assertReady();
+  return JSON.parse(evaluate_arm_schedule_json(JSON.stringify(input)));
+}
+
+export function evaluateBuydownSchedule(input) {
+  assertReady();
+  return JSON.parse(evaluate_buydown_schedule_json(JSON.stringify(input)));
+}
+
+export function certifyMortgageServicing(input) {
+  assertReady();
+  return JSON.parse(certify_mortgage_servicing_json(JSON.stringify(input)));
 }
 
 export const BUILT_IN_FEE_CATALOG = Object.freeze([
