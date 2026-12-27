@@ -806,7 +806,7 @@ pub fn certify_revolving_account(
         // Verify CARD Act § 1666c: when excess payment hits multiple buckets, no lower-APR bucket
         // may receive excess while a strictly higher-APR bucket still carries pre-interest principal.
         let mut by_apr_desc: Vec<&RevolvingBucketResult> = rep.buckets.iter().collect();
-        by_apr_desc.sort_by(|a, b| b.annual_rate_bps.cmp(&a.annual_rate_bps));
+        by_apr_desc.sort_by_key(|a| std::cmp::Reverse(a.annual_rate_bps));
         let mut card_act_ok = true;
         for i in 0..by_apr_desc.len() {
             for j in (i + 1)..by_apr_desc.len() {
