@@ -382,3 +382,9 @@ jobs:
             -ltwinpencils_ffi -lm \
             -o target/ffi-dist/c_smoke
           ./target/ffi-dist/c_smoke
+
+      - name: Run Python SDK conformance suite (zero runtime deps)
+        env:
+          TWINPENCILS_LIB_PATH: ${{ github.workspace }}/target/ffi-dist/release/libtwinpencils_ffi.so
+          PYTHONPATH: bindings/python/src
+        run: python3 -m unittest discover -s bindings/python/tests -v
