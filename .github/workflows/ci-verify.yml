@@ -363,6 +363,7 @@ jobs:
             cargo build --locked --release -p twinpencils-ffi
           SO="target/ffi-dist/release/libtwinpencils_ffi.so"
           test -f "$SO"
+          ln -sf libtwinpencils_ffi.so target/ffi-dist/release/libtwinpencils_ffi.so.1
           if strings "$SO" | grep -F -q "${HOME}"; then
             echo "ERROR: host home path leaked into $SO"
             exit 1
