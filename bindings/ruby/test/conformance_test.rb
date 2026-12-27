@@ -196,6 +196,26 @@ class TwinPencilsConformanceTest < Minitest::Test
     }
     assert_equal 45_000, TwinPencils.evaluate_revolving_cycle(rev_in)["excessPaymentAllocatedCents"]
     assert_equal "CERTIFIED", TwinPencils.certify_revolving_account({ "cycle" => rev_in })["status"]
+
+    # Phase D commercial facilities, MCA & ASC 842 leasing
+    fac = TwinPencils.evaluate_credit_facility({
+      "startDate" => "2026-01-01", "commitmentMinorUnits" => 100_000_000, "termMonths" => 6,
+      "annualRateBps" => 800, "undrawnFeeBps" => 50,
+      "draws" => [{ "period" => 1, "amountMinorUnits" => 40_000_000 }],
+      "repayments" => [{ "period" => 5, "amountMinorUnits" => 40_000_000 }]
+    })
+    assert_equal 0, fac["endingDrawnMinorUnits"]
+    mca = TwinPencils.evaluate_mca_factor_loan({
+      "startDate" => "2026-01-01", "advanceAmountMinorUnits" => 10_000_000,
+      "factorRateMillionths" => 1_250_000, "paymentCount" => 100, "paymentFrequencyDays" => 7
+    })
+    assert_equal 12_500_000, mca["paybackAmountMinorUnits"]
+    lease = TwinPencils.evaluate_lease_schedule({
+      "startDate" => "2026-01-01", "termMonths" => 36, "monthlyLeasePaymentMinorUnits" => 100_000,
+      "discountRateBps" => 600, "classification" => "FINANCE"
+    })
+    assert_equal 0, lease["periods"][-1]["closingLiabilityMinorUnits"]
+    assert_equal 0, lease["periods"][-1]["closingRouAssetMinorUnits"]
   end
 
   def test_negative_and_adversarial_guards

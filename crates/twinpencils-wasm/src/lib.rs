@@ -9,6 +9,10 @@ use twinpencils_core::closed_end::{
     calculate_period_interest, calculate_precomputed_rebate, PeriodInterestInput,
     PrecomputedRebateInput,
 };
+use twinpencils_core::commercial::{
+    evaluate_credit_facility, evaluate_lease_schedule, evaluate_mca_factor_loan,
+    CreditFacilityInput, LeaseScheduleInput, McaFactorLoanInput,
+};
 use twinpencils_core::date::Ymd;
 use twinpencils_core::dsi::{evaluate_dsi_three_view, replay_dsi_loan, DsiInput, DsiReamortInput};
 use twinpencils_core::fee_ledger::{
@@ -463,6 +467,27 @@ pub fn evaluate_heloc_schedule_json(input_json: &str) -> Result<String, JsValue>
 pub fn certify_revolving_account_json(input_json: &str) -> Result<String, JsValue> {
     let input: RevolvingCertificationInput = serde_json::from_str(input_json).map_err(to_js_err)?;
     let out = certify_revolving_account(&input).map_err(to_js_err)?;
+    serde_json::to_string(&out).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn evaluate_credit_facility_json(input_json: &str) -> Result<String, JsValue> {
+    let input: CreditFacilityInput = serde_json::from_str(input_json).map_err(to_js_err)?;
+    let out = evaluate_credit_facility(&input).map_err(to_js_err)?;
+    serde_json::to_string(&out).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn evaluate_mca_factor_loan_json(input_json: &str) -> Result<String, JsValue> {
+    let input: McaFactorLoanInput = serde_json::from_str(input_json).map_err(to_js_err)?;
+    let out = evaluate_mca_factor_loan(&input).map_err(to_js_err)?;
+    serde_json::to_string(&out).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn evaluate_lease_schedule_json(input_json: &str) -> Result<String, JsValue> {
+    let input: LeaseScheduleInput = serde_json::from_str(input_json).map_err(to_js_err)?;
+    let out = evaluate_lease_schedule(&input).map_err(to_js_err)?;
     serde_json::to_string(&out).map_err(to_js_err)
 }
 

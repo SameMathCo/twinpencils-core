@@ -44,6 +44,9 @@ import wasmInit, {
   evaluate_revolving_cycle_json,
   evaluate_heloc_schedule_json,
   certify_revolving_account_json,
+  evaluate_credit_facility_json,
+  evaluate_mca_factor_loan_json,
+  evaluate_lease_schedule_json,
 } from './wasm/twinpencils_wasm.js';
 
 export const FEE_LEDGER_VERSION = 'fee-ledger.v1';
@@ -430,6 +433,21 @@ export function evaluateHelocSchedule(input) {
 export function certifyRevolvingAccount(input) {
   assertReady();
   return JSON.parse(certify_revolving_account_json(JSON.stringify(input)));
+}
+
+export function evaluateCreditFacility(input) {
+  assertReady();
+  return JSON.parse(evaluate_credit_facility_json(JSON.stringify(input)));
+}
+
+export function evaluateMcaFactorLoan(input) {
+  assertReady();
+  return JSON.parse(evaluate_mca_factor_loan_json(JSON.stringify(input)));
+}
+
+export function evaluateLeaseSchedule(input) {
+  assertReady();
+  return JSON.parse(evaluate_lease_schedule_json(JSON.stringify(input)));
 }
 
 export const BUILT_IN_FEE_CATALOG = Object.freeze([

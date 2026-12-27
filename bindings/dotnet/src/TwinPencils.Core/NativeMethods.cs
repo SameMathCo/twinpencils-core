@@ -279,4 +279,16 @@ internal static class NativeMethods
     [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
     internal static extern TwinPencilsResult twinpencils_certify_revolving_account_json(
         byte[]? inputPtr, nuint inputLen);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern TwinPencilsResult twinpencils_evaluate_credit_facility_json(
+        byte[]? inputPtr, nuint inputLen);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern TwinPencilsResult twinpencils_evaluate_mca_factor_loan_json(
+        byte[]? inputPtr, nuint inputLen);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern TwinPencilsResult twinpencils_evaluate_lease_schedule_json(
+        byte[]? inputPtr, nuint inputLen);
 }

@@ -391,3 +391,51 @@ test('C-3 HELOC draw-to-repayment enforces credit limit and amortizes to zero', 
   assert.equal(tp.certifyRevolvingAccount({ heloc }).status, 'CERTIFIED');
   assert.throws(() => tp.evaluateHelocSchedule({ ...heloc, draws: [{ period: 1, amountCents: 9000000 }] }), /creditLimitCents/);
 });
+
+// --- Phase D: Commercial credit facilities, MCA & ASC 842 / IFRS 16 leasing (K-1..K-3)
+test('K-1 credit facility enforces commitment cap, draws reserve, and allocates senior tranches first', () => {
+  const rep = tp.evaluateCreditFacility({
+    startDate: '2026-01-01', commitmentMinorUnits: 100000000, currencyMinorUnits: 2, termMonths: 6,
+    annualRateBps: 800, undrawnFeeBps: 50, interestReserveMinorUnits: 1000000,
+    draws: [{ period: 1, amountMinorUnits: 40000000 }, { period: 2, amountMinorUnits: 20000000 }],
+    repayments: [{ period: 5, amountMinorUnits: 45000000 }],
+    tranches: [
+      { id: 'mezz', priority: 2, principalMinorUnits: 20000000 },
+      { id: 'senior', priority: 1, principalMinorUnits: 40000000 },
+    ],
+  });
+  assert.deepEqual([rep.totalDrawnMinorUnits, rep.endingDrawnMinorUnits], [60000000, 15000000]);
+  assert.equal(rep.periods[4].trancheAllocations[0].id, 'senior');
+  assert.equal(rep.periods[4].trancheAllocations[0].endingBalanceMinorUnits, 0);
+  assert.equal(rep.periods[4].trancheAllocations[1].principalPaidMinorUnits, 5000000);
+  assert.throws(() => tp.evaluateCreditFacility({ startDate: '2026-01-01', commitmentMinorUnits: 100000, termMonths: 3, draws: [{ period: 1, amountMinorUnits: 200000 }] }), /commitmentMinorUnits/);
+});
+
+test('K-2 MCA factor loan conserves payback, computes imputed APR, and supports 0-minor-unit JPY', () => {
+  const usdMca = tp.evaluateMcaFactorLoan({
+    startDate: '2026-01-01', advanceAmountMinorUnits: 10000000, factorRateMillionths: 1250000,
+    paymentCount: 100, paymentFrequencyDays: 7, originationFeeMinorUnits: 300000, currencyMinorUnits: 2,
+  });
+  assert.equal(usdMca.schedule.reduce((s, r) => s + r.paymentMinorUnits, 0), usdMca.paybackAmountMinorUnits);
+  assert.equal(usdMca.financeChargeMinorUnits, 2800000);
+  assert.ok(usdMca.imputedAprPct > 20);
+  const jpy = tp.evaluateMcaFactorLoan({
+    startDate: '2026-01-01', advanceAmountMinorUnits: 1000000, factorRateMillionths: 1100000,
+    paymentCount: 10, paymentFrequencyDays: 30, currencyMinorUnits: 0,
+  });
+  assert.deepEqual([jpy.currencyMinorUnits, jpy.paybackAmountMinorUnits], [0, 1100000]);
+});
+
+test('K-3 ASC 842 / IFRS 16 finance and operating leases converge liability and ROU asset to zero', () => {
+  const fin = tp.evaluateLeaseSchedule({
+    startDate: '2026-01-01', termMonths: 36, monthlyLeasePaymentMinorUnits: 100000,
+    discountRateBps: 600, classification: 'FINANCE', currencyMinorUnits: 2,
+  });
+  assert.deepEqual([fin.periods.at(-1).closingLiabilityMinorUnits, fin.periods.at(-1).closingRouAssetMinorUnits], [0, 0]);
+  assert.equal(fin.totalRouAmortizationMinorUnits, fin.initialRouAssetMinorUnits);
+  const op = tp.evaluateLeaseSchedule({
+    startDate: '2026-01-01', termMonths: 36, monthlyLeasePaymentMinorUnits: 100000,
+    discountRateBps: 600, classification: 'OPERATING', currencyMinorUnits: 3,
+  });
+  assert.deepEqual([op.currencyMinorUnits, op.periods.at(-1).closingLiabilityMinorUnits, op.periods.at(-1).closingRouAssetMinorUnits, op.totalLeaseExpenseMinorUnits], [3, 0, 0, 3600000]);
+});

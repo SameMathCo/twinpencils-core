@@ -100,6 +100,14 @@ All examples are $10,000.00 at 12%, so a month of interest is $100.00.
 | **C-2** | Grace-eligible purchase buckets waive cycle interest when the prior statement was paid in full and payments cover the prior statement balance; cash advances remain non-grace. | [12 CFR 1026.5(b)(2)(ii)](https://www.ecfr.gov/current/title-12/section-1026.5), [ADR 0014](./decisions/0014-revolving-credit-cards-and-heloc.md) | Checked (via `evaluateRevolvingCycle`) |
 | **C-3** | HELOC draw periods enforce the credit limit and transition cleanly to full repayment amortization reaching zero balance. | [ADR 0014](./decisions/0014-revolving-credit-cards-and-heloc.md) | Checked (via `evaluateHelocSchedule` and `certifyRevolvingAccount`) |
 
+## Commercial credit, MCA, and leasing
+
+| No. | Rule | Source | Status |
+|---|---|---|---|
+| **K-1** | Multi-draw credit facilities reject draws exceeding `commitmentMinorUnits`, conserve drawn/repaid/reserve balances, and allocate repayments strictly to higher-priority (senior) tranches first. | [ADR 0015](./decisions/0015-commercial-facilities-mca-and-asc842-leasing.md) | Checked (via `evaluateCreditFacility`) |
+| **K-2** | Factor-rate / MCA schedules conserve `payback == sum(schedule payments)` and report exact imputed APR via Reg Z Appendix J (`calculateDatedApr`), supporting `currencyMinorUnits` `0`, `2`, and `3`. | [Appendix J (b)(9) and (c)](https://www.govinfo.gov/content/pkg/CFR-2025-title12-vol9/pdf/CFR-2025-title12-vol9-part1026-appJ.pdf), [ADR 0015](./decisions/0015-commercial-facilities-mca-and-asc842-leasing.md) | Checked (via `evaluateMcaFactorLoan`) |
+| **K-3** | Lease liability and right-of-use (ROU) asset schedules converge to `0` at maturity for both `FINANCE` and `OPERATING` classifications, with straight-line total lease expense on `OPERATING` leases. | [FASB ASC 842](https://www.fasb.org/standards/accounting-standards-codification), [IFRS 16](https://www.ifrs.org/issued-standards/list-of-standards/ifrs-16-leases/), [ADR 0015](./decisions/0015-commercial-facilities-mca-and-asc842-leasing.md) | Checked (via `evaluateLeaseSchedule`) |
+
 ## Rules without a public source
 
 We looked and found none for an unsecured consumer loan. Each one has a decision record: the rule, an example, and the readings that were rejected. The middle column is the closest rule we found for another product.

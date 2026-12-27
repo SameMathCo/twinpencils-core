@@ -2432,5 +2432,152 @@ export declare function evaluateRevolvingCycle(input: RevolvingCycleInput): Revo
 export declare function evaluateHelocSchedule(input: HelocScheduleInput): HelocScheduleReport;
 export declare function certifyRevolvingAccount(input: RevolvingCertificationInput): RevolvingCertificationReport;
 
+// --- Phase D: Commercial Credit Facilities, MCA & ASC 842 / IFRS 16 Leasing ---
+
+export interface FacilityEvent {
+  period: number;
+  amountMinorUnits: number;
+}
+
+export interface FacilityTranche {
+  id: string;
+  priority: number;
+  principalMinorUnits: number;
+  annualRateBps?: number;
+  annualRatePct?: number | null;
+}
+
+export interface CreditFacilityInput {
+  startDate: string;
+  commitmentMinorUnits: number;
+  currencyMinorUnits?: number | null;
+  termMonths: number;
+  annualRateBps?: number;
+  annualRatePct?: number | null;
+  undrawnFeeBps?: number;
+  interestReserveMinorUnits?: number;
+  convention?: DayCountConvention;
+  roundingMode?: RoundingMode;
+  draws?: FacilityEvent[];
+  repayments?: FacilityEvent[];
+  tranches?: FacilityTranche[];
+}
+
+export interface TrancheAllocation {
+  id: string;
+  priority: number;
+  principalPaidMinorUnits: number;
+  endingBalanceMinorUnits: number;
+}
+
+export interface CreditFacilityPeriodRow {
+  period: number;
+  dueDate: string;
+  openingDrawnMinorUnits: number;
+  drawMinorUnits: number;
+  repaymentMinorUnits: number;
+  drawnBalanceMinorUnits: number;
+  undrawnBalanceMinorUnits: number;
+  interestMinorUnits: number;
+  undrawnFeeMinorUnits: number;
+  interestFromReserveMinorUnits: number;
+  cashInterestDueMinorUnits: number;
+  reserveRemainingMinorUnits: number;
+  trancheAllocations: TrancheAllocation[];
+}
+
+export interface CreditFacilityReport {
+  currencyMinorUnits: number;
+  commitmentMinorUnits: number;
+  totalDrawnMinorUnits: number;
+  totalRepaidMinorUnits: number;
+  endingDrawnMinorUnits: number;
+  totalInterestMinorUnits: number;
+  totalUndrawnFeesMinorUnits: number;
+  totalReserveUsedMinorUnits: number;
+  endingReserveMinorUnits: number;
+  periods: CreditFacilityPeriodRow[];
+}
+
+export interface McaFactorLoanInput {
+  startDate: string;
+  advanceAmountMinorUnits: number;
+  factorRateMillionths: number;
+  paymentCount: number;
+  paymentFrequencyDays: number;
+  originationFeeMinorUnits?: number;
+  holdbackBps?: number | null;
+  currencyMinorUnits?: number | null;
+  roundingMode?: RoundingMode;
+}
+
+export interface McaPaymentRow {
+  period: number;
+  dueDate: string;
+  paymentMinorUnits: number;
+  remainingPaybackMinorUnits: number;
+}
+
+export interface McaFactorLoanReport {
+  currencyMinorUnits: number;
+  advanceAmountMinorUnits: number;
+  netFundedMinorUnits: number;
+  factorRateMillionths: number;
+  paybackAmountMinorUnits: number;
+  financeChargeMinorUnits: number;
+  regularPaymentMinorUnits: number;
+  finalPaymentMinorUnits: number;
+  imputedAprPct: number;
+  imputedAprBps: number;
+  schedule: McaPaymentRow[];
+}
+
+export type LeaseClassification = 'FINANCE' | 'OPERATING';
+
+export interface LeaseScheduleInput {
+  startDate: string;
+  termMonths: number;
+  monthlyLeasePaymentMinorUnits: number;
+  discountRateBps?: number;
+  discountRatePct?: number | null;
+  classification?: LeaseClassification;
+  initialDirectCostsMinorUnits?: number;
+  prepaidLeaseMinorUnits?: number;
+  leaseIncentivesMinorUnits?: number;
+  guaranteedResidualMinorUnits?: number;
+  currencyMinorUnits?: number | null;
+  roundingMode?: RoundingMode;
+}
+
+export interface LeasePeriodRow {
+  period: number;
+  dueDate: string;
+  openingLiabilityMinorUnits: number;
+  leasePaymentMinorUnits: number;
+  interestExpenseMinorUnits: number;
+  liabilityReductionMinorUnits: number;
+  closingLiabilityMinorUnits: number;
+  rouAmortizationMinorUnits: number;
+  closingRouAssetMinorUnits: number;
+  totalLeaseExpenseMinorUnits: number;
+}
+
+export interface LeaseScheduleReport {
+  classification: LeaseClassification;
+  currencyMinorUnits: number;
+  initialLeaseLiabilityMinorUnits: number;
+  initialRouAssetMinorUnits: number;
+  straightLineMonthlyExpenseMinorUnits: number;
+  totalLeasePaymentsMinorUnits: number;
+  totalInterestExpenseMinorUnits: number;
+  totalRouAmortizationMinorUnits: number;
+  totalLeaseExpenseMinorUnits: number;
+  periods: LeasePeriodRow[];
+}
+
+export declare function evaluateCreditFacility(input: CreditFacilityInput): CreditFacilityReport;
+export declare function evaluateMcaFactorLoan(input: McaFactorLoanInput): McaFactorLoanReport;
+export declare function evaluateLeaseSchedule(input: LeaseScheduleInput): LeaseScheduleReport;
+
 export declare const BUILT_IN_FEE_CATALOG: readonly FeeRuleDefinition[];
 export declare function mergeFeeRules(overrides?: FeeRuleDefinition[]): FeeRuleDefinition[];

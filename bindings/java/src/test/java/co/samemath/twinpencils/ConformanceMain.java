@@ -167,6 +167,17 @@ public final class ConformanceMain {
         Map<String, Object> rCert = (Map<String, Object>) parseJson(
                 TwinPencils.certifyRevolvingAccountJson("{\"cycle\":" + revIn + "}"));
         assertEq("CERTIFIED", rCert.get("status"), "revolving cert status");
+
+        // Phase D commercial facilities, MCA & ASC 842 leasing
+        Map<String, Object> fac = (Map<String, Object>) parseJson(TwinPencils.evaluateCreditFacilityJson(
+                "{\"startDate\":\"2026-01-01\",\"commitmentMinorUnits\":100000000,\"termMonths\":6,\"annualRateBps\":800,\"draws\":[{\"period\":1,\"amountMinorUnits\":40000000}],\"repayments\":[{\"period\":5,\"amountMinorUnits\":40000000}]}"));
+        assertEq(0L, ((Number) fac.get("endingDrawnMinorUnits")).longValue(), "facility ending drawn");
+        Map<String, Object> mca = (Map<String, Object>) parseJson(TwinPencils.evaluateMcaFactorLoanJson(
+                "{\"startDate\":\"2026-01-01\",\"advanceAmountMinorUnits\":10000000,\"factorRateMillionths\":1250000,\"paymentCount\":100,\"paymentFrequencyDays\":7}"));
+        assertEq(12_500_000L, ((Number) mca.get("paybackAmountMinorUnits")).longValue(), "MCA payback");
+        Map<String, Object> lease = (Map<String, Object>) parseJson(TwinPencils.evaluateLeaseScheduleJson(
+                "{\"startDate\":\"2026-01-01\",\"termMonths\":36,\"monthlyLeasePaymentMinorUnits\":100000,\"discountRateBps\":600,\"classification\":\"FINANCE\"}"));
+        assertEq(36, ((List<Object>) lease.get("periods")).size(), "lease periods");
     }
 
     private static void testNegativeGuards() {
