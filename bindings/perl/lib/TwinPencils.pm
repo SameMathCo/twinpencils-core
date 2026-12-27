@@ -1,24 +1,15 @@
-package TwinPencils::Result;
-use strict;
-use warnings;
-use FFI::Platypus::Record;
-
-record_layout_1(
-    sint32 => 'status',
-    opaque => 'data',
-    size_t => 'data_len',
-    opaque => 'error',
-    size_t => 'error_len',
-);
-
 package TwinPencils;
 use strict;
 use warnings;
 use Carp qw(croak);
+use Config;
 use Encode qw(encode_utf8 decode_utf8);
 use FFI::Platypus;
 use FFI::Platypus::Buffer qw(buffer_to_scalar);
+use FFI::Platypus::Memory qw(calloc free);
 use JSON::PP ();
+
+croak "TwinPencils Perl FFI requires a 64-bit Perl" unless $Config{ptrsize} == 8;
 
 our $VERSION = '0.16.0';
 use constant {
@@ -29,6 +20,7 @@ use constant {
     STATUS_ERR_INVALID_JSON   => 3,
     STATUS_ERR_ENGINE         => 4,
     STATUS_ERR_INTERNAL_PANIC => 5,
+    RESULT_STRUCT_SIZE        => 40,
 };
 
 my $JSON = JSON::PP->new->utf8(0);
@@ -45,11 +37,10 @@ sub _ffi {
     return $FFI if defined $FFI;
     my $lib = _find_lib();
     my $ffi = FFI::Platypus->new(api => 1, lib => $lib);
-    $ffi->type('record(TwinPencils::Result)' => 'tp_result');
     $ffi->attach([ twinpencils_abi_version => '_abi_version' ] => [] => 'uint32');
     $ffi->attach([ twinpencils_max_monetary_cents => '_max_monetary_cents' ] => [] => 'sint64');
-    $ffi->attach([ twinpencils_call_json => '_call_json' ] => [ 'string', 'size_t', 'string', 'size_t', 'tp_result' ] => 'sint32');
-    $ffi->attach([ twinpencils_result_clear => '_result_clear' ] => [ 'tp_result' ] => 'void');
+    $ffi->attach([ twinpencils_call_json => '_call_json' ] => [ 'string', 'size_t', 'string', 'size_t', 'opaque' ] => 'sint32');
+    $ffi->attach([ twinpencils_result_clear => '_result_clear' ] => [ 'opaque' ] => 'void');
     my $abi = _abi_version();
     croak "Incompatible twinpencils-ffi ABI version $abi; expected " . EXPECTED_ABI_VERSION
         if $abi != EXPECTED_ABI_VERSION;
@@ -96,22 +87,24 @@ sub _call_raw {
     my $args_s = defined $args ? $JSON->encode($args) : '{}';
     my $args_b = _check_no_nul(encode_utf8($args_s), 'args_json');
 
-    my $res = TwinPencils::Result->new;
-    my ($ret, $err, $is_ok);
+    my $res_ptr = calloc(1, RESULT_STRUCT_SIZE);
+    croak "calloc failed for TwinPencilsResult" unless $res_ptr;
+    my ($ret, $err);
     eval {
-        my $status = _call_json($op_b, length($op_b), $args_b, length($args_b), $res);
+        my $status = _call_json($op_b, length($op_b), $args_b, length($args_b), $res_ptr);
+        my $raw_struct = buffer_to_scalar($res_ptr, RESULT_STRUCT_SIZE);
+        my (undef, $data_ptr, $data_len, $err_ptr, $err_len) = unpack('l x4 Q Q Q Q', $raw_struct);
         if ($status == STATUS_OK) {
-            $is_ok = 1;
-            if (!defined $res->data || $res->data_len == 0) {
+            if (!$data_ptr || $data_len == 0) {
                 $ret = $parse_json ? undef : '';
             } else {
-                my $raw = buffer_to_scalar($res->data, $res->data_len);
+                my $raw = buffer_to_scalar($data_ptr, $data_len);
                 my $text = decode_utf8($raw);
                 $ret = $parse_json ? $JSON->decode($text) : $text;
             }
         } else {
-            my $msg = (defined $res->error && $res->error_len > 0)
-                ? decode_utf8(buffer_to_scalar($res->error, $res->error_len))
+            my $msg = ($err_ptr && $err_len > 0)
+                ? decode_utf8(buffer_to_scalar($err_ptr, $err_len))
                 : "TwinPencils FFI error (status=$status)";
             die "twinpencils FFI error (status=$status): $msg\n";
         }
@@ -119,7 +112,8 @@ sub _call_raw {
     } or do {
         $err = $@ || "unknown error\n";
     };
-    _result_clear($res);
+    _result_clear($res_ptr);
+    free($res_ptr);
     die $err if defined $err;
     return $ret;
 }
