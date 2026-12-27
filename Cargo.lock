@@ -121,6 +121,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "twinpencils-ffi"
+version = "0.16.0"
+dependencies = [
+ "serde_json",
+ "twinpencils-core",
+]
+
+[[package]]
 name = "twinpencils-wasm"
 version = "0.16.0"
 dependencies = [

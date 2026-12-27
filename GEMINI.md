@@ -26,6 +26,7 @@ Concise standing instructions for AI agents and contributors working on `twinpen
 | `crates/twinpencils-core/tests/property_scale_suite.rs` | Standalone high-scale randomized property suite (`--test property_scale_suite`). |
 | `crates/twinpencils-wasm/` | Thin JSON-over-WASM bridge (`wasm-bindgen`, no financial math). |
 | `crates/twinpencils-cli/` | Native CLI calling `twinpencils-core` (`conformance`, `calculate`, `benchmark`). |
+| `crates/twinpencils-ffi/` | Hardened C ABI (`cdylib`/`staticlib`/`rlib`, `publish = false`, 32 `extern "C"` symbols, `include/twinpencils_ffi.h`). |
 | `packages/twinpencils-core/` | `@samemathco/twinpencils-core` JS/TS wrapper (`index.mjs`, `index.d.ts`, staged `wasm/`). |
 | `packages/specs/` | `@samemathco/specs` (`0.1.0`, v1 schemas & golden fixtures; leave untouched unless v1 contracts change). |
 | `conformance/` | Zero-dep Node conformance suites, Ajv 8 schema tests, and `conformance/standards/published-examples.test.mjs`. |

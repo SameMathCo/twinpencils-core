@@ -337,3 +337,47 @@ jobs:
           RUSTFLAGS="-C overflow-checks=off" CARGO_TARGET_DIR=target/test-no-ovf \
             cargo test --locked --release --workspace
           cargo run --locked --release -p twinpencils-cli -- conformance .
+
+  # ---------------------------------------------------------------------------
+  # G8: Hardened C ABI Shared Library (`twinpencils-ffi`) & Native C99 Smoke
+  # ---------------------------------------------------------------------------
+  c-abi-and-ffi:
+    name: "G8: Hardened C ABI & Native FFI"
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup pinned Rust toolchain (1.100.1)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Build path-remapped release libtwinpencils_ffi.so & scan for host paths
+        env:
+          CARGO_TARGET_DIR: target/ffi-dist
+        run: |
+          RUSTFLAGS="-C link-arg=-Wl,-soname,libtwinpencils_ffi.so.1 --remap-path-prefix=${HOME}=/home-redacted --remap-path-prefix=${GITHUB_WORKSPACE}=/src --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/registry/src=/cargo-registry" \
+            cargo build --locked --release -p twinpencils-ffi
+          SO="target/ffi-dist/release/libtwinpencils_ffi.so"
+          test -f "$SO"
+          if strings "$SO" | grep -F -q "${HOME}"; then
+            echo "ERROR: host home path leaked into $SO"
+            exit 1
+          fi
+          if strings "$SO" | grep -F -q "${GITHUB_WORKSPACE}"; then
+            echo "ERROR: workspace path leaked into $SO"
+            exit 1
+          fi
+
+      - name: Compile and run strict C99 smoke test (c_smoke.c)
+        run: |
+          cc -std=c99 -Wall -Wextra -Werror \
+            -Icrates/twinpencils-ffi/include \
+            crates/twinpencils-ffi/tests/c_smoke.c \
+            -Ltarget/ffi-dist/release -Wl,-rpath,"${PWD}/target/ffi-dist/release" \
+            -ltwinpencils_ffi -lm \
+            -o target/ffi-dist/c_smoke
+          ./target/ffi-dist/c_smoke
