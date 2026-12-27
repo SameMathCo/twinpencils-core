@@ -713,102 +713,100 @@ pub(super) fn classify_bills_and_payoff(
                 }
                 let mat_payoff_ex_fees = (payoff_quote_cents - unpaid_fees_now).max(0);
                 let extra_total = (mat_payoff_ex_fees - sum_unpaid_bill_total).max(0);
-                if extra_total > 0 {
-                    if !state.bills.is_empty() {
-                        let last_idx = state.bills.len() - 1;
-                        let was_paid;
-                        let was_delinquent;
-                        {
-                            let last_bill = &mut state.bills[last_idx];
-                            was_paid = last_bill.remaining_due_cents == 0;
-                            was_delinquent = last_bill.days_past_due > 0;
-                            last_bill.scheduled_interest_cents = checked_add_i64(
-                                last_bill.scheduled_interest_cents,
-                                extra_total,
-                                "lastBillScheduledInterestCents",
-                            )?;
-                            last_bill.total_due_cents = checked_add_i64(
-                                last_bill.total_due_cents,
-                                extra_total,
-                                "lastBillTotalDueCents",
-                            )?;
-                            last_bill.remaining_due_cents = checked_add_i64(
-                                last_bill.remaining_due_cents,
-                                extra_total,
-                                "lastBillRemainingDueCents",
-                            )?;
-                        }
-                        total_scheduled_interest_cents = checked_add_i64(
-                            total_scheduled_interest_cents,
-                            extra_total,
-                            "totalScheduledInterestCents",
-                        )?;
-                        let eff_rem = super::helpers::status_remaining_of(
-                            state.bills,
-                            last_idx,
-                            ctx.input.delinquency_threshold_pct_bps,
-                            ctx.input.opening.as_ref(),
-                        );
+                if extra_total > 0 && !state.bills.is_empty() {
+                    let last_idx = state.bills.len() - 1;
+                    let was_paid;
+                    let was_delinquent;
+                    {
                         let last_bill = &mut state.bills[last_idx];
-                        if last_due < ctx.snapshot
-                            && eff_rem
-                                > super::helpers::bill_delinquency_limit_cents(
-                                    ctx.input.delinquency_threshold_cents,
-                                    ctx.input.delinquency_threshold_pct_bps,
-                                    last_bill.total_due_cents,
-                                )
-                        {
-                            let dpd = days_between_convention(
-                                last_due,
-                                ctx.snapshot,
-                                DayCountConvention::ActualActual,
+                        was_paid = last_bill.remaining_due_cents == 0;
+                        was_delinquent = last_bill.days_past_due > 0;
+                        last_bill.scheduled_interest_cents = checked_add_i64(
+                            last_bill.scheduled_interest_cents,
+                            extra_total,
+                            "lastBillScheduledInterestCents",
+                        )?;
+                        last_bill.total_due_cents = checked_add_i64(
+                            last_bill.total_due_cents,
+                            extra_total,
+                            "lastBillTotalDueCents",
+                        )?;
+                        last_bill.remaining_due_cents = checked_add_i64(
+                            last_bill.remaining_due_cents,
+                            extra_total,
+                            "lastBillRemainingDueCents",
+                        )?;
+                    }
+                    total_scheduled_interest_cents = checked_add_i64(
+                        total_scheduled_interest_cents,
+                        extra_total,
+                        "totalScheduledInterestCents",
+                    )?;
+                    let eff_rem = super::helpers::status_remaining_of(
+                        state.bills,
+                        last_idx,
+                        ctx.input.delinquency_threshold_pct_bps,
+                        ctx.input.opening.as_ref(),
+                    );
+                    let last_bill = &mut state.bills[last_idx];
+                    if last_due < ctx.snapshot
+                        && eff_rem
+                            > super::helpers::bill_delinquency_limit_cents(
+                                ctx.input.delinquency_threshold_cents,
+                                ctx.input.delinquency_threshold_pct_bps,
+                                last_bill.total_due_cents,
                             )
-                            .max(0);
-                            last_bill.days_past_due = dpd;
-                            if dpd > max_days_past_due {
-                                max_days_past_due = dpd;
-                            }
-                            let add_pd = if was_delinquent {
-                                extra_total
-                            } else {
-                                last_bill.remaining_due_cents
-                            };
-                            total_past_due_cents = checked_add_i64(
-                                total_past_due_cents,
-                                add_pd,
-                                "totalPastDueCents",
-                            )?;
-                            last_bill.status = if last_bill.total_paid_cents > 0 {
-                                "PARTIAL".into()
-                            } else {
-                                "PAST_DUE".into()
-                            };
-                        } else if last_due < ctx.snapshot {
-                            last_bill.days_past_due = 0;
-                            last_bill.status = if last_bill.total_paid_cents > 0 {
-                                "PARTIAL".into()
-                            } else {
-                                "OPEN".into()
-                            };
+                    {
+                        let dpd = days_between_convention(
+                            last_due,
+                            ctx.snapshot,
+                            DayCountConvention::ActualActual,
+                        )
+                        .max(0);
+                        last_bill.days_past_due = dpd;
+                        if dpd > max_days_past_due {
+                            max_days_past_due = dpd;
+                        }
+                        let add_pd = if was_delinquent {
+                            extra_total
                         } else {
-                            last_bill.status = if last_bill.total_paid_cents > 0 {
-                                "PARTIAL".into()
-                            } else {
-                                "OPEN".into()
-                            };
-                            if next_upcoming_due_date.is_none() {
-                                next_upcoming_due_date = Some(last_bill.due_date.clone());
-                            }
+                            last_bill.remaining_due_cents
+                        };
+                        total_past_due_cents = checked_add_i64(
+                            total_past_due_cents,
+                            add_pd,
+                            "totalPastDueCents",
+                        )?;
+                        last_bill.status = if last_bill.total_paid_cents > 0 {
+                            "PARTIAL".into()
+                        } else {
+                            "PAST_DUE".into()
+                        };
+                    } else if last_due < ctx.snapshot {
+                        last_bill.days_past_due = 0;
+                        last_bill.status = if last_bill.total_paid_cents > 0 {
+                            "PARTIAL".into()
+                        } else {
+                            "OPEN".into()
+                        };
+                    } else {
+                        last_bill.status = if last_bill.total_paid_cents > 0 {
+                            "PARTIAL".into()
+                        } else {
+                            "OPEN".into()
+                        };
+                        if next_upcoming_due_date.is_none() {
+                            next_upcoming_due_date = Some(last_bill.due_date.clone());
                         }
-                        if was_paid {
-                            bills_paid = bills_paid.saturating_sub(1);
-                            open_bill_count += 1;
-                            last_satisfied_bill_no = state.bills
-                                .iter()
-                                .rev()
-                                .find(|b| b.remaining_due_cents == 0 && b.total_due_cents > 0)
-                                .map(|b| b.bill_no);
-                        }
+                    }
+                    if was_paid {
+                        bills_paid = bills_paid.saturating_sub(1);
+                        open_bill_count += 1;
+                        last_satisfied_bill_no = state.bills
+                            .iter()
+                            .rev()
+                            .find(|b| b.remaining_due_cents == 0 && b.total_due_cents > 0)
+                            .map(|b| b.bill_no);
                     }
                 }
             }
