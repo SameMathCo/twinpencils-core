@@ -1,0 +1,100 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://samemath.co/contracts/v2/revolving.schema.json",
+  "title": "TwinPencils Revolving Credit & HELOC Contracts (v2 additive contract)",
+  "description": "Draft-07 schema for Phase C APIs: evaluateRevolvingCycle, evaluateHelocSchedule, certifyRevolvingAccount (ADR 0014).",
+  "type": "object",
+  "definitions": {
+    "isoDate": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+    "revolvingCycleInput": {
+      "type": "object",
+      "required": ["cycleStartDate", "cycleEndDate", "buckets"],
+      "additionalProperties": false,
+      "properties": {
+        "cycleStartDate": { "$ref": "#/definitions/isoDate" },
+        "cycleEndDate": { "$ref": "#/definitions/isoDate" },
+        "balanceMethod": { "type": "string", "enum": ["AVERAGE_DAILY_BALANCE", "DAILY_BALANCE", "ADJUSTED_BALANCE", "PREVIOUS_BALANCE"] },
+        "yearBasisDays": { "type": ["integer", "null"], "enum": [360, 365, 366, null] },
+        "creditLimitCents": { "type": ["integer", "null"], "minimum": 0 },
+        "priorStatementBalanceCents": { "type": "integer", "minimum": 0 },
+        "priorMinPaymentDueCents": { "type": "integer", "minimum": 0 },
+        "priorStatementPaidInFull": { "type": "boolean" },
+        "minPaymentFloorCents": { "type": ["integer", "null"], "minimum": 0 },
+        "minPaymentPctBps": { "type": ["integer", "null"], "minimum": 0 },
+        "roundingMode": { "type": "string" },
+        "buckets": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["id", "kind", "openingBalanceCents"],
+            "additionalProperties": false,
+            "properties": {
+              "id": { "type": "string", "minLength": 1 },
+              "kind": { "type": "string", "enum": ["PURCHASE", "CASH_ADVANCE", "BALANCE_TRANSFER", "PROMO"] },
+              "openingBalanceCents": { "type": "integer", "minimum": 0 },
+              "annualRateBps": { "type": "integer", "minimum": 0 },
+              "annualRatePct": { "type": ["number", "null"] },
+              "graceEligible": { "type": ["boolean", "null"] }
+            }
+          }
+        },
+        "transactions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["date", "kind", "amountCents"],
+            "additionalProperties": false,
+            "properties": {
+              "date": { "$ref": "#/definitions/isoDate" },
+              "kind": { "type": "string", "enum": ["CHARGE", "PAYMENT", "FEE", "CREDIT"] },
+              "amountCents": { "type": "integer", "minimum": 1 },
+              "bucketId": { "type": ["string", "null"] }
+            }
+          }
+        }
+      }
+    },
+    "helocScheduleInput": {
+      "type": "object",
+      "required": ["startDate", "creditLimitCents", "drawMonths", "repaymentMonths"],
+      "additionalProperties": false,
+      "properties": {
+        "startDate": { "$ref": "#/definitions/isoDate" },
+        "creditLimitCents": { "type": "integer", "minimum": 1, "maximum": 100000000000000 },
+        "openingBalanceCents": { "type": "integer", "minimum": 0 },
+        "drawMonths": { "type": "integer", "minimum": 1, "maximum": 240 },
+        "repaymentMonths": { "type": "integer", "minimum": 1, "maximum": 360 },
+        "annualRateBps": { "type": "integer", "minimum": 0 },
+        "annualRatePct": { "type": ["number", "null"] },
+        "drawMinPctBps": { "type": ["integer", "null"], "minimum": 0 },
+        "draws": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["period", "amountCents"],
+            "additionalProperties": false,
+            "properties": {
+              "period": { "type": "integer", "minimum": 1 },
+              "amountCents": { "type": "integer", "minimum": 1 }
+            }
+          }
+        },
+        "rateResets": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["effectivePeriod"],
+            "additionalProperties": false,
+            "properties": {
+              "effectivePeriod": { "type": "integer", "minimum": 1 },
+              "annualRateBps": { "type": "integer", "minimum": 0 },
+              "annualRatePct": { "type": ["number", "null"] }
+            }
+          }
+        },
+        "roundingMode": { "type": "string" }
+      }
+    }
+  }
+}

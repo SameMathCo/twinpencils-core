@@ -389,6 +389,11 @@ jobs:
           PYTHONPATH: bindings/python/src
         run: python3 -m unittest discover -s bindings/python/tests -v
 
+      - name: Run independent Python math oracles (Appendix J, closed-end, mortgage, revolving, commercial)
+        env:
+          TWINPENCILS_LIB_PATH: ${{ github.workspace }}/target/ffi-dist/release/libtwinpencils_ffi.so
+        run: python3 scripts/ci/verify-math-oracles.py
+
       - name: Setup Go 1.22
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
@@ -459,3 +464,50 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libffi-platypus-perl
           prove -v -Ibindings/perl/lib bindings/perl/t/conformance.t
+
+  # ---------------------------------------------------------------------------
+  # G9: Cross-OS Hardened C ABI & FFI Matrix (macOS x64 + Windows x64)
+  # Runs on main pushes & manual dispatch so PRs finish fast without queueing.
+  # ---------------------------------------------------------------------------
+  cross-os-ffi:
+    name: "G9: Cross-OS Hardened C ABI & FFI (${{ matrix.os }})"
+    if: github.event_name != 'pull_request'
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15-intel, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup pinned Rust toolchain (1.100.1)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Build release twinpencils-ffi & run Rust FFI tests
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: target/ffi-dist
+        run: |
+          cargo build --locked --release -p twinpencils-ffi
+          cargo test --locked --release -p twinpencils-ffi
+
+      - name: Run Python conformance & independent math oracles against built shared library
+        shell: bash
+        env:
+          PYTHONPATH: bindings/python/src
+        run: |
+          if [ "${RUNNER_OS}" = "macOS" ]; then
+            export TWINPENCILS_LIB_PATH="${GITHUB_WORKSPACE}/target/ffi-dist/release/libtwinpencils_ffi.dylib"
+            PY=python3
+          else
+            export TWINPENCILS_LIB_PATH="${GITHUB_WORKSPACE}/target/ffi-dist/release/twinpencils_ffi.dll"
+            PY=python
+          fi
+          test -f "$TWINPENCILS_LIB_PATH"
+          "$PY" -m unittest discover -s bindings/python/tests -v
+          "$PY" scripts/ci/verify-math-oracles.py

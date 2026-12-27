@@ -4,7 +4,7 @@ For people and agents who change the engine. Users of the library need [`INTEGRA
 
 ## 1. How a call gets to the engine
 
-`packages/twinpencils-core/index.mjs` → `crates/twinpencils-wasm` (JSON in, JSON out) → `crates/twinpencils-core`. The CLI (`crates/twinpencils-cli`) and C ABI shared library (`crates/twinpencils-ffi`, ABI v1, 34 `extern "C"` symbols = 32 typed + 2 pointer-ABI helpers `twinpencils_call_json` / `twinpencils_result_clear`, backing the in-repo unpublished SDKs under `bindings/{python,go,java,dotnet,ruby,php,perl}/`) call the same core. There is no math outside `twinpencils-core`.
+`packages/twinpencils-core/index.mjs` → `crates/twinpencils-wasm` (JSON in, JSON out, 43 exports) → `crates/twinpencils-core`. The CLI (`crates/twinpencils-cli`) and C ABI shared library (`crates/twinpencils-ffi`, ABI v1, 48 `extern "C"` symbols = 43 core APIs + 3 metadata/lifecycle + 2 pointer-ABI helpers `twinpencils_call_json` / `twinpencils_result_clear`, backing the in-repo unpublished SDKs under `bindings/{python,go,java,dotnet,ruby,php,perl}/`, verified in CI `G8`/`G9`) call the same core. There is no math outside `twinpencils-core`.
 
 | File in `crates/twinpencils-core/src` | What it holds |
 |---|---|
@@ -14,6 +14,7 @@ For people and agents who change the engine. Users of the library need [`INTEGRA
 | `calendar.rs`, `date.rs` | Day counts and dates |
 | `tila.rs` | APR and disclosure |
 | `verify.rs` | Compares a loan with someone else's numbers |
+| `closed_end.rs`, `mortgage.rs`, `revolving.rs`, `commercial.rs` | Phase A–D additive engines: odd-days/compounding/rebates, RESPA/PMI/ARM/buydown, CARD Act revolving/HELOC, commercial credit facilities/MCA/ASC 842 & IFRS 16 leasing |
 | `fee_ledger.rs`, `timing.rs`, `rounding.rs`, `bigint.rs`, `fixed_monthly.rs`, `transaction_log.rs` | Fees, payment dates, rounding, exact fractions, and the two v1 contracts |
 
 ## 2. The stages of `evaluate_servicing_loan_inner`
