@@ -355,3 +355,39 @@ test('H-4 temporary 2-1 buydown conserves subsidy escrow to zero and passes cert
   assert.equal(rep.endingSubsidyBalanceCents, 0);
   assert.equal(tp.certifyMortgageServicing({ buydown: bd }).status, 'CERTIFIED');
 });
+
+// --- Phase C: Revolving credit, CARD Act & HELOC (C-1..C-3)
+test('C-1 15 U.S.C. 1666c / 12 CFR 1026.53: excess payment above minimum allocates strictly to highest-APR bucket', () => {
+  const r = tp.evaluateRevolvingCycle({
+    cycleStartDate: '2026-01-01', cycleEndDate: '2026-01-30',
+    priorStatementBalanceCents: 100000, priorMinPaymentDueCents: 5000,
+    buckets: [
+      { id: 'purch', kind: 'PURCHASE', openingBalanceCents: 100000, annualRateBps: 1800 },
+      { id: 'cash', kind: 'CASH_ADVANCE', openingBalanceCents: 50000, annualRateBps: 2800 },
+    ],
+    transactions: [{ date: '2026-01-01', kind: 'PAYMENT', amountCents: 50000 }],
+  });
+  const purch = r.buckets.find(b => b.id === 'purch');
+  const cash = r.buckets.find(b => b.id === 'cash');
+  assert.deepEqual([purch.paymentsMinimumCents, purch.paymentsExcessCents, cash.paymentsExcessCents], [5000, 0, 45000]);
+});
+
+test('C-2 12 CFR 1026.5(b)(2)(ii): grace period waives purchase interest when prior statement paid in full', () => {
+  const r = tp.evaluateRevolvingCycle({
+    cycleStartDate: '2026-01-01', cycleEndDate: '2026-01-30',
+    priorStatementBalanceCents: 100000, priorMinPaymentDueCents: 5000, priorStatementPaidInFull: true,
+    buckets: [{ id: 'purch', kind: 'PURCHASE', openingBalanceCents: 100000, annualRateBps: 2400 }],
+    transactions: [{ date: '2026-01-15', kind: 'PAYMENT', amountCents: 100000 }],
+  });
+  assert.equal(r.gracePeriodSatisfied, true);
+  assert.equal(r.buckets[0].interestCents, 0);
+});
+
+test('C-3 HELOC draw-to-repayment enforces credit limit and amortizes to zero', () => {
+  const heloc = { startDate: '2026-01-01', creditLimitCents: 10000000, openingBalanceCents: 2000000, drawMonths: 12, repaymentMonths: 60, annualRateBps: 800, draws: [{ period: 6, amountCents: 3000000 }] };
+  const rep = tp.evaluateHelocSchedule(heloc);
+  assert.equal(rep.peakBalanceCents, 5000000);
+  assert.equal(rep.periods.at(-1).closingBalanceCents, 0);
+  assert.equal(tp.certifyRevolvingAccount({ heloc }).status, 'CERTIFIED');
+  assert.throws(() => tp.evaluateHelocSchedule({ ...heloc, draws: [{ period: 1, amountCents: 9000000 }] }), /creditLimitCents/);
+});

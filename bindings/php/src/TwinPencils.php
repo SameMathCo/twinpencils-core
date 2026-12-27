@@ -314,4 +314,15 @@ final class TwinPencils
     public static function certifyMortgageServicing(mixed $input): mixed {
         return self::callRaw('certify_mortgage_servicing_json', ['input' => self::normalizeArg($input)]);
     }
+
+    // 9d. Revolving Credit, Credit Cards & HELOCs (3)
+    public static function evaluateRevolvingCycle(mixed $input): mixed {
+        return self::callRaw('evaluate_revolving_cycle_json', ['input' => self::normalizeArg($input)]);
+    }
+    public static function evaluateHelocSchedule(mixed $input): mixed {
+        return self::callRaw('evaluate_heloc_schedule_json', ['input' => self::normalizeArg($input)]);
+    }
+    public static function certifyRevolvingAccount(mixed $input): mixed {
+        return self::callRaw('certify_revolving_account_json', ['input' => self::normalizeArg($input)]);
+    }
 }

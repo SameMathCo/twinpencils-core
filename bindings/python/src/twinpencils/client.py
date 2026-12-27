@@ -421,6 +421,29 @@ def certify_mortgage_servicing(cert_input: JsonLike) -> Any:
     return consume_result(lib, lib.twinpencils_certify_mortgage_servicing_json(b, n))
 
 
+# 9d. Revolving Credit, Credit Cards & HELOCs (3)
+
+def evaluate_revolving_cycle(cycle_input: JsonLike) -> Any:
+    """Evaluate a multi-bucket revolving cycle with CARD Act 12 CFR 1026.53 allocation."""
+    lib = get_lib()
+    b, n = encode_json_arg(cycle_input, "input")
+    return consume_result(lib, lib.twinpencils_evaluate_revolving_cycle_json(b, n))
+
+
+def evaluate_heloc_schedule(heloc_input: JsonLike) -> Any:
+    """Evaluate a HELOC draw-to-repayment schedule with credit-limit enforcement."""
+    lib = get_lib()
+    b, n = encode_json_arg(heloc_input, "input")
+    return consume_result(lib, lib.twinpencils_evaluate_heloc_schedule_json(b, n))
+
+
+def certify_revolving_account(cert_input: JsonLike) -> Any:
+    """Verify bucket conservation, CARD Act excess allocation, and HELOC bounds."""
+    lib = get_lib()
+    b, n = encode_json_arg(cert_input, "input")
+    return consume_result(lib, lib.twinpencils_certify_revolving_account_json(b, n))
+
+
 __all__: List[str] = [
     "abi_version",
     "max_monetary_cents",
@@ -461,4 +484,7 @@ __all__: List[str] = [
     "evaluate_arm_schedule",
     "evaluate_buydown_schedule",
     "certify_mortgage_servicing",
+    "evaluate_revolving_cycle",
+    "evaluate_heloc_schedule",
+    "certify_revolving_account",
 ]

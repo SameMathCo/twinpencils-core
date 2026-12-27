@@ -340,6 +340,34 @@ class TestTwinPencilsConformance(unittest.TestCase):
         )
         self.assertEqual(mcert["status"], "CERTIFIED")
 
+        # Phase C revolving credit & HELOC
+        rev_in = {
+            "cycleStartDate": "2026-01-01",
+            "cycleEndDate": "2026-01-30",
+            "priorStatementBalanceCents": 100_000,
+            "priorMinPaymentDueCents": 5_000,
+            "buckets": [
+                {"id": "purch", "kind": "PURCHASE", "openingBalanceCents": 100_000, "annualRateBps": 1_800},
+                {"id": "cash", "kind": "CASH_ADVANCE", "openingBalanceCents": 50_000, "annualRateBps": 2_800},
+            ],
+            "transactions": [{"date": "2026-01-01", "kind": "PAYMENT", "amountCents": 50_000}],
+        }
+        rev = tp.evaluate_revolving_cycle(rev_in)
+        self.assertEqual(rev["excessPaymentAllocatedCents"], 45_000)
+        heloc_in = {
+            "startDate": "2026-01-01",
+            "creditLimitCents": 10_000_000,
+            "openingBalanceCents": 2_000_000,
+            "drawMonths": 12,
+            "repaymentMonths": 60,
+            "annualRateBps": 800,
+            "draws": [{"period": 6, "amountCents": 3_000_000}],
+        }
+        heloc = tp.evaluate_heloc_schedule(heloc_in)
+        self.assertEqual(heloc["periods"][-1]["closingBalanceCents"], 0)
+        rcert = tp.certify_revolving_account({"cycle": rev_in, "heloc": heloc_in})
+        self.assertEqual(rcert["status"], "CERTIFIED")
+
     def test_negative_and_adversarial_guards(self) -> None:
         # Embedded NUL rejected before FFI call
         with self.assertRaises(tp.InvalidUtf8Error):

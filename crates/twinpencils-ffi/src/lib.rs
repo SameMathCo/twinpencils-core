@@ -1,6 +1,6 @@
 //! Hardened C ABI (`cdylib` / `staticlib` / `rlib`) boundary for `twinpencils-core` `v0.16.0`.
 //!
-//! Exports 42 `extern "C"` symbols (3 metadata/lifecycle + 37 core APIs matching
+//! Exports 45 `extern "C"` symbols (3 metadata/lifecycle + 40 core APIs matching
 //! `crates/twinpencils-wasm/src/lib.rs` + 2 pointer-ABI dispatch helpers).
 //!
 //! Safety & Security Guarantees:
@@ -38,6 +38,10 @@ use twinpencils_core::mortgage::{
     analyze_respa_escrow, certify_mortgage_servicing, evaluate_arm_schedule,
     evaluate_buydown_schedule, evaluate_pmi_schedule, ArmScheduleInput, BuydownScheduleInput,
     MortgageCertificationInput, PmiScheduleInput, RespaEscrowInput,
+};
+use twinpencils_core::revolving::{
+    certify_revolving_account, evaluate_heloc_schedule, evaluate_revolving_cycle,
+    HelocScheduleInput, RevolvingCertificationInput, RevolvingCycleInput,
 };
 use twinpencils_core::rounding::{
     compare_all_rounding_modes, infer_rounding_policy_with_options, simulate_rounding_lifecycle,
@@ -1014,6 +1018,55 @@ pub unsafe extern "C" fn twinpencils_certify_mortgage_servicing_json(
 }
 
 // =============================================================================
+// 9d. Revolving Credit, Credit Cards & HELOCs (3 additive symbols; ABI v1 compatible)
+// =============================================================================
+
+/// # Safety
+/// Caller must uphold the `(ptr, len)` contract documented in `twinpencils_ffi.h`.
+#[no_mangle]
+pub unsafe extern "C" fn twinpencils_evaluate_revolving_cycle_json(
+    input_ptr: *const u8,
+    input_len: usize,
+) -> TwinPencilsResult {
+    ffi_guard(|| {
+        let input_s = read_utf8_arg(input_ptr, input_len, "input")?;
+        let input: RevolvingCycleInput = parse_json!(input_s)?;
+        let out = evaluate_revolving_cycle(&input).map_err(FfiErr::engine)?;
+        to_json!(&out)
+    })
+}
+
+/// # Safety
+/// Caller must uphold the `(ptr, len)` contract documented in `twinpencils_ffi.h`.
+#[no_mangle]
+pub unsafe extern "C" fn twinpencils_evaluate_heloc_schedule_json(
+    input_ptr: *const u8,
+    input_len: usize,
+) -> TwinPencilsResult {
+    ffi_guard(|| {
+        let input_s = read_utf8_arg(input_ptr, input_len, "input")?;
+        let input: HelocScheduleInput = parse_json!(input_s)?;
+        let out = evaluate_heloc_schedule(&input).map_err(FfiErr::engine)?;
+        to_json!(&out)
+    })
+}
+
+/// # Safety
+/// Caller must uphold the `(ptr, len)` contract documented in `twinpencils_ffi.h`.
+#[no_mangle]
+pub unsafe extern "C" fn twinpencils_certify_revolving_account_json(
+    input_ptr: *const u8,
+    input_len: usize,
+) -> TwinPencilsResult {
+    ffi_guard(|| {
+        let input_s = read_utf8_arg(input_ptr, input_len, "input")?;
+        let input: RevolvingCertificationInput = parse_json!(input_s)?;
+        let out = certify_revolving_account(&input).map_err(FfiErr::engine)?;
+        to_json!(&out)
+    })
+}
+
+// =============================================================================
 // 10. Pointer-ABI Dispatch Helpers (2 additive symbols; ABI v1 compatible)
 // =============================================================================
 
@@ -1331,6 +1384,21 @@ fn dispatch_op_json(op: &str, args: &Value) -> Result<String, FfiErr> {
         "certify_mortgage_servicing_json" => {
             let input: MortgageCertificationInput = parse_val!(obj_req(obj, "input")?)?;
             let out = certify_mortgage_servicing(&input).map_err(FfiErr::engine)?;
+            to_json!(&out)
+        }
+        "evaluate_revolving_cycle_json" => {
+            let input: RevolvingCycleInput = parse_val!(obj_req(obj, "input")?)?;
+            let out = evaluate_revolving_cycle(&input).map_err(FfiErr::engine)?;
+            to_json!(&out)
+        }
+        "evaluate_heloc_schedule_json" => {
+            let input: HelocScheduleInput = parse_val!(obj_req(obj, "input")?)?;
+            let out = evaluate_heloc_schedule(&input).map_err(FfiErr::engine)?;
+            to_json!(&out)
+        }
+        "certify_revolving_account_json" => {
+            let input: RevolvingCertificationInput = parse_val!(obj_req(obj, "input")?)?;
+            let out = certify_revolving_account(&input).map_err(FfiErr::engine)?;
             to_json!(&out)
         }
         _ => Err(FfiErr::engine(format!("Unknown twinpencils_call_json operation `{}`", op))),

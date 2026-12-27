@@ -115,7 +115,7 @@ for (const sym of runtimeExports) {
   }
 }
 const wasmFns = [...wasmDtsText.matchAll(/^export function (\w+)\(/gm)].map((m) => m[1]).filter((n) => n !== 'initSync');
-assert.equal(wasmFns.length, 37);
+assert.equal(wasmFns.length, 40);
 for (const wfn of wasmFns) {
   assert.ok(fullLlms.includes(wfn), `WASM export ${wfn} missing from llms-full.txt`);
 }
@@ -131,6 +131,7 @@ for (const fn of [
   'calculateDatedApr', 'calculatePeriodInterest', 'calculatePrecomputedRebate',
   'analyzeRespaEscrow', 'evaluatePmiSchedule', 'evaluateArmSchedule',
   'evaluateBuydownSchedule', 'certifyMortgageServicing',
+  'evaluateRevolvingCycle', 'evaluateHelocSchedule', 'certifyRevolvingAccount',
 ]) {
   assert.equal(typeof core[fn], 'function');
   assert.ok(fullLlms.includes(`${fn}(`));

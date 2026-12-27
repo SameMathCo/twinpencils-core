@@ -92,6 +92,14 @@ All examples are $10,000.00 at 12%, so a month of interest is $100.00.
 | **H-3** | Adjustable-rate mortgage resets clamp rate adjustments to initial, periodic, and lifetime caps/floors and recast payments (incl. neg-amort cap recasts). | [12 CFR 1026.19(b)](https://www.ecfr.gov/current/title-12/section-1026.19), [ADR 0013](./decisions/0013-mortgage-escrow-pmi-arm-and-buydowns.md) | Checked (via `evaluateArmSchedule`) |
 | **H-4** | Temporary buydown schedules conserve `borrowerPayment + subsidyDraw == notePayment` every period and drain subsidy escrow to zero. | [ADR 0013](./decisions/0013-mortgage-escrow-pmi-arm-and-buydowns.md) | Checked (via `evaluateBuydownSchedule` and `certifyMortgageServicing`) |
 
+## Revolving credit and HELOC
+
+| No. | Rule | Source | Status |
+|---|---|---|---|
+| **C-1** | Payments exceeding the required minimum MUST allocate strictly to highest-APR buckets first. | [15 U.S.C. 1666c](https://www.law.cornell.edu/uscode/text/15/1666c), [12 CFR 1026.53](https://www.ecfr.gov/current/title-12/section-1026.53), [ADR 0014](./decisions/0014-revolving-credit-cards-and-heloc.md) | Checked (via `evaluateRevolvingCycle`) |
+| **C-2** | Grace-eligible purchase buckets waive cycle interest when the prior statement was paid in full and payments cover the prior statement balance; cash advances remain non-grace. | [12 CFR 1026.5(b)(2)(ii)](https://www.ecfr.gov/current/title-12/section-1026.5), [ADR 0014](./decisions/0014-revolving-credit-cards-and-heloc.md) | Checked (via `evaluateRevolvingCycle`) |
+| **C-3** | HELOC draw periods enforce the credit limit and transition cleanly to full repayment amortization reaching zero balance. | [ADR 0014](./decisions/0014-revolving-credit-cards-and-heloc.md) | Checked (via `evaluateHelocSchedule` and `certifyRevolvingAccount`) |
+
 ## Rules without a public source
 
 We looked and found none for an unsecured consumer loan. Each one has a decision record: the rule, an example, and the readings that were rejected. The middle column is the closest rule we found for another product.

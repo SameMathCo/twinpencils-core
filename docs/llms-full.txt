@@ -8,7 +8,7 @@
 
 - **What it is:** A single deterministic Rust library (`crates/twinpencils-core`, 14 modules) with only two direct dependencies (`serde`, `serde_json`), compiling to:
   1. Native Rust crate (`twinpencils-core`)
-  2. WebAssembly (`crates/twinpencils-wasm`, 37 `wasm-bindgen` exports; wrapped by `@samemathco/twinpencils-core`)
+  2. WebAssembly (`crates/twinpencils-wasm`, 40 `wasm-bindgen` exports; wrapped by `@samemathco/twinpencils-core`)
   3. Native CLI (`crates/twinpencils-cli`, commands: `conformance`, `eval-log`, `calculate`, `benchmark`)
 - **Arithmetic guarantees:**
   - Exact integer (`i128` + custom `BigUint`) rational arithmetic across all schedule, calendar, rounding, timing, DSI, fee-ledger, servicing, and transaction-log calculations.
@@ -149,6 +149,9 @@ All Rust enums serialize as `SCREAMING_SNAKE_CASE` JSON strings:
 | ARM Schedule & Caps | `mortgage::evaluate_arm_schedule(&input)` | `evaluate_arm_schedule_json(input)` | `evaluateArmSchedule(input)` |
 | Temporary Rate Buydown | `mortgage::evaluate_buydown_schedule(&input)` | `evaluate_buydown_schedule_json(input)` | `evaluateBuydownSchedule(input)` |
 | Mortgage Certification | `mortgage::certify_mortgage_servicing(&input)` | `certify_mortgage_servicing_json(input)` | `certifyMortgageServicing(input)` |
+| Revolving / Card Cycle | `revolving::evaluate_revolving_cycle(&input)` | `evaluate_revolving_cycle_json(input)` | `evaluateRevolvingCycle(input)` |
+| HELOC Draw -> Repay | `revolving::evaluate_heloc_schedule(&input)` | `evaluate_heloc_schedule_json(input)` | `evaluateHelocSchedule(input)` |
+| Revolving Certification | `revolving::certify_revolving_account(&input)` | `certify_revolving_account_json(input)` | `certifyRevolvingAccount(input)` |
 
 Additional Rust-only primitives in `twinpencils-core` (not separately exposed in WASM):
 - `bigint::BigUint` (arbitrary-precision unsigned integer arithmetic for high-term rational powers)

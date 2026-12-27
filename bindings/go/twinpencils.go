@@ -610,5 +610,34 @@ func CertifyMortgageServicingJSON(inputJSON string) (string, error) {
 	return consumeRaw(C.twinpencils_certify_mortgage_servicing_json(ip, in))
 }
 
+// 9d. Revolving Credit, Credit Cards & HELOCs (3)
+
+func EvaluateRevolvingCycleJSON(inputJSON string) (string, error) {
+	ip, in, ic, err := cBytes(inputJSON, "input")
+	if err != nil {
+		return "", err
+	}
+	defer ic()
+	return consumeRaw(C.twinpencils_evaluate_revolving_cycle_json(ip, in))
+}
+
+func EvaluateHelocScheduleJSON(inputJSON string) (string, error) {
+	ip, in, ic, err := cBytes(inputJSON, "input")
+	if err != nil {
+		return "", err
+	}
+	defer ic()
+	return consumeRaw(C.twinpencils_evaluate_heloc_schedule_json(ip, in))
+}
+
+func CertifyRevolvingAccountJSON(inputJSON string) (string, error) {
+	ip, in, ic, err := cBytes(inputJSON, "input")
+	if err != nil {
+		return "", err
+	}
+	defer ic()
+	return consumeRaw(C.twinpencils_certify_revolving_account_json(ip, in))
+}
+
 // Suppress unused import if unsafe is kept for future direct helpers.
 var _ = unsafe.Sizeof(0)

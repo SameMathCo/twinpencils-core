@@ -214,4 +214,9 @@ sub evaluate_arm_schedule      { my ($in) = @_; return _call_raw('evaluate_arm_s
 sub evaluate_buydown_schedule  { my ($in) = @_; return _call_raw('evaluate_buydown_schedule_json', { input => _normalize_json_arg($in) }); }
 sub certify_mortgage_servicing { my ($in) = @_; return _call_raw('certify_mortgage_servicing_json', { input => _normalize_json_arg($in) }); }
 
+# 9d. Revolving Credit, Credit Cards & HELOCs (3)
+sub evaluate_revolving_cycle   { my ($in) = @_; return _call_raw('evaluate_revolving_cycle_json', { input => _normalize_json_arg($in) }); }
+sub evaluate_heloc_schedule    { my ($in) = @_; return _call_raw('evaluate_heloc_schedule_json', { input => _normalize_json_arg($in) }); }
+sub certify_revolving_account  { my ($in) = @_; return _call_raw('certify_revolving_account_json', { input => _normalize_json_arg($in) }); }
+
 1;
