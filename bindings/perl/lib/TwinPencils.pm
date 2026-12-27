@@ -4,7 +4,7 @@ use warnings;
 use FFI::Platypus::Record;
 
 record_layout_1(
-    int32  => 'status',
+    sint32 => 'status',
     opaque => 'data',
     size_t => 'data_len',
     opaque => 'error',
@@ -48,8 +48,8 @@ sub _ffi {
     $ffi->type('record(TwinPencils::Result)' => 'tp_result');
     $ffi->attach([ twinpencils_abi_version => '_abi_version' ] => [] => 'uint32');
     $ffi->attach([ twinpencils_max_monetary_cents => '_max_monetary_cents' ] => [] => 'sint64');
-    $ffi->attach([ twinpencils_call_json => '_call_json' ] => [ 'string', 'size_t', 'string', 'size_t', 'tp_result*' ] => 'int32');
-    $ffi->attach([ twinpencils_result_clear => '_result_clear' ] => [ 'tp_result*' ] => 'void');
+    $ffi->attach([ twinpencils_call_json => '_call_json' ] => [ 'string', 'size_t', 'string', 'size_t', 'tp_result' ] => 'sint32');
+    $ffi->attach([ twinpencils_result_clear => '_result_clear' ] => [ 'tp_result' ] => 'void');
     my $abi = _abi_version();
     croak "Incompatible twinpencils-ffi ABI version $abi; expected " . EXPECTED_ABI_VERSION
         if $abi != EXPECTED_ABI_VERSION;
