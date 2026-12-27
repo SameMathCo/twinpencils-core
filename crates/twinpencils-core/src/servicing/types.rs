@@ -1262,6 +1262,10 @@ pub struct ServicingLoanInput {
     /// Unpaid cents are never forgiven and remain in `remainingDueCents` and `payoffQuoteCents`.
     #[serde(default)]
     pub delinquency_threshold_cents: i64,
+    /// Optional delinquency satisfaction rule in basis points (`1..=10_000`, e.g., `9000` = 90% paid satisfies the bill for DPD/late fees per 65 FR 36903, Rule `L-1`).
+    /// Mutually exclusive with non-zero `delinquencyThresholdCents`.
+    #[serde(default)]
+    pub delinquency_threshold_pct_bps: Option<i64>,
     /// Whether unpaid fees make an installment past due (default `false` per FTC 16 CFR § 444.4, #32).
     #[serde(default)]
     pub fees_count_toward_delinquency: bool,
@@ -1381,6 +1385,7 @@ impl Default for ServicingLoanInput {
             early_installments: EarlyInstallmentRule::OnReceipt,
             small_balance_cents: 0,
             delinquency_threshold_cents: 0,
+            delinquency_threshold_pct_bps: None,
             fees_count_toward_delinquency: false,
             rate_overrides: Vec::new(),
             payment_overrides: Vec::new(),

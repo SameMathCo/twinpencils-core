@@ -256,3 +256,70 @@ test('R-2 ROUND_TO_EVEN is not the rounding of NIST and IEEE 754 (ROUND_HALF_EVE
 test('R-3 Official comment 17(c)(3)-1.i: the last payment takes the cents that whole-cent payments leave over: 35 of $332.14 and one of $332.28', () => {
   for (const billingModel of models) assert.deepEqual(report({ ...plain, billingModel }).bills.map(b => usd(b.totalDueCents)), [...times(35, '332.14'), '332.28'], billingModel);
 });
+
+// --- Phase A: remaining 6 Appendix J examples via calculateDatedApr (21/21 total), D-4, M-3, L-1 90% rule, and E-1
+const expandPayments = (groups, step) => {
+  const out = [];
+  for (const [startIso, amt, count] of groups) {
+    for (let k = 0; k < count; k++) {
+      out.push({ date: step(startIso, k), amountCents: cents(amt) });
+    }
+  }
+  return out;
+};
+const addMonthsIso = (iso, delta) => {
+  const [y, m, d] = iso.split('-').map(Number);
+  const total = y * 12 + (m - 1) + delta;
+  const ny = Math.floor(total / 12);
+  const nm = (total % 12) + 1;
+  const last = new Date(Date.UTC(ny, nm, 0)).getUTCDate();
+  return `${String(ny).padStart(4, '0')}-${String(nm).padStart(2, '0')}-${String(Math.min(d, last)).padStart(2, '0')}`;
+};
+const addDaysIso = (iso, days) => {
+  const [y, m, d] = iso.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + days));
+  return `${String(dt.getUTCFullYear()).padStart(4, '0')}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(dt.getUTCDate()).padStart(2, '0')}`;
+};
+for (const [label, printed, input] of [
+  ['(c)(1)(iv) quarterly, long first period', '8.97', { advances: [{ date: '1978-05-23', amountCents: 1000000 }], payments: expandPayments([['1978-10-01', 385, 40]], (s, k) => addMonthsIso(s, k * 3)), unitPeriod: 'QUARTERLY' }],
+  ['(c)(2)(ii) every 4 weeks, irregular first payment', '28.50', { advances: [{ date: '1978-03-18', amountCents: 40000 }], payments: expandPayments([['1978-04-20', 39.5, 1], ['1978-05-18', 38.31, 11]], (s, k) => addDaysIso(s, k * 28)), unitPeriod: 'EVERY_FOUR_WEEKS' }],
+  ['(c)(4)(ii) every 2 months, irregular first and last', '7.30', { advances: [{ date: '1978-01-10', amountCents: 800000 }], payments: expandPayments([['1978-03-01', 449.36, 1], ['1978-05-01', 465, 18], ['1981-05-01', 200, 1]], (s, k) => addMonthsIso(s, k * 2)), unitPeriod: 'BI_MONTHLY' }],
+  ['(c)(6)(i) every 4 weeks, skipped payments', '12.00', { advances: [{ date: '1978-01-25', amountCents: 213500 }], payments: expandPayments([['1978-02-20', 100, 9], ['1978-11-13', 100, 6], ['1979-05-14', 100, 6], ['1979-11-12', 100, 3]], (s, k) => addDaysIso(s, k * 28)), unitPeriod: 'EVERY_FOUR_WEEKS' }],
+  ['(c)(6)(ii) skipped payments and single payments', '10.22', { advances: [{ date: '1978-03-03', amountCents: 735000 }], payments: expandPayments([['1978-09-15', 1000, 3], ['1979-03-15', 2000, 1], ['1979-09-15', 750, 3], ['1980-02-01', 1000, 1]], (s, k) => addMonthsIso(s, k)), unitPeriod: 'MONTHLY' }],
+  ['(c)(7)(ii) student loan, 8 advances, payment before first advance', '32.04', { advances: [['1978-09-05', 1800], ['1979-09-05', 1800], ['1980-09-05', 1800], ['1981-09-05', 1800], ['1979-01-05', 1000], ['1980-01-05', 1000], ['1981-01-05', 1000], ['1982-01-05', 1000]].map(([date, a]) => ({ date, amountCents: cents(a) })), payments: expandPayments([['1978-07-01', 240, 50]], (s, k) => addMonthsIso(s, k)), unitPeriod: 'MONTHLY' }],
+]) {
+  test(`A-1 Appendix J ${label} via calculateDatedApr: ${printed}%`, () => {
+    assert.equal(tp.calculateDatedApr(input).annualPercentageRatePct.toFixed(2), printed);
+  });
+}
+
+test('D-4 K.S.A. 16a-2-103(4): ignoreLeapDay excludes Feb 29 from ACTUAL_365 count', () => {
+  const withLeap = tp.calculatePeriodInterest({ startDate: '2024-02-01', endDate: '2024-03-01', principalCents: 36500000, annualRateBps: 1000, convention: 'ACTUAL_365', ignoreLeapDay: false });
+  const noLeap = tp.calculatePeriodInterest({ startDate: '2024-02-01', endDate: '2024-03-01', principalCents: 36500000, annualRateBps: 1000, convention: 'ACTUAL_365', ignoreLeapDay: true });
+  assert.deepEqual([withLeap.interestCents, noLeap.leapDaysIgnored, noLeap.interestCents], [290000, 1, 280000]);
+});
+
+test('M-3 NY 3 NYCRR 401.10(b) and MN R. 2675.4170: Jan 10 to Mar 1, 2027 gives $173.33 NY, $163.33 MN, $170.00 unified', () => {
+  const run = oddDaysPlacement => usd(tp.calculatePeriodInterest({ startDate: '2027-01-10', endDate: '2027-03-01', principalCents: 1000000, annualRateBps: 1200, convention: 'THIRTY_360', oddDaysPlacement }).interestCents);
+  assert.deepEqual(['BEFORE_FULL_MONTHS', 'AFTER_FULL_MONTHS', 'UNIFIED'].map(run), ['173.33', '163.33', '170.00']);
+});
+
+test('L-1 65 FR 36903 90% rule: paying 90% satisfies delinquency; 89.999% marks past due; mutually exclusive with delinquencyThresholdCents', () => {
+  const base = { startDate: '2027-01-01', snapshotDate: '2027-03-01', principalCents: 1200000, annualRateBps: 0, termMonths: 12, billingModel: 'AMORTIZED', delinquencyThresholdPctBps: 9000 };
+  const ok = report({ ...base, deposits: [{ id: 'p1', effectiveDate: '2027-02-01', amountCents: 90000 }] });
+  const late = report({ ...base, deposits: [{ id: 'p1', effectiveDate: '2027-02-01', amountCents: 89999 }] });
+  assert.equal(ok.highlights.isPastDue, false);
+  assert.equal(ok.bills[0].daysPastDue, 0);
+  assert.equal(late.highlights.isPastDue, true);
+  assert.ok(late.bills[0].daysPastDue > 0);
+  assert.throws(() => report({ ...base, delinquencyThresholdCents: 100 }), /mutually exclusive/);
+});
+
+test('E-1 15 U.S.C. 1615(b): RULE_OF_78 emits warning over 61 months and matches Rule-of-78 formula; ACTUARIAL matches schedule', () => {
+  const short78 = tp.calculatePrecomputedRebate({ principalCents: 1000000, totalPrecomputedInterestCents: 78000, totalMonths: 12, elapsedMonths: 1, method: 'RULE_OF_78' });
+  const long78 = tp.calculatePrecomputedRebate({ principalCents: 1000000, totalPrecomputedInterestCents: 100000, totalMonths: 72, elapsedMonths: 12, method: 'RULE_OF_78' });
+  const act = tp.calculatePrecomputedRebate({ principalCents: 1000000, totalPrecomputedInterestCents: 66185, totalMonths: 12, elapsedMonths: 1, annualRateBps: 1200, method: 'ACTUARIAL' });
+  assert.deepEqual([short78.earnedInterestCents, short78.unearnedRebateCents, short78.warnings], [12000, 66000, []]);
+  assert.deepEqual(long78.warnings, ['RULE_OF_78_PROHIBITED_OVER_61_MONTHS']);
+  assert.deepEqual([act.earnedInterestCents, act.unearnedRebateCents], [10000, 56185]);
+});

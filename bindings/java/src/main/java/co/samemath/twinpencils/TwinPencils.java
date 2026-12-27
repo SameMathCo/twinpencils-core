@@ -324,4 +324,18 @@ public final class TwinPencils {
     public static String findModificationTermsJson(String inputJson) {
         return call1(NativeLib.get().findModificationTermsJson, inputJson, "input");
     }
+
+    // 9b. Closed-End Extensions (3)
+
+    public static String calculateDatedAprJson(String inputJson) {
+        return call1(NativeLib.get().calculateDatedAprJson, inputJson, "input");
+    }
+
+    public static String calculatePeriodInterestJson(String inputJson) {
+        return call1(NativeLib.get().calculatePeriodInterestJson, inputJson, "input");
+    }
+
+    public static String calculatePrecomputedRebateJson(String inputJson) {
+        return call1(NativeLib.get().calculatePrecomputedRebateJson, inputJson, "input");
+    }
 }

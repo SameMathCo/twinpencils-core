@@ -135,6 +135,38 @@ class TwinPencilsConformanceTest < Minitest::Test
     refute_nil TwinPencils.find_modification_terms({
       "loan" => loan, "effectiveDate" => "2025-03-01", "firstDueDate" => "2025-04-01", "targetPaymentCents" => 50_000
     })
+
+    # Phase A closed-end extensions
+    c7ii_pmts = (0...50).map do |i|
+      m = 6 + i
+      { "date" => format("%04d-%02d-01", 1978 + m / 12, (m % 12) + 1), "amountCents" => 24_000 }
+    end
+    apr_c7ii = TwinPencils.calculate_dated_apr({
+      "advances" => [
+        { "date" => "1978-09-05", "amountCents" => 180_000 },
+        { "date" => "1979-09-05", "amountCents" => 180_000 },
+        { "date" => "1980-09-05", "amountCents" => 180_000 },
+        { "date" => "1981-09-05", "amountCents" => 180_000 },
+        { "date" => "1979-01-05", "amountCents" => 100_000 },
+        { "date" => "1980-01-05", "amountCents" => 100_000 },
+        { "date" => "1981-01-05", "amountCents" => 100_000 },
+        { "date" => "1982-01-05", "amountCents" => 100_000 }
+      ],
+      "payments" => c7ii_pmts,
+      "unitPeriod" => "MONTHLY"
+    })
+    assert_in_delta 32.04, apr_c7ii["annualPercentageRatePct"], 0.005
+    ny = TwinPencils.calculate_period_interest({
+      "startDate" => "2027-01-10", "endDate" => "2027-03-01",
+      "principalCents" => 1_000_000, "annualRateBps" => 1_200,
+      "oddDaysPlacement" => "BEFORE_FULL_MONTHS"
+    })
+    assert_equal 17_333, ny["interestCents"]
+    reb = TwinPencils.calculate_precomputed_rebate({
+      "principalCents" => 1_000_000, "totalPrecomputedInterestCents" => 100_000,
+      "totalMonths" => 72, "elapsedMonths" => 12, "method" => "RULE_OF_78"
+    })
+    assert_includes reb["warnings"], "RULE_OF_78_PROHIBITED_OVER_61_MONTHS"
   end
 
   def test_negative_and_adversarial_guards

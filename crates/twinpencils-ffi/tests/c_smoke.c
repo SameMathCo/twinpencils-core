@@ -150,6 +150,22 @@ int main(void) {
     assert(out.data == NULL && out.error != NULL);
     twinpencils_result_clear(&out);
 
+    /* 7. Phase A closed-end extensions (direct + pointer-ABI) */
+    const char *apr_in = "{\"advances\":[{\"date\":\"2020-01-01\",\"amountCents\":100000}],\"payments\":[{\"date\":\"2020-01-15\",\"amountCents\":50500},{\"date\":\"2020-02-01\",\"amountCents\":50500}]}";
+    TwinPencilsResult apr_r = twinpencils_calculate_dated_apr_json((const uint8_t *)apr_in, strlen(apr_in));
+    assert(apr_r.status == TWINPENCILS_OK && apr_r.data != NULL && strstr(apr_r.data, "annualPercentageRatePct") != NULL);
+    twinpencils_result_free(apr_r);
+
+    const char *per_in = "{\"startDate\":\"2027-01-10\",\"endDate\":\"2027-03-01\",\"principalCents\":1000000,\"annualRateBps\":1200,\"oddDaysPlacement\":\"BEFORE_FULL_MONTHS\"}";
+    TwinPencilsResult per_r = twinpencils_calculate_period_interest_json((const uint8_t *)per_in, strlen(per_in));
+    assert(per_r.status == TWINPENCILS_OK && per_r.data != NULL && strstr(per_r.data, "\"interestCents\":17333") != NULL);
+    twinpencils_result_free(per_r);
+
+    const char *reb_in = "{\"principalCents\":1000000,\"totalPrecomputedInterestCents\":100000,\"totalMonths\":72,\"elapsedMonths\":12,\"method\":\"RULE_OF_78\"}";
+    TwinPencilsResult reb_r = twinpencils_calculate_precomputed_rebate_json((const uint8_t *)reb_in, strlen(reb_in));
+    assert(reb_r.status == TWINPENCILS_OK && reb_r.data != NULL && strstr(reb_r.data, "RULE_OF_78_PROHIBITED_OVER_61_MONTHS") != NULL);
+    twinpencils_result_free(reb_r);
+
     printf("PASS c_smoke: all hardened C ABI checks passed\n");
     return 0;
 }

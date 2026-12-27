@@ -5,6 +5,10 @@ use twinpencils_core::calendar::{
     calculate_payoff_quote_with_rate_pct, check_calendar_additivity,
     compare_calendars_with_rate_pct, DayCountConvention,
 };
+use twinpencils_core::closed_end::{
+    calculate_period_interest, calculate_precomputed_rebate, PeriodInterestInput,
+    PrecomputedRebateInput,
+};
 use twinpencils_core::date::Ymd;
 use twinpencils_core::dsi::{evaluate_dsi_three_view, replay_dsi_loan, DsiInput, DsiReamortInput};
 use twinpencils_core::fee_ledger::{
@@ -25,6 +29,7 @@ use twinpencils_core::servicing::{
     FindModificationTermsInput, MonthEndPortfolioTotalsInput, MonthEndTotalsInput,
     ServicingLoanInput, ServicingPortfolioOptions, SplitBetweenOwnersInput,
 };
+use twinpencils_core::tila::{calculate_dated_apr, DatedAprInput};
 use twinpencils_core::timing::{
     evaluate_payment_timing, infer_payment_timing_rule, TimingEvaluationInput,
 };
@@ -372,6 +377,27 @@ pub fn find_modification_terms_json(input_json: &str) -> Result<String, JsValue>
     let input: FindModificationTermsInput =
         diagnose_json_value_error(&val, "findModificationTerms").map_err(to_js_err)?;
     let out = find_modification_terms(&input).map_err(to_js_err)?;
+    serde_json::to_string(&out).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn calculate_dated_apr_json(input_json: &str) -> Result<String, JsValue> {
+    let input: DatedAprInput = serde_json::from_str(input_json).map_err(to_js_err)?;
+    let out = calculate_dated_apr(&input).map_err(to_js_err)?;
+    serde_json::to_string(&out).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn calculate_period_interest_json(input_json: &str) -> Result<String, JsValue> {
+    let input: PeriodInterestInput = serde_json::from_str(input_json).map_err(to_js_err)?;
+    let out = calculate_period_interest(&input).map_err(to_js_err)?;
+    serde_json::to_string(&out).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn calculate_precomputed_rebate_json(input_json: &str) -> Result<String, JsValue> {
+    let input: PrecomputedRebateInput = serde_json::from_str(input_json).map_err(to_js_err)?;
+    let out = calculate_precomputed_rebate(&input).map_err(to_js_err)?;
     serde_json::to_string(&out).map_err(to_js_err)
 }
 

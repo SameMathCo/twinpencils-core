@@ -447,6 +447,36 @@ assertObjectMatchesFields(cmpMethods.payments[0], ifaces.ComparedPaymentRow.fiel
 assertObjectMatchesFields(cmpMethods.payoff, ifaces.ComparedPayoffSummary.fields, 'compareInterestMethods.payoff');
 testedFunctions.add('compareInterestMethods');
 
+// Phase A closed-end extensions
+const datedAprOut = core.calculateDatedApr({
+  advances: [{ date: '1978-01-10', amountCents: 100_000 }],
+  payments: [{ date: '1978-02-10', amountCents: 101_000 }],
+});
+assertObjectMatchesFields(datedAprOut, ifaces.DatedAprReport.fields, 'calculateDatedApr');
+testedFunctions.add('calculateDatedApr');
+
+const periodIntOut = core.calculatePeriodInterest({
+  startDate: '2027-01-10',
+  endDate: '2027-03-01',
+  principalCents: 1_000_000,
+  annualRateBps: 1200,
+  oddDaysPlacement: 'BEFORE_FULL_MONTHS',
+});
+assertObjectMatchesFields(periodIntOut, ifaces.PeriodInterestReport.fields, 'calculatePeriodInterest');
+assert.equal(periodIntOut.interestCents, 17_333);
+testedFunctions.add('calculatePeriodInterest');
+
+const rebateOut = core.calculatePrecomputedRebate({
+  principalCents: 1_000_000,
+  totalPrecomputedInterestCents: 100_000,
+  totalMonths: 72,
+  elapsedMonths: 12,
+  method: 'RULE_OF_78',
+});
+assertObjectMatchesFields(rebateOut, ifaces.PrecomputedRebateReport.fields, 'calculatePrecomputedRebate');
+assert.deepEqual(rebateOut.warnings, ['RULE_OF_78_PROHIBITED_OVER_61_MONTHS']);
+testedFunctions.add('calculatePrecomputedRebate');
+
 // Issue #57 & #159 CI gate: parse EVERY published string-literal enum from index.d.ts and send EVERY value to the live WASM engine,
 // plus verify omitted optional opening fields and positional TypeError guards!
 const testedEnumTypes = new Set();
@@ -653,6 +683,54 @@ for (const rule of parseStringEnum(dts, 'RegularPaymentCountRule')) {
   assert.ok(r.summary.payoffQuoteCents > 0, `RegularPaymentCountRule ${rule}`);
   enumValuesVerified += 1;
 }
+for (const unitPeriod of parseStringEnum(dts, 'AprUnitPeriod')) {
+  const payments = unitPeriod === 'SINGLE_PAYMENT'
+    ? [{ date: '2025-07-01', amountCents: 105_000 }]
+    : [{ date: '2025-02-01', amountCents: 51_000 }, { date: '2025-03-01', amountCents: 51_000 }];
+  const customPeriodLength = unitPeriod === 'CUSTOM_DAYS' ? 10 : unitPeriod === 'CUSTOM_MONTHS' ? 3 : undefined;
+  const r = core.calculateDatedApr({
+    advances: [{ date: '2025-01-01', amountCents: 100_000 }],
+    payments,
+    unitPeriod,
+    ...(customPeriodLength !== undefined ? { customPeriodLength } : {}),
+  });
+  assert.ok(r.annualPercentageRatePct >= 0, `AprUnitPeriod ${unitPeriod}`);
+  enumValuesVerified += 1;
+}
+for (const oddDaysPlacement of parseStringEnum(dts, 'OddDaysPlacement')) {
+  const r = core.calculatePeriodInterest({
+    startDate: '2027-01-10',
+    endDate: '2027-03-01',
+    principalCents: 1_000_000,
+    annualRateBps: 1200,
+    oddDaysPlacement,
+  });
+  assert.ok(r.interestCents > 0, `OddDaysPlacement ${oddDaysPlacement}`);
+  enumValuesVerified += 1;
+}
+for (const interestCompounding of parseStringEnum(dts, 'InterestCompounding')) {
+  const r = core.calculatePeriodInterest({
+    startDate: '2025-01-01',
+    endDate: '2026-01-01',
+    principalCents: 1_000_000,
+    annualRateBps: 1000,
+    interestCompounding,
+  });
+  assert.ok(r.interestCents > 0, `InterestCompounding ${interestCompounding}`);
+  enumValuesVerified += 1;
+}
+for (const method of parseStringEnum(dts, 'PrecomputedRebateMethod')) {
+  const r = core.calculatePrecomputedRebate({
+    principalCents: 1_000_000,
+    totalPrecomputedInterestCents: 78_000,
+    totalMonths: 12,
+    elapsedMonths: 1,
+    annualRateBps: 1200,
+    method,
+  });
+  assert.ok(r.unearnedRebateCents > 0, `PrecomputedRebateMethod ${method}`);
+  enumValuesVerified += 1;
+}
 // Auto-audit (#159): ensure EVERY string-literal union enum type in index.d.ts is tested against live WASM.
 const outputOnlyEnums = new Set([
   'FixedMonthlyErrorCode',
@@ -696,7 +774,7 @@ assert.throws(
   /annualInterestRate is a fraction: use 0\.12 for 12%/,
 );
 
-assert.equal(testedFunctions.size, 29);
+assert.equal(testedFunctions.size, 32);
 
 console.log(
   JSON.stringify(

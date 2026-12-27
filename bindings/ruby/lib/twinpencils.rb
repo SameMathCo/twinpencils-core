@@ -339,6 +339,19 @@ module TwinPencils
       call_raw("find_modification_terms_json", { "input" => normalize_json_arg(input) })
     end
 
+    # 9b. Closed-End Extensions (3)
+    def calculate_dated_apr(input)
+      call_raw("calculate_dated_apr_json", { "input" => normalize_json_arg(input) })
+    end
+
+    def calculate_period_interest(input)
+      call_raw("calculate_period_interest_json", { "input" => normalize_json_arg(input) })
+    end
+
+    def calculate_precomputed_rebate(input)
+      call_raw("calculate_precomputed_rebate_json", { "input" => normalize_json_arg(input) })
+    end
+
     private
 
     def normalize_json_arg(value)

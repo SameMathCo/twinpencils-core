@@ -202,4 +202,9 @@ sub month_end_portfolio_totals { my ($in) = @_; return _call_raw('month_end_port
 sub split_between_owners       { my ($in) = @_; return _call_raw('split_between_owners_json', { input => _normalize_json_arg($in) }); }
 sub find_modification_terms    { my ($in) = @_; return _call_raw('find_modification_terms_json', { input => _normalize_json_arg($in) }); }
 
+# 9b. Closed-End Extensions (3)
+sub calculate_dated_apr          { my ($in) = @_; return _call_raw('calculate_dated_apr_json', { input => _normalize_json_arg($in) }); }
+sub calculate_period_interest    { my ($in) = @_; return _call_raw('calculate_period_interest_json', { input => _normalize_json_arg($in) }); }
+sub calculate_precomputed_rebate { my ($in) = @_; return _call_raw('calculate_precomputed_rebate_json', { input => _normalize_json_arg($in) }); }
+
 1;

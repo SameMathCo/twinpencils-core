@@ -1371,6 +1371,8 @@ export interface ServicingLoanInput {
   smallBalanceCents?: number;
   /** Optional delinquency tolerance threshold in cents: past-due bills with `remainingDueCents <= delinquencyThresholdCents` do not accrue `daysPastDue`, do not mark the loan past due, and do not trigger `lateFeeRule` fees (default `0`, off). Unpaid cents are never forgiven and remain in `remainingDueCents` and `payoffQuoteCents`. */
   delinquencyThresholdCents?: number;
+  /** Optional delinquency satisfaction rule in basis points (`1..=10000`, e.g., `9000` = 90% paid satisfies the bill for DPD/late fees per 65 FR 36903, Rule `L-1`). Mutually exclusive with non-zero `delinquencyThresholdCents`. */
+  delinquencyThresholdPctBps?: number;
   rateOverrides?: ServicingRateOverride[];
   paymentOverrides?: ServicingPaymentOverride[];
   balanceModifications?: ServicingBalanceMod[];
@@ -1973,6 +1975,112 @@ export declare function monthEndTotals(input: MonthEndTotalsInput): MonthEndTota
 export declare function monthEndPortfolioTotals(input: MonthEndPortfolioTotalsInput): MonthEndPortfolioTotalsReport;
 export declare function splitBetweenOwners(input: SplitBetweenOwnersInput): SplitBetweenOwnersReport;
 export declare function findModificationTerms(input: FindModificationTermsInput): FindModificationTermsReport;
+
+// --- Phase A: Closed-End Extensions (Appendix J, M-3, D-4, Compounding, E-1) ---
+
+export type AprUnitPeriod =
+  | 'MONTHLY'
+  | 'SEMI_MONTHLY'
+  | 'BI_WEEKLY'
+  | 'WEEKLY'
+  | 'EVERY_FOUR_WEEKS'
+  | 'BI_MONTHLY'
+  | 'QUARTERLY'
+  | 'SEMI_ANNUAL'
+  | 'ANNUAL'
+  | 'SINGLE_PAYMENT'
+  | 'CUSTOM_DAYS'
+  | 'CUSTOM_MONTHS';
+
+export interface DatedCashFlow {
+  date: string;
+  amountCents: number;
+}
+
+export interface DatedAprInput {
+  advances: DatedCashFlow[];
+  payments: DatedCashFlow[];
+  prepaidFinanceChargeCents?: number;
+  unitPeriod?: AprUnitPeriod | null;
+  customPeriodLength?: number | null;
+}
+
+export interface DatedAprReport {
+  annualPercentageRatePct: number;
+  annualPercentageRateBps: number;
+  periodsPerYear: number;
+  startOfTerm: string;
+  totalAdvancesCents: number;
+  amountFinancedCents: number;
+  totalOfPaymentsCents: number;
+  financeChargeCents: number;
+  advanceCount: number;
+  paymentCount: number;
+}
+
+export type OddDaysPlacement = 'UNIFIED' | 'BEFORE_FULL_MONTHS' | 'AFTER_FULL_MONTHS';
+export type InterestCompounding = 'NONE' | 'DAILY' | 'MONTHLY' | 'SEMI_ANNUAL';
+
+export interface PeriodInterestInput {
+  startDate: string;
+  endDate: string;
+  principalCents: number;
+  annualRateBps?: number;
+  annualRatePct?: number | null;
+  convention?: DayCountConvention;
+  roundingMode?: RoundingMode;
+  oddDaysPlacement?: OddDaysPlacement;
+  ignoreLeapDay?: boolean;
+  interestCompounding?: InterestCompounding;
+  dueDay?: number | null;
+}
+
+export interface PeriodInterestReport {
+  startDate: string;
+  endDate: string;
+  principalCents: number;
+  annualRatePct: number;
+  convention: DayCountConvention;
+  roundingMode: RoundingMode;
+  oddDaysPlacement: OddDaysPlacement;
+  ignoreLeapDay: boolean;
+  interestCompounding: InterestCompounding;
+  fullMonths: number;
+  oddDays: number;
+  leapDaysIgnored: number;
+  simpleInterestCents: number;
+  interestCents: number;
+  compoundingDeltaCents: number;
+  effectiveAnnualRatePct: number;
+}
+
+export type PrecomputedRebateMethod = 'ACTUARIAL' | 'RULE_OF_78';
+
+export interface PrecomputedRebateInput {
+  principalCents: number;
+  totalPrecomputedInterestCents: number;
+  totalMonths: number;
+  elapsedMonths: number;
+  annualRateBps?: number;
+  annualRatePct?: number | null;
+  method?: PrecomputedRebateMethod;
+  roundingMode?: RoundingMode;
+}
+
+export interface PrecomputedRebateReport {
+  method: PrecomputedRebateMethod;
+  totalMonths: number;
+  elapsedMonths: number;
+  remainingMonths: number;
+  totalPrecomputedInterestCents: number;
+  earnedInterestCents: number;
+  unearnedRebateCents: number;
+  warnings: string[];
+}
+
+export declare function calculateDatedApr(input: DatedAprInput): DatedAprReport;
+export declare function calculatePeriodInterest(input: PeriodInterestInput): PeriodInterestReport;
+export declare function calculatePrecomputedRebate(input: PrecomputedRebateInput): PrecomputedRebateReport;
 
 export declare const BUILT_IN_FEE_CATALOG: readonly FeeRuleDefinition[];
 export declare function mergeFeeRules(overrides?: FeeRuleDefinition[]): FeeRuleDefinition[];

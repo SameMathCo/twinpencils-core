@@ -193,6 +193,17 @@ TwinPencilsResult twinpencils_find_modification_terms_json(
     const uint8_t *input_ptr, size_t input_len
 );
 
+/* 9b. Closed-End Extensions (3 additive symbols; ABI v1 compatible) */
+TwinPencilsResult twinpencils_calculate_dated_apr_json(
+    const uint8_t *input_ptr, size_t input_len
+);
+TwinPencilsResult twinpencils_calculate_period_interest_json(
+    const uint8_t *input_ptr, size_t input_len
+);
+TwinPencilsResult twinpencils_calculate_precomputed_rebate_json(
+    const uint8_t *input_ptr, size_t input_len
+);
+
 /* 10. Pointer-ABI Dispatch Helpers (2 additive symbols; ABI v1 compatible)
  * Intended for dynamic-language FFIs (Ruby Fiddle, Perl FFI::Platypus, PHP ext-ffi)
  * where passing struct pointers is more portable than returning structs by value.
