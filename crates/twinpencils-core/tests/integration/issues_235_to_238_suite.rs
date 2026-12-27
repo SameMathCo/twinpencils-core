@@ -52,7 +52,7 @@ fn issue_235_dated_apr_monthly_across_feb_sweep_and_single_payment_basis() {
     let mut cur = Ymd::new(2027, 1, 1).unwrap();
     for _ in 0..365 {
         for count in [2usize, 3usize] {
-            let amt = (104_000 / count as i64) as i64;
+            let amt = 104_000 / count as i64;
             let payments: Vec<DatedCashFlow> = (1..=count)
                 .map(|i| DatedCashFlow {
                     date: add_months_clamped(cur, i as i32).to_iso(),
