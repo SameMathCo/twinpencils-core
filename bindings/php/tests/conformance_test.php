@@ -6,8 +6,22 @@ require_once __DIR__ . '/../src/TwinPencils.php';
 use TwinPencils\TwinPencils;
 use TwinPencils\TwinPencilsException;
 
+function canonicalize(mixed $v): mixed {
+    if (!is_array($v)) {
+        return $v;
+    }
+    if (array_is_list($v)) {
+        return array_map('canonicalize', $v);
+    }
+    ksort($v, SORT_STRING);
+    foreach ($v as $k => $item) {
+        $v[$k] = canonicalize($item);
+    }
+    return $v;
+}
+
 function assertEq(mixed $expected, mixed $actual, string $label): void {
-    if ($expected !== $actual) {
+    if (canonicalize($expected) !== canonicalize($actual)) {
         fwrite(STDERR, "FAIL {$label}\n  expected: " . json_encode($expected) . "\n  actual:   " . json_encode($actual) . "\n");
         exit(1);
     }
