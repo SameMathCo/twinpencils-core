@@ -1,0 +1,25 @@
+TwinPencils Core
+Copyright 2025-2026 The TwinPencils Core Authors.
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Scope of License:
+The Apache License, Version 2.0 applies solely to the core calculation engine,
+WebAssembly bindings, native CLI, wire-contract specifications, golden fixtures,
+conformance comparator, Tier-1 formal specifications, and documentation files
+contained in this public-core distribution. It does not grant any license to
+private applications, hosted services, or unrelated repositories maintained
+separately.
+
+Trademarks:
+Nothing in this license grants permission to use any trade names, trademarks,
+service marks, or product names (including "SameMath" or "TwinPencils") except
+as required for reasonable and customary use in describing the origin of the
+Work and reproducing the content of this NOTICE file (Apache License, Version
+2.0, Section 6).
+
+Third-Party Components:
+Compiled WebAssembly and native binary artifacts statically link third-party
+Rust libraries and the Rust standard library. See THIRD_PARTY_NOTICES.md for
+complete third-party copyright notices, public-domain algorithm attributions,
+and verbatim upstream license texts.

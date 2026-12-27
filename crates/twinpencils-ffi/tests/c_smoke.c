@@ -124,6 +124,32 @@ int main(void) {
     assert(port.data != NULL && strstr(port.data, "\"items\"") != NULL);
     twinpencils_result_free(port);
 
+    /* 6. Pointer-ABI dispatcher (twinpencils_call_json + twinpencils_result_clear) */
+    assert(twinpencils_call_json((const uint8_t *)"core_version", 12, NULL, 0, NULL)
+           == TWINPENCILS_ERR_NULL_POINTER);
+    twinpencils_result_clear(NULL);
+
+    TwinPencilsResult out = {0, NULL, 0, NULL, 0};
+    const char *op_ver = "core_version";
+    assert(twinpencils_call_json((const uint8_t *)op_ver, strlen(op_ver), NULL, 0, &out)
+           == TWINPENCILS_OK);
+    assert(out.data != NULL && strstr(out.data, "Rust/FFI") != NULL);
+    twinpencils_result_clear(&out);
+    assert(out.data == NULL && out.error == NULL && out.status == 0);
+
+    const char *op_sched = "calculate_loan_schedule_json";
+    const char *args_sched = "{\"startDate\":\"2025-01-01\",\"principalCents\":1200000,\"annualRateBps\":1200,\"termMonths\":12}";
+    assert(twinpencils_call_json((const uint8_t *)op_sched, strlen(op_sched),
+           (const uint8_t *)args_sched, strlen(args_sched), &out) == TWINPENCILS_OK);
+    assert(out.data != NULL && strstr(out.data, "\"regularPaymentCents\":106619") != NULL);
+    twinpencils_result_clear(&out);
+
+    const char *op_bad = "does_not_exist";
+    assert(twinpencils_call_json((const uint8_t *)op_bad, strlen(op_bad), NULL, 0, &out)
+           == TWINPENCILS_ERR_ENGINE);
+    assert(out.data == NULL && out.error != NULL);
+    twinpencils_result_clear(&out);
+
     printf("PASS c_smoke: all hardened C ABI checks passed\n");
     return 0;
 }

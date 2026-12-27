@@ -193,6 +193,17 @@ TwinPencilsResult twinpencils_find_modification_terms_json(
     const uint8_t *input_ptr, size_t input_len
 );
 
+/* 10. Pointer-ABI Dispatch Helpers (2 additive symbols; ABI v1 compatible)
+ * Intended for dynamic-language FFIs (Ruby Fiddle, Perl FFI::Platypus, PHP ext-ffi)
+ * where passing struct pointers is more portable than returning structs by value.
+ */
+int32_t twinpencils_call_json(
+    const uint8_t *op_ptr, size_t op_len,
+    const uint8_t *args_json_ptr, size_t args_json_len,
+    TwinPencilsResult *out_result
+);
+void twinpencils_result_clear(TwinPencilsResult *result);
+
 #ifdef __cplusplus
 }
 #endif
