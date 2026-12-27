@@ -204,6 +204,23 @@ TwinPencilsResult twinpencils_calculate_precomputed_rebate_json(
     const uint8_t *input_ptr, size_t input_len
 );
 
+/* 9c. Mortgage Servicing (5 additive symbols; ABI v1 compatible) */
+TwinPencilsResult twinpencils_analyze_respa_escrow_json(
+    const uint8_t *input_ptr, size_t input_len
+);
+TwinPencilsResult twinpencils_evaluate_pmi_schedule_json(
+    const uint8_t *input_ptr, size_t input_len
+);
+TwinPencilsResult twinpencils_evaluate_arm_schedule_json(
+    const uint8_t *input_ptr, size_t input_len
+);
+TwinPencilsResult twinpencils_evaluate_buydown_schedule_json(
+    const uint8_t *input_ptr, size_t input_len
+);
+TwinPencilsResult twinpencils_certify_mortgage_servicing_json(
+    const uint8_t *input_ptr, size_t input_len
+);
+
 /* 10. Pointer-ABI Dispatch Helpers (2 additive symbols; ABI v1 compatible)
  * Intended for dynamic-language FFIs (Ruby Fiddle, Perl FFI::Platypus, PHP ext-ffi)
  * where passing struct pointers is more portable than returning structs by value.

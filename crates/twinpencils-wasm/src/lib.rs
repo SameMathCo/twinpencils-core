@@ -18,6 +18,11 @@ use twinpencils_core::fixed_monthly::{
     calculate_fixed_monthly_value, try_build_fixed_monthly_schedule_with_rate_pct,
 };
 use twinpencils_core::formal_proofs::certify_servicing_loan;
+use twinpencils_core::mortgage::{
+    analyze_respa_escrow, certify_mortgage_servicing, evaluate_arm_schedule,
+    evaluate_buydown_schedule, evaluate_pmi_schedule, ArmScheduleInput, BuydownScheduleInput,
+    MortgageCertificationInput, PmiScheduleInput, RespaEscrowInput,
+};
 use twinpencils_core::rounding::{
     compare_all_rounding_modes, infer_rounding_policy_with_options, simulate_rounding_lifecycle,
     RoundingMode, RoundingSimulationInput,
@@ -398,6 +403,41 @@ pub fn calculate_period_interest_json(input_json: &str) -> Result<String, JsValu
 pub fn calculate_precomputed_rebate_json(input_json: &str) -> Result<String, JsValue> {
     let input: PrecomputedRebateInput = serde_json::from_str(input_json).map_err(to_js_err)?;
     let out = calculate_precomputed_rebate(&input).map_err(to_js_err)?;
+    serde_json::to_string(&out).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn analyze_respa_escrow_json(input_json: &str) -> Result<String, JsValue> {
+    let input: RespaEscrowInput = serde_json::from_str(input_json).map_err(to_js_err)?;
+    let out = analyze_respa_escrow(&input).map_err(to_js_err)?;
+    serde_json::to_string(&out).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn evaluate_pmi_schedule_json(input_json: &str) -> Result<String, JsValue> {
+    let input: PmiScheduleInput = serde_json::from_str(input_json).map_err(to_js_err)?;
+    let out = evaluate_pmi_schedule(&input).map_err(to_js_err)?;
+    serde_json::to_string(&out).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn evaluate_arm_schedule_json(input_json: &str) -> Result<String, JsValue> {
+    let input: ArmScheduleInput = serde_json::from_str(input_json).map_err(to_js_err)?;
+    let out = evaluate_arm_schedule(&input).map_err(to_js_err)?;
+    serde_json::to_string(&out).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn evaluate_buydown_schedule_json(input_json: &str) -> Result<String, JsValue> {
+    let input: BuydownScheduleInput = serde_json::from_str(input_json).map_err(to_js_err)?;
+    let out = evaluate_buydown_schedule(&input).map_err(to_js_err)?;
+    serde_json::to_string(&out).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn certify_mortgage_servicing_json(input_json: &str) -> Result<String, JsValue> {
+    let input: MortgageCertificationInput = serde_json::from_str(input_json).map_err(to_js_err)?;
+    let out = certify_mortgage_servicing(&input).map_err(to_js_err)?;
     serde_json::to_string(&out).map_err(to_js_err)
 }
 

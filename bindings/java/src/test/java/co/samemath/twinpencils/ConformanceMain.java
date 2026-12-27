@@ -31,7 +31,7 @@ public final class ConformanceMain {
         testAllRemainingCoreApis();
         testNegativeGuards();
         testConcurrency();
-        System.out.println("PASS java-ffm: metadata + 30 installments + 21 fixed-monthly + 32 APIs + guards + 8x20 concurrency");
+        System.out.println("PASS java-ffm: metadata + 30 installments + 21 fixed-monthly + 37 APIs + guards + 8x20 concurrency");
     }
 
     private static void testMetadata() {
@@ -154,6 +154,13 @@ public final class ConformanceMain {
         Map<String, Object> reb = (Map<String, Object>) parseJson(TwinPencils.calculatePrecomputedRebateJson(
                 "{\"principalCents\":1000000,\"totalPrecomputedInterestCents\":100000,\"totalMonths\":72,\"elapsedMonths\":12,\"method\":\"RULE_OF_78\"}"));
         assertTrue(((List<Object>) reb.get("warnings")).contains("RULE_OF_78_PROHIBITED_OVER_61_MONTHS"), "Rule of 78 warning");
+
+        // Phase B mortgage servicing
+        String escIn = "{\"startingBalanceCents\":60000,\"disbursements\":[{\"month\":6,\"amountCents\":180000},{\"month\":12,\"amountCents\":180000}]}";
+        String bdIn = "{\"startDate\":\"2026-01-01\",\"principalCents\":40000000,\"termMonths\":360,\"noteAnnualRateBps\":700,\"yearlyReductionsBps\":[200,100]}";
+        Map<String, Object> mCert = (Map<String, Object>) parseJson(
+                TwinPencils.certifyMortgageServicingJson("{\"escrow\":" + escIn + ",\"buydown\":" + bdIn + "}"));
+        assertEq("CERTIFIED", mCert.get("status"), "mortgage cert status");
     }
 
     private static void testNegativeGuards() {

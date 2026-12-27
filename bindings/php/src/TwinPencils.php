@@ -297,4 +297,21 @@ final class TwinPencils
     public static function calculatePrecomputedRebate(mixed $input): mixed {
         return self::callRaw('calculate_precomputed_rebate_json', ['input' => self::normalizeArg($input)]);
     }
+
+    // 9c. Mortgage Servicing (5)
+    public static function analyzeRespaEscrow(mixed $input): mixed {
+        return self::callRaw('analyze_respa_escrow_json', ['input' => self::normalizeArg($input)]);
+    }
+    public static function evaluatePmiSchedule(mixed $input): mixed {
+        return self::callRaw('evaluate_pmi_schedule_json', ['input' => self::normalizeArg($input)]);
+    }
+    public static function evaluateArmSchedule(mixed $input): mixed {
+        return self::callRaw('evaluate_arm_schedule_json', ['input' => self::normalizeArg($input)]);
+    }
+    public static function evaluateBuydownSchedule(mixed $input): mixed {
+        return self::callRaw('evaluate_buydown_schedule_json', ['input' => self::normalizeArg($input)]);
+    }
+    public static function certifyMortgageServicing(mixed $input): mixed {
+        return self::callRaw('certify_mortgage_servicing_json', ['input' => self::normalizeArg($input)]);
+    }
 }

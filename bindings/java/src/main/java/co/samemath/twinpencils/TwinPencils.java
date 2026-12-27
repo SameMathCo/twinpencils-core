@@ -338,4 +338,26 @@ public final class TwinPencils {
     public static String calculatePrecomputedRebateJson(String inputJson) {
         return call1(NativeLib.get().calculatePrecomputedRebateJson, inputJson, "input");
     }
+
+    // 9c. Mortgage Servicing (5)
+
+    public static String analyzeRespaEscrowJson(String inputJson) {
+        return call1(NativeLib.get().analyzeRespaEscrowJson, inputJson, "input");
+    }
+
+    public static String evaluatePmiScheduleJson(String inputJson) {
+        return call1(NativeLib.get().evaluatePmiScheduleJson, inputJson, "input");
+    }
+
+    public static String evaluateArmScheduleJson(String inputJson) {
+        return call1(NativeLib.get().evaluateArmScheduleJson, inputJson, "input");
+    }
+
+    public static String evaluateBuydownScheduleJson(String inputJson) {
+        return call1(NativeLib.get().evaluateBuydownScheduleJson, inputJson, "input");
+    }
+
+    public static String certifyMortgageServicingJson(String inputJson) {
+        return call1(NativeLib.get().certifyMortgageServicingJson, inputJson, "input");
+    }
 }

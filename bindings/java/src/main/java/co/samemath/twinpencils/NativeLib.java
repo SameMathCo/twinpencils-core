@@ -76,6 +76,11 @@ final class NativeLib {
     final MethodHandle calculateDatedAprJson;
     final MethodHandle calculatePeriodInterestJson;
     final MethodHandle calculatePrecomputedRebateJson;
+    final MethodHandle analyzeRespaEscrowJson;
+    final MethodHandle evaluatePmiScheduleJson;
+    final MethodHandle evaluateArmScheduleJson;
+    final MethodHandle evaluateBuydownScheduleJson;
+    final MethodHandle certifyMortgageServicingJson;
 
     private NativeLib(SymbolLookup lookup) {
         abiVersion = downcall(lookup, "twinpencils_abi_version",
@@ -160,6 +165,11 @@ final class NativeLib {
         calculateDatedAprJson = bytes1(lookup, "twinpencils_calculate_dated_apr_json");
         calculatePeriodInterestJson = bytes1(lookup, "twinpencils_calculate_period_interest_json");
         calculatePrecomputedRebateJson = bytes1(lookup, "twinpencils_calculate_precomputed_rebate_json");
+        analyzeRespaEscrowJson = bytes1(lookup, "twinpencils_analyze_respa_escrow_json");
+        evaluatePmiScheduleJson = bytes1(lookup, "twinpencils_evaluate_pmi_schedule_json");
+        evaluateArmScheduleJson = bytes1(lookup, "twinpencils_evaluate_arm_schedule_json");
+        evaluateBuydownScheduleJson = bytes1(lookup, "twinpencils_evaluate_buydown_schedule_json");
+        certifyMortgageServicingJson = bytes1(lookup, "twinpencils_certify_mortgage_servicing_json");
     }
 
     private static MethodHandle downcall(SymbolLookup lookup, String name, FunctionDescriptor desc) {

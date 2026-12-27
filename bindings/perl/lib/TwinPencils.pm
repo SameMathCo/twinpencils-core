@@ -207,4 +207,11 @@ sub calculate_dated_apr          { my ($in) = @_; return _call_raw('calculate_da
 sub calculate_period_interest    { my ($in) = @_; return _call_raw('calculate_period_interest_json', { input => _normalize_json_arg($in) }); }
 sub calculate_precomputed_rebate { my ($in) = @_; return _call_raw('calculate_precomputed_rebate_json', { input => _normalize_json_arg($in) }); }
 
+# 9c. Mortgage Servicing (5)
+sub analyze_respa_escrow       { my ($in) = @_; return _call_raw('analyze_respa_escrow_json', { input => _normalize_json_arg($in) }); }
+sub evaluate_pmi_schedule      { my ($in) = @_; return _call_raw('evaluate_pmi_schedule_json', { input => _normalize_json_arg($in) }); }
+sub evaluate_arm_schedule      { my ($in) = @_; return _call_raw('evaluate_arm_schedule_json', { input => _normalize_json_arg($in) }); }
+sub evaluate_buydown_schedule  { my ($in) = @_; return _call_raw('evaluate_buydown_schedule_json', { input => _normalize_json_arg($in) }); }
+sub certify_mortgage_servicing { my ($in) = @_; return _call_raw('certify_mortgage_servicing_json', { input => _normalize_json_arg($in) }); }
+
 1;

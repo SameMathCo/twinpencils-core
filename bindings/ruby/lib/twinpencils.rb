@@ -352,6 +352,27 @@ module TwinPencils
       call_raw("calculate_precomputed_rebate_json", { "input" => normalize_json_arg(input) })
     end
 
+    # 9c. Mortgage Servicing (5)
+    def analyze_respa_escrow(input)
+      call_raw("analyze_respa_escrow_json", { "input" => normalize_json_arg(input) })
+    end
+
+    def evaluate_pmi_schedule(input)
+      call_raw("evaluate_pmi_schedule_json", { "input" => normalize_json_arg(input) })
+    end
+
+    def evaluate_arm_schedule(input)
+      call_raw("evaluate_arm_schedule_json", { "input" => normalize_json_arg(input) })
+    end
+
+    def evaluate_buydown_schedule(input)
+      call_raw("evaluate_buydown_schedule_json", { "input" => normalize_json_arg(input) })
+    end
+
+    def certify_mortgage_servicing(input)
+      call_raw("certify_mortgage_servicing_json", { "input" => normalize_json_arg(input) })
+    end
+
     private
 
     def normalize_json_arg(value)

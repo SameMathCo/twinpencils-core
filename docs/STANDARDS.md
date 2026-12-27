@@ -83,6 +83,15 @@ All examples are $10,000.00 at 12%, so a month of interest is $100.00.
 | **E-1** | The docs MUST put a warning at `RULE_OF_78`: on a precomputed consumer loan of more than 61 months, a refund of interest has to be at least as good for the borrower as the actuarial method. `calculatePrecomputedRebate` emits `RULE_OF_78_PROHIBITED_OVER_61_MONTHS` when `totalMonths > 61`. | [15 U.S.C. 1615(b)](https://www.law.cornell.edu/uscode/text/15/1615), [ADR 0012](./decisions/0012-closed-end-odd-days-compounding-and-pct-delinquency.md) | Checked (via `calculatePrecomputedRebate` with `ACTUARIAL` and `RULE_OF_78`) |
 | **E-2** | A loan paid in full owes no interest after the day the money is received. | [38 CFR 36.4311](https://www.ecfr.gov/current/title-38/section-36.4311) | Checked |
 
+## Mortgage servicing
+
+| No. | Rule | Source | Status |
+|---|---|---|---|
+| **H-1** | Aggregate escrow analysis caps cushion at 2 months (1/6 of annual disbursements) and flags surpluses of $50.00 or more for refund. | [12 CFR 1024.17](https://www.ecfr.gov/current/title-12/section-1024.17), [ADR 0013](./decisions/0013-mortgage-escrow-pmi-arm-and-buydowns.md) | Checked (via `analyzeRespaEscrow`) |
+| **H-2** | Conventional borrower-paid PMI allows cancellation at 80% original LTV and terminates automatically at 78% LTV or amortization midpoint, whichever comes first; FHA MIP runs for life of loan when LTV > 90%, else 11 years. | [12 U.S.C. 4902](https://www.law.cornell.edu/uscode/text/12/4902), [ADR 0013](./decisions/0013-mortgage-escrow-pmi-arm-and-buydowns.md) | Checked (via `evaluatePmiSchedule`) |
+| **H-3** | Adjustable-rate mortgage resets clamp rate adjustments to initial, periodic, and lifetime caps/floors and recast payments (incl. neg-amort cap recasts). | [12 CFR 1026.19(b)](https://www.ecfr.gov/current/title-12/section-1026.19), [ADR 0013](./decisions/0013-mortgage-escrow-pmi-arm-and-buydowns.md) | Checked (via `evaluateArmSchedule`) |
+| **H-4** | Temporary buydown schedules conserve `borrowerPayment + subsidyDraw == notePayment` every period and drain subsidy escrow to zero. | [ADR 0013](./decisions/0013-mortgage-escrow-pmi-arm-and-buydowns.md) | Checked (via `evaluateBuydownSchedule` and `certifyMortgageServicing`) |
+
 ## Rules without a public source
 
 We looked and found none for an unsecured consumer loan. Each one has a decision record: the rule, an example, and the readings that were rejected. The middle column is the closest rule we found for another product.

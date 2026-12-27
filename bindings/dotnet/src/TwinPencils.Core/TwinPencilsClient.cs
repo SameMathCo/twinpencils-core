@@ -287,4 +287,36 @@ public static class TwinPencilsClient
         byte[] inp = NativeMethods.EncodeUtf8(inputJson, nameof(inputJson));
         return NativeMethods.Consume(NativeMethods.twinpencils_calculate_precomputed_rebate_json(inp, (nuint)inp.Length));
     }
+
+    // 9c. Mortgage Servicing (5)
+
+    public static string AnalyzeRespaEscrowJson(string inputJson)
+    {
+        byte[] inp = NativeMethods.EncodeUtf8(inputJson, nameof(inputJson));
+        return NativeMethods.Consume(NativeMethods.twinpencils_analyze_respa_escrow_json(inp, (nuint)inp.Length));
+    }
+
+    public static string EvaluatePmiScheduleJson(string inputJson)
+    {
+        byte[] inp = NativeMethods.EncodeUtf8(inputJson, nameof(inputJson));
+        return NativeMethods.Consume(NativeMethods.twinpencils_evaluate_pmi_schedule_json(inp, (nuint)inp.Length));
+    }
+
+    public static string EvaluateArmScheduleJson(string inputJson)
+    {
+        byte[] inp = NativeMethods.EncodeUtf8(inputJson, nameof(inputJson));
+        return NativeMethods.Consume(NativeMethods.twinpencils_evaluate_arm_schedule_json(inp, (nuint)inp.Length));
+    }
+
+    public static string EvaluateBuydownScheduleJson(string inputJson)
+    {
+        byte[] inp = NativeMethods.EncodeUtf8(inputJson, nameof(inputJson));
+        return NativeMethods.Consume(NativeMethods.twinpencils_evaluate_buydown_schedule_json(inp, (nuint)inp.Length));
+    }
+
+    public static string CertifyMortgageServicingJson(string inputJson)
+    {
+        byte[] inp = NativeMethods.EncodeUtf8(inputJson, nameof(inputJson));
+        return NativeMethods.Consume(NativeMethods.twinpencils_certify_mortgage_servicing_json(inp, (nuint)inp.Length));
+    }
 }

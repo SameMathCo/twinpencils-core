@@ -215,6 +215,11 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
         "twinpencils_calculate_dated_apr_json",
         "twinpencils_calculate_period_interest_json",
         "twinpencils_calculate_precomputed_rebate_json",
+        "twinpencils_analyze_respa_escrow_json",
+        "twinpencils_evaluate_pmi_schedule_json",
+        "twinpencils_evaluate_arm_schedule_json",
+        "twinpencils_evaluate_buydown_schedule_json",
+        "twinpencils_certify_mortgage_servicing_json",
     ):
         fn = getattr(lib, name)
         fn.argtypes = [_c_u8_p, ctypes.c_size_t]

@@ -563,5 +563,52 @@ func CalculatePrecomputedRebateJSON(inputJSON string) (string, error) {
 	return consumeRaw(C.twinpencils_calculate_precomputed_rebate_json(ip, in))
 }
 
+// 9c. Mortgage Servicing (5)
+
+func AnalyzeRespaEscrowJSON(inputJSON string) (string, error) {
+	ip, in, ic, err := cBytes(inputJSON, "input")
+	if err != nil {
+		return "", err
+	}
+	defer ic()
+	return consumeRaw(C.twinpencils_analyze_respa_escrow_json(ip, in))
+}
+
+func EvaluatePmiScheduleJSON(inputJSON string) (string, error) {
+	ip, in, ic, err := cBytes(inputJSON, "input")
+	if err != nil {
+		return "", err
+	}
+	defer ic()
+	return consumeRaw(C.twinpencils_evaluate_pmi_schedule_json(ip, in))
+}
+
+func EvaluateArmScheduleJSON(inputJSON string) (string, error) {
+	ip, in, ic, err := cBytes(inputJSON, "input")
+	if err != nil {
+		return "", err
+	}
+	defer ic()
+	return consumeRaw(C.twinpencils_evaluate_arm_schedule_json(ip, in))
+}
+
+func EvaluateBuydownScheduleJSON(inputJSON string) (string, error) {
+	ip, in, ic, err := cBytes(inputJSON, "input")
+	if err != nil {
+		return "", err
+	}
+	defer ic()
+	return consumeRaw(C.twinpencils_evaluate_buydown_schedule_json(ip, in))
+}
+
+func CertifyMortgageServicingJSON(inputJSON string) (string, error) {
+	ip, in, ic, err := cBytes(inputJSON, "input")
+	if err != nil {
+		return "", err
+	}
+	defer ic()
+	return consumeRaw(C.twinpencils_certify_mortgage_servicing_json(ip, in))
+}
+
 // Suppress unused import if unsafe is kept for future direct helpers.
 var _ = unsafe.Sizeof(0)

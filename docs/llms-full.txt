@@ -8,7 +8,7 @@
 
 - **What it is:** A single deterministic Rust library (`crates/twinpencils-core`, 14 modules) with only two direct dependencies (`serde`, `serde_json`), compiling to:
   1. Native Rust crate (`twinpencils-core`)
-  2. WebAssembly (`crates/twinpencils-wasm`, 32 `wasm-bindgen` exports; wrapped by `@samemathco/twinpencils-core`)
+  2. WebAssembly (`crates/twinpencils-wasm`, 37 `wasm-bindgen` exports; wrapped by `@samemathco/twinpencils-core`)
   3. Native CLI (`crates/twinpencils-cli`, commands: `conformance`, `eval-log`, `calculate`, `benchmark`)
 - **Arithmetic guarantees:**
   - Exact integer (`i128` + custom `BigUint`) rational arithmetic across all schedule, calendar, rounding, timing, DSI, fee-ledger, servicing, and transaction-log calculations.
@@ -144,6 +144,11 @@ All Rust enums serialize as `SCREAMING_SNAKE_CASE` JSON strings:
 | Dated Appendix J APR | `tila::calculate_dated_apr(&input)` | `calculate_dated_apr_json(input)` | `calculateDatedApr(input)` |
 | Period Interest (M-3/D-4/Comp.) | `closed_end::calculate_period_interest(&input)` | `calculate_period_interest_json(input)` | `calculatePeriodInterest(input)` |
 | Precomputed Rebate (E-1) | `closed_end::calculate_precomputed_rebate(&input)` | `calculate_precomputed_rebate_json(input)` | `calculatePrecomputedRebate(input)` |
+| RESPA Escrow Analysis | `mortgage::analyze_respa_escrow(&input)` | `analyze_respa_escrow_json(input)` | `analyzeRespaEscrow(input)` |
+| HPA PMI & FHA MIP | `mortgage::evaluate_pmi_schedule(&input)` | `evaluate_pmi_schedule_json(input)` | `evaluatePmiSchedule(input)` |
+| ARM Schedule & Caps | `mortgage::evaluate_arm_schedule(&input)` | `evaluate_arm_schedule_json(input)` | `evaluateArmSchedule(input)` |
+| Temporary Rate Buydown | `mortgage::evaluate_buydown_schedule(&input)` | `evaluate_buydown_schedule_json(input)` | `evaluateBuydownSchedule(input)` |
+| Mortgage Certification | `mortgage::certify_mortgage_servicing(&input)` | `certify_mortgage_servicing_json(input)` | `certifyMortgageServicing(input)` |
 
 Additional Rust-only primitives in `twinpencils-core` (not separately exposed in WASM):
 - `bigint::BigUint` (arbitrary-precision unsigned integer arithmetic for high-term rational powers)

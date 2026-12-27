@@ -477,6 +477,73 @@ assertObjectMatchesFields(rebateOut, ifaces.PrecomputedRebateReport.fields, 'cal
 assert.deepEqual(rebateOut.warnings, ['RULE_OF_78_PROHIBITED_OVER_61_MONTHS']);
 testedFunctions.add('calculatePrecomputedRebate');
 
+// Phase B mortgage servicing
+const escrowIn = {
+  startingBalanceCents: 60_000,
+  disbursements: [
+    { month: 6, amountCents: 180_000 },
+    { month: 12, amountCents: 180_000 },
+  ],
+};
+const escrowOut = core.analyzeRespaEscrow(escrowIn);
+assertObjectMatchesFields(escrowOut, ifaces.RespaEscrowReport.fields, 'analyzeRespaEscrow');
+assertObjectMatchesFields(escrowOut.months[0], ifaces.RespaEscrowMonthRow.fields, 'analyzeRespaEscrow.months[0]');
+testedFunctions.add('analyzeRespaEscrow');
+
+const pmiIn = {
+  startDate: '2026-01-01',
+  originalPropertyValueCents: 50_000_000,
+  originalLoanAmountCents: 45_000_000,
+  annualRateBps: 650,
+  termMonths: 360,
+  pmiAnnualRateBps: 50,
+};
+const pmiOut = core.evaluatePmiSchedule(pmiIn);
+assertObjectMatchesFields(pmiOut, ifaces.PmiScheduleReport.fields, 'evaluatePmiSchedule');
+assertObjectMatchesFields(pmiOut.periods[0], ifaces.PmiPeriodRow.fields, 'evaluatePmiSchedule.periods[0]');
+testedFunctions.add('evaluatePmiSchedule');
+
+const armIn = {
+  startDate: '2026-01-01',
+  principalCents: 40_000_000,
+  termMonths: 360,
+  initialAnnualRateBps: 500,
+  fixedPeriods: 60,
+  adjustmentIntervalPeriods: 12,
+  marginBps: 275,
+  indexRatesBps: [{ effectivePeriod: 61, indexBps: 900 }],
+  initialCapBps: 500,
+  periodicCapBps: 100,
+  lifetimeCapBps: 500,
+};
+const armOut = core.evaluateArmSchedule(armIn);
+assertObjectMatchesFields(armOut, ifaces.ArmScheduleReport.fields, 'evaluateArmSchedule');
+assertObjectMatchesFields(armOut.periods[0], ifaces.ArmPeriodRow.fields, 'evaluateArmSchedule.periods[0]');
+testedFunctions.add('evaluateArmSchedule');
+
+const buydownIn = {
+  startDate: '2026-01-01',
+  principalCents: 40_000_000,
+  termMonths: 360,
+  noteAnnualRateBps: 700,
+  yearlyReductionsBps: [200, 100],
+};
+const buydownOut = core.evaluateBuydownSchedule(buydownIn);
+assertObjectMatchesFields(buydownOut, ifaces.BuydownScheduleReport.fields, 'evaluateBuydownSchedule');
+assertObjectMatchesFields(buydownOut.periods[0], ifaces.BuydownPeriodRow.fields, 'evaluateBuydownSchedule.periods[0]');
+testedFunctions.add('evaluateBuydownSchedule');
+
+const mortCertOut = core.certifyMortgageServicing({
+  escrow: escrowIn,
+  pmi: pmiIn,
+  arm: armIn,
+  buydown: buydownIn,
+});
+assertObjectMatchesFields(mortCertOut, ifaces.MortgageCertificationReport.fields, 'certifyMortgageServicing');
+assertObjectMatchesFields(mortCertOut.invariants[0], ifaces.MortgageInvariantCheck.fields, 'certifyMortgageServicing.invariants[0]');
+assert.equal(mortCertOut.status, 'CERTIFIED');
+testedFunctions.add('certifyMortgageServicing');
+
 // Issue #57 & #159 CI gate: parse EVERY published string-literal enum from index.d.ts and send EVERY value to the live WASM engine,
 // plus verify omitted optional opening fields and positional TypeError guards!
 const testedEnumTypes = new Set();
@@ -731,6 +798,11 @@ for (const method of parseStringEnum(dts, 'PrecomputedRebateMethod')) {
   assert.ok(r.unearnedRebateCents > 0, `PrecomputedRebateMethod ${method}`);
   enumValuesVerified += 1;
 }
+for (const pmiType of parseStringEnum(dts, 'PmiType')) {
+  const r = core.evaluatePmiSchedule({ ...pmiIn, pmiType });
+  assert.equal(r.pmiType, pmiType);
+  enumValuesVerified += 1;
+}
 // Auto-audit (#159): ensure EVERY string-literal union enum type in index.d.ts is tested against live WASM.
 const outputOnlyEnums = new Set([
   'FixedMonthlyErrorCode',
@@ -774,7 +846,7 @@ assert.throws(
   /annualInterestRate is a fraction: use 0\.12 for 12%/,
 );
 
-assert.equal(testedFunctions.size, 32);
+assert.equal(testedFunctions.size, 37);
 
 console.log(
   JSON.stringify(
