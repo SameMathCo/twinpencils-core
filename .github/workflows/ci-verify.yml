@@ -388,3 +388,37 @@ jobs:
           TWINPENCILS_LIB_PATH: ${{ github.workspace }}/target/ffi-dist/release/libtwinpencils_ffi.so
           PYTHONPATH: bindings/python/src
         run: python3 -m unittest discover -s bindings/python/tests -v
+
+      - name: Setup Go 1.22
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.22"
+          cache: false
+
+      - name: Run Go cgo SDK conformance suite (-race)
+        working-directory: bindings/go
+        env:
+          CGO_LDFLAGS: -L${{ github.workspace }}/target/ffi-dist/release -ltwinpencils_ffi -lm
+          LD_LIBRARY_PATH: ${{ github.workspace }}/target/ffi-dist/release
+        run: go test -v -race ./...
+
+      - name: Setup Java 22 (Temurin, for FFM SDK)
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: "22"
+
+      - name: Run Java 22 FFM SDK conformance suite
+        env:
+          TWINPENCILS_LIB_PATH: ${{ github.workspace }}/target/ffi-dist/release/libtwinpencils_ffi.so
+        run: mvn -B -f bindings/java/pom.xml test
+
+      - name: Setup .NET 8 SDK (for P/Invoke SDK)
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Run .NET 8 P/Invoke SDK conformance suite
+        env:
+          TWINPENCILS_LIB_PATH: ${{ github.workspace }}/target/ffi-dist/release/libtwinpencils_ffi.so
+        run: dotnet test bindings/dotnet/TwinPencils.sln --verbosity normal
