@@ -512,6 +512,17 @@ pub(super) fn prepare_loan<'a>(
             MAX_MONETARY_CENTS
         ));
     }
+    if let Some(pct_bps) = input.delinquency_threshold_pct_bps {
+        if !(1..=10_000).contains(&pct_bps) {
+            return Err("delinquencyThresholdPctBps must be 1..=10000".into());
+        }
+        if input.delinquency_threshold_cents > 0 {
+            return Err(
+                "delinquencyThresholdCents and delinquencyThresholdPctBps are mutually exclusive (Rule L-1)"
+                    .into(),
+            );
+        }
+    }
     if input.waterfall_scope == Some(WaterfallScope::PerBill)
         && matches!(
             input.billing_model,

@@ -534,5 +534,34 @@ func FindModificationTermsJSON(inputJSON string) (string, error) {
 	return consumeRaw(C.twinpencils_find_modification_terms_json(ip, in))
 }
 
+// 9b. Closed-End Extensions (3)
+
+func CalculateDatedAprJSON(inputJSON string) (string, error) {
+	ip, in, ic, err := cBytes(inputJSON, "input")
+	if err != nil {
+		return "", err
+	}
+	defer ic()
+	return consumeRaw(C.twinpencils_calculate_dated_apr_json(ip, in))
+}
+
+func CalculatePeriodInterestJSON(inputJSON string) (string, error) {
+	ip, in, ic, err := cBytes(inputJSON, "input")
+	if err != nil {
+		return "", err
+	}
+	defer ic()
+	return consumeRaw(C.twinpencils_calculate_period_interest_json(ip, in))
+}
+
+func CalculatePrecomputedRebateJSON(inputJSON string) (string, error) {
+	ip, in, ic, err := cBytes(inputJSON, "input")
+	if err != nil {
+		return "", err
+	}
+	defer ic()
+	return consumeRaw(C.twinpencils_calculate_precomputed_rebate_json(ip, in))
+}
+
 // Suppress unused import if unsafe is kept for future direct helpers.
 var _ = unsafe.Sizeof(0)

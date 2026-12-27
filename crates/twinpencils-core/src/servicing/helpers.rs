@@ -81,6 +81,24 @@ pub(super) fn validate_unique_ids<'a>(ids: impl IntoIterator<Item = &'a str>, li
     Ok(())
 }
 
+/// Effective unpaid tolerance in cents for a bill under Rule `L-1`.
+/// When `delinquency_threshold_pct_bps` is set (e.g., `9000` = 90% paid satisfies the bill),
+/// returns `floor(bill_total_due_cents * (10_000 - pct_bps) / 10_000)`.
+/// Otherwise returns `delinquency_threshold_cents`.
+pub(crate) fn bill_delinquency_limit_cents(
+    delinquency_threshold_cents: i64,
+    delinquency_threshold_pct_bps: Option<i64>,
+    bill_total_due_cents: i64,
+) -> i64 {
+    if let Some(pct_bps) = delinquency_threshold_pct_bps {
+        let clamped_pct = pct_bps.clamp(0, 10_000) as i128;
+        let due = bill_total_due_cents.max(0) as i128;
+        ((due * (10_000 - clamped_pct)) / 10_000) as i64
+    } else {
+        delinquency_threshold_cents
+    }
+}
+
 /// True iff a deposit's return is both known by `as_known_on` and effective on or before `snapshot` (#84).
 pub(crate) fn deposit_returned_as_of(
     dep: &ServicingDeposit,

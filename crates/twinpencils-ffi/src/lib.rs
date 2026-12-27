@@ -1,7 +1,7 @@
 //! Hardened C ABI (`cdylib` / `staticlib` / `rlib`) boundary for `twinpencils-core` `v0.16.0`.
 //!
-//! Exports 32 `extern "C"` symbols (3 metadata/lifecycle + all 29 core APIs matching
-//! `crates/twinpencils-wasm/src/lib.rs`).
+//! Exports 37 `extern "C"` symbols (3 metadata/lifecycle + 32 core APIs matching
+//! `crates/twinpencils-wasm/src/lib.rs` + 2 pointer-ABI dispatch helpers).
 //!
 //! Safety & Security Guarantees:
 //! - Every `extern "C"` entrypoint catches panics (`std::panic::catch_unwind`) so unwinding never crosses FFI.
@@ -20,6 +20,10 @@ use std::slice;
 use twinpencils_core::calendar::{
     calculate_payoff_quote_with_rate_pct, check_calendar_additivity,
     compare_calendars_with_rate_pct, DayCountConvention,
+};
+use twinpencils_core::closed_end::{
+    calculate_period_interest, calculate_precomputed_rebate, PeriodInterestInput,
+    PrecomputedRebateInput,
 };
 use twinpencils_core::date::Ymd;
 use twinpencils_core::dsi::{evaluate_dsi_three_view, replay_dsi_loan, DsiInput, DsiReamortInput};
@@ -41,6 +45,7 @@ use twinpencils_core::servicing::{
     FindModificationTermsInput, MonthEndPortfolioTotalsInput, MonthEndTotalsInput,
     ServicingLoanInput, ServicingPortfolioOptions, SplitBetweenOwnersInput,
 };
+use twinpencils_core::tila::{calculate_dated_apr, DatedAprInput};
 use twinpencils_core::timing::{
     evaluate_payment_timing, infer_payment_timing_rule, TimingEvaluationInput,
 };
@@ -876,6 +881,55 @@ pub unsafe extern "C" fn twinpencils_find_modification_terms_json(
 }
 
 // =============================================================================
+// 9b. Closed-End Extensions (3 additive symbols; ABI v1 compatible)
+// =============================================================================
+
+/// # Safety
+/// Caller must uphold the `(ptr, len)` contract documented in `twinpencils_ffi.h`.
+#[no_mangle]
+pub unsafe extern "C" fn twinpencils_calculate_dated_apr_json(
+    input_ptr: *const u8,
+    input_len: usize,
+) -> TwinPencilsResult {
+    ffi_guard(|| {
+        let input_s = read_utf8_arg(input_ptr, input_len, "input")?;
+        let input: DatedAprInput = parse_json!(input_s)?;
+        let out = calculate_dated_apr(&input).map_err(FfiErr::engine)?;
+        to_json!(&out)
+    })
+}
+
+/// # Safety
+/// Caller must uphold the `(ptr, len)` contract documented in `twinpencils_ffi.h`.
+#[no_mangle]
+pub unsafe extern "C" fn twinpencils_calculate_period_interest_json(
+    input_ptr: *const u8,
+    input_len: usize,
+) -> TwinPencilsResult {
+    ffi_guard(|| {
+        let input_s = read_utf8_arg(input_ptr, input_len, "input")?;
+        let input: PeriodInterestInput = parse_json!(input_s)?;
+        let out = calculate_period_interest(&input).map_err(FfiErr::engine)?;
+        to_json!(&out)
+    })
+}
+
+/// # Safety
+/// Caller must uphold the `(ptr, len)` contract documented in `twinpencils_ffi.h`.
+#[no_mangle]
+pub unsafe extern "C" fn twinpencils_calculate_precomputed_rebate_json(
+    input_ptr: *const u8,
+    input_len: usize,
+) -> TwinPencilsResult {
+    ffi_guard(|| {
+        let input_s = read_utf8_arg(input_ptr, input_len, "input")?;
+        let input: PrecomputedRebateInput = parse_json!(input_s)?;
+        let out = calculate_precomputed_rebate(&input).map_err(FfiErr::engine)?;
+        to_json!(&out)
+    })
+}
+
+// =============================================================================
 // 10. Pointer-ABI Dispatch Helpers (2 additive symbols; ABI v1 compatible)
 // =============================================================================
 
@@ -1153,6 +1207,21 @@ fn dispatch_op_json(op: &str, args: &Value) -> Result<String, FfiErr> {
             let input: FindModificationTermsInput =
                 diagnose_json_value_error(val, "findModificationTerms").map_err(FfiErr::invalid_json)?;
             let out = find_modification_terms(&input).map_err(FfiErr::engine)?;
+            to_json!(&out)
+        }
+        "calculate_dated_apr_json" => {
+            let input: DatedAprInput = parse_val!(obj_req(obj, "input")?)?;
+            let out = calculate_dated_apr(&input).map_err(FfiErr::engine)?;
+            to_json!(&out)
+        }
+        "calculate_period_interest_json" => {
+            let input: PeriodInterestInput = parse_val!(obj_req(obj, "input")?)?;
+            let out = calculate_period_interest(&input).map_err(FfiErr::engine)?;
+            to_json!(&out)
+        }
+        "calculate_precomputed_rebate_json" => {
+            let input: PrecomputedRebateInput = parse_val!(obj_req(obj, "input")?)?;
+            let out = calculate_precomputed_rebate(&input).map_err(FfiErr::engine)?;
             to_json!(&out)
         }
         _ => Err(FfiErr::engine(format!("Unknown twinpencils_call_json operation `{}`", op))),

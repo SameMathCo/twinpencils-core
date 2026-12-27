@@ -267,4 +267,24 @@ public static class TwinPencilsClient
         byte[] inp = NativeMethods.EncodeUtf8(inputJson, nameof(inputJson));
         return NativeMethods.Consume(NativeMethods.twinpencils_find_modification_terms_json(inp, (nuint)inp.Length));
     }
+
+    // 9b. Closed-End Extensions (3)
+
+    public static string CalculateDatedAprJson(string inputJson)
+    {
+        byte[] inp = NativeMethods.EncodeUtf8(inputJson, nameof(inputJson));
+        return NativeMethods.Consume(NativeMethods.twinpencils_calculate_dated_apr_json(inp, (nuint)inp.Length));
+    }
+
+    public static string CalculatePeriodInterestJson(string inputJson)
+    {
+        byte[] inp = NativeMethods.EncodeUtf8(inputJson, nameof(inputJson));
+        return NativeMethods.Consume(NativeMethods.twinpencils_calculate_period_interest_json(inp, (nuint)inp.Length));
+    }
+
+    public static string CalculatePrecomputedRebateJson(string inputJson)
+    {
+        byte[] inp = NativeMethods.EncodeUtf8(inputJson, nameof(inputJson));
+        return NativeMethods.Consume(NativeMethods.twinpencils_calculate_precomputed_rebate_json(inp, (nuint)inp.Length));
+    }
 }

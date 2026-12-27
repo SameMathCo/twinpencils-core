@@ -235,4 +235,16 @@ internal static class NativeMethods
     [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
     internal static extern TwinPencilsResult twinpencils_find_modification_terms_json(
         byte[]? inputPtr, nuint inputLen);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern TwinPencilsResult twinpencils_calculate_dated_apr_json(
+        byte[]? inputPtr, nuint inputLen);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern TwinPencilsResult twinpencils_calculate_period_interest_json(
+        byte[]? inputPtr, nuint inputLen);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern TwinPencilsResult twinpencils_calculate_precomputed_rebate_json(
+        byte[]? inputPtr, nuint inputLen);
 }

@@ -237,6 +237,60 @@ class TestTwinPencilsConformance(unittest.TestCase):
         )
         self.assertIsInstance(mod, dict)
 
+        # Phase A closed-end extensions
+        apr_c7ii = tp.calculate_dated_apr(
+            {
+                "advances": [
+                    {"date": "1978-09-05", "amountCents": 180_000},
+                    {"date": "1979-09-05", "amountCents": 180_000},
+                    {"date": "1980-09-05", "amountCents": 180_000},
+                    {"date": "1981-09-05", "amountCents": 180_000},
+                    {"date": "1979-01-05", "amountCents": 100_000},
+                    {"date": "1980-01-05", "amountCents": 100_000},
+                    {"date": "1981-01-05", "amountCents": 100_000},
+                    {"date": "1982-01-05", "amountCents": 100_000},
+                ],
+                "payments": [
+                    {"date": f"{1978 + (6 + i) // 12}-{(6 + i) % 12 + 1:02d}-01", "amountCents": 24_000}
+                    for i in range(50)
+                ],
+                "unitPeriod": "MONTHLY",
+            }
+        )
+        self.assertAlmostEqual(apr_c7ii["annualPercentageRatePct"], 32.04, places=2)
+
+        ny = tp.calculate_period_interest(
+            {
+                "startDate": "2027-01-10",
+                "endDate": "2027-03-01",
+                "principalCents": 1_000_000,
+                "annualRateBps": 1_200,
+                "oddDaysPlacement": "BEFORE_FULL_MONTHS",
+            }
+        )
+        self.assertEqual(ny["interestCents"], 17_333)
+        mn = tp.calculate_period_interest(
+            {
+                "startDate": "2027-01-10",
+                "endDate": "2027-03-01",
+                "principalCents": 1_000_000,
+                "annualRateBps": 1_200,
+                "oddDaysPlacement": "AFTER_FULL_MONTHS",
+            }
+        )
+        self.assertEqual(mn["interestCents"], 16_333)
+
+        reb = tp.calculate_precomputed_rebate(
+            {
+                "principalCents": 1_000_000,
+                "totalPrecomputedInterestCents": 100_000,
+                "totalMonths": 72,
+                "elapsedMonths": 12,
+                "method": "RULE_OF_78",
+            }
+        )
+        self.assertIn("RULE_OF_78_PROHIBITED_OVER_61_MONTHS", reb["warnings"])
+
     def test_negative_and_adversarial_guards(self) -> None:
         # Embedded NUL rejected before FFI call
         with self.assertRaises(tp.InvalidUtf8Error):

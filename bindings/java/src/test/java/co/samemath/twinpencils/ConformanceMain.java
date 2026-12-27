@@ -31,7 +31,7 @@ public final class ConformanceMain {
         testAllRemainingCoreApis();
         testNegativeGuards();
         testConcurrency();
-        System.out.println("PASS java-ffm: metadata + 30 installments + 21 fixed-monthly + 29 APIs + guards + 8x20 concurrency");
+        System.out.println("PASS java-ffm: metadata + 30 installments + 21 fixed-monthly + 32 APIs + guards + 8x20 concurrency");
     }
 
     private static void testMetadata() {
@@ -136,6 +136,24 @@ public final class ConformanceMain {
         parseJson(TwinPencils.monthEndPortfolioTotalsJson("{\"loans\":[" + loan + "],\"from\":\"2025-01-01\",\"through\":\"2025-02-28\"}"));
         parseJson(TwinPencils.splitBetweenOwnersJson("{\"report\":" + evRaw + ",\"owners\":[{\"id\":\"A\",\"shareBps\":6000},{\"id\":\"B\",\"shareBps\":4000}]}"));
         parseJson(TwinPencils.findModificationTermsJson("{\"loan\":" + loan + ",\"effectiveDate\":\"2025-03-01\",\"firstDueDate\":\"2025-04-01\",\"targetPaymentCents\":50000}"));
+
+        // Phase A closed-end extensions
+        Map<String, Object> nyPi = (Map<String, Object>) parseJson(TwinPencils.calculatePeriodInterestJson(
+                "{\"startDate\":\"2027-01-10\",\"endDate\":\"2027-03-01\",\"principalCents\":1000000,\"annualRateBps\":1200,\"oddDaysPlacement\":\"BEFORE_FULL_MONTHS\"}"));
+        assertEq(17_333L, ((Number) nyPi.get("interestCents")).longValue(), "NY odd days");
+        StringBuilder pmts = new StringBuilder("[");
+        for (int i = 0; i < 50; i++) {
+            if (i > 0) pmts.append(",");
+            int m = 6 + i;
+            pmts.append(String.format("{\"date\":\"%04d-%02d-01\",\"amountCents\":24000}", 1978 + m / 12, (m % 12) + 1));
+        }
+        pmts.append("]");
+        Map<String, Object> c7ii = (Map<String, Object>) parseJson(TwinPencils.calculateDatedAprJson(
+                "{\"advances\":[{\"date\":\"1978-09-05\",\"amountCents\":180000},{\"date\":\"1979-09-05\",\"amountCents\":180000},{\"date\":\"1980-09-05\",\"amountCents\":180000},{\"date\":\"1981-09-05\",\"amountCents\":180000},{\"date\":\"1979-01-05\",\"amountCents\":100000},{\"date\":\"1980-01-05\",\"amountCents\":100000},{\"date\":\"1981-01-05\",\"amountCents\":100000},{\"date\":\"1982-01-05\",\"amountCents\":100000}],\"payments\":" + pmts + ",\"unitPeriod\":\"MONTHLY\"}"));
+        assertTrue(Math.abs(((Number) c7ii.get("annualPercentageRatePct")).doubleValue() - 32.04) < 0.005, "Appendix J (c)(7)(ii)");
+        Map<String, Object> reb = (Map<String, Object>) parseJson(TwinPencils.calculatePrecomputedRebateJson(
+                "{\"principalCents\":1000000,\"totalPrecomputedInterestCents\":100000,\"totalMonths\":72,\"elapsedMonths\":12,\"method\":\"RULE_OF_78\"}"));
+        assertTrue(((List<Object>) reb.get("warnings")).contains("RULE_OF_78_PROHIBITED_OVER_61_MONTHS"), "Rule of 78 warning");
     }
 
     private static void testNegativeGuards() {

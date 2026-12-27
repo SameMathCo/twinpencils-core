@@ -33,6 +33,9 @@ import wasmInit, {
   month_end_portfolio_totals_json,
   split_between_owners_json,
   find_modification_terms_json,
+  calculate_dated_apr_json,
+  calculate_period_interest_json,
+  calculate_precomputed_rebate_json,
 } from './wasm/twinpencils_wasm.js';
 
 export const FEE_LEDGER_VERSION = 'fee-ledger.v1';
@@ -364,6 +367,21 @@ export function splitBetweenOwners(input) {
 export function findModificationTerms(input) {
   assertReady();
   return JSON.parse(find_modification_terms_json(JSON.stringify(input)));
+}
+
+export function calculateDatedApr(input) {
+  assertReady();
+  return JSON.parse(calculate_dated_apr_json(JSON.stringify(input)));
+}
+
+export function calculatePeriodInterest(input) {
+  assertReady();
+  return JSON.parse(calculate_period_interest_json(JSON.stringify(input)));
+}
+
+export function calculatePrecomputedRebate(input) {
+  assertReady();
+  return JSON.parse(calculate_precomputed_rebate_json(JSON.stringify(input)));
 }
 
 export const BUILT_IN_FEE_CATALOG = Object.freeze([

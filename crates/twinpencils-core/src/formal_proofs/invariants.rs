@@ -197,13 +197,18 @@ pub fn verify_servicing_report_invariants(
             && input.waterfall_scope == Some(crate::servicing::WaterfallScope::AllDueBills);
         if !is_all_due_amort {
             for b in &report.bills {
-                if b.remaining_due_cents <= input.delinquency_threshold_cents
+                let delinq_limit = crate::servicing::bill_delinquency_limit_cents(
+                    input.delinquency_threshold_cents,
+                    input.delinquency_threshold_pct_bps,
+                    b.total_due_cents,
+                );
+                if b.remaining_due_cents <= delinq_limit
                     && (b.days_past_due != 0 || b.status == "PAST_DUE")
                 {
                     bill_conservation_ok = false;
                     bill_fail_detail = format!(
-                        "Bill #{} remainingDueCents ({}¢) <= delinquencyThresholdCents ({}¢) must have daysPastDue=0 and status!=PAST_DUE (got dpd={}, status={}).",
-                        b.bill_no, b.remaining_due_cents, input.delinquency_threshold_cents, b.days_past_due, b.status
+                        "Bill #{} remainingDueCents ({}¢) <= delinquencyLimit ({}¢) must have daysPastDue=0 and status!=PAST_DUE (got dpd={}, status={}).",
+                        b.bill_no, b.remaining_due_cents, delinq_limit, b.days_past_due, b.status
                     );
                     break;
                 }

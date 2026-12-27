@@ -286,4 +286,15 @@ final class TwinPencils
     public static function findModificationTerms(mixed $input): mixed {
         return self::callRaw('find_modification_terms_json', ['input' => self::normalizeArg($input)]);
     }
+
+    // 9b. Closed-End Extensions (3)
+    public static function calculateDatedApr(mixed $input): mixed {
+        return self::callRaw('calculate_dated_apr_json', ['input' => self::normalizeArg($input)]);
+    }
+    public static function calculatePeriodInterest(mixed $input): mixed {
+        return self::callRaw('calculate_period_interest_json', ['input' => self::normalizeArg($input)]);
+    }
+    public static function calculatePrecomputedRebate(mixed $input): mixed {
+        return self::callRaw('calculate_precomputed_rebate_json', ['input' => self::normalizeArg($input)]);
+    }
 }

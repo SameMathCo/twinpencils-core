@@ -523,3 +523,368 @@ pub fn generate_tila_disclosure_dated(
         single.map_or(periods_per_year, |(_, _, per_year)| per_year),
     )
 }
+
+/// Dated cash flow used by [`calculate_dated_apr`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DatedCashFlow {
+    pub date: String,
+    pub amount_cents: i64,
+}
+
+/// Unit-period selection per 12 CFR Part 1026 Appendix J `(b)(4)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum AprUnitPeriod {
+    Monthly,
+    SemiMonthly,
+    BiWeekly,
+    Weekly,
+    EveryFourWeeks,
+    BiMonthly,
+    Quarterly,
+    SemiAnnual,
+    Annual,
+    SinglePayment,
+    CustomDays,
+    CustomMonths,
+}
+
+/// Input for standalone Regulation Z Appendix J dated APR calculation ([`calculate_dated_apr`]).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DatedAprInput {
+    pub advances: Vec<DatedCashFlow>,
+    pub payments: Vec<DatedCashFlow>,
+    #[serde(default)]
+    pub prepaid_finance_charge_cents: i64,
+    #[serde(default)]
+    pub unit_period: Option<AprUnitPeriod>,
+    #[serde(default)]
+    pub custom_period_length: Option<u32>,
+}
+
+/// Output from [`calculate_dated_apr`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DatedAprReport {
+    pub annual_percentage_rate_pct: f64,
+    pub annual_percentage_rate_bps: i64,
+    pub periods_per_year: f64,
+    pub start_of_term: String,
+    pub total_advances_cents: i64,
+    pub amount_financed_cents: i64,
+    pub total_of_payments_cents: i64,
+    pub finance_charge_cents: i64,
+    pub advance_count: usize,
+    pub payment_count: usize,
+}
+
+fn infer_periods_per_year(pay_dates: &[Ymd]) -> f64 {
+    if pay_dates.len() < 2 {
+        return 12.0;
+    }
+    let mut sorted = pay_dates.to_vec();
+    sorted.sort();
+    sorted.dedup();
+    if sorted.len() >= 2 && is_twice_a_month(&sorted) {
+        return 24.0;
+    }
+    let mut diffs: Vec<i64> = sorted
+        .windows(2)
+        .map(|w| w[0].days_between(w[1]))
+        .filter(|&d| d > 0)
+        .collect();
+    if diffs.is_empty() {
+        return 12.0;
+    }
+    diffs.sort_unstable();
+    let median = diffs[diffs.len() / 2];
+    match median {
+        6..=8 => 52.0,
+        13..=15 => 26.0,
+        16..=17 => 24.0,
+        27..=28 => 13.0,
+        29..=32 => 12.0,
+        58..=63 => 6.0,
+        88..=95 => 4.0,
+        178..=186 => 2.0,
+        360..=370 => 1.0,
+        _ => (365.0 / (median as f64)).clamp(1.0, 366.0),
+    }
+}
+
+/// Standalone Regulation Z Appendix J dated APR solver supporting arbitrary cash-flow dates,
+/// multiple advances (including payments preceding the first advance per `(b)(5)(i)`),
+/// single-payment terms, and all standard/custom unit periods.
+pub fn calculate_dated_apr(input: &DatedAprInput) -> Result<DatedAprReport, String> {
+    if input.advances.is_empty() {
+        return Err("advances must not be empty".into());
+    }
+    if input.payments.is_empty() {
+        return Err("payments must not be empty".into());
+    }
+    if input.prepaid_finance_charge_cents < 0 {
+        return Err("prepaidFinanceChargeCents must be non-negative".into());
+    }
+
+    let mut advs: Vec<(Ymd, i64)> = Vec::with_capacity(input.advances.len());
+    let mut total_adv = 0i64;
+    for a in &input.advances {
+        let d = Ymd::parse(&a.date).ok_or_else(|| format!("Invalid advance date: {}", a.date))?;
+        if !(1..=MAX_MONETARY_CENTS).contains(&a.amount_cents) {
+            return Err(format!("Advance amountCents must be 1..={}", MAX_MONETARY_CENTS));
+        }
+        total_adv = checked_add_i64(total_adv, a.amount_cents, "totalAdvancesCents")?;
+        if total_adv > MAX_MONETARY_CENTS {
+            return Err(format!("Total advances exceed {}", MAX_MONETARY_CENTS));
+        }
+        advs.push((d, a.amount_cents));
+    }
+    advs.sort_by_key(|&(d, _)| d);
+
+    if input.prepaid_finance_charge_cents >= total_adv {
+        return Err("prepaidFinanceChargeCents must be less than total advances".into());
+    }
+
+    let mut pmts: Vec<(Ymd, i64)> = Vec::with_capacity(input.payments.len());
+    let mut total_pmt = 0i64;
+    for p in &input.payments {
+        let d = Ymd::parse(&p.date).ok_or_else(|| format!("Invalid payment date: {}", p.date))?;
+        if !(1..=MAX_MONETARY_CENTS).contains(&p.amount_cents) {
+            return Err(format!("Payment amountCents must be 1..={}", MAX_MONETARY_CENTS));
+        }
+        total_pmt = checked_add_i64(total_pmt, p.amount_cents, "totalOfPaymentsCents")?;
+        if total_pmt > MAX_MONETARY_CENTS {
+            return Err(format!("Total payments exceed {}", MAX_MONETARY_CENTS));
+        }
+        pmts.push((d, p.amount_cents));
+    }
+    pmts.sort_by_key(|&(d, _)| d);
+
+    // Deduct prepaid finance charge from earliest advances chronologically.
+    let mut pfc_rem = input.prepaid_finance_charge_cents;
+    let net_advs: Vec<(Ymd, i64)> = advs
+        .iter()
+        .filter_map(|&(d, amt)| {
+            if pfc_rem == 0 {
+                return Some((d, amt));
+            }
+            let take = pfc_rem.min(amt);
+            pfc_rem -= take;
+            let net = amt - take;
+            if net > 0 { Some((d, net)) } else { None }
+        })
+        .collect();
+
+    // Appendix J (b)(5)(i): start of term is the date of the first advance or first payment, whichever is earlier.
+    let first_adv = advs[0].0;
+    let first_pmt = pmts[0].0;
+    let start_of_term = first_adv.min(first_pmt);
+
+    let pay_dates: Vec<Ymd> = pmts.iter().map(|&(d, _)| d).collect();
+    let is_single = input.unit_period == Some(AprUnitPeriod::SinglePayment)
+        || (input.unit_period.is_none() && pmts.len() == 1 && advs.len() == 1);
+
+    let (periods_per_year, dated_advances, dated_payments) = if is_single && pmts.len() == 1 {
+        let (t, f, ppy) = single_payment_unit_periods(start_of_term, pmts[0].0);
+        let d_adv: Vec<(u32, f64, i64)> = net_advs
+            .iter()
+            .map(|&(d, amt)| {
+                if d == start_of_term {
+                    (0, 0.0, amt)
+                } else {
+                    let (w, wf, _) = single_payment_unit_periods(start_of_term, d);
+                    (w, wf, amt)
+                }
+            })
+            .collect();
+        (ppy, d_adv, vec![(t, f, pmts[0].1)])
+    } else {
+        let ppy = match input.unit_period {
+            Some(AprUnitPeriod::Monthly) => 12.0,
+            Some(AprUnitPeriod::SemiMonthly) => 24.0,
+            Some(AprUnitPeriod::BiWeekly) => 26.0,
+            Some(AprUnitPeriod::Weekly) => 52.0,
+            Some(AprUnitPeriod::EveryFourWeeks) => 13.0,
+            Some(AprUnitPeriod::BiMonthly) => 6.0,
+            Some(AprUnitPeriod::Quarterly) => 4.0,
+            Some(AprUnitPeriod::SemiAnnual) => 2.0,
+            Some(AprUnitPeriod::Annual) => 1.0,
+            Some(AprUnitPeriod::SinglePayment) => {
+                return Err("SINGLE_PAYMENT unitPeriod requires exactly one payment".into());
+            }
+            Some(AprUnitPeriod::CustomDays) => {
+                let n = input
+                    .custom_period_length
+                    .ok_or_else(|| "customPeriodLength is required for CUSTOM_DAYS".to_string())?;
+                if !(1..=365).contains(&n) {
+                    return Err("customPeriodLength must be 1..=365 for CUSTOM_DAYS".into());
+                }
+                365.0 / (n as f64)
+            }
+            Some(AprUnitPeriod::CustomMonths) => {
+                let n = input
+                    .custom_period_length
+                    .ok_or_else(|| "customPeriodLength is required for CUSTOM_MONTHS".to_string())?;
+                if !(1..=12).contains(&n) {
+                    return Err("customPeriodLength must be 1..=12 for CUSTOM_MONTHS".into());
+                }
+                12.0 / (n as f64)
+            }
+            None => infer_periods_per_year(&pay_dates),
+        };
+        let d_adv: Vec<(u32, f64, i64)> = net_advs
+            .iter()
+            .map(|&(d, amt)| {
+                let (w, f) = unit_periods_appendix_j(start_of_term, d, &pay_dates, ppy);
+                (w, f, amt)
+            })
+            .collect();
+        let d_pmt: Vec<(u32, f64, i64)> = pmts
+            .iter()
+            .map(|&(d, amt)| {
+                let (t, f) = unit_periods_appendix_j(start_of_term, d, &pay_dates, ppy);
+                (t, f, amt)
+            })
+            .collect();
+        (ppy, d_adv, d_pmt)
+    };
+
+    let amount_financed_cents = total_adv - input.prepaid_finance_charge_cents;
+    let finance_charge_cents = checked_sub_i64(total_pmt, amount_financed_cents, "financeChargeCents")?.max(0);
+    let apr_pct = solve_multi_advance_apr_pct(&dated_advances, &dated_payments, periods_per_year)?;
+    let apr_bps = (apr_pct * 100.0).round() as i64;
+
+    Ok(DatedAprReport {
+        annual_percentage_rate_pct: apr_pct,
+        annual_percentage_rate_bps: apr_bps,
+        periods_per_year,
+        start_of_term: start_of_term.to_iso(),
+        total_advances_cents: total_adv,
+        amount_financed_cents,
+        total_of_payments_cents: total_pmt,
+        finance_charge_cents,
+        advance_count: input.advances.len(),
+        payment_count: input.payments.len(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+    use std::fs;
+    use std::path::PathBuf;
+
+    #[test]
+    fn calculate_dated_apr_matches_all_21_appendix_j_examples() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let raw = fs::read_to_string(root.join("reference-data/appendix-j.json"))
+            .expect("read reference-data/appendix-j.json");
+        let doc: Value = serde_json::from_str(&raw).unwrap();
+        let examples = doc["examples"].as_array().unwrap();
+        assert_eq!(examples.len(), 21);
+
+        for ex in examples {
+            let para = ex["paragraph"].as_str().unwrap();
+            let expected: f64 = ex["aprPct"].as_str().unwrap().parse().unwrap();
+            let up = &ex["unitPeriod"];
+            let (unit_period, custom_len) = if let Some(m) = up.get("months").and_then(|v| v.as_u64()) {
+                match m {
+                    1 => (Some(AprUnitPeriod::Monthly), None),
+                    2 => (Some(AprUnitPeriod::BiMonthly), None),
+                    3 => (Some(AprUnitPeriod::Quarterly), None),
+                    6 => (Some(AprUnitPeriod::SemiAnnual), None),
+                    12 => (Some(AprUnitPeriod::Annual), None),
+                    _ => (Some(AprUnitPeriod::CustomMonths), Some(m as u32)),
+                }
+            } else if up.get("semimonth").is_some() {
+                (Some(AprUnitPeriod::SemiMonthly), None)
+            } else if up.get("single").is_some() {
+                (Some(AprUnitPeriod::SinglePayment), None)
+            } else if let Some(d) = up.get("days").and_then(|v| v.as_u64()) {
+                match d {
+                    7 => (Some(AprUnitPeriod::Weekly), None),
+                    14 => (Some(AprUnitPeriod::BiWeekly), None),
+                    28 => (Some(AprUnitPeriod::EveryFourWeeks), None),
+                    _ => (Some(AprUnitPeriod::CustomDays), Some(d as u32)),
+                }
+            } else {
+                (None, None)
+            };
+
+            let advances: Vec<DatedCashFlow> = ex["advances"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| DatedCashFlow {
+                    date: a[0].as_str().unwrap().to_string(),
+                    amount_cents: (a[1].as_f64().unwrap() * 100.0).round() as i64,
+                })
+                .collect();
+
+            let mut payments = Vec::new();
+            for p in ex["payments"].as_array().unwrap() {
+                let first = Ymd::parse(p[0].as_str().unwrap()).unwrap();
+                let amt_cents = (p[1].as_f64().unwrap() * 100.0).round() as i64;
+                let count = p[2].as_u64().unwrap() as usize;
+                let anchor_day = first.day;
+                let mut cur = first;
+                for k in 0..count {
+                    let d = if k == 0 {
+                        first
+                    } else if let Some(m) = up.get("months").and_then(|v| v.as_u64()) {
+                        let m_step = (k as i32) * (m as i32);
+                        first.add_months(m_step, Some(anchor_day))
+                    } else if up.get("semimonth").is_some() {
+                        if k % 2 == 1 {
+                            let day2 = if anchor_day <= 15 { anchor_day + 15 } else { anchor_day - 15 };
+                            if anchor_day <= 15 {
+                                Ymd::new(cur.year, cur.month, day2.min(days_in_month(cur.year, cur.month))).unwrap()
+                            } else {
+                                let nm = cur.add_months(1, Some(day2));
+                                Ymd::new(nm.year, nm.month, day2.min(days_in_month(nm.year, nm.month))).unwrap()
+                            }
+                        } else {
+                            first.add_months((k / 2) as i32, Some(anchor_day))
+                        }
+                    } else if let Some(days) = up.get("days").and_then(|v| v.as_u64()) {
+                        first.add_days((k as i64) * (days as i64))
+                    } else {
+                        first
+                    };
+                    cur = d;
+                    payments.push(DatedCashFlow {
+                        date: d.to_iso(),
+                        amount_cents: amt_cents,
+                    });
+                }
+            }
+
+            let rep = calculate_dated_apr(&DatedAprInput {
+                advances,
+                payments,
+                prepaid_finance_charge_cents: 0,
+                unit_period,
+                custom_period_length: custom_len,
+            })
+            .unwrap_or_else(|e| panic!("Appendix J {} failed: {}", para, e));
+
+            let got = (rep.annual_percentage_rate_pct * 100.0).round() / 100.0;
+            assert!(
+                (got - expected).abs() < 1e-6,
+                "Appendix J {} mismatch: got {:.4}% (rounded {:.2}%), expected {:.2}%",
+                para,
+                rep.annual_percentage_rate_pct,
+                got,
+                expected
+            );
+        }
+    }
+}

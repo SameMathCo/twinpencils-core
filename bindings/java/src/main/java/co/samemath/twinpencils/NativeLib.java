@@ -73,6 +73,9 @@ final class NativeLib {
     final MethodHandle monthEndPortfolioTotalsJson;
     final MethodHandle splitBetweenOwnersJson;
     final MethodHandle findModificationTermsJson;
+    final MethodHandle calculateDatedAprJson;
+    final MethodHandle calculatePeriodInterestJson;
+    final MethodHandle calculatePrecomputedRebateJson;
 
     private NativeLib(SymbolLookup lookup) {
         abiVersion = downcall(lookup, "twinpencils_abi_version",
@@ -154,6 +157,9 @@ final class NativeLib {
         monthEndPortfolioTotalsJson = bytes1(lookup, "twinpencils_month_end_portfolio_totals_json");
         splitBetweenOwnersJson = bytes1(lookup, "twinpencils_split_between_owners_json");
         findModificationTermsJson = bytes1(lookup, "twinpencils_find_modification_terms_json");
+        calculateDatedAprJson = bytes1(lookup, "twinpencils_calculate_dated_apr_json");
+        calculatePeriodInterestJson = bytes1(lookup, "twinpencils_calculate_period_interest_json");
+        calculatePrecomputedRebateJson = bytes1(lookup, "twinpencils_calculate_precomputed_rebate_json");
     }
 
     private static MethodHandle downcall(SymbolLookup lookup, String name, FunctionDescriptor desc) {

@@ -877,8 +877,13 @@ pub(super) fn apply_cash_refund_event(
     // A bill that was already past due (exceeding `delinquency_threshold_cents`) keeps its due date.
     if !was_paid_off {
         let open_after = open_for_late_days(loan, bills, bill_dates, ref_date);
-        let limit = loan.delinquency_threshold_cents;
         for (bi, (before, after)) in open_before.iter().zip(&open_after).enumerate() {
+            let bill_due = bills.get(bi).map_or(0, |b| b.total_due_cents);
+            let limit = super::helpers::bill_delinquency_limit_cents(
+                loan.delinquency_threshold_cents,
+                loan.delinquency_threshold_pct_bps,
+                bill_due,
+            );
             if *before <= limit && *after > limit && bill_dates.get(bi).is_some_and(|&(_, d)| d < ref_date) {
                 bill_reopen_due_floor[bi] =
                     Some(bill_reopen_due_floor[bi].map_or(ref_date, |e| e.max(ref_date)));

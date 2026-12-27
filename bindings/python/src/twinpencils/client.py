@@ -361,6 +361,29 @@ def find_modification_terms(mod_input: JsonLike) -> Any:
     return consume_result(lib, lib.twinpencils_find_modification_terms_json(b, n))
 
 
+# 9b. Closed-End Extensions (3)
+
+def calculate_dated_apr(apr_input: JsonLike) -> Any:
+    """Solve Regulation Z Appendix J dated APR for arbitrary cash-flow dates."""
+    lib = get_lib()
+    b, n = encode_json_arg(apr_input, "input")
+    return consume_result(lib, lib.twinpencils_calculate_dated_apr_json(b, n))
+
+
+def calculate_period_interest(period_input: JsonLike) -> Any:
+    """Calculate period interest with odd-days placement (M-3), ignore-Feb-29 (D-4), and compounding."""
+    lib = get_lib()
+    b, n = encode_json_arg(period_input, "input")
+    return consume_result(lib, lib.twinpencils_calculate_period_interest_json(b, n))
+
+
+def calculate_precomputed_rebate(rebate_input: JsonLike) -> Any:
+    """Calculate precomputed interest rebate (ACTUARIAL or RULE_OF_78 with Rule E-1 warning)."""
+    lib = get_lib()
+    b, n = encode_json_arg(rebate_input, "input")
+    return consume_result(lib, lib.twinpencils_calculate_precomputed_rebate_json(b, n))
+
+
 __all__: List[str] = [
     "abi_version",
     "max_monetary_cents",
@@ -393,4 +416,7 @@ __all__: List[str] = [
     "month_end_portfolio_totals",
     "split_between_owners",
     "find_modification_terms",
+    "calculate_dated_apr",
+    "calculate_period_interest",
+    "calculate_precomputed_rebate",
 ]

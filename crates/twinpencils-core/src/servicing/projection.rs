@@ -46,7 +46,14 @@ pub(super) fn classify_bills_and_payoff(
                     bills_paid += 1;
                     last_satisfied_bill_no = Some(b.bill_no);
                 }
-            } else if eff_due_ymd < ctx.snapshot && inst_rem > ctx.input.delinquency_threshold_cents {
+            } else if eff_due_ymd < ctx.snapshot
+                && inst_rem
+                    > super::helpers::bill_delinquency_limit_cents(
+                        ctx.input.delinquency_threshold_cents,
+                        ctx.input.delinquency_threshold_pct_bps,
+                        inst_due,
+                    )
+            {
                 let dpd = days_between_convention(eff_due_ymd, ctx.snapshot, DayCountConvention::ActualActual).max(0);
                 b.days_past_due = dpd;
                 if dpd > max_days_past_due {
@@ -87,7 +94,14 @@ pub(super) fn classify_bills_and_payoff(
                     bills_paid += 1;
                     last_satisfied_bill_no = Some(b.bill_no);
                 }
-            } else if eff_due_ymd < ctx.snapshot && b.remaining_due_cents > ctx.input.delinquency_threshold_cents {
+            } else if eff_due_ymd < ctx.snapshot
+                && b.remaining_due_cents
+                    > super::helpers::bill_delinquency_limit_cents(
+                        ctx.input.delinquency_threshold_cents,
+                        ctx.input.delinquency_threshold_pct_bps,
+                        b.total_due_cents,
+                    )
+            {
                 let dpd = days_between_convention(eff_due_ymd, ctx.snapshot, DayCountConvention::ActualActual).max(0);
                 b.days_past_due = dpd;
                 if dpd > max_days_past_due {
@@ -679,7 +693,12 @@ pub(super) fn classify_bills_and_payoff(
                 if extra_total > 0 {
                     if let Some(last_bill) = state.bills.last_mut() {
                         let was_paid = last_bill.remaining_due_cents == 0;
-                        let was_delinquent = last_bill.remaining_due_cents > ctx.input.delinquency_threshold_cents;
+                        let was_delinquent = last_bill.remaining_due_cents
+                            > super::helpers::bill_delinquency_limit_cents(
+                                ctx.input.delinquency_threshold_cents,
+                                ctx.input.delinquency_threshold_pct_bps,
+                                last_bill.total_due_cents,
+                            );
                         last_bill.scheduled_interest_cents = checked_add_i64(
                             last_bill.scheduled_interest_cents,
                             extra_total,
@@ -700,7 +719,14 @@ pub(super) fn classify_bills_and_payoff(
                             extra_total,
                             "totalScheduledInterestCents",
                         )?;
-                        if last_due < ctx.snapshot && last_bill.remaining_due_cents > ctx.input.delinquency_threshold_cents {
+                        if last_due < ctx.snapshot
+                            && last_bill.remaining_due_cents
+                                > super::helpers::bill_delinquency_limit_cents(
+                                    ctx.input.delinquency_threshold_cents,
+                                    ctx.input.delinquency_threshold_pct_bps,
+                                    last_bill.total_due_cents,
+                                )
+                        {
                             let dpd = days_between_convention(
                                 last_due,
                                 ctx.snapshot,
