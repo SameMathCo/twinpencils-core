@@ -8,7 +8,7 @@
 
 - **What it is:** A single deterministic Rust library (`crates/twinpencils-core`, 14 modules) with only two direct dependencies (`serde`, `serde_json`), compiling to:
   1. Native Rust crate (`twinpencils-core`)
-  2. WebAssembly (`crates/twinpencils-wasm`, 29 `wasm-bindgen` exports; wrapped by `@samemathco/twinpencils-core`)
+  2. WebAssembly (`crates/twinpencils-wasm`, 32 `wasm-bindgen` exports; wrapped by `@samemathco/twinpencils-core`)
   3. Native CLI (`crates/twinpencils-cli`, commands: `conformance`, `eval-log`, `calculate`, `benchmark`)
 - **Arithmetic guarantees:**
   - Exact integer (`i128` + custom `BigUint`) rational arithmetic across all schedule, calendar, rounding, timing, DSI, fee-ledger, servicing, and transaction-log calculations.
@@ -141,6 +141,9 @@ All Rust enums serialize as `SCREAMING_SNAKE_CASE` JSON strings:
 | Portfolio Rollforward | `servicing::month_end_portfolio_totals(&input)` | `month_end_portfolio_totals_json(input)` | `monthEndPortfolioTotals(input)` |
 | Multi-Owner Split | `servicing::split_between_owners(&input)` | `split_between_owners_json(input)` | `splitBetweenOwners(input)` |
 | Hardship Term Solver | `servicing::find_modification_terms(&input)` | `find_modification_terms_json(input)` | `findModificationTerms(input)` |
+| Dated Appendix J APR | `tila::calculate_dated_apr(&input)` | `calculate_dated_apr_json(input)` | `calculateDatedApr(input)` |
+| Period Interest (M-3/D-4/Comp.) | `closed_end::calculate_period_interest(&input)` | `calculate_period_interest_json(input)` | `calculatePeriodInterest(input)` |
+| Precomputed Rebate (E-1) | `closed_end::calculate_precomputed_rebate(&input)` | `calculate_precomputed_rebate_json(input)` | `calculatePrecomputedRebate(input)` |
 
 Additional Rust-only primitives in `twinpencils-core` (not separately exposed in WASM):
 - `bigint::BigUint` (arbitrary-precision unsigned integer arithmetic for high-term rational powers)
