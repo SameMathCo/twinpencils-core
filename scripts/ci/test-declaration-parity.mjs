@@ -354,6 +354,7 @@ assertObjectMatchesFields(servOut.bills[0].payments[0], ifaces.BillPaymentSlice.
 assertObjectMatchesFields(servOut.depositTraces[0], ifaces.DepositAllocationTrace.fields, 'evaluateServicingLoan.depositTraces[0]');
 assertObjectMatchesFields(servOut.depositTraces[0].billAllocations[0], ifaces.DepositBillAllocation.fields, 'evaluateServicingLoan.depositTraces[0].billAllocations[0]');
 assert.equal(typeof servOut.summary.lateFeeCreditCents, 'number');
+assert.equal(typeof servOut.summary.payoffAccrualPrincipalCents, 'number');
 assert.equal(typeof servOut.bills[0].lateFeeCreditCents, 'number');
 const servAsked = core.evaluateServicingLoan({
   ...servIn,
@@ -455,11 +456,20 @@ const datedAprOut = core.calculateDatedApr({
 assertObjectMatchesFields(datedAprOut, ifaces.DatedAprReport.fields, 'calculateDatedApr');
 testedFunctions.add('calculateDatedApr');
 
+const datedAprSingleDays = core.calculateDatedApr({
+  advances: [{ date: '2027-02-01', amountCents: 100_000 }],
+  payments: [{ date: '2027-03-01', amountCents: 102_000 }],
+  singlePaymentBasis: 'ACTUAL_DAYS',
+});
+assertObjectMatchesFields(datedAprSingleDays, ifaces.DatedAprReport.fields, 'calculateDatedApr(singlePaymentBasis)');
+assert.equal(datedAprSingleDays.annualPercentageRatePct, 26.0714);
+
 const periodIntOut = core.calculatePeriodInterest({
   startDate: '2027-01-10',
   endDate: '2027-03-01',
   principalCents: 1_000_000,
   annualRateBps: 1200,
+  convention: 'THIRTY_360',
   oddDaysPlacement: 'BEFORE_FULL_MONTHS',
 });
 assertObjectMatchesFields(periodIntOut, ifaces.PeriodInterestReport.fields, 'calculatePeriodInterest');
@@ -628,6 +638,10 @@ const leaseIn = {
 const leaseOut = core.evaluateLeaseSchedule(leaseIn);
 assertObjectMatchesFields(leaseOut, ifaces.LeaseScheduleReport.fields, 'evaluateLeaseSchedule');
 assertObjectMatchesFields(leaseOut.periods[0], ifaces.LeasePeriodRow.fields, 'evaluateLeaseSchedule.periods[0]');
+const leaseDueOut = core.evaluateLeaseSchedule({ ...leaseIn, paymentTiming: 'BEGINNING_OF_PERIOD' });
+assertObjectMatchesFields(leaseDueOut, ifaces.LeaseScheduleReport.fields, 'evaluateLeaseSchedule(BEGINNING_OF_PERIOD)');
+assert.equal(leaseDueOut.paymentTiming, 'BEGINNING_OF_PERIOD');
+assert.equal(leaseDueOut.initialLeaseLiabilityMinorUnits, 3_303_537);
 testedFunctions.add('evaluateLeaseSchedule');
 
 // Issue #57 & #159 CI gate: parse EVERY published string-literal enum from index.d.ts and send EVERY value to the live WASM engine,
@@ -914,6 +928,20 @@ for (const kind of parseStringEnum(dts, 'RevolvingTxKind')) {
 for (const classification of parseStringEnum(dts, 'LeaseClassification')) {
   const r = core.evaluateLeaseSchedule({ ...leaseIn, classification });
   assert.equal(r.classification, classification);
+  enumValuesVerified += 1;
+}
+for (const paymentTiming of parseStringEnum(dts, 'LeasePaymentTiming')) {
+  const r = core.evaluateLeaseSchedule({ ...leaseIn, paymentTiming });
+  assert.equal(r.paymentTiming, paymentTiming);
+  enumValuesVerified += 1;
+}
+for (const singlePaymentBasis of parseStringEnum(dts, 'SinglePaymentBasis')) {
+  const r = core.calculateDatedApr({
+    advances: [{ date: '2027-02-01', amountCents: 100_000 }],
+    payments: [{ date: '2027-03-01', amountCents: 102_000 }],
+    singlePaymentBasis,
+  });
+  assert.ok(r.annualPercentageRatePct > 0, `SinglePaymentBasis ${singlePaymentBasis}`);
   enumValuesVerified += 1;
 }
 // Auto-audit (#159): ensure EVERY string-literal union enum type in index.d.ts is tested against live WASM.

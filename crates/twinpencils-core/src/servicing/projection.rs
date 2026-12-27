@@ -31,6 +31,10 @@ pub(super) fn classify_bills_and_payoff(
         // #181: Under ALL_DUE_BILLS (Loan B3), track installment delinquency from the cash on due
         // bills in due order; what a later bill already received does not make a due bill less late.
         let open = open_for_late_days(ctx.input, state.bills, ctx.bill_dates, ctx.snapshot);
+        let pct_status = ctx
+            .input
+            .delinquency_threshold_pct_bps
+            .map(|p| super::helpers::pct_rule_status_remaining(state.bills, p, ctx.input.opening.as_ref()));
         for (bi, (b, &(open_ymd, due_ymd))) in state.bills.iter_mut().zip(ctx.bill_dates.iter()).enumerate() {
             let eff_due_ymd = ctx.bill_reopen_due_floor
                 .get(bi)
@@ -40,6 +44,9 @@ pub(super) fn classify_bills_and_payoff(
             let inst_due = b.total_due_cents;
             let inst_rem = open[bi];
             let covered = inst_due - inst_rem;
+            let status_rem = pct_status
+                .as_ref()
+                .map_or(inst_rem, |s| s.get(bi).copied().unwrap_or(inst_rem).min(inst_rem));
             if inst_rem == 0 {
                 b.status = "PAID".into();
                 if b.total_due_cents > 0 {
@@ -47,7 +54,7 @@ pub(super) fn classify_bills_and_payoff(
                     last_satisfied_bill_no = Some(b.bill_no);
                 }
             } else if eff_due_ymd < ctx.snapshot
-                && inst_rem
+                && status_rem
                     > super::helpers::bill_delinquency_limit_cents(
                         ctx.input.delinquency_threshold_cents,
                         ctx.input.delinquency_threshold_pct_bps,
@@ -81,12 +88,24 @@ pub(super) fn classify_bills_and_payoff(
             }
         }
     } else {
+        let pct_status = ctx
+            .input
+            .delinquency_threshold_pct_bps
+            .map(|p| super::helpers::pct_rule_status_remaining(state.bills, p, ctx.input.opening.as_ref()));
         for (bi, (b, &(open_ymd, due_ymd))) in state.bills.iter_mut().zip(ctx.bill_dates.iter()).enumerate() {
             let eff_due_ymd = ctx.bill_reopen_due_floor
                 .get(bi)
                 .and_then(|o| *o)
                 .map_or(due_ymd, |fl| due_ymd.max(fl));
             b.split_payment = b.payments.len() > 1;
+            let status_rem = pct_status
+                .as_ref()
+                .map_or(b.remaining_due_cents, |s| {
+                    s.get(bi)
+                        .copied()
+                        .unwrap_or(b.remaining_due_cents)
+                        .min(b.remaining_due_cents)
+                });
             if b.remaining_due_cents == 0 {
                 b.status = "PAID".into();
                 // Issue #29: skip empty $0 trailing bills when counting `billsPaid` and `lastSatisfiedBillNo`
@@ -95,7 +114,7 @@ pub(super) fn classify_bills_and_payoff(
                     last_satisfied_bill_no = Some(b.bill_no);
                 }
             } else if eff_due_ymd < ctx.snapshot
-                && b.remaining_due_cents
+                && status_rem
                     > super::helpers::bill_delinquency_limit_cents(
                         ctx.input.delinquency_threshold_cents,
                         ctx.input.delinquency_threshold_pct_bps,
@@ -250,10 +269,11 @@ pub(super) fn classify_bills_and_payoff(
         prepaid_overpayment_refund,
         amort_ledger_principal_for_handoff,
         unearned_interest_paid_cents,
+        mut payoff_accrual_principal_cents,
     ) = if ctx.cancel_date_as_of.is_some() {
         unpaid_fees_now = 0;
         *state.set_aside_cents = 0;
-        (0, 0, 0, 0, 0, 0, 0)
+        (0, 0, 0, 0, 0, 0, 0, 0)
     } else if matches!(
         ctx.input.billing_model,
         BillingModel::DailySimpleInterest | BillingModel::MonthlyOnBalance
@@ -301,11 +321,11 @@ pub(super) fn classify_bills_and_payoff(
         } else {
             raw_payoff
         };
-        (dsi.dsi_principal, eff_dsi_unpaid_int, payoff_total, pd, 0i64, dsi.dsi_principal, 0i64)
+        (dsi.dsi_principal, eff_dsi_unpaid_int, payoff_total, pd, 0i64, dsi.dsi_principal, 0i64, dsi.dsi_principal)
     } else if amort.amort_paid_off {
         unpaid_fees_now = 0;
         *state.set_aside_cents = 0;
-        (0, 0, 0, 0, 0, 0, 0)
+        (0, 0, 0, 0, 0, 0, 0, 0)
     } else if let Some((np_d, np_prin, np_int)) = amort.amort_post_near_payoff_final {
         // Issue #49: Post-near-payoff residual balance accrues ONLY on the unpaid residual principal
         let stub = if ctx.snapshot > np_d && np_prin > 0 {
@@ -423,7 +443,7 @@ pub(super) fn classify_bills_and_payoff(
             unpaid_fees_now,
             "payoffQuoteCents",
         )?;
-        (np_prin, eff_int, payoff_total, pd, 0i64, np_prin, 0i64)
+        (np_prin, eff_int, payoff_total, pd, 0i64, np_prin, 0i64, np_prin)
     } else {
         let amort_effective_paid_prin = checked_add_i64(
             total_paid_principal,
@@ -570,6 +590,7 @@ pub(super) fn classify_bills_and_payoff(
             q.prepaid_overpayment,
             q.real_rem_prin,
             q.unearned_interest_paid,
+            q.payoff_accrual_principal_cents,
         )
     };
 
@@ -616,6 +637,7 @@ pub(super) fn classify_bills_and_payoff(
                 unpaid_fees_now = 0;
                 payoff_quote_cents = 0;
                 per_diem_micro_cents = 0;
+                payoff_accrual_principal_cents = 0;
                 if state.paid_off_date.is_none() {
                     *state.paid_off_date = Some(last_due);
                 }
@@ -660,6 +682,7 @@ pub(super) fn classify_bills_and_payoff(
     }
 
     if is_paid_in_full {
+        payoff_accrual_principal_cents = 0;
         for b in &mut *state.bills {
             if b.remaining_due_cents > 0 || b.days_past_due > 0 || b.status != "PAID" {
                 b.remaining_due_cents = 0;
@@ -690,15 +713,14 @@ pub(super) fn classify_bills_and_payoff(
                 }
                 let mat_payoff_ex_fees = (payoff_quote_cents - unpaid_fees_now).max(0);
                 let extra_total = (mat_payoff_ex_fees - sum_unpaid_bill_total).max(0);
-                if extra_total > 0 {
-                    if let Some(last_bill) = state.bills.last_mut() {
-                        let was_paid = last_bill.remaining_due_cents == 0;
-                        let was_delinquent = last_bill.remaining_due_cents
-                            > super::helpers::bill_delinquency_limit_cents(
-                                ctx.input.delinquency_threshold_cents,
-                                ctx.input.delinquency_threshold_pct_bps,
-                                last_bill.total_due_cents,
-                            );
+                if extra_total > 0 && !state.bills.is_empty() {
+                    let last_idx = state.bills.len() - 1;
+                    let was_paid;
+                    let was_delinquent;
+                    {
+                        let last_bill = &mut state.bills[last_idx];
+                        was_paid = last_bill.remaining_due_cents == 0;
+                        was_delinquent = last_bill.days_past_due > 0;
                         last_bill.scheduled_interest_cents = checked_add_i64(
                             last_bill.scheduled_interest_cents,
                             extra_total,
@@ -714,70 +736,77 @@ pub(super) fn classify_bills_and_payoff(
                             extra_total,
                             "lastBillRemainingDueCents",
                         )?;
-                        total_scheduled_interest_cents = checked_add_i64(
-                            total_scheduled_interest_cents,
-                            extra_total,
-                            "totalScheduledInterestCents",
-                        )?;
-                        if last_due < ctx.snapshot
-                            && last_bill.remaining_due_cents
-                                > super::helpers::bill_delinquency_limit_cents(
-                                    ctx.input.delinquency_threshold_cents,
-                                    ctx.input.delinquency_threshold_pct_bps,
-                                    last_bill.total_due_cents,
-                                )
-                        {
-                            let dpd = days_between_convention(
-                                last_due,
-                                ctx.snapshot,
-                                DayCountConvention::ActualActual,
+                    }
+                    total_scheduled_interest_cents = checked_add_i64(
+                        total_scheduled_interest_cents,
+                        extra_total,
+                        "totalScheduledInterestCents",
+                    )?;
+                    let eff_rem = super::helpers::status_remaining_of(
+                        state.bills,
+                        last_idx,
+                        ctx.input.delinquency_threshold_pct_bps,
+                        ctx.input.opening.as_ref(),
+                    );
+                    let last_bill = &mut state.bills[last_idx];
+                    if last_due < ctx.snapshot
+                        && eff_rem
+                            > super::helpers::bill_delinquency_limit_cents(
+                                ctx.input.delinquency_threshold_cents,
+                                ctx.input.delinquency_threshold_pct_bps,
+                                last_bill.total_due_cents,
                             )
-                            .max(0);
-                            last_bill.days_past_due = dpd;
-                            if dpd > max_days_past_due {
-                                max_days_past_due = dpd;
-                            }
-                            let add_pd = if was_delinquent {
-                                extra_total
-                            } else {
-                                last_bill.remaining_due_cents
-                            };
-                            total_past_due_cents = checked_add_i64(
-                                total_past_due_cents,
-                                add_pd,
-                                "totalPastDueCents",
-                            )?;
-                            last_bill.status = if last_bill.total_paid_cents > 0 {
-                                "PARTIAL".into()
-                            } else {
-                                "PAST_DUE".into()
-                            };
-                        } else if last_due < ctx.snapshot {
-                            last_bill.days_past_due = 0;
-                            last_bill.status = if last_bill.total_paid_cents > 0 {
-                                "PARTIAL".into()
-                            } else {
-                                "OPEN".into()
-                            };
+                    {
+                        let dpd = days_between_convention(
+                            last_due,
+                            ctx.snapshot,
+                            DayCountConvention::ActualActual,
+                        )
+                        .max(0);
+                        last_bill.days_past_due = dpd;
+                        if dpd > max_days_past_due {
+                            max_days_past_due = dpd;
+                        }
+                        let add_pd = if was_delinquent {
+                            extra_total
                         } else {
-                            last_bill.status = if last_bill.total_paid_cents > 0 {
-                                "PARTIAL".into()
-                            } else {
-                                "OPEN".into()
-                            };
-                            if next_upcoming_due_date.is_none() {
-                                next_upcoming_due_date = Some(last_bill.due_date.clone());
-                            }
+                            last_bill.remaining_due_cents
+                        };
+                        total_past_due_cents = checked_add_i64(
+                            total_past_due_cents,
+                            add_pd,
+                            "totalPastDueCents",
+                        )?;
+                        last_bill.status = if last_bill.total_paid_cents > 0 {
+                            "PARTIAL".into()
+                        } else {
+                            "PAST_DUE".into()
+                        };
+                    } else if last_due < ctx.snapshot {
+                        last_bill.days_past_due = 0;
+                        last_bill.status = if last_bill.total_paid_cents > 0 {
+                            "PARTIAL".into()
+                        } else {
+                            "OPEN".into()
+                        };
+                    } else {
+                        last_bill.status = if last_bill.total_paid_cents > 0 {
+                            "PARTIAL".into()
+                        } else {
+                            "OPEN".into()
+                        };
+                        if next_upcoming_due_date.is_none() {
+                            next_upcoming_due_date = Some(last_bill.due_date.clone());
                         }
-                        if was_paid {
-                            bills_paid = bills_paid.saturating_sub(1);
-                            open_bill_count += 1;
-                            last_satisfied_bill_no = state.bills
-                                .iter()
-                                .rev()
-                                .find(|b| b.remaining_due_cents == 0 && b.total_due_cents > 0)
-                                .map(|b| b.bill_no);
-                        }
+                    }
+                    if was_paid {
+                        bills_paid = bills_paid.saturating_sub(1);
+                        open_bill_count += 1;
+                        last_satisfied_bill_no = state.bills
+                            .iter()
+                            .rev()
+                            .find(|b| b.remaining_due_cents == 0 && b.total_due_cents > 0)
+                            .map(|b| b.bill_no);
                     }
                 }
             }
@@ -795,6 +824,7 @@ pub(super) fn classify_bills_and_payoff(
         accrued_interest_to_snapshot_cents,
         payoff_quote_cents,
         per_diem_micro_cents,
+        payoff_accrual_principal_cents,
         amort_ledger_principal_for_handoff,
         unearned_interest_paid_cents,
         is_paid_in_full,
@@ -1152,7 +1182,7 @@ pub(super) fn build_forecast_and_summary(
                             + ctx.at_end_carried_after.get(idx).copied().unwrap_or(0)
                     })
                     .unwrap_or(ctx.opening_deferred_int + ctx.opening_next_bill_int + ctx.opening_at_end_int);
-                let (pp_snap_prepaid, _, _) = eval_opening_prepaid_periods(
+                let (pp_snap_prepaid, pp_snap_extra, _) = eval_opening_prepaid_periods(
                     ctx.opening_prepaid_periods,
                     ctx.snapshot,
                     ctx.schedule_start,
@@ -1175,7 +1205,12 @@ pub(super) fn build_forecast_and_summary(
                     .sum::<i64>()
                     .saturating_add(amort.amort_io_overpaid_credit_final)
                     .saturating_add(pp_snap_prepaid);
+                let snap_stub_earned = amort.amort_closing_stub_earned.unwrap_or(0);
+                let proj_has_prin = proj_buckets.contains(&"PRINCIPAL");
+                let mut rem_due_open_prin: i64 = due_open.iter().map(|&(_, _, _, p)| p).sum();
                 for (amt, b_f_rem, b_i_rem, b_p_rem) in due_open {
+                    let cur_covered_prin = rem_due_open_prin;
+                    rem_due_open_prin = (rem_due_open_prin - b_p_rem).max(0);
                     pay_now_initial += amt;
                     if proj_amort_near_payoff {
                         pay(amt, &mut proj_fees, &mut proj_int, &mut proj_prin, &mut proj_set_aside, &mut proj_end);
@@ -1183,8 +1218,13 @@ pub(super) fn build_forecast_and_summary(
                     }
                     let def_off = def_at_snap.min(unearned_after_snap);
                     let excess_prepaid = unearned_after_snap - def_off;
-                    let raw_int_signed =
-                        proj_int + proj_opening_int + proj_end + (def_at_snap - def_off) - proj_int_credit;
+                    let raw_int_signed = proj_int
+                        + proj_opening_int
+                        + proj_end
+                        + (def_at_snap - def_off)
+                        + pp_snap_extra
+                        + snap_stub_earned
+                        - proj_int_credit;
                     let raw_int_all = raw_int_signed.max(0);
                     let excess_cr = (-raw_int_signed).max(0);
                     let all_fees_now = proj_dated_fees + proj_open_bill_fees + proj_closed_bill_fees;
@@ -1194,7 +1234,10 @@ pub(super) fn build_forecast_and_summary(
                     let amort_payoff_now = (amort_payoff_pre - applied_cr).max(0);
                     let eff_rem_prin_now = (proj_prin - excess_prepaid).max(0);
                     let np_need_now = checked_add_i64(eff_rem_prin_now, proj_set_aside, "projDuePaidNpNeed")?;
-                    if amort_payoff_now > 0 && amt >= amort_payoff_now {
+                    let pays_all_snap = proj_has_prin
+                        && (proj_has_int || raw_int_all <= 0)
+                        && (proj_has_fees || all_fees_now == 0);
+                    if pays_all_snap && amort_payoff_now > 0 && amt >= amort_payoff_now {
                         proj_prin = 0;
                         proj_set_aside = 0;
                         proj_fees = 0;
@@ -1206,7 +1249,11 @@ pub(super) fn build_forecast_and_summary(
                         proj_end = 0;
                         proj_int_credit = 0;
                         break;
-                    } else if eff_rem_prin_now > 0 && amt >= np_need_now && b_p_rem >= np_need_now {
+                    } else if proj_has_prin
+                        && eff_rem_prin_now > 0
+                        && amt >= np_need_now
+                        && cur_covered_prin >= np_need_now
+                    {
                         let mut rem = amt;
                         let mut fees_left = all_fees_now;
                         let mut int_left = (raw_int_all - excess_prepaid).max(0);
@@ -2546,6 +2593,7 @@ pub(super) fn build_forecast_and_summary(
         payoff_quote_cents: cls.payoff_quote_cents,
         accrued_interest_to_snapshot_cents: cls.accrued_interest_to_snapshot_cents,
         per_diem_micro_cents: cls.per_diem_micro_cents,
+        payoff_accrual_principal_cents: if cls.is_paid_in_full { 0 } else { cls.payoff_accrual_principal_cents },
         last_satisfied_bill_no: cls.last_satisfied_bill_no,
         next_upcoming_due_date: if cls.is_paid_in_full { None } else { cls.next_upcoming_due_date.clone() },
         bills_paid: cls.bills_paid,

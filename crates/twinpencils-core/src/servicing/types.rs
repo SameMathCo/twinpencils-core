@@ -976,6 +976,11 @@ pub struct ServicingOpeningUnpaidBill {
     /// The bill was paid, and a refund opened it again on this day: days past due count from here, not from `dueDate` (#158).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub past_due_since: Option<String>,
+    /// True when this bill was already satisfied for delinquency/late-fee status under
+    /// `delinquencyThresholdPctBps` (Rule `L-1`, e.g. 90% rule) prior to handoff (#236).
+    /// Preserves mid-life handoff continuity without forgiving `remainingCents`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delinquency_satisfied: Option<bool>,
 }
 
 /// Mid-life onboarding state (and closing handoff snapshot emitted on every report, #35, #52, #57, #69).
@@ -1618,6 +1623,12 @@ pub struct ServicingSummary {
     /// Late-fee money that was also counted toward bills under `16 CFR § 444.4` (equals `sum(bills[].lateFeeCreditCents)`, #154).
     #[serde(default)]
     pub late_fee_credit_cents: i64,
+    /// Principal balance that daily payoff interest accrues on as of `snapshotDate` (#238).
+    /// Equals `remainingPrincipalCents` on `DAILY_SIMPLE_INTEREST` and `MONTHLY_ON_BALANCE`, and
+    /// reflects the scheduled balance on `AMORTIZED` (which can exceed `remainingPrincipalCents`
+    /// after extra principal payments). Zero when paid in full or cancelled.
+    #[serde(default)]
+    pub payoff_accrual_principal_cents: i64,
 }
 
 #[derive(Clone, Debug, Deserialize)]

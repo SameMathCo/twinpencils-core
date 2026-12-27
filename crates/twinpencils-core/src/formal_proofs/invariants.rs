@@ -191,24 +191,31 @@ pub fn verify_servicing_report_invariants(
             sum_bill_late_fee_credit, s.late_fee_credit_cents
         );
     }
-    // #161: Verify delinquencyThresholdCents & highlights DPD consistency on open loans.
+    // #161 & #236: Verify delinquencyThresholdCents / delinquencyThresholdPctBps & highlights DPD consistency on open loans.
     if bill_conservation_ok && !report.highlights.is_paid_in_full && !report.bills.is_empty() {
         let is_all_due_amort = input.billing_model == BillingModel::Amortized
             && input.waterfall_scope == Some(crate::servicing::WaterfallScope::AllDueBills);
-        if !is_all_due_amort {
-            for b in &report.bills {
+        let pct_rem = input
+            .delinquency_threshold_pct_bps
+            .map(|p| crate::servicing::pct_rule_status_remaining(&report.bills, p, input.opening.as_ref()));
+        if !is_all_due_amort || pct_rem.is_some() {
+            for (i, b) in report.bills.iter().enumerate() {
                 let delinq_limit = crate::servicing::bill_delinquency_limit_cents(
                     input.delinquency_threshold_cents,
                     input.delinquency_threshold_pct_bps,
                     b.total_due_cents,
                 );
-                if b.remaining_due_cents <= delinq_limit
+                let eff_rem = match &pct_rem {
+                    Some(pr) => b.remaining_due_cents.min(pr.get(i).copied().unwrap_or(b.remaining_due_cents)),
+                    None => b.remaining_due_cents,
+                };
+                if eff_rem <= delinq_limit
                     && (b.days_past_due != 0 || b.status == "PAST_DUE")
                 {
                     bill_conservation_ok = false;
                     bill_fail_detail = format!(
-                        "Bill #{} remainingDueCents ({}¢) <= delinquencyLimit ({}¢) must have daysPastDue=0 and status!=PAST_DUE (got dpd={}, status={}).",
-                        b.bill_no, b.remaining_due_cents, delinq_limit, b.days_past_due, b.status
+                        "Bill #{} effectiveRemaining ({}¢, raw {}¢) <= delinquencyLimit ({}¢) must have daysPastDue=0 and status!=PAST_DUE (got dpd={}, status={}).",
+                        b.bill_no, eff_rem, b.remaining_due_cents, delinq_limit, b.days_past_due, b.status
                     );
                     break;
                 }

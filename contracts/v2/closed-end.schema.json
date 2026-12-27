@@ -31,7 +31,8 @@
             "CUSTOM_DAYS", "CUSTOM_MONTHS"
           ]
         },
-        "customPeriodLength": { "type": "integer", "minimum": 1 }
+        "customPeriodLength": { "type": "integer", "minimum": 1 },
+        "singlePaymentBasis": { "type": ["string", "null"], "enum": ["WHOLE_MONTHS", "ACTUAL_DAYS", null] }
       }
     },
     "periodInterestInput": {

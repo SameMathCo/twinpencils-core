@@ -8,8 +8,8 @@ use twinpencils_core::closed_end::{
 };
 use twinpencils_core::commercial::{
     evaluate_credit_facility, evaluate_lease_schedule, evaluate_mca_factor_loan,
-    CreditFacilityInput, FacilityEvent, FacilityTranche, LeaseClassification, LeaseScheduleInput,
-    McaFactorLoanInput,
+    CreditFacilityInput, FacilityEvent, FacilityTranche, LeaseClassification, LeasePaymentTiming,
+    LeaseScheduleInput, McaFactorLoanInput,
 };
 use twinpencils_core::mortgage::{
     analyze_respa_escrow, certify_mortgage_servicing, evaluate_arm_schedule,
@@ -66,17 +66,20 @@ fn fuzz_closed_end_odd_days_compounding_and_rebates() {
         let compounding = compoundings[(i / 3) % compoundings.len()];
         let ignore_leap = (i % 2) == 0;
 
+        let conv = match i % 5 {
+            0 if ignore_leap => DayCountConvention::Actual365,
+            1 if placement != OddDaysPlacement::Unified => DayCountConvention::ActualActual,
+            2 if placement == OddDaysPlacement::Unified => DayCountConvention::ThirtyActual,
+            3 => DayCountConvention::Actual365,
+            _ => DayCountConvention::Thirty360,
+        };
         let res = calculate_period_interest(&PeriodInterestInput {
             start_date: "2024-01-10".into(),
             end_date: "2024-04-01".into(),
             principal_cents: principal,
             annual_rate_bps: rate_bps,
             annual_rate_pct: None,
-            convention: if ignore_leap {
-                DayCountConvention::Actual365
-            } else {
-                DayCountConvention::Thirty360
-            },
+            convention: conv,
             odd_days_placement: placement,
             ignore_leap_day: ignore_leap,
             interest_compounding: compounding,
@@ -386,28 +389,35 @@ fn fuzz_commercial_facilities_mca_and_asc842_leases() {
         let disc_bps = rng.range_i64(0, 1_200);
         let res = rng.range_i64(0, pmt * 2);
         for cls in [LeaseClassification::Finance, LeaseClassification::Operating] {
-            let lease = evaluate_lease_schedule(&LeaseScheduleInput {
-                start_date: "2026-01-01".into(),
-                term_months: term,
-                monthly_lease_payment_minor_units: pmt,
-                discount_rate_bps: disc_bps,
-                discount_rate_pct: None,
-                classification: cls,
-                initial_direct_costs_minor_units: rng.range_i64(0, 50_000),
-                prepaid_lease_minor_units: rng.range_i64(0, 50_000),
-                lease_incentives_minor_units: rng.range_i64(0, 20_000),
-                guaranteed_residual_minor_units: res,
-                currency_minor_units: Some(mu),
-                rounding_mode: RoundingMode::RoundHalfUp,
-            })
-            .unwrap();
-            assert_eq!(lease.currency_minor_units, mu);
-            assert_eq!(lease.periods.last().unwrap().closing_liability_minor_units, 0);
-            assert_eq!(lease.periods.last().unwrap().closing_rou_asset_minor_units, 0);
-            assert_eq!(lease.total_rou_amortization_minor_units, lease.initial_rou_asset_minor_units);
-            if matches!(cls, LeaseClassification::Operating) {
-                let sum_exp: i64 = lease.periods.iter().map(|r| r.total_lease_expense_minor_units).sum();
-                assert_eq!(sum_exp, lease.total_lease_expense_minor_units);
+            for timing in [
+                LeasePaymentTiming::EndOfPeriod,
+                LeasePaymentTiming::BeginningOfPeriod,
+            ] {
+                let lease = evaluate_lease_schedule(&LeaseScheduleInput {
+                    start_date: "2026-01-01".into(),
+                    term_months: term,
+                    monthly_lease_payment_minor_units: pmt,
+                    discount_rate_bps: disc_bps,
+                    discount_rate_pct: None,
+                    classification: cls,
+                    payment_timing: timing,
+                    initial_direct_costs_minor_units: rng.range_i64(0, 50_000),
+                    prepaid_lease_minor_units: rng.range_i64(0, 50_000),
+                    lease_incentives_minor_units: rng.range_i64(0, 20_000),
+                    guaranteed_residual_minor_units: res,
+                    currency_minor_units: Some(mu),
+                    rounding_mode: RoundingMode::RoundHalfUp,
+                })
+                .unwrap();
+                assert_eq!(lease.currency_minor_units, mu);
+                assert_eq!(lease.payment_timing, timing);
+                assert_eq!(lease.periods.last().unwrap().closing_liability_minor_units, 0);
+                assert_eq!(lease.periods.last().unwrap().closing_rou_asset_minor_units, 0);
+                assert_eq!(lease.total_rou_amortization_minor_units, lease.initial_rou_asset_minor_units);
+                if matches!(cls, LeaseClassification::Operating) {
+                    let sum_exp: i64 = lease.periods.iter().map(|r| r.total_lease_expense_minor_units).sum();
+                    assert_eq!(sum_exp, lease.total_lease_expense_minor_units);
+                }
             }
         }
     }

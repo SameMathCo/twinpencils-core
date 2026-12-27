@@ -32,3 +32,14 @@ Additionally, Canadian mortgages and commercial notes require explicit intra-per
 - Existing `v0.16.0` loans keep identical outputs when new optional fields are omitted.
 - `docs/STANDARDS.md` marks `A-1` (21/21), `D-4`, `M-3`, `L-1`, and `E-1` as `Checked`.
 - Unpaid cents tolerated by `delinquencyThresholdPctBps` are never forgiven; they remain in `remainingDueCents` and `payoffQuoteCents`.
+
+## Updates in `v0.18.0` (`#235`, `#236`, `#238`)
+
+- **Consecutive monthly payments across February (`#235`):** `infer_periods_per_year` recognizes 27–28 day gaps as `MONTHLY` (`12/yr`) when every consecutive pair steps back exactly one calendar month via `step_back_months` + `measuring_day`.
+- **Single-payment Appendix J `(b)(5)(vi)` basis (`#238`):** Optional `singlePaymentBasis?: 'WHOLE_MONTHS' | 'ACTUAL_DAYS'` on `DatedAprInput` (valid only for single-payment transactions).
+- **Consecutive 90% payments (`#236`):** Rule `L-1` tracks past-due and late-fee status via `pct_rule_status_remaining` (deterministic `(effective_date, deposit_id)` order, accounting for non-slice credits and lump sums covering Bill `k` + >=90% of Bill `k+1`) across `projection.rs`, `late_fees.rs`, `refunds_and_reopen.rs`, and `formal_proofs/invariants.rs`.
+- **Closed-end odd days, compounding, leap day, and actuarial rebate validation (`#238`):**
+  - `BEFORE_FULL_MONTHS` / `AFTER_FULL_MONTHS` honor `ACTUAL_365` (`1/365` per odd day), `ACTUAL_ACTUAL` (cross-year `leap/366 + common/365`), and `THIRTY_360` / `THIRTY_360_US` / `ACTUAL_360` (`1/360`), and reject unsupported `ACTUAL_ACTUAL_ICMA` / `THIRTY_ACTUAL`.
+  - `DAILY` compounding with `ACTUAL_ACTUAL` or `THIRTY_ACTUAL` splits across calendar year boundaries (year-9999 safe).
+  - `ignoreLeapDay: true` on `THIRTY_ACTUAL` uses a 365-day denominator and reports `leapDaysIgnored`.
+  - `calculatePrecomputedRebate` (`ACTUARIAL`) rejects missing/zero rate when `totalPrecomputedInterestCents > 0` (even when `elapsedMonths == totalMonths`) and emits `ACTUARIAL_RATE_DOES_NOT_MATCH_PRECOMPUTED_INTEREST` when implied interest deviates beyond `totalMonths` cents.

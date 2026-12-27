@@ -168,9 +168,30 @@ fn unit_periods_appendix_j(start: Ymd, payment: Ymd, series: &[Ymd], periods_per
     unit_periods_from_start(start, payment, series, periods_per_year)
 }
 
+/// Basis for single-payment APR unit-period calculation per Regulation Z Appendix J `(b)(5)(vi)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SinglePaymentBasis {
+    /// For whole-month terms under one year, use `12 / months` (default).
+    #[default]
+    WholeMonths,
+    /// For terms under one year, always use `365 / actual_days`; for terms >= one year with
+    /// leftover months, use `rest_days / 365` fractional unit periods.
+    ActualDays,
+}
+
 /// Appendix J (b)(4)(ii) and (b)(5)(v) to (vii): one advance repaid by one payment. The unit-period is the term of
 /// the loan, at most one year. Returns the full unit-periods, the fraction left over, and the unit-periods per year.
 pub(crate) fn single_payment_unit_periods(start: Ymd, due: Ymd) -> (u32, f64, f64) {
+    single_payment_unit_periods_with_basis(start, due, false)
+}
+
+/// Same as [`single_payment_unit_periods`] with selectable Appendix J `(b)(5)(vi)` basis.
+pub(crate) fn single_payment_unit_periods_with_basis(
+    start: Ymd,
+    due: Ymd,
+    use_actual_days: bool,
+) -> (u32, f64, f64) {
     let back = |months: i32| step_back_months(due, months, due.day);
     let mut months = (due.year - start.year) * 12 + due.month as i32 - start.month as i32;
     // The same date of another month, or its last day when that month is too short (January 31 to February 28).
@@ -179,7 +200,7 @@ pub(crate) fn single_payment_unit_periods(start: Ymd, due: Ymd) -> (u32, f64, f6
         months -= 1;
     }
     if months < 12 {
-        let per_year = if whole {
+        let per_year = if whole && !use_actual_days {
             12.0 / months as f64
         } else {
             365.0 / start.days_between(due) as f64
@@ -187,7 +208,7 @@ pub(crate) fn single_payment_unit_periods(start: Ymd, due: Ymd) -> (u32, f64, f6
         return (1, 0.0, per_year);
     }
     let years = months / 12;
-    if whole {
+    if whole && (!use_actual_days || months % 12 == 0) {
         return (years as u32, (months % 12) as f64 / 12.0, 1.0);
     }
     let rest_days = start.days_between(back(years * 12)).max(0);
@@ -562,6 +583,8 @@ pub struct DatedAprInput {
     pub unit_period: Option<AprUnitPeriod>,
     #[serde(default)]
     pub custom_period_length: Option<u32>,
+    #[serde(default)]
+    pub single_payment_basis: Option<SinglePaymentBasis>,
 }
 
 /// Output from [`calculate_dated_apr`].
@@ -604,6 +627,15 @@ fn infer_periods_per_year(pay_dates: &[Ymd]) -> f64 {
         6..=8 => 52.0,
         13..=15 => 26.0,
         16..=17 => 24.0,
+        // Appendix J (b)(3)(iv): "All months shall be considered equal." Payments on the same day of
+        // consecutive months (or month-end to month-end) are monthly even when the gap is February (28 days).
+        27..=28
+            if sorted
+                .windows(2)
+                .all(|w| step_back_months(w[1], 1, measuring_day(w[1], &sorted)) == w[0]) =>
+        {
+            12.0
+        }
         27..=28 => 13.0,
         29..=32 => 12.0,
         58..=63 => 6.0,
@@ -686,15 +718,22 @@ pub fn calculate_dated_apr(input: &DatedAprInput) -> Result<DatedAprReport, Stri
     let is_single = input.unit_period == Some(AprUnitPeriod::SinglePayment)
         || (input.unit_period.is_none() && pmts.len() == 1 && advs.len() == 1);
 
+    if input.single_payment_basis.is_some() && !(is_single && pmts.len() == 1) {
+        return Err("singlePaymentBasis is only valid for single-payment transactions".into());
+    }
+    let use_actual_days = input.single_payment_basis == Some(SinglePaymentBasis::ActualDays);
+
     let (periods_per_year, dated_advances, dated_payments) = if is_single && pmts.len() == 1 {
-        let (t, f, ppy) = single_payment_unit_periods(start_of_term, pmts[0].0);
+        let (t, f, ppy) =
+            single_payment_unit_periods_with_basis(start_of_term, pmts[0].0, use_actual_days);
         let d_adv: Vec<(u32, f64, i64)> = net_advs
             .iter()
             .map(|&(d, amt)| {
                 if d == start_of_term {
                     (0, 0.0, amt)
                 } else {
-                    let (w, wf, _) = single_payment_unit_periods(start_of_term, d);
+                    let (w, wf, _) =
+                        single_payment_unit_periods_with_basis(start_of_term, d, use_actual_days);
                     (w, wf, amt)
                 }
             })
@@ -864,6 +903,7 @@ mod tests {
                 prepaid_finance_charge_cents: 0,
                 unit_period,
                 custom_period_length: custom_len,
+                single_payment_basis: None,
             })
             .unwrap_or_else(|e| panic!("Appendix J {} failed: {}", para, e));
 

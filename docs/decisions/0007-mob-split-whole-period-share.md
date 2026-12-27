@@ -2,11 +2,11 @@
 
 - **Status:** accepted
 - **Issues:** #211 (Small #3), #216
-- **Models:** `MONTHLY_ON_BALANCE` only, for `ACTUAL_365`, `ACTUAL_ACTUAL`, `ACTUAL_360`, and `THIRTY_ACTUAL`
+- **Models:** `MONTHLY_ON_BALANCE` only, for `ACTUAL_365`, `ACTUAL_ACTUAL`, `ACTUAL_360`, and `THIRTY_ACTUAL` (all frequencies), plus `THIRTY_360` and `THIRTY_360_US` on weekly (`52/yr`) and bi-weekly (`26/yr`) periods (`#237`).
 
 ## The rule
 
-When a **complete, non-suspended, non-waived** whole standard `MONTHLY_ON_BALANCE` period `[p_start, p_due]` is split by days (due to a mid-period `BY_DAYS` extra principal payment, balance modification, rate change, refund, or hand-over), each sub-stretch `[a, b)` under `ACTUAL_365`, `ACTUAL_ACTUAL`, `ACTUAL_360`, or `THIRTY_ACTUAL` receives its exact day share of `1 / period_ppy`: `actual_days(a, b) / (actual_days(p_start, p_due) * period_ppy)`.
+When a **complete, non-suspended, non-waived** whole standard `MONTHLY_ON_BALANCE` period `[p_start, p_due]` is split by days (due to a mid-period `BY_DAYS` extra principal payment, balance modification, rate change, refund, or hand-over), each sub-stretch `[a, b)` under `ACTUAL_365`, `ACTUAL_ACTUAL`, `ACTUAL_360`, or `THIRTY_ACTUAL` — and under `THIRTY_360` or `THIRTY_360_US` when `period_ppy` is `52` (weekly) or `26` (bi-weekly) (`#237`) — receives its exact day share of `1 / period_ppy`: `actual_days(a, b) / (actual_days(p_start, p_due) * period_ppy)`.
 
 **Incomplete months** — mid-month payoffs, accrued-to-snapshot queries before `p_due`, unused-day payoff credits, pre-modify stubs, charge-offs, and any period containing an `ACCRUAL_SUSPEND` interval or `WAIVED` skip — use the loan's day-count `convention` directly (`1/30` of a month under `ACTUAL_360`, `1/365` of the year under `ACTUAL_365`, matching `docs/STANDARDS.md` `M-2` and `v0.15.1`). Odd-length periods, `forced_by_days` transition periods, and post-maturity accruals also continue using `convention` directly.
 
@@ -17,7 +17,7 @@ For lossless mid-month hand-off continuity when a split non-suspended whole peri
 Consistency with `MONTHLY_ON_BALANCE` whole-period billing (`1 / period_ppy` per standard period) and the conservation laws in [`docs/QA.md`](../QA.md):
 
 - An unsplit whole month costs `1 / 12` of the annual rate; splitting it must not change the total (Law 4: `$1.00` extra never raises payoff; Law 5: no jump on a rate change; Law 2: `0¢` mid-month hand-over drift; Law 9: refund jump equals refunded amount).
-- `ACTUAL_ACTUAL_ICMA`, `THIRTY_360`, and `THIRTY_360_US` already satisfy this property on whole months.
+- `ACTUAL_ACTUAL_ICMA`, and `THIRTY_360` / `THIRTY_360_US` on monthly (`30/360 = 1/12`) and semi-monthly (`15/360 = 1/24`) periods, already satisfy this property. Weekly (`7/360 != 1/52`) and bi-weekly (`14/360 != 1/26`) 30/360 periods require the day share above (`#237`).
 
 ## Example, worked by hand
 

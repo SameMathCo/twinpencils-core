@@ -59,8 +59,8 @@ pub(crate) use self::engine::{
 };
 pub(crate) use self::helpers::{
     bill_delinquency_limit_cents, calc_origination_fee_rebate, cash_to_catch_up,
-    cash_to_clear_principal, fees_only, payment_order, solve_level_payment_on_dates,
-    split_period_mods,
+    cash_to_clear_principal, fees_only, payment_order, pct_rule_status_remaining,
+    solve_level_payment_on_dates, split_period_mods,
 };
 pub(crate) use self::rate_timeline::{
     build_effective_rate_timeline, mob_accrue_across_rates_and_anchors, mob_period_rate_plan,

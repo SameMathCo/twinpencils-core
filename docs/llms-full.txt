@@ -17,7 +17,7 @@
     2. `verify::{verify_loan, verify_portfolio, reconstruct_loan, explain_loan_differences, explain_portfolio_differences}` accept/emit USD dollar `f64` values for compatibility with portfolio variance reports, strictly validating whole-cent inputs via `usd_to_cents` before running all math in exact integer cents.
 - **What it is NOT:**
   - Not third-party legal/regulatory certification; synthetic product rules (`synthetic-relief.v1`, `synthetic-locked.v1`) are reference conformance profiles.
-  - Wave 1 is live on crates.io & npm (`v0.17.0`); Waves 2–3 (`crates/twinpencils-ffi` + `bindings/{python,go,java,dotnet,ruby,php,perl}/`) are **in-repo and CI-verified (`G8`/`G9`) but unpublished** (`publish = false`). WASI and MCP server packages are not yet built (see Section 8).
+  - Wave 1 is live on crates.io & npm (`v0.18.0`); Waves 2–3 (`crates/twinpencils-ffi` + `bindings/{python,go,java,dotnet,ruby,php,perl}/`) are **in-repo and CI-verified (`G8`/`G9`) but unpublished** (`publish = false`). WASI and MCP server packages are not yet built (see Section 8).
   - Any older legacy TypeScript reference engines are retired and excluded from public core distribution.
 
 ---
@@ -141,7 +141,7 @@ All Rust enums serialize as `SCREAMING_SNAKE_CASE` JSON strings:
 | Portfolio Rollforward | `servicing::month_end_portfolio_totals(&input)` | `month_end_portfolio_totals_json(input)` | `monthEndPortfolioTotals(input)` |
 | Multi-Owner Split | `servicing::split_between_owners(&input)` | `split_between_owners_json(input)` | `splitBetweenOwners(input)` |
 | Hardship Term Solver | `servicing::find_modification_terms(&input)` | `find_modification_terms_json(input)` | `findModificationTerms(input)` |
-| Dated Appendix J APR | `tila::calculate_dated_apr(&input)` | `calculate_dated_apr_json(input)` | `calculateDatedApr(input)` |
+| Dated Appendix J APR | `tila::calculate_dated_apr(&input)` | `calculate_dated_apr_json(input)` | `calculateDatedApr(input)` (incl. `singlePaymentBasis?: 'WHOLE_MONTHS' \| 'ACTUAL_DAYS'`) |
 | Period Interest (M-3/D-4/Comp.) | `closed_end::calculate_period_interest(&input)` | `calculate_period_interest_json(input)` | `calculatePeriodInterest(input)` |
 | Precomputed Rebate (E-1) | `closed_end::calculate_precomputed_rebate(&input)` | `calculate_precomputed_rebate_json(input)` | `calculatePrecomputedRebate(input)` |
 | RESPA Escrow Analysis | `mortgage::analyze_respa_escrow(&input)` | `analyze_respa_escrow_json(input)` | `analyzeRespaEscrow(input)` |
@@ -154,7 +154,7 @@ All Rust enums serialize as `SCREAMING_SNAKE_CASE` JSON strings:
 | Revolving Certification | `revolving::certify_revolving_account(&input)` | `certify_revolving_account_json(input)` | `certifyRevolvingAccount(input)` |
 | Commercial Credit Facility | `commercial::evaluate_credit_facility(&input)` | `evaluate_credit_facility_json(input)` | `evaluateCreditFacility(input)` |
 | MCA / Factor-Rate Loan | `commercial::evaluate_mca_factor_loan(&input)` | `evaluate_mca_factor_loan_json(input)` | `evaluateMcaFactorLoan(input)` |
-| ASC 842 / IFRS 16 Lease | `commercial::evaluate_lease_schedule(&input)` | `evaluate_lease_schedule_json(input)` | `evaluateLeaseSchedule(input)` |
+| ASC 842 / IFRS 16 Lease | `commercial::evaluate_lease_schedule(&input)` | `evaluate_lease_schedule_json(input)` | `evaluateLeaseSchedule(input)` (incl. `paymentTiming?: 'END_OF_PERIOD' \| 'BEGINNING_OF_PERIOD'`) |
 
 Additional Rust-only primitives in `twinpencils-core` (not separately exposed in WASM):
 - `bigint::BigUint` (arbitrary-precision unsigned integer arithmetic for high-term rational powers)
@@ -416,10 +416,10 @@ assert_eq!(quote.total_payoff_cents, 3_693_500);
 
 | Language / Target | Target Ecosystem | Implementation Status | Notes |
 | --- | --- | --- | --- |
-| Rust library (`twinpencils-core`) | Rust / Cargo (`crates.io`) | **Published (`0.17.0`)** | `crates/twinpencils-core` (`serde` + `serde_json` only) |
-| JS / TS + WebAssembly (`@samemathco/twinpencils-core`) | JavaScript / TypeScript (`npm`) | **Published (`0.17.0`)** | `crates/twinpencils-wasm` + zero-dependency ESM/CJS wrapper and `.d.ts` declarations (43 WASM exports) |
+| Rust library (`twinpencils-core`) | Rust / Cargo (`crates.io`) | **Published (`0.18.0`)** | `crates/twinpencils-core` (`serde` + `serde_json` only) |
+| JS / TS + WebAssembly (`@samemathco/twinpencils-core`) | JavaScript / TypeScript (`npm`) | **Published (`0.18.0`)** | `crates/twinpencils-wasm` + zero-dependency ESM/CJS wrapper and `.d.ts` declarations (43 WASM exports) |
 | JSON Specs & Conformance (`@samemathco/specs`) | JSON Schema / Node.js (`npm`) | **Published (`0.1.0`)** | Versioned draft-07 contracts (`v1` + non-breaking `v2` under `contracts/v2/`), 51 conformance vectors, 43 golden servicing loans (`18` + `25` in source repo), zero-dependency comparator CLI (`twinpencils-conformance`) |
-| Native CLI (`twinpencils-cli`) | Native binary (`crates.io`) | **Published (`0.17.0`)** | `crates/twinpencils-cli` (`conformance`, `eval-log`, `calculate`, `benchmark`) |
+| Native CLI (`twinpencils-cli`) | Native binary (`crates.io`) | **Published (`0.18.0`)** | `crates/twinpencils-cli` (`conformance`, `eval-log`, `calculate`, `benchmark`) |
 | C ABI (`twinpencils-ffi`) | Shared library | **In-repo, CI `G8`/`G9`, unpublished** | Hardened JSON-in/JSON-out C99 ABI v1 (48 `extern "C"` symbols, `publish = false`) |
 | Python / Go / Java / .NET / PHP / Perl / Ruby | Native registries | **In-repo, CI `G8`/`G9`, unpublished** | Thin wrappers over `twinpencils-ffi` C ABI covering all 43 APIs + 30/21 fixtures |
 | WASI Component (WIT) | OCI / wa.dev | **Planned** | Via `wit-bindgen` for pure-WASM Go (`wazero`), Java (`Chicory`), .NET (`Wasmtime`) |

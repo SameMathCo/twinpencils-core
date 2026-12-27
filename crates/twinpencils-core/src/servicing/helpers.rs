@@ -99,6 +99,104 @@ pub(crate) fn bill_delinquency_limit_cents(
     }
 }
 
+/// Rule `L-1` (90% rule, 65 FR 36903): what each bill still needs for days-past-due and late-fee checks
+/// when a single payment of at least `pct_bps` of a bill counts as a full payment.
+/// Walks deposits in deterministic `(effective_date, deposit_id)` order and fills bills in due order;
+/// non-slice credits (handoff opening credits, forgiveness, late-fee credits) are accounted for first.
+/// A payment covering at least `pct_bps` of the first unpaid bill it reaches (inside the loop, so a
+/// single lump sum covering Bill k + >=90% of Bill k+1 satisfies Bill k+1 too) is counted as clearing
+/// that bill's status remaining without altering cash owed or payoff balances.
+pub(crate) fn pct_rule_status_remaining(
+    bills: &[ServicingBill],
+    pct_bps: i64,
+    opening: Option<&ServicingOpeningState>,
+) -> Vec<i64> {
+    let mut order: Vec<(String, String)> = Vec::new();
+    let mut amount: HashMap<String, i64> = HashMap::new();
+    for b in bills {
+        for s in &b.payments {
+            if !amount.contains_key(&s.deposit_id) {
+                order.push((s.effective_date.clone(), s.deposit_id.clone()));
+            }
+            let entry = amount.entry(s.deposit_id.clone()).or_insert(0);
+            *entry = entry.saturating_add(s.total_cents);
+        }
+    }
+    order.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut rem: Vec<i64> = bills
+        .iter()
+        .map(|b| {
+            if opening.is_some_and(|op| {
+                op.unpaid_bills
+                    .iter()
+                    .any(|ub| ub.due_date == b.due_date && ub.delinquency_satisfied == Some(true))
+            }) {
+                return 0;
+            }
+            let full = b.total_due_cents.max(0);
+            let slice_sum = b
+                .payments
+                .iter()
+                .map(|s| s.total_cents)
+                .fold(0i64, i64::saturating_add);
+            let non_slice = full
+                .saturating_sub(b.remaining_due_cents.max(0))
+                .saturating_sub(slice_sum)
+                .max(0);
+            let init = full.saturating_sub(non_slice).max(0);
+            let tol = bill_delinquency_limit_cents(0, Some(pct_bps), full);
+            if non_slice > 0 && init <= tol {
+                0
+            } else {
+                init
+            }
+        })
+        .collect();
+    let mut k = 0usize;
+    for (_, id) in order {
+        let mut credit = amount.get(&id).copied().unwrap_or(0).max(0);
+        while credit > 0 {
+            while k < rem.len() && rem[k] == 0 {
+                k += 1;
+            }
+            if k >= rem.len() {
+                break;
+            }
+            let full = bills[k].total_due_cents.max(0);
+            let tol = bill_delinquency_limit_cents(0, Some(pct_bps), full);
+            if credit < rem[k] && credit >= full.saturating_sub(tol) {
+                credit = rem[k];
+            }
+            let take = credit.min(rem[k]);
+            rem[k] -= take;
+            credit -= take;
+            if rem[k] == 0 {
+                k += 1;
+            }
+        }
+    }
+    rem
+}
+
+/// What bill `idx` still needs for past-due and late-fee checks: its remaining amount, or less when
+/// Rule `L-1` (`pct_bps`) counted one of its payments as a full payment.
+pub(crate) fn status_remaining_of(
+    bills: &[ServicingBill],
+    idx: usize,
+    pct_bps: Option<i64>,
+    opening: Option<&ServicingOpeningState>,
+) -> i64 {
+    let rem = bills.get(idx).map_or(0, |b| b.remaining_due_cents);
+    match pct_bps {
+        Some(p) => pct_rule_status_remaining(bills, p, opening)
+            .get(idx)
+            .copied()
+            .unwrap_or(rem)
+            .min(rem),
+        None => rem,
+    }
+}
+
 /// True iff a deposit's return is both known by `as_known_on` and effective on or before `snapshot` (#84).
 pub(crate) fn deposit_returned_as_of(
     dep: &ServicingDeposit,
@@ -532,6 +630,8 @@ pub(crate) struct AmortizedPayoffQuote {
     pub closing_stub_prin: Option<i64>,
     /// Interest earned since the last due date, before money paid ahead and unused interest credits are taken off (#168, #170).
     pub stub_earned: i64,
+    /// Principal balance that payoff stub interest accrues on as of `as_of` (#238).
+    pub payoff_accrual_principal_cents: i64,
 }
 
 /// A balance change and its date.
@@ -986,6 +1086,11 @@ pub(super) fn compute_amortized_payoff_as_of(
     let fully_waived = waived_months
         .iter()
         .any(|&(a, b)| accrual_anchor >= a && as_of <= b);
+    let mut payoff_accrual_principal_cents = if rem_prin <= 0 || fully_waived {
+        0
+    } else {
+        stub_basis_prin.max(0)
+    };
     let accrue_unwaived = |principal: i64,
                            seg_from: Ymd,
                            seg_to: Ymd,
@@ -1263,6 +1368,7 @@ pub(super) fn compute_amortized_payoff_as_of(
         }
     }
         stub_earned = sg.max(0);
+        payoff_accrual_principal_cents = tail_held.max(0);
         let offset = sg.min(remaining_future_prepaid);
         (sg - offset, remaining_future_prepaid - offset)
     } else {
@@ -1306,6 +1412,7 @@ pub(super) fn compute_amortized_payoff_as_of(
         closing_pre_split_int,
         closing_stub_prin,
         stub_earned,
+        payoff_accrual_principal_cents,
     })
 }
 

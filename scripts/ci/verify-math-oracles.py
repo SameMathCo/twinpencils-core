@@ -216,6 +216,61 @@ def verify_closed_end_oracles() -> None:
     assert act["earnedInterestCents"] == 10_000
     assert act["unearnedRebateCents"] == 56_185
 
+    # #235: two monthly payments across February infer periodsPerYear == 12
+    feb_apr = tp.calculate_dated_apr({
+        "advances": [{"date": "2027-01-01", "amountCents": 100_000}],
+        "payments": [{"date": "2027-02-01", "amountCents": 52_000}, {"date": "2027-03-01", "amountCents": 52_000}],
+    })
+    assert feb_apr["periodsPerYear"] == 12.0
+    assert feb_apr["annualPercentageRatePct"] == 31.8609
+
+    # #238: singlePaymentBasis ACTUAL_DAYS vs WHOLE_MONTHS (Appendix J (b)(5)(vi))
+    sp_months = tp.calculate_dated_apr({
+        "advances": [{"date": "2027-02-01", "amountCents": 100_000}],
+        "payments": [{"date": "2027-03-01", "amountCents": 102_000}],
+    })
+    sp_days = tp.calculate_dated_apr({
+        "advances": [{"date": "2027-02-01", "amountCents": 100_000}],
+        "payments": [{"date": "2027-03-01", "amountCents": 102_000}],
+        "singlePaymentBasis": "ACTUAL_DAYS",
+    })
+    assert round(sp_months["annualPercentageRatePct"], 2) == 24.00
+    assert round(sp_days["annualPercentageRatePct"], 2) == 26.07
+
+    # #238 Small #3: M-2 odd days under ACTUAL_365 (1/365 yr)
+    ny_365 = Fraction(1_000_000 * 1_200 * (365 + 22 * 12), 10_000 * 365 * 12)
+    mn_365 = Fraction(1_000_000 * 1_200 * (365 + 19 * 12), 10_000 * 365 * 12)
+    ny365_rep = tp.calculate_period_interest({
+        "startDate": "2027-01-10", "endDate": "2027-03-01",
+        "principalCents": 1_000_000, "annualRateBps": 1_200,
+        "convention": "ACTUAL_365", "oddDaysPlacement": "BEFORE_FULL_MONTHS",
+    })
+    mn365_rep = tp.calculate_period_interest({
+        "startDate": "2027-01-10", "endDate": "2027-03-01",
+        "principalCents": 1_000_000, "annualRateBps": 1_200,
+        "convention": "ACTUAL_365", "oddDaysPlacement": "AFTER_FULL_MONTHS",
+    })
+    assert ny365_rep["interestCents"] == round_half_up_frac(ny_365.numerator, ny_365.denominator) == 17_233
+    assert mn365_rep["interestCents"] == round_half_up_frac(mn_365.numerator, mn_365.denominator) == 16_247
+
+    # #238 Small #4: DAILY compounding with ACTUAL_ACTUAL across 2027 -> 2028 leap boundary
+    expected_cross = round(1_000_000 * (((1.0 + 0.12 / 365.0) ** 31) * ((1.0 + 0.12 / 366.0) ** 60) - 1.0))
+    cross_rep = tp.calculate_period_interest({
+        "startDate": "2027-12-01", "endDate": "2028-03-01",
+        "principalCents": 1_000_000, "annualRateBps": 1_200,
+        "convention": "ACTUAL_ACTUAL", "interestCompounding": "DAILY",
+    })
+    assert cross_rep["interestCents"] == expected_cross == 30_309
+
+    # #238 Small #5: THIRTY_ACTUAL ignoreLeapDay (30/365 vs 30/366 in Feb 2028)
+    ta_no_leap = tp.calculate_period_interest({
+        "startDate": "2028-02-01", "endDate": "2028-03-01",
+        "principalCents": 1_000_000, "annualRateBps": 1_200,
+        "convention": "THIRTY_ACTUAL", "ignoreLeapDay": True,
+    })
+    assert ta_no_leap["interestCents"] == round_half_up_frac(1_000_000 * 1_200 * 30, 10_000 * 365) == 9_863
+    assert ta_no_leap["leapDaysIgnored"] == 1
+
 
 def verify_mortgage_oracles() -> None:
     # RESPA 12 CFR 1024.17 trial balance: annual disbursements = 360,000 -> base deposit = 30,000; 2-mo cushion = 60,000
@@ -323,10 +378,12 @@ def verify_commercial_oracles() -> None:
         assert mca["financeChargeMinorUnits"] == 2_750_000
         assert sum(r["paymentMinorUnits"] for r in mca["schedule"]) == 12_500_000
 
-    # ASC 842 lease PV oracle: PV = PMT * (1 - (1+r)^-n) / r
+    # ASC 842 lease PV oracle: PV = PMT * (1 - (1+r)^-n) / r (and * (1+r) for BEGINNING_OF_PERIOD)
     pmt, n, disc_bps = 100_000, 36, 600
     r = (disc_bps / 10_000.0) / 12.0
     expected_pv = round(pmt * (1.0 - math.pow(1.0 + r, -n)) / r)
+    expected_pv_due = round(pmt * ((1.0 - math.pow(1.0 + r, -n)) / r) * (1.0 + r))
+    assert expected_pv_due == 3_303_537
     for mu in (0, 2, 3):
         for cls in ("FINANCE", "OPERATING"):
             lease = tp.evaluate_lease_schedule({
@@ -337,6 +394,16 @@ def verify_commercial_oracles() -> None:
             assert lease["initialLeaseLiabilityMinorUnits"] == expected_pv
             assert lease["periods"][-1]["closingLiabilityMinorUnits"] == 0
             assert lease["periods"][-1]["closingRouAssetMinorUnits"] == 0
+
+            lease_due = tp.evaluate_lease_schedule({
+                "startDate": "2026-01-01", "termMonths": n,
+                "monthlyLeasePaymentMinorUnits": pmt, "discountRateBps": disc_bps,
+                "classification": cls, "paymentTiming": "BEGINNING_OF_PERIOD",
+                "currencyMinorUnits": mu,
+            })
+            assert lease_due["initialLeaseLiabilityMinorUnits"] == expected_pv_due
+            assert lease_due["periods"][-1]["closingLiabilityMinorUnits"] == 0
+            assert lease_due["periods"][-1]["closingRouAssetMinorUnits"] == 0
 
 
 def main() -> None:

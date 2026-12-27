@@ -7,7 +7,7 @@
 
 use crate::calendar::{
     days_between_convention, resolve_rate_millionths, try_interest_cents_exact,
-    DayCountConvention, RATE_MILLIONTHS_DENOM,
+    year_fraction_with_anchor, DayCountConvention, RATE_MILLIONTHS_DENOM,
 };
 use crate::date::{days_in_month, is_leap_year, Ymd};
 use crate::fixed_monthly::try_level_payment_cents_millionths;
@@ -120,12 +120,12 @@ fn split_months_and_odd_days(
     start: Ymd,
     end: Ymd,
     placement: OddDaysPlacement,
-) -> (u32, i64, i64) {
+) -> (u32, i64, i64, Ymd, Ymd) {
     if end <= start {
-        return (0, 0, 0);
+        return (0, 0, 0, start, start);
     }
     match placement {
-        OddDaysPlacement::Unified => (0, start.days_between(end), 0),
+        OddDaysPlacement::Unified => (0, start.days_between(end), 0, start, end),
         OddDaysPlacement::BeforeFullMonths => {
             let mut m = ((end.year - start.year) * 12 + end.month as i32 - start.month as i32).max(0);
             while m > 0 && step_months_clamped(end, -m) < start {
@@ -134,7 +134,7 @@ fn split_months_and_odd_days(
             let anchor = step_months_clamped(end, -m);
             let odd = start.days_between(anchor).max(0);
             let leap_in_odd = count_leap_days_in_interval(start, anchor);
-            (m as u32, odd, leap_in_odd)
+            (m as u32, odd, leap_in_odd, start, anchor)
         }
         OddDaysPlacement::AfterFullMonths => {
             let mut m = ((end.year - start.year) * 12 + end.month as i32 - start.month as i32).max(0);
@@ -144,7 +144,7 @@ fn split_months_and_odd_days(
             let anchor = step_months_clamped(start, m);
             let odd = anchor.days_between(end).max(0);
             let leap_in_odd = count_leap_days_in_interval(anchor, end);
-            (m as u32, odd, leap_in_odd)
+            (m as u32, odd, leap_in_odd, anchor, end)
         }
     }
 }
@@ -171,15 +171,68 @@ fn simple_interest_fraction(
     };
     match placement {
         OddDaysPlacement::BeforeFullMonths | OddDaysPlacement::AfterFullMonths => {
-            let (full_months, raw_odd, leap_in_odd) = split_months_and_odd_days(start, end, placement);
+            if matches!(
+                convention,
+                DayCountConvention::ActualActualIcma | DayCountConvention::ThirtyActual
+            ) {
+                return Err(
+                    "oddDaysPlacement BEFORE_FULL_MONTHS / AFTER_FULL_MONTHS is not supported for ACTUAL_ACTUAL_ICMA or THIRTY_ACTUAL; use THIRTY_360, THIRTY_360_US, ACTUAL_360, ACTUAL_365, or ACTUAL_ACTUAL".into()
+                );
+            }
+            let (full_months, raw_odd, leap_in_odd, odd_start, odd_end) =
+                split_months_and_odd_days(start, end, placement);
             let leap_ignored = if ignore_leap_day { leap_in_odd } else { 0 };
             let eff_odd = (raw_odd - leap_ignored).max(0);
-            // Each full month = 1/12 year = 30/360; each odd day = 1/30 month = 1/360 year.
-            let num_days = (full_months as i128) * 30 + (eff_odd as i128);
-            let num = (principal as i128) * (rate_millionths as i128) * num_days;
-            let den = RATE_MILLIONTHS_DENOM * 360;
+            // Rule M-2 / M-3: each full month = 1/12 year; odd days follow the chosen convention:
+            // - THIRTY_360 / THIRTY_360_US / ACTUAL_360: 1/30 month = 1/360 year
+            // - ACTUAL_365 (or ACTUAL_ACTUAL with ignoreLeapDay): 1/365 year
+            // - ACTUAL_ACTUAL: split odd interval by calendar year (leap/366 + common/365)
+            let (num_days, den_days): (i128, i128) = match convention {
+                DayCountConvention::Actual365 => (
+                    (full_months as i128) * 365 + (eff_odd as i128) * 12,
+                    365 * 12,
+                ),
+                DayCountConvention::ActualActual => {
+                    if ignore_leap_day {
+                        (
+                            (full_months as i128) * 365 + (eff_odd as i128) * 12,
+                            365 * 12,
+                        )
+                    } else {
+                        let mut leap_odd: i128 = 0;
+                        let mut common_odd: i128 = 0;
+                        let mut cur = odd_start;
+                        while cur < odd_end {
+                            let seg_end = if cur.year == odd_end.year {
+                                odd_end
+                            } else {
+                                Ymd::new(cur.year + 1, 1, 1).ok_or("year overflow")?
+                            };
+                            let d = cur.days_between(seg_end) as i128;
+                            if is_leap_year(cur.year) {
+                                leap_odd += d;
+                            } else {
+                                common_odd += d;
+                            }
+                            cur = seg_end;
+                        }
+                        let num_d = (full_months as i128) * 365 * 366
+                            + leap_odd * 12 * 365
+                            + common_odd * 12 * 366;
+                        (num_d, 12 * 365 * 366)
+                    }
+                }
+                _ => ((full_months as i128) * 30 + (eff_odd as i128), 360),
+            };
+            let num = (principal as i128)
+                .checked_mul(rate_millionths as i128)
+                .and_then(|v| v.checked_mul(num_days))
+                .ok_or_else(|| "periodInterestCents numerator overflow".to_string())?;
+            let den = RATE_MILLIONTHS_DENOM
+                .checked_mul(den_days)
+                .ok_or_else(|| "periodInterestCents denominator overflow".to_string())?;
             let cents = i128_to_i64_checked(round_rational(num, den, rounding_mode), "periodInterestCents")?;
-            let year_frac = (num_days as f64) / 360.0;
+            let year_frac = (num_days as f64) / (den_days as f64);
             Ok((cents, full_months, eff_odd, leap_ignored, year_frac))
         }
         OddDaysPlacement::Unified => {
@@ -200,10 +253,24 @@ fn simple_interest_fraction(
                     | DayCountConvention::ActualActualIcma => 365,
                     _ => 360,
                 };
-                let num = (principal as i128) * (rate_millionths as i128) * (eff_days as i128);
-                let den = RATE_MILLIONTHS_DENOM * den_days;
+                let num = (principal as i128)
+                    .checked_mul(rate_millionths as i128)
+                    .and_then(|v| v.checked_mul(eff_days as i128))
+                    .ok_or_else(|| "periodInterestCents numerator overflow".to_string())?;
+                let den = RATE_MILLIONTHS_DENOM
+                    .checked_mul(den_days)
+                    .ok_or_else(|| "periodInterestCents denominator overflow".to_string())?;
                 let cents = i128_to_i64_checked(round_rational(num, den, rounding_mode), "periodInterestCents")?;
                 Ok((cents, 0, eff_days, total_leap_days, (eff_days as f64) / (den_days as f64)))
+            } else if ignore_leap_day && convention == DayCountConvention::ThirtyActual && total_leap_days > 0 {
+                let conv_days = days_between_convention(start, end, convention);
+                let num = (principal as i128)
+                    .checked_mul(rate_millionths as i128)
+                    .and_then(|v| v.checked_mul(conv_days as i128))
+                    .ok_or_else(|| "periodInterestCents numerator overflow".to_string())?;
+                let den = RATE_MILLIONTHS_DENOM * 365;
+                let cents = i128_to_i64_checked(round_rational(num, den, rounding_mode), "periodInterestCents")?;
+                Ok((cents, 0, conv_days, total_leap_days, (conv_days as f64) / 365.0))
             } else {
                 let cents = try_interest_cents_exact(
                     principal,
@@ -216,17 +283,9 @@ fn simple_interest_fraction(
                     12,
                 )?;
                 let conv_days = days_between_convention(start, end, convention);
-                let year_frac = match convention {
-                    DayCountConvention::Actual360 | DayCountConvention::Thirty360 | DayCountConvention::Thirty360Us => {
-                        (conv_days as f64) / 360.0
-                    }
-                    DayCountConvention::Actual365 => (conv_days as f64) / 365.0,
-                    DayCountConvention::ActualActual | DayCountConvention::ActualActualIcma | DayCountConvention::ThirtyActual => {
-                        let base = if is_leap_year(start.year) { 366.0 } else { 365.0 };
-                        (conv_days as f64) / base
-                    }
-                };
-                Ok((cents, 0, conv_days, 0, year_frac.max(0.0)))
+                let (yf_num, yf_den) = year_fraction_with_anchor(start, end, convention, due_day, 12);
+                let year_frac = ((yf_num as f64) / (yf_den as f64)).max(0.0);
+                Ok((cents, 0, conv_days, 0, year_frac))
             }
         }
     }
@@ -271,8 +330,36 @@ pub fn calculate_period_interest(input: &PeriodInterestInput) -> Result<PeriodIn
                     }
                 }
             };
-            let n = year_frac * base;
-            let factor = (1.0 + r / base).powf(n) - 1.0;
+            let factor = if input.odd_days_placement == OddDaysPlacement::Unified
+                && !input.ignore_leap_day
+                && matches!(
+                    input.convention,
+                    DayCountConvention::ActualActual | DayCountConvention::ThirtyActual
+                ) {
+                let (mut f, mut cur) = (1.0f64, start);
+                while cur < end {
+                    let seg_end = if cur.year == end.year {
+                        end
+                    } else {
+                        Ymd::new(cur.year + 1, 1, 1).ok_or("year overflow")?
+                    };
+                    let b = if is_leap_year(cur.year) { 366.0 } else { 365.0 };
+                    let seg_days = if input.convention == DayCountConvention::ThirtyActual {
+                        days_between_convention(cur, seg_end, DayCountConvention::Thirty360) as f64
+                    } else {
+                        cur.days_between(seg_end) as f64
+                    };
+                    f *= (1.0 + r / b).powf(seg_days);
+                    if !f.is_finite() {
+                        return Err("Daily compounding interest overflowed finite bounds".into());
+                    }
+                    cur = seg_end;
+                }
+                f - 1.0
+            } else {
+                let n = year_frac * base;
+                (1.0 + r / base).powf(n) - 1.0
+            };
             let cents_f = (input.principal_cents as f64) * factor;
             if !cents_f.is_finite() {
                 return Err("Daily compounding interest overflowed finite bounds".into());
@@ -399,6 +486,50 @@ pub fn calculate_precomputed_rebate(input: &PrecomputedRebateInput) -> Result<Pr
         warnings.push("RULE_OF_78_PROHIBITED_OVER_61_MONTHS".to_string());
     }
 
+    let actuarial_earned = if input.method == PrecomputedRebateMethod::Actuarial {
+        let rate_millionths = resolve_rate_millionths(input.annual_rate_bps, input.annual_rate_pct)?;
+        if rate_millionths <= 0 && input.total_precomputed_interest_cents > 0 {
+            return Err("ACTUARIAL requires annualRateBps or annualRatePct when totalPrecomputedInterestCents > 0".into());
+        }
+        let pmt = try_level_payment_cents_millionths(
+            input.principal_cents,
+            rate_millionths,
+            input.total_months,
+        )?;
+        let mut bal = input.principal_cents as i128;
+        let mut earned = 0i128;
+        let mut implied_total_interest = 0i128;
+        for m in 0..input.total_months {
+            let int_num = bal
+                .checked_mul(rate_millionths as i128)
+                .ok_or_else(|| "actuarial interest numerator overflow".to_string())?;
+            let int_den = RATE_MILLIONTHS_DENOM * 12;
+            let interest = round_rational(int_num, int_den, input.rounding_mode);
+            implied_total_interest = implied_total_interest
+                .checked_add(interest)
+                .ok_or_else(|| "actuarial implied interest overflow".to_string())?;
+            if m < input.elapsed_months {
+                earned = earned
+                    .checked_add(interest)
+                    .ok_or_else(|| "actuarial earned interest overflow".to_string())?;
+            }
+            if m + 1 == input.total_months {
+                bal = 0;
+            } else {
+                let prin = (pmt as i128 - interest).clamp(0, bal);
+                bal -= prin;
+            }
+        }
+        if (implied_total_interest - input.total_precomputed_interest_cents as i128).abs()
+            > input.total_months as i128
+        {
+            warnings.push("ACTUARIAL_RATE_DOES_NOT_MATCH_PRECOMPUTED_INTEREST".to_string());
+        }
+        Some(earned)
+    } else {
+        None
+    };
+
     if remaining == 0 {
         return Ok(PrecomputedRebateReport {
             method: input.method,
@@ -425,23 +556,8 @@ pub fn calculate_precomputed_rebate(input: &PrecomputedRebateInput) -> Result<Pr
             .clamp(0, input.total_precomputed_interest_cents)
         }
         PrecomputedRebateMethod::Actuarial => {
-            let rate_millionths = resolve_rate_millionths(input.annual_rate_bps, input.annual_rate_pct)?;
-            let pmt = try_level_payment_cents_millionths(
-                input.principal_cents,
-                rate_millionths,
-                input.total_months,
-            )?;
-            let mut bal = input.principal_cents as i128;
-            let mut earned = 0i128;
-            for _ in 0..input.elapsed_months {
-                let int_num = bal * (rate_millionths as i128);
-                let int_den = RATE_MILLIONTHS_DENOM * 12;
-                let interest = round_rational(int_num, int_den, input.rounding_mode);
-                let prin = (pmt as i128 - interest).clamp(0, bal);
-                earned += interest;
-                bal -= prin;
-            }
-            let earned_i64 = i128_to_i64_checked(earned, "earnedInterestCents")?;
+            let earned_i64 =
+                i128_to_i64_checked(actuarial_earned.unwrap_or(0), "earnedInterestCents")?;
             (input.total_precomputed_interest_cents - earned_i64)
                 .clamp(0, input.total_precomputed_interest_cents)
         }

@@ -4,6 +4,27 @@ All notable changes to `twinpencils-core`, `twinpencils-wasm`, `twinpencils-cli`
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.18.0] - 2026-12-27
+
+### Behavioral & Numeric Changes (Before vs. After per #95)
+
+| Area | Example Input | Prior (`v0.17.0`) Behavior | `v0.18.0` Behavior | Issue |
+| --- | --- | --- | --- | --- |
+| `calculateDatedApr`: 2 monthly payments across Feb | `$1,000` advanced `2027-01-01`, `$520` paid `2027-02-01` & `2027-03-01` | Inferred `periodsPerYear = 13` (28d median), APR `32.1535%` | Detects consecutive calendar months via `step_back_months` + `measuring_day` -> `periodsPerYear = 12`, APR `31.8609%` (4-weekly stays `13`) | #235 |
+| Rule `L-1` (`delinquencyThresholdPctBps: 9000`): consecutive 90% payments | `$1,000 @ 12%`, 12m, `$79.95` on Feb 1 & Mar 1, `$15` late fee after 10d | Mar 20: `19` days past due, `$17.76` past due, `$15.00` late fee | Tracks status via `pct_rule_status_remaining` (incl. `closingSnapshot.unpaidBills[].delinquencySatisfied` for mid-life handoffs) across projection (`PER_BILL` & `ALL_DUE_BILLS`), late fees, refund reopen, and `ProofCertificateV1`: Mar 20 = `0` DPD, `$0.00` past due, no late fee (balance `$17.76` still owed) | #236 |
+| `MONTHLY_ON_BALANCE` weekly / bi-weekly `THIRTY_360` & `THIRTY_360_US` | `$25,900 @ 16.39%`, 15m, double payment refunded 2d later | Split period counted `14/360` instead of `1/26` (saved `$0.30` or cost `$0.56` after `FREQUENCY` switch) | Applies ADR `0007` whole-period day share to weekly (`52/yr`) & bi-weekly (`26/yr`) `THIRTY_360` / `THIRTY_360_US` periods (saves `~$1.63` / `~$1.59`; monthly & semi-monthly unchanged) | #237 |
+| `calculatePrecomputedRebate` (`ACTUARIAL`) missing / mismatched rate | `$1,000 @ 12%`, 12m, `$66.20` precomputed interest, 3m elapsed | Missing rate defaulted to `0%` (`$66.20` full rebate); `18%` / `6%` warned nothing | Refuses missing/zero rate when `totalPrecomputedInterestCents > 0` (incl. `elapsed == total`); emits `ACTUARIAL_RATE_DOES_NOT_MATCH_PRECOMPUTED_INTEREST` when implied interest differs by `> totalMonths` cents | #238 |
+| `calculatePeriodInterest` odd-days placement (`M-3`) | `$10,000 @ 12%`, `2027-01-10` to `2027-03-01`, `ACTUAL_365` | Always counted odd days as `1/30` month (`$173.33` / `$163.33`) | `ACTUAL_365` uses `1/365` yr (`$172.33` / `$162.47`); `ACTUAL_ACTUAL` splits odd interval by year (`leap/366 + common/365`); `THIRTY_360`/`THIRTY_360_US`/`ACTUAL_360` keep `1/360`; `ACTUAL_ACTUAL_ICMA`/`THIRTY_ACTUAL` fail closed | #238 |
+| `calculatePeriodInterest` `DAILY` compounding (`ACTUAL_ACTUAL` / `THIRTY_ACTUAL`) | `$10,000 @ 12%`, `2027-12-01` to `2028-03-01` | Used start year (`365`) for all 91 days (`$303.65`) | Splits at Jan 1 across leap/common year bases (31d `/365`, 60d `/366` -> `$303.09`, year-9999 safe) | #238 |
+| `calculatePeriodInterest` `ignoreLeapDay` on `THIRTY_ACTUAL` | `$10,000 @ 12%`, Feb 2028 (`2028-02-01` to `2028-03-01`) | Ignored flag (`$98.36`, `leapDaysIgnored: 0`) | Uses `365`-day denominator (`$98.63`, `leapDaysIgnored: 1`) | #238 |
+| `AMORTIZED` open-bills projection near-payoff stub interest | `F3-1936` (seed `202612271`): weekly `AMORTIZED` `ACTUAL_360` `ROUND_UP` `CUSTOM_ORDER [FEES, PRINCIPAL, INTEREST]`, `convertExcessToPrincipal`, partial refund, balance mod | `due_paid && amort_sched_mode` omitted `stub_earned` (`129¢`) and `pp_snap_extra`, checked single-bill `b_p_rem` instead of `covered_prin`, and lacked `pays_all` / `proj_has_prin` guards; Bill #29 set to `$17.77` leaving `$1.30` residual | Includes `snap_stub_earned` and `pp_snap_extra` in `raw_int_signed`, matches `engine_amort.rs` `covered_prin` and `pays_all_snap` guards; Bill #29 set to `$19.07` (`$19.01 P + $0.06 I`), open bills close to `$0.00` (`CERTIFIED`) | Sweep (F3-1936) |
+
+### Added
+- **`singlePaymentBasis` (`#238`, Appendix J `(b)(5)(vi)`):** Optional `'WHOLE_MONTHS'` (default) or `'ACTUAL_DAYS'` on `DatedAprInput` (valid only for single-payment transactions; `$1,000` `2027-02-01` -> `$1,020` `2027-03-01` gives `24.00%` or `26.0714%`).
+- **`paymentTiming` (`#238`, ASC 842 / IFRS 16):** Optional `'END_OF_PERIOD'` (default) or `'BEGINNING_OF_PERIOD'` (annuity due) on `LeaseScheduleInput` and echoed on `LeaseScheduleReport` (36m `$1,000` @ `6%` -> `$33,035.37` initial liability, converges to `0`).
+- **`summary.payoffAccrualPrincipalCents` (`#238`):** Exposes the principal balance daily payoff interest accrues on (`remainingPrincipalCents` on `DSI`/`MOB`; scheduled balance on `AMORTIZED`, `0` when paid off/cancelled).
+- **Pipeline laws & tests (`#238`):** Added verbatim report tests (`tests/reports/{dated-apr-across-february,ninety-percent-twice,refunded-payment-every-two-weeks,running-list-10}.test.mjs`), `issues_235_to_238_suite.rs`, expanded `verify-math-oracles.py`, re-enabled Law 3 on `MONTHLY_ON_BALANCE` + `FREQUENCY`, and added 90% rule + 365-day `calculateDatedApr` sweeps in `scripts/ci/laws-on-every-event.test.mjs`.
+
 ## [0.17.0] - 2026-12-27
 
 ### Behavioral & Numeric Changes (Before vs. After per #95)

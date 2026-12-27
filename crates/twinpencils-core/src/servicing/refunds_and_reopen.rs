@@ -538,31 +538,43 @@ pub(super) fn open_for_late_days(
     bill_dates: &[(Ymd, Ymd)],
     as_of: Ymd,
 ) -> Vec<i64> {
-    if loan.billing_model != BillingModel::Amortized || loan.waterfall_scope != Some(WaterfallScope::AllDueBills) {
-        return bills.iter().map(|b| b.remaining_due_cents).collect();
+    let base: Vec<i64> = if loan.billing_model != BillingModel::Amortized
+        || loan.waterfall_scope != Some(WaterfallScope::AllDueBills)
+    {
+        bills.iter().map(|b| b.remaining_due_cents).collect()
+    } else {
+        let is_due = |bi: usize| bill_dates.get(bi).is_some_and(|&(_, d)| d <= as_of);
+        let mut cash = (0..bills.len())
+            .filter(|&bi| is_due(bi))
+            .map(|bi| {
+                bills[bi]
+                    .total_due_cents
+                    .saturating_sub(bills[bi].remaining_due_cents)
+                    .max(0)
+            })
+            .fold(0i64, i64::saturating_add);
+        bills
+            .iter()
+            .enumerate()
+            .map(|(bi, b)| {
+                if !is_due(bi) {
+                    return b.remaining_due_cents;
+                }
+                let covered = cash.min(b.total_due_cents);
+                cash -= covered;
+                b.total_due_cents - covered
+            })
+            .collect()
+    };
+    if let Some(pct_bps) = loan.delinquency_threshold_pct_bps {
+        let pct_rem = super::helpers::pct_rule_status_remaining(bills, pct_bps, loan.opening.as_ref());
+        base.into_iter()
+            .zip(pct_rem)
+            .map(|(r, p)| r.min(p))
+            .collect()
+    } else {
+        base
     }
-    let is_due = |bi: usize| bill_dates.get(bi).is_some_and(|&(_, d)| d <= as_of);
-    let mut cash = (0..bills.len())
-        .filter(|&bi| is_due(bi))
-        .map(|bi| {
-            bills[bi]
-                .total_due_cents
-                .saturating_sub(bills[bi].remaining_due_cents)
-                .max(0)
-        })
-        .fold(0i64, i64::saturating_add);
-    bills
-        .iter()
-        .enumerate()
-        .map(|(bi, b)| {
-            if !is_due(bi) {
-                return b.remaining_due_cents;
-            }
-            let covered = cash.min(b.total_due_cents);
-            cash -= covered;
-            b.total_due_cents - covered
-        })
-        .collect()
 }
 
 /// Apply a forward-dated cash refund (`mode == CASH_REFUND` or `isAdhocRefund == true`, #147, #163):
