@@ -11,10 +11,9 @@ from pathlib import Path
 import twinpencils as tp
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-SPECS_ROOT = REPO_ROOT / "packages" / "specs"
-INSTALLMENTS_DIR = SPECS_ROOT / "reference-data" / "installments" / "v1"
-FIXED_MONTHLY_DIR = SPECS_ROOT / "contracts" / "fixed-monthly" / "v1"
-RULES_PATH = SPECS_ROOT / "products" / "fixed-installment" / "v1" / "rules.json"
+INSTALLMENTS_DIR = REPO_ROOT / "reference-data" / "installments" / "v1"
+FIXED_MONTHLY_DIR = REPO_ROOT / "contracts" / "fixed-monthly" / "v1"
+RULES_PATH = REPO_ROOT / "products" / "fixed-installment" / "v1" / "rules.json"
 
 
 def _sample_servicing_loan() -> dict:
