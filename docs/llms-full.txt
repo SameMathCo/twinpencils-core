@@ -6,9 +6,9 @@
 
 ## 1. What TwinPencils Core Is (and Is Not)
 
-- **What it is:** A single deterministic Rust library (`crates/twinpencils-core`, 14 modules) with only two direct dependencies (`serde`, `serde_json`), compiling to:
+- **What it is:** A single deterministic Rust library (`crates/twinpencils-core`, 18 modules) with only two direct dependencies (`serde`, `serde_json`), compiling to:
   1. Native Rust crate (`twinpencils-core`)
-  2. WebAssembly (`crates/twinpencils-wasm`, 40 `wasm-bindgen` exports; wrapped by `@samemathco/twinpencils-core`)
+  2. WebAssembly (`crates/twinpencils-wasm`, 43 `wasm-bindgen` exports; wrapped by `@samemathco/twinpencils-core`)
   3. Native CLI (`crates/twinpencils-cli`, commands: `conformance`, `eval-log`, `calculate`, `benchmark`)
 - **Arithmetic guarantees:**
   - Exact integer (`i128` + custom `BigUint`) rational arithmetic across all schedule, calendar, rounding, timing, DSI, fee-ledger, servicing, and transaction-log calculations.
@@ -417,11 +417,10 @@ assert_eq!(quote.total_payoff_cents, 3_693_500);
 | Language / Target | Target Ecosystem | Implementation Status | Notes |
 | --- | --- | --- | --- |
 | Rust library (`twinpencils-core`) | Rust / Cargo (`crates.io`) | **Published (`0.16.0`)** | `crates/twinpencils-core` (`serde` + `serde_json` only) |
-| JS / TS + WebAssembly (`@samemathco/twinpencils-core`) | JavaScript / TypeScript (`npm`) | **Published (`0.16.0`)** | `crates/twinpencils-wasm` + zero-dependency ESM/CJS wrapper and `.d.ts` declarations (29 WASM exports) |
-| JSON Specs & Conformance (`@samemathco/specs`) | JSON Schema / Node.js (`npm`) | **Published (`0.1.0`)** | Versioned draft-07 contracts, 51 conformance vectors, 43 golden servicing loans (`18` + `25` in source repo), zero-dependency comparator CLI (`twinpencils-conformance`) |
+| JS / TS + WebAssembly (`@samemathco/twinpencils-core`) | JavaScript / TypeScript (`npm`) | **Published (`0.16.0`; Phases A–D in-repo)** | `crates/twinpencils-wasm` + zero-dependency ESM/CJS wrapper and `.d.ts` declarations (43 WASM exports in-repo) |
+| JSON Specs & Conformance (`@samemathco/specs`) | JSON Schema / Node.js (`npm`) | **Published (`0.1.0`)** | Versioned draft-07 contracts (`v1` + non-breaking `v2` under `contracts/v2/`), 51 conformance vectors, 43 golden servicing loans (`18` + `25` in source repo), zero-dependency comparator CLI (`twinpencils-conformance`) |
 | Native CLI (`twinpencils-cli`) | Native binary (`crates.io`) | **Published (`0.16.0`)** | `crates/twinpencils-cli` (`conformance`, `eval-log`, `calculate`, `benchmark`) |
-| C ABI (`twinpencils-ffi`) | Shared library | **Planned (Wave 2)** | Hardened JSON-in/JSON-out C99 ABI unlocking Python, .NET, Java, Go, PHP, Perl, Ruby |
-| Python | PyPI | **Planned** | Via `twinpencils-ffi` / `PyO3` + `maturin` abi3 wheels |
+| C ABI (`twinpencils-ffi`) | Shared library | **In-repo, CI `G8`/`G9`, unpublished** | Hardened JSON-in/JSON-out C99 ABI v1 (48 `extern "C"` symbols, `publish = false`) |
+| Python / Go / Java / .NET / PHP / Perl / Ruby | Native registries | **In-repo, CI `G8`/`G9`, unpublished** | Thin wrappers over `twinpencils-ffi` C ABI covering all 43 APIs + 30/21 fixtures |
 | WASI Component (WIT) | OCI / wa.dev | **Planned** | Via `wit-bindgen` for pure-WASM Go (`wazero`), Java (`Chicory`), .NET (`Wasmtime`) |
-| Go / Java / .NET / PHP / Perl / Ruby | Native registries | **Planned** | Thin wrappers over `twinpencils-ffi` C ABI or WASI |
-| MCP Server | npm / crates.io | **Planned** | Thin stdio MCP wrapper over `twinpencils-core` exposing all 29 functions as tools |
+| MCP Server | npm / crates.io | **Planned** | Thin stdio MCP wrapper over `twinpencils-core` exposing all 43 functions as tools |

@@ -14,7 +14,7 @@ crates/twinpencils-core (Rust, exact i128 + BigUint, deps: serde + serde_json)
   ├── npm:         @samemathco/twinpencils-core (Wave 1 live, v0.16.0 — via crates/twinpencils-wasm, ~3.9 MiB raw / ~938 KiB gzipped WASM)
   ├── npm:         @samemathco/specs (Wave 1 live, v0.1.0 — draft-07 JSON Schemas, 51 conformance vectors, 43 golden servicing loans, comparator)
   ├── crates.io:   twinpencils-cli (Wave 1 live, v0.16.0 — native binary for conformance, eval-log, calculate, benchmark)
-  ├── In-repo (unpublished, CI G8): crates/twinpencils-ffi (ABI v1, 34 extern "C" symbols), bindings/python (ctypes), bindings/go (cgo), bindings/java (FFM 22+), bindings/dotnet (P/Invoke net8.0), bindings/ruby (Fiddle), bindings/php (ext-ffi), bindings/perl (FFI::Platypus)
+  ├── In-repo (unpublished, CI G8/G9): crates/twinpencils-ffi (ABI v1, 48 extern "C" symbols), bindings/python (ctypes), bindings/go (cgo), bindings/java (FFM 22+), bindings/dotnet (P/Invoke net8.0), bindings/ruby (Fiddle), bindings/php (ext-ffi), bindings/perl (FFI::Platypus)
   └── Planned:     Registry publication for Waves 2–3, WASI Component (WIT), MCP server
 ```
 
@@ -561,4 +561,4 @@ The following bindings are not yet released on public package registries and wil
 1. **C ABI (`crates/twinpencils-ffi` + `twinpencils.h`):** Shared native library (`libtwinpencils.{so,dylib,dll}`) with JSON-in/JSON-out + `twinpencils_free_string`, powering Python, C#/.NET (P/Invoke), Java (JNI/FFM), Go (CGo), PHP (FFI), Perl (FFI::Platypus), and Ruby (FFI).
 2. **Python (`PyPI` — e.g. `samemath-twinpencils`):** Prebuilt `abi3` wheels (`manylinux`, macOS arm64/universal2, Windows x64) + typed `.pyi` stubs.
 3. **WebAssembly Component Model (`WASI` / WIT):** Zero-CGo / zero-JNI consumption across Go (`wazero`), Java (`Chicory`), .NET (`Wasmtime`), and Python (`wasmtime-py`).
-4. **Model Context Protocol (`@samemathco/twinpencils-mcp`):** Thin stdio MCP server exposing all 29 core functions as strict JSON-Schema tools for AI assistants.
+4. **Model Context Protocol (`@samemathco/twinpencils-mcp`):** Thin stdio MCP server exposing all 43 core functions as strict JSON-Schema tools for AI assistants.

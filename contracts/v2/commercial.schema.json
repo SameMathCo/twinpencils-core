@@ -1,0 +1,89 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://samemath.co/contracts/v2/commercial.schema.json",
+  "title": "TwinPencils Commercial, MCA & Leasing Contracts (v2 additive contract)",
+  "description": "Draft-07 schema for Phase D APIs: evaluateCreditFacility, evaluateMcaFactorLoan, evaluateLeaseSchedule (ADR 0015). Supports currencyMinorUnits 0 (JPY/KRW), 2 (USD/EUR/GBP), and 3 (KWD/BHD/OMR).",
+  "type": "object",
+  "definitions": {
+    "isoDate": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+    "currencyMinorUnits": { "type": ["integer", "null"], "enum": [0, 2, 3, null] },
+    "facilityEvent": {
+      "type": "object",
+      "required": ["period", "amountMinorUnits"],
+      "additionalProperties": false,
+      "properties": {
+        "period": { "type": "integer", "minimum": 1 },
+        "amountMinorUnits": { "type": "integer", "minimum": 1, "maximum": 100000000000000 }
+      }
+    },
+    "creditFacilityInput": {
+      "type": "object",
+      "required": ["startDate", "commitmentMinorUnits", "termMonths"],
+      "additionalProperties": false,
+      "properties": {
+        "startDate": { "$ref": "#/definitions/isoDate" },
+        "commitmentMinorUnits": { "type": "integer", "minimum": 1, "maximum": 100000000000000 },
+        "currencyMinorUnits": { "$ref": "#/definitions/currencyMinorUnits" },
+        "termMonths": { "type": "integer", "minimum": 1, "maximum": 480 },
+        "annualRateBps": { "type": "integer", "minimum": 0 },
+        "annualRatePct": { "type": ["number", "null"] },
+        "undrawnFeeBps": { "type": "integer", "minimum": 0, "maximum": 1000 },
+        "interestReserveMinorUnits": { "type": "integer", "minimum": 0, "maximum": 100000000000000 },
+        "convention": { "type": "string" },
+        "roundingMode": { "type": "string" },
+        "draws": { "type": "array", "items": { "$ref": "#/definitions/facilityEvent" } },
+        "repayments": { "type": "array", "items": { "$ref": "#/definitions/facilityEvent" } },
+        "tranches": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "priority", "principalMinorUnits"],
+            "additionalProperties": false,
+            "properties": {
+              "id": { "type": "string", "minLength": 1 },
+              "priority": { "type": "integer", "minimum": 0 },
+              "principalMinorUnits": { "type": "integer", "minimum": 0, "maximum": 100000000000000 },
+              "annualRateBps": { "type": "integer", "minimum": 0 },
+              "annualRatePct": { "type": ["number", "null"] }
+            }
+          }
+        }
+      }
+    },
+    "mcaFactorLoanInput": {
+      "type": "object",
+      "required": ["startDate", "advanceAmountMinorUnits", "factorRateMillionths", "paymentCount", "paymentFrequencyDays"],
+      "additionalProperties": false,
+      "properties": {
+        "startDate": { "$ref": "#/definitions/isoDate" },
+        "advanceAmountMinorUnits": { "type": "integer", "minimum": 1, "maximum": 100000000000000 },
+        "factorRateMillionths": { "type": "integer", "minimum": 1000000, "maximum": 5000000 },
+        "paymentCount": { "type": "integer", "minimum": 1, "maximum": 1500 },
+        "paymentFrequencyDays": { "type": "integer", "minimum": 1, "maximum": 365 },
+        "originationFeeMinorUnits": { "type": "integer", "minimum": 0 },
+        "holdbackBps": { "type": ["integer", "null"], "minimum": 1, "maximum": 10000 },
+        "currencyMinorUnits": { "$ref": "#/definitions/currencyMinorUnits" },
+        "roundingMode": { "type": "string" }
+      }
+    },
+    "leaseScheduleInput": {
+      "type": "object",
+      "required": ["startDate", "termMonths", "monthlyLeasePaymentMinorUnits"],
+      "additionalProperties": false,
+      "properties": {
+        "startDate": { "$ref": "#/definitions/isoDate" },
+        "termMonths": { "type": "integer", "minimum": 1, "maximum": 360 },
+        "monthlyLeasePaymentMinorUnits": { "type": "integer", "minimum": 1, "maximum": 100000000000000 },
+        "discountRateBps": { "type": "integer", "minimum": 0 },
+        "discountRatePct": { "type": ["number", "null"] },
+        "classification": { "type": "string", "enum": ["FINANCE", "OPERATING"] },
+        "initialDirectCostsMinorUnits": { "type": "integer", "minimum": 0, "maximum": 100000000000000 },
+        "prepaidLeaseMinorUnits": { "type": "integer", "minimum": 0, "maximum": 100000000000000 },
+        "leaseIncentivesMinorUnits": { "type": "integer", "minimum": 0, "maximum": 100000000000000 },
+        "guaranteedResidualMinorUnits": { "type": "integer", "minimum": 0, "maximum": 100000000000000 },
+        "currencyMinorUnits": { "$ref": "#/definitions/currencyMinorUnits" },
+        "roundingMode": { "type": "string" }
+      }
+    }
+  }
+}
