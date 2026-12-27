@@ -1,6 +1,6 @@
 # TwinPencils Core — Python SDK (In-Repo, Unpublished)
 
-Zero-dependency Python 3.9+ `ctypes` bindings for the hardened `twinpencils-ffi` C ABI (`v1`), exposing all **29** `twinpencils-core` `v0.16.0` APIs plus ABI metadata helpers.
+Zero-dependency Python 3.9+ `ctypes` bindings for the hardened `twinpencils-ffi` C ABI (`v1`), exposing all **43** `twinpencils-core` `v0.17.0` APIs plus ABI metadata helpers.
 
 > **Status:** In-repo and CI-verified; **not published to PyPI** (`Private :: Do Not Upload`).
 
