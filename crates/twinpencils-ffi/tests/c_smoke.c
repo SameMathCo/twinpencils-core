@@ -156,7 +156,7 @@ int main(void) {
     assert(apr_r.status == TWINPENCILS_OK && apr_r.data != NULL && strstr(apr_r.data, "annualPercentageRatePct") != NULL);
     twinpencils_result_free(apr_r);
 
-    const char *per_in = "{\"startDate\":\"2027-01-10\",\"endDate\":\"2027-03-01\",\"principalCents\":1000000,\"annualRateBps\":1200,\"oddDaysPlacement\":\"BEFORE_FULL_MONTHS\"}";
+    const char *per_in = "{\"startDate\":\"2027-01-10\",\"endDate\":\"2027-03-01\",\"principalCents\":1000000,\"annualRateBps\":1200,\"convention\":\"THIRTY_360\",\"oddDaysPlacement\":\"BEFORE_FULL_MONTHS\"}";
     TwinPencilsResult per_r = twinpencils_calculate_period_interest_json((const uint8_t *)per_in, strlen(per_in));
     assert(per_r.status == TWINPENCILS_OK && per_r.data != NULL && strstr(per_r.data, "\"interestCents\":17333") != NULL);
     twinpencils_result_free(per_r);

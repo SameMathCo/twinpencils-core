@@ -22,6 +22,10 @@ pub(super) fn build_closing_handoff(
     let closing_unpaid_bills: Vec<ServicingOpeningUnpaidBill> = if cls.is_paid_in_full {
         Vec::new()
     } else {
+        let pct_status = ctx
+            .input
+            .delinquency_threshold_pct_bps
+            .map(|p| pct_rule_status_remaining(state.bills, p, ctx.input.opening.as_ref()));
         state.bills
             .iter()
             .zip(ctx.bill_dates.iter())
@@ -32,6 +36,15 @@ pub(super) fn build_closing_handoff(
                 // Neither part can be more than what is still due on the bill, or the next `opening` refuses this snapshot (#158).
                 let interest = (b.scheduled_interest_cents - b.paid_interest_cents).clamp(0, b.remaining_due_cents);
                 let principal = (b.scheduled_principal_cents - b.paid_principal_cents).clamp(0, b.remaining_due_cents - interest);
+                let delinq_limit = bill_delinquency_limit_cents(
+                    ctx.input.delinquency_threshold_cents,
+                    ctx.input.delinquency_threshold_pct_bps,
+                    b.total_due_cents,
+                );
+                let delinquency_satisfied = pct_status.as_ref().and_then(|s| {
+                    (s.get(i).copied().unwrap_or(b.remaining_due_cents) <= delinq_limit)
+                        .then_some(true)
+                });
                 ServicingOpeningUnpaidBill {
                     due_date: b.due_date.clone(),
                     remaining_cents: b.remaining_due_cents,
@@ -42,6 +55,7 @@ pub(super) fn build_closing_handoff(
                         .and_then(|day| *day)
                         .filter(|&day| day > due)
                         .map(|day| day.to_iso()),
+                    delinquency_satisfied,
                 }
             })
             .collect()

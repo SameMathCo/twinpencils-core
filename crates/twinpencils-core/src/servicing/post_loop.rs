@@ -164,6 +164,7 @@ pub(super) struct ClassifyBillsOutput {
     pub(super) accrued_interest_to_snapshot_cents: i64,
     pub(super) payoff_quote_cents: i64,
     pub(super) per_diem_micro_cents: i64,
+    pub(super) payoff_accrual_principal_cents: i64,
     pub(super) amort_ledger_principal_for_handoff: i64,
     pub(super) unearned_interest_paid_cents: i64,
     pub(super) is_paid_in_full: bool,

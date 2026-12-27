@@ -38,7 +38,7 @@ public final class ConformanceMain {
         assertEq(1, TwinPencils.abiVersion(), "abiVersion");
         assertTrue(TwinPencils.maxMonetaryCents() > 0, "maxMonetaryCents > 0");
         String ver = TwinPencils.coreVersion();
-        assertTrue(ver.contains("twinpencils-core 0.17.0"), "coreVersion: " + ver);
+        assertTrue(ver.contains("twinpencils-core 0.18.0"), "coreVersion: " + ver);
         assertTrue(ver.contains("Rust/FFI"), "coreVersion Rust/FFI: " + ver);
     }
 
@@ -139,7 +139,7 @@ public final class ConformanceMain {
 
         // Phase A closed-end extensions
         Map<String, Object> nyPi = (Map<String, Object>) parseJson(TwinPencils.calculatePeriodInterestJson(
-                "{\"startDate\":\"2027-01-10\",\"endDate\":\"2027-03-01\",\"principalCents\":1000000,\"annualRateBps\":1200,\"oddDaysPlacement\":\"BEFORE_FULL_MONTHS\"}"));
+                "{\"startDate\":\"2027-01-10\",\"endDate\":\"2027-03-01\",\"principalCents\":1000000,\"annualRateBps\":1200,\"convention\":\"THIRTY_360\",\"oddDaysPlacement\":\"BEFORE_FULL_MONTHS\"}"));
         assertEq(17_333L, ((Number) nyPi.get("interestCents")).longValue(), "NY odd days");
         StringBuilder pmts = new StringBuilder("[");
         for (int i = 0; i < 50; i++) {

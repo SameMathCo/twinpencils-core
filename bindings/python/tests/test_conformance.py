@@ -55,7 +55,7 @@ class TestTwinPencilsConformance(unittest.TestCase):
         self.assertEqual(tp.abi_version(), 1)
         self.assertGreater(tp.max_monetary_cents(), 0)
         ver = tp.core_version()
-        self.assertIn("twinpencils-core 0.17.0", ver)
+        self.assertIn("twinpencils-core 0.18.0", ver)
         self.assertIn("Rust/FFI", ver)
 
     def test_all_30_golden_installment_fixtures(self) -> None:
@@ -265,6 +265,7 @@ class TestTwinPencilsConformance(unittest.TestCase):
                 "endDate": "2027-03-01",
                 "principalCents": 1_000_000,
                 "annualRateBps": 1_200,
+                "convention": "THIRTY_360",
                 "oddDaysPlacement": "BEFORE_FULL_MONTHS",
             }
         )
@@ -275,6 +276,7 @@ class TestTwinPencilsConformance(unittest.TestCase):
                 "endDate": "2027-03-01",
                 "principalCents": 1_000_000,
                 "annualRateBps": 1_200,
+                "convention": "THIRTY_360",
                 "oddDaysPlacement": "AFTER_FULL_MONTHS",
             }
         )

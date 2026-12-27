@@ -11,7 +11,7 @@ class TwinPencilsConformanceTest < Minitest::Test
     assert_equal 1, TwinPencils.abi_version
     assert_operator TwinPencils.max_monetary_cents, :>, 0
     ver = TwinPencils.core_version
-    assert_includes ver, "twinpencils-core 0.17.0"
+    assert_includes ver, "twinpencils-core 0.18.0"
     assert_includes ver, "Rust/FFI"
   end
 
@@ -159,6 +159,7 @@ class TwinPencilsConformanceTest < Minitest::Test
     ny = TwinPencils.calculate_period_interest({
       "startDate" => "2027-01-10", "endDate" => "2027-03-01",
       "principalCents" => 1_000_000, "annualRateBps" => 1_200,
+      "convention" => "THIRTY_360",
       "oddDaysPlacement" => "BEFORE_FULL_MONTHS"
     })
     assert_equal 17_333, ny["interestCents"]

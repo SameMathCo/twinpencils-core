@@ -1,6 +1,9 @@
 use super::helpers::DatedFeeState;
 use super::engine::{evaluate_servicing_loan_inner, evaluate_servicing_loan_with_opts};
-use super::helpers::{bill_delinquency_limit_cents, BillGapCreditRecord, event_known_on, non_slice_credits_for};
+use super::helpers::{
+    bill_delinquency_limit_cents, event_known_on, non_slice_credits_for, status_remaining_of,
+    BillGapCreditRecord,
+};
 use super::refunds_and_reopen::{put_closing_payments_on_bills, split_bill_lines_like_payments, sync_bill_payment_slices_to_totals};
 use super::post_loop::{build_markdown_explanation, wants_report_section};
 use super::rate_timeline::EffectiveRateTimeline;
@@ -32,6 +35,7 @@ pub(super) struct LateFeeCutoffHook<'a> {
     pub(super) rounding_mode: RoundingMode,
     pub(super) delinquency_threshold_cents: i64,
     pub(super) delinquency_threshold_pct_bps: Option<i64>,
+    pub(super) opening: Option<&'a ServicingOpeningState>,
     pub(super) auto_added_fees: Vec<ServicingDatedFee>,
 }
 
@@ -116,7 +120,13 @@ pub(super) fn flush_late_fee_cutoffs(
             hook.delinquency_threshold_pct_bps,
             item.bill_total_due,
         );
-        if rem_on_grace <= delinq_limit {
+        if rem_on_grace.min(status_remaining_of(
+            bills,
+            item.bill_idx,
+            hook.delinquency_threshold_pct_bps,
+            hook.opening,
+        )) <= delinq_limit
+        {
             item.unpaid_after_grace = 0;
             item.expected_fee_cents = 0;
             item.needs_exact_probe = false;
@@ -411,6 +421,7 @@ pub(super) fn evaluate_contract_late_fees(
                 rounding_mode: input.rounding_mode,
                 delinquency_threshold_cents: input.delinquency_threshold_cents,
                 delinquency_threshold_pct_bps: input.delinquency_threshold_pct_bps,
+                opening: input.opening.as_ref(),
                 auto_added_fees: Vec::new(),
             };
             let _ = evaluate_servicing_loan_inner(&pass_in, true, None, Some(&mut hook), None)?;
@@ -450,7 +461,19 @@ pub(super) fn evaluate_contract_late_fees(
                         input.delinquency_threshold_pct_bps,
                         item.bill_total_due,
                     );
-                    let u = if raw_u <= delinq_limit {
+                    let status = probe_rep
+                        .bills
+                        .iter()
+                        .position(|pb| pb.due_date == item.due_ymd.to_iso())
+                        .map_or(0, |i| {
+                            status_remaining_of(
+                                &probe_rep.bills,
+                                i,
+                                input.delinquency_threshold_pct_bps,
+                                input.opening.as_ref(),
+                            )
+                        });
+                    let u = if raw_u.min(status) <= delinq_limit {
                         0
                     } else {
                         raw_u
@@ -584,7 +607,19 @@ pub(super) fn evaluate_contract_late_fees(
                         input.delinquency_threshold_pct_bps,
                         b.total_due_cents,
                     );
-                    Ok(if raw_u <= delinq_limit {
+                    let status = rep
+                        .bills
+                        .iter()
+                        .position(|pb| pb.due_date == b.due_date)
+                        .map_or(0, |i| {
+                            status_remaining_of(
+                                &rep.bills,
+                                i,
+                                input.delinquency_threshold_pct_bps,
+                                input.opening.as_ref(),
+                            )
+                        });
+                    Ok(if raw_u.min(status) <= delinq_limit {
                         0
                     } else {
                         raw_u

@@ -470,6 +470,7 @@ pub fn evaluate_mca_factor_loan(
         prepaid_finance_charge_cents: input.origination_fee_minor_units,
         unit_period,
         custom_period_length: custom_len,
+        single_payment_basis: None,
     })?;
 
     Ok(McaFactorLoanReport {
@@ -500,6 +501,17 @@ pub enum LeaseClassification {
     Operating,
 }
 
+/// Payment timing convention for ASC 842 / IFRS 16 lease schedules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum LeasePaymentTiming {
+    /// Ordinary annuity: payments occur at the end of each monthly period (default).
+    #[default]
+    EndOfPeriod,
+    /// Annuity due: payments occur at the beginning of each monthly period.
+    BeginningOfPeriod,
+}
+
 /// Input for [`evaluate_lease_schedule`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -513,6 +525,8 @@ pub struct LeaseScheduleInput {
     pub discount_rate_pct: Option<f64>,
     #[serde(default)]
     pub classification: LeaseClassification,
+    #[serde(default)]
+    pub payment_timing: LeasePaymentTiming,
     #[serde(default)]
     pub initial_direct_costs_minor_units: i64,
     #[serde(default)]
@@ -548,6 +562,8 @@ pub struct LeasePeriodRow {
 #[serde(rename_all = "camelCase")]
 pub struct LeaseScheduleReport {
     pub classification: LeaseClassification,
+    #[serde(default)]
+    pub payment_timing: LeasePaymentTiming,
     pub currency_minor_units: u8,
     pub initial_lease_liability_minor_units: i64,
     pub initial_rou_asset_minor_units: i64,
@@ -591,6 +607,8 @@ pub fn evaluate_lease_schedule(input: &LeaseScheduleInput) -> Result<LeaseSchedu
     let res = input.guaranteed_residual_minor_units as f64;
     let pv_f = if r == 0.0 {
         pmt * n + res
+    } else if input.payment_timing == LeasePaymentTiming::BeginningOfPeriod {
+        pmt * ((1.0 - (1.0 + r).powf(-n)) / r) * (1.0 + r) + res * (1.0 + r).powf(-n)
     } else {
         pmt * (1.0 - (1.0 + r).powf(-n)) / r + res * (1.0 + r).powf(-n)
     };
@@ -663,7 +681,12 @@ pub fn evaluate_lease_schedule(input: &LeaseScheduleInput) -> Result<LeaseSchedu
     let mut periods = Vec::with_capacity(input.term_months as usize);
 
     for p in 1..=input.term_months {
-        let due_date = start.add_months(p as i32, Some(start.day)).to_iso();
+        let is_annuity_due = input.payment_timing == LeasePaymentTiming::BeginningOfPeriod;
+        let due_date = if is_annuity_due {
+            start.add_months((p - 1) as i32, Some(start.day)).to_iso()
+        } else {
+            start.add_months(p as i32, Some(start.day)).to_iso()
+        };
         let is_last = p == input.term_months;
         let opening_liab = liab;
         let cash_pmt = if is_last {
@@ -675,31 +698,86 @@ pub fn evaluate_lease_schedule(input: &LeaseScheduleInput) -> Result<LeaseSchedu
         } else {
             input.monthly_lease_payment_minor_units
         };
-        let interest = if is_last {
-            // Exact convergence so ending liability equals 0 on the final payment.
-            checked_sub_i64(cash_pmt, opening_liab, "leaseInterest")?.max(0)
-        } else {
-            i128_to_i64_checked(
-                round_rational(
-                    (opening_liab as i128) * (disc_m as i128),
-                    RATE_MILLIONTHS_DENOM * 12,
-                    input.rounding_mode,
-                ),
-                "leaseInterest",
+        let (interest, liab_red, next_liab) = if is_annuity_due {
+            let post_pmt = checked_sub_i64(
+                opening_liab,
+                input.monthly_lease_payment_minor_units,
+                "leasePostPaymentLiability",
             )?
-        };
-        let liab_red = if is_last {
-            opening_liab
-        } else {
-            checked_sub_i64(cash_pmt, interest, "leaseLiabilityReduction")?
+            .max(0);
+            let int = if input.guaranteed_residual_minor_units == 0 {
+                if is_last {
+                    0
+                } else if p + 1 == input.term_months {
+                    checked_sub_i64(
+                        input.monthly_lease_payment_minor_units,
+                        post_pmt,
+                        "leaseInterest",
+                    )?
+                    .max(0)
+                } else {
+                    i128_to_i64_checked(
+                        round_rational(
+                            (post_pmt as i128) * (disc_m as i128),
+                            RATE_MILLIONTHS_DENOM * 12,
+                            input.rounding_mode,
+                        ),
+                        "leaseInterest",
+                    )?
+                }
+            } else if is_last {
+                checked_sub_i64(
+                    input.guaranteed_residual_minor_units,
+                    post_pmt,
+                    "leaseInterest",
+                )?
                 .max(0)
-                .min(opening_liab)
-        };
-        liab = if is_last {
-            0
+            } else {
+                i128_to_i64_checked(
+                    round_rational(
+                        (post_pmt as i128) * (disc_m as i128),
+                        RATE_MILLIONTHS_DENOM * 12,
+                        input.rounding_mode,
+                    ),
+                    "leaseInterest",
+                )?
+            };
+            let closing = if is_last {
+                0
+            } else {
+                checked_add_i64(post_pmt, int, "closingLeaseLiability")?
+            };
+            let red = checked_sub_i64(opening_liab, closing, "leaseLiabilityReduction")?;
+            (int, red, closing)
         } else {
-            checked_sub_i64(opening_liab, liab_red, "closingLeaseLiability")?
+            let int = if is_last {
+                // Exact convergence so ending liability equals 0 on the final payment.
+                checked_sub_i64(cash_pmt, opening_liab, "leaseInterest")?.max(0)
+            } else {
+                i128_to_i64_checked(
+                    round_rational(
+                        (opening_liab as i128) * (disc_m as i128),
+                        RATE_MILLIONTHS_DENOM * 12,
+                        input.rounding_mode,
+                    ),
+                    "leaseInterest",
+                )?
+            };
+            let red = if is_last {
+                opening_liab
+            } else {
+                checked_sub_i64(cash_pmt, int, "leaseLiabilityReduction")?
+                    .max(0)
+                    .min(opening_liab)
+            };
+            let closing = if is_last {
+                0
+            } else {
+                checked_sub_i64(opening_liab, red, "closingLeaseLiability")?
+            };
+            (int, red, closing)
         };
+        liab = next_liab;
         if !(0..=MAX_MONETARY_CENTS).contains(&liab) {
             return Err("closingLeaseLiability exceeded finite monetary bounds".into());
         }
@@ -745,6 +823,7 @@ pub fn evaluate_lease_schedule(input: &LeaseScheduleInput) -> Result<LeaseSchedu
 
     Ok(LeaseScheduleReport {
         classification: input.classification,
+        payment_timing: input.payment_timing,
         currency_minor_units: minor_units,
         initial_lease_liability_minor_units: initial_liability,
         initial_rou_asset_minor_units: initial_rou,
@@ -842,6 +921,7 @@ mod tests {
             discount_rate_bps: 600,
             discount_rate_pct: None,
             classification: LeaseClassification::Finance,
+            payment_timing: LeasePaymentTiming::EndOfPeriod,
             initial_direct_costs_minor_units: 0,
             prepaid_lease_minor_units: 0,
             lease_incentives_minor_units: 0,
@@ -861,6 +941,7 @@ mod tests {
             discount_rate_bps: 600,
             discount_rate_pct: None,
             classification: LeaseClassification::Operating,
+            payment_timing: LeasePaymentTiming::EndOfPeriod,
             initial_direct_costs_minor_units: 0,
             prepaid_lease_minor_units: 0,
             lease_incentives_minor_units: 0,

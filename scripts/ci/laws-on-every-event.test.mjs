@@ -113,6 +113,15 @@ const EVENTS = {
     contractPaymentCents: 39_671,
     earlyPaymentWindowDays: 14,
   } : {}),
+  'weekly or bi-weekly 30/360 (#237)': (_d, _p, model) => (model === 'MONTHLY_ON_BALANCE' ? {
+    paymentFrequency: pick(['WEEKLY', 'BI_WEEKLY']),
+    convention: pick(['THIRTY_360', 'THIRTY_360_US']),
+    omitContractPayment: true,
+  } : {}),
+  '90% rule consecutive payments (#236)': () => ({
+    delinquencyThresholdPctBps: 9000,
+    lateFeeRule: { graceDays: 10, calculation: { mode: 'FLAT_CENTS', flatCents: 1500 }, applyToLoan: true },
+  }),
   'extra payment then modify or forgive': d => ({
     deposits: [{ id: 'ep', effectiveDate: plus(d[1], between(5, 18)), amountCents: 50000 }],
     changes: [pick([
@@ -193,8 +202,8 @@ const LAWS = {
     return differs(facts(seen(second, day), day), facts(seen(whole, day), day), ['payoff', 'principal', 'pastDue', 'daysLate', 'nextBill', 'lastPayment']).map(t => `${t} (handed over ${handOver}, seen ${day})`);
   },
   'A second payment that goes back in full leaves nothing behind': x => {
-    // MONTHLY counts a month as one twelfth, and splits whole periods by day share (#211).
-    if (x.loan.billingModel === 'MONTHLY_ON_BALANCE' && (x.loan.changes?.[0]?.type === 'DUE_DATE' || x.loan.changes?.[0]?.type === 'FREQUENCY')) return [];
+    // MONTHLY counts a month as one twelfth, and splits whole periods by day share (#211, #237).
+    if (x.loan.billingModel === 'MONTHLY_ON_BALANCE' && x.loan.changes?.[0]?.type === 'DUE_DATE') return [];
     const paidOn = x.due[between(1, 4)], backOn = plus(paidOn, between(1, 12)), day = plus(backOn, between(0, 45));
     const without = payAsAsked(x, day).deposits, bill = without.find(p => p.effectiveDate === paidOn && p.id[0] === 'P');
     if (!bill) return [];
@@ -218,6 +227,7 @@ const LAWS = {
     // Money that is added or taken off on a day by the event itself.
     const booked = (day, rep) => [...(x.loan.interestAdjustments ?? []), ...(x.loan.balanceModifications ?? []), ...(x.loan.fees ?? [])].filter(e => e.effectiveDate === day).reduce((s, e) => s + e.amountCents, 0)
       + (rep?.bills ?? []).filter(b => b.dueDate === day).reduce((s, b) => s + Math.max(0, b.scheduledFeesCents - b.paidFeesCents), 0)
+      + (x.loan.lateFeeRule?.applyToLoan ? (rep?.lateFees ?? []).filter(f => f.feeDate === day).reduce((s, f) => s + f.chargedFeeCents, 0) : 0)
       - (x.loan.changes ?? []).filter(c => c.type === 'FORGIVE' && c.effectiveDate === day).reduce((s, c) => s + c.principalCents, 0) - x.extra.filter(p => p.effectiveDate === day).reduce((s, p) => s + p.amountCents, 0);
     const waivedAgreed = day => (x.loan.changes ?? []).some(c => c.type === 'SKIP' && c.interest === 'WAIVED' && c.effectiveDate === day);
     const monthly = x.loan.billingModel === 'MONTHLY_ON_BALANCE', rate = Math.max(x.loan.annualRatePct, ...(x.loan.changes ?? []).map(c => c.annualRatePct ?? 0));
@@ -306,7 +316,7 @@ const LAWS = {
     if (chs.some(c => c.forgiveRemaining || c.type === 'CANCEL')) return [];
     if (
       x.loan.billingModel === 'MONTHLY_ON_BALANCE'
-      && chs.some(c => c.type === 'DUE_DATE' || c.type === 'FREQUENCY' || (c.type === 'MODIFY' && x.loan.convention !== 'THIRTY_360'))
+      && chs.some(c => c.type === 'DUE_DATE' || (c.type === 'MODIFY' && x.loan.convention !== 'THIRTY_360'))
     ) return [];
     const law9Loan = x.loan.billingModel === 'MONTHLY_ON_BALANCE' ? { ...x.loan, earlyPaymentWindowDays: 0 } : x.loan;
     const paidOn = x.due[between(1, 3)], backOn = plus(paidOn, between(1, 65));
@@ -462,6 +472,73 @@ test('Moving a due date one day later around a month end never lowers that bill\
           prev = cost;
           prevDate = newDueDate;
         }
+      }
+    }
+  }
+  assert.deepEqual(wrong, []);
+});
+
+test('Under the 90% rule, two consecutive 90% payments stay current with zero late fee (#236)', () => {
+  const wrong = [];
+  for (const billingModel of MODELS) {
+    const base = {
+      id: 'L90', name: 'L90', startDate: '2027-01-01', firstDueDate: '2027-02-01',
+      principalCents: 100000, annualRatePct: 12, termMonths: 12, billingModel,
+      convention: 'ACTUAL_365', roundingMode: 'ROUND_HALF_UP', allocationStrategy: 'FIFO',
+      delinquencyThresholdPctBps: 9000,
+      lateFeeRule: { graceDays: 10, calculation: { mode: 'FLAT_CENTS', flatCents: 1500 }, applyToLoan: true },
+    };
+    const b1 = seen({ ...base, snapshotDate: '2027-02-01', deposits: [] }, '2027-02-01').bills[0].totalDueCents;
+    const p1 = Math.ceil(b1 * 0.9);
+    const r1 = seen({ ...base, deposits: [{ id: 'd1', effectiveDate: '2027-02-01', amountCents: p1 }] }, '2027-03-01');
+    const b2 = r1.bills[1].totalDueCents;
+    const p2 = Math.ceil(b2 * 0.9);
+    const r2 = seen({
+      ...base,
+      deposits: [
+        { id: 'd1', effectiveDate: '2027-02-01', amountCents: p1 },
+        { id: 'd2', effectiveDate: '2027-03-01', amountCents: p2 },
+      ],
+    }, '2027-03-20');
+    if (r2.highlights.daysPastDue !== 0 || r2.summary.totalPastDueCents !== 0 || r2.lateFees.length !== 0) {
+      wrong.push(`${billingModel}: dpd=${r2.highlights.daysPastDue}, pd=${r2.summary.totalPastDueCents}, fees=${r2.lateFees.length}`);
+    }
+    const cert = tp.certifyServicingLoan({
+      ...base,
+      snapshotDate: '2027-03-20',
+      deposits: [
+        { id: 'd1', effectiveDate: '2027-02-01', amountCents: p1 },
+        { id: 'd2', effectiveDate: '2027-03-01', amountCents: p2 },
+      ],
+    });
+    if (cert.status !== 'CERTIFIED') {
+      wrong.push(`${billingModel}: cert failed ${cert.invariants.filter(i => !i.passed).map(i => i.id).join(',')}`);
+    }
+  }
+  assert.deepEqual(wrong, []);
+});
+
+test('calculateDatedApr matches explicit MONTHLY across every start day of 2027 for 2 and 3 payments (#235)', () => {
+  const addMonthsClamped = (iso, delta) => {
+    const [y, m, d] = iso.split('-').map(Number);
+    const total = y * 12 + (m - 1) + delta;
+    const ny = Math.floor(total / 12);
+    const nm = (total % 12) + 1;
+    const maxD = new Date(Date.UTC(ny, nm, 0)).getUTCDate();
+    return `${ny}-${String(nm).padStart(2, '0')}-${String(Math.min(d, maxD)).padStart(2, '0')}`;
+  };
+  const wrong = [];
+  for (let day = 0; day < 365; day++) {
+    const adv = plus('2027-01-01', day);
+    for (const count of [2, 3]) {
+      const payments = Array.from({ length: count }, (_, i) => ({
+        date: addMonthsClamped(adv, i + 1),
+        amountCents: Math.round(104000 / count),
+      }));
+      const inferred = tp.calculateDatedApr({ advances: [{ date: adv, amountCents: 100000 }], payments });
+      const explicit = tp.calculateDatedApr({ advances: [{ date: adv, amountCents: 100000 }], payments, unitPeriod: 'MONTHLY' });
+      if (inferred.periodsPerYear !== 12 || inferred.annualPercentageRatePct !== explicit.annualPercentageRatePct) {
+        wrong.push(`${adv} (${count} pmts): inferred ppy=${inferred.periodsPerYear} apr=${inferred.annualPercentageRatePct} vs explicit apr=${explicit.annualPercentageRatePct}`);
       }
     }
   }

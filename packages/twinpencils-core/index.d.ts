@@ -1011,6 +1011,8 @@ export interface ServicingOpeningUnpaidBill {
   remainingInterestCents?: number;
   /** The day the bill counts as late from, when that is after its due date (a refund reopened it, #158). */
   pastDueSince?: string;
+  /** True when this bill was satisfied for delinquency/late-fee status under `delinquencyThresholdPctBps` (Rule `L-1`) prior to handoff (#236). */
+  delinquencySatisfied?: boolean;
 }
 
 export interface ServicingOpeningPrepaidPeriod {
@@ -1585,6 +1587,8 @@ export interface ServicingSummary {
   originationFeeRebateCents: number;
   /** Late-fee money that was also counted toward bills under `16 CFR § 444.4` (equals `sum(bills[].lateFeeCreditCents)`, #154). */
   lateFeeCreditCents: number;
+  /** Principal balance that daily payoff interest accrues on as of `snapshotDate` (#238). */
+  payoffAccrualPrincipalCents: number;
 }
 
 /**
@@ -1997,12 +2001,15 @@ export interface DatedCashFlow {
   amountCents: number;
 }
 
+export type SinglePaymentBasis = 'WHOLE_MONTHS' | 'ACTUAL_DAYS';
+
 export interface DatedAprInput {
   advances: DatedCashFlow[];
   payments: DatedCashFlow[];
   prepaidFinanceChargeCents?: number;
   unitPeriod?: AprUnitPeriod | null;
   customPeriodLength?: number | null;
+  singlePaymentBasis?: SinglePaymentBasis | null;
 }
 
 export interface DatedAprReport {
@@ -2533,6 +2540,7 @@ export interface McaFactorLoanReport {
 }
 
 export type LeaseClassification = 'FINANCE' | 'OPERATING';
+export type LeasePaymentTiming = 'END_OF_PERIOD' | 'BEGINNING_OF_PERIOD';
 
 export interface LeaseScheduleInput {
   startDate: string;
@@ -2541,6 +2549,7 @@ export interface LeaseScheduleInput {
   discountRateBps?: number;
   discountRatePct?: number | null;
   classification?: LeaseClassification;
+  paymentTiming?: LeasePaymentTiming;
   initialDirectCostsMinorUnits?: number;
   prepaidLeaseMinorUnits?: number;
   leaseIncentivesMinorUnits?: number;
@@ -2564,6 +2573,7 @@ export interface LeasePeriodRow {
 
 export interface LeaseScheduleReport {
   classification: LeaseClassification;
+  paymentTiming: LeasePaymentTiming;
   currencyMinorUnits: number;
   initialLeaseLiabilityMinorUnits: number;
   initialRouAssetMinorUnits: number;

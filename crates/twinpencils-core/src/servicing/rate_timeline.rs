@@ -167,7 +167,10 @@ pub(crate) fn mob_accrue_across_rates_and_anchors(
             | DayCountConvention::ActualActual
             | DayCountConvention::Actual360
             | DayCountConvention::ThirtyActual
-    );
+    ) || (matches!(
+        convention,
+        DayCountConvention::Thirty360 | DayCountConvention::Thirty360Us
+    ) && whole_period_share.is_some_and(|(_, _, p_ppy)| p_ppy == 52 || p_ppy == 26));
     if let (true, Some((p_start, p_due, p_ppy))) = (uses_actual_share, whole_period_share) {
         let period_days = p_start.days_between(p_due);
         if period_days > 0 && p_ppy > 0 && from >= p_start && to <= p_due {
