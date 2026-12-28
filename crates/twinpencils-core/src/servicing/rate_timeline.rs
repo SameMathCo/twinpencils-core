@@ -139,11 +139,12 @@ impl EffectiveRateTimeline {
     }
 }
 
-/// Shared accrual helper for `MONTHLY_ON_BALANCE` (#211 Small #3, ADR 0007):
+/// Shared accrual helper for `MONTHLY_ON_BALANCE` (#211 Small #3, #237, #262, ADR 0007):
 /// When `whole_period_share == Some((p_start, p_due, period_ppy))` and the convention uses actual days
-/// (`ACTUAL_365`, `ACTUAL_ACTUAL`, `ACTUAL_360`, or `THIRTY_ACTUAL`), each sub-stretch `[a, b)` inside
-/// the whole standard period receives its exact day share of `1 / period_ppy`:
-/// `actual_days(a, b) / (actual_days(p_start, p_due) * period_ppy)`.
+/// (`ACTUAL_365`, `ACTUAL_ACTUAL`, `ACTUAL_360`, or `THIRTY_ACTUAL`), `THIRTY_360`/`THIRTY_360_US`
+/// on weekly/bi-weekly periods (`52`/`26`), or `ACTUAL_ACTUAL_ICMA` on semi-monthly periods (`24`),
+/// each sub-stretch `[a, b)` inside the whole standard period receives its exact day share of
+/// `1 / period_ppy`: `actual_days(a, b) / (actual_days(p_start, p_due) * period_ppy)`.
 /// Otherwise delegates directly to `accrue_across_rates_and_anchors`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn mob_accrue_across_rates_and_anchors(
@@ -170,7 +171,9 @@ pub(crate) fn mob_accrue_across_rates_and_anchors(
     ) || (matches!(
         convention,
         DayCountConvention::Thirty360 | DayCountConvention::Thirty360Us
-    ) && whole_period_share.is_some_and(|(_, _, p_ppy)| p_ppy == 52 || p_ppy == 26));
+    ) && whole_period_share.is_some_and(|(_, _, p_ppy)| p_ppy == 52 || p_ppy == 26))
+        || (convention == DayCountConvention::ActualActualIcma
+            && whole_period_share.is_some_and(|(_, _, p_ppy)| p_ppy == 24));
     if let (true, Some((p_start, p_due, p_ppy))) = (uses_actual_share, whole_period_share) {
         let period_days = p_start.days_between(p_due);
         if period_days > 0 && p_ppy > 0 && from >= p_start && to <= p_due {

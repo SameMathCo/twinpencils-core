@@ -1,6 +1,6 @@
 # TwinPencils Core — Java 22+ FFM SDK (In-Repo, Unpublished)
 
-Zero-runtime-dependency Java 22+ Foreign Function & Memory (`java.lang.foreign`) bindings for the hardened `twinpencils-ffi` C ABI (`v1`), exposing all **43** `twinpencils-core` `v0.21.0` APIs plus ABI metadata helpers.
+Zero-runtime-dependency Java 22+ Foreign Function & Memory (`java.lang.foreign`) bindings for the hardened `twinpencils-ffi` C ABI (`v1`), exposing all **43** `twinpencils-core` `v0.22.0` APIs plus ABI metadata helpers.
 
 > **Status:** In-repo and CI-verified; **not published to Maven Central**.
 

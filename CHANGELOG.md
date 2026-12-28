@@ -4,6 +4,25 @@ All notable changes to `twinpencils-core`, `twinpencils-wasm`, `twinpencils-cli`
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.22.0] - 2026-12-28
+
+### Behavioral & Numeric Changes (Before vs. After per #95)
+
+| Area | Example Input | Prior (`v0.21.0`) Behavior | `v0.22.0` Behavior | Issue |
+| --- | --- | --- | --- | --- |
+| Pre-maturity Rule `L-1` handoff (`DSI`/`MOB`) | `$1,000 @ 12%`, 2m, `$1,010` contract payment, `90%` rule, `$950` paid `2026-02-01`, cut `2026-02-28` vs uninterrupted `2026-05-01` | Uninterrupted: `$61.80` payoff, `$0` fees, `0` DPD; resumed from Feb 28: `$76.80` payoff, `$15` fee, `61` DPD | Added optional `ServicingOpeningUnpaidBill.originalTotalDueCents` preserving the pre-partial-payment Rule `L-1` threshold base across handoffs and `ProofCertificateV1`; all pre-/post-maturity cuts match uninterrupted (`$61.80`, `$0` fees, `0` DPD) | #259 |
+| `DSI` February `MODIFY` anchor before forward refund | Start `2026-01-30`, `$1,000 @ 12%`, `30/360`, `$100` paid `2026-01-30`, `MODIFY` `2026-02-02` (`firstDueDate: 2026-02-28`), `$0.01` refund `2026-02-28` | `28` days / `$8.40` interest / `$908.41` payoff (`+61¢` jump on `1¢` refund) | Unified `sync_modify_anchor_schedule` (covering `THIRTY_360`, `THIRTY_360_US`, and `ACTUAL_ACTUAL_ICMA`) and `sync_frequency_anchors_up_to` across both `engine_dsi` refund paths: `26` days / `$7.80` interest / `$907.81` payoff (passes `SEED=2026122821 N=20`) | #260 |
+| `replayFeeLedger` final-obligation late-fee guard | `$1,200.02 @ 0%`, 3m, 3 on-time payments of `$400.01` (last bill `$400.00`), late fee `2026-04-07` | Permitted `$15` late fee because applied `$400.00 < $400.01` regular payment | Tracks on-time debt clearance (`debt_cleared_date <= cutoff` and per-period `cleared_debt`) plus `period_opening_debt` for `anti_pyramiding`: blocks late fee on exact payoff, extra cash, and split on-time payoff while allowing short or late-after-grace payoffs | #261 |
+| `MONTHLY_ON_BALANCE` split semi-monthly `ICMA` period | `$10,000 @ 12%`, `SEMI_MONTHLY` `[8, 23]`, `ACTUAL_ACTUAL_ICMA`, `BY_DAYS`, `$1` paid `2025-05-29` | Payoff `$10,050.60` (`+60¢` above `$10,050.00` no-payment payoff — Law 4 violation) | Extended ADR `0007` whole-period day share (`1 / period_ppy`) to `ACTUAL_ACTUAL_ICMA` semi-monthly (`24/yr`): payoff drops to `$10,049.00` across all 15 dates May 24–Jun 7 (passes `SEED=2026122822 N=20`) | #262 |
+| `evaluateDsiThreeView` maturity-day receipt sweep | `$1,200 @ 12%`, 3m, `30/360`, `$408.02` vs `$408.03` on `2026-04-01` | `$408.02`: `$28.56` total interest; `$408.03`: `$44.28` with `-30` days | Replaced `last_pay_anchor` tracking with monotonic `consumed_through` + `accrue_window` using actual dated balances: all 201 cents `$407.03`–`$409.03` yield `$36.00`, non-negative days, and `$1,200` principal | #263 |
+| Zero-principal post-maturity handoff with unpaid interest | `$1,000 @ 12%`, 1m, principal-first waterfall, `$1,000`–`$1,009.99` paid `2026-02-01`, resumed `2026-02-02` | Rejected with `principalCents must be 1..100000000000000` | Allows `principalCents: 0` when `opening` has `principalCents == 0` and zero remaining principal across all `unpaidBills` (fresh zero-principal originations and mismatched openings remain rejected) | #264 |
+| `explainLoanDifferences` `principalOnly` carry | `$1,000 @ 12%`, `DSI`, `$1` `principalOnly` + `$100` `principalOnly` (`$1` vs `$10` interest reported) | False positive `PRINCIPAL_ONLY_IGNORED` on `$1`, missed on `$10` | Carries full `unpaid_int + accrued` on `principalOnly` steps, passes `principal_only` to every hypothesis probe, ranks `PRINCIPAL_ONLY_IGNORED` with `count_later_matches`, and tightens `INTEREST_CAPITALIZED` | #265 |
+
+### Added
+- **Self-discovered `AMORTIZED` post-maturity multi-payment & refund fix (`engine_amort.rs`, seed `202612313`):** Extracted `spread_amort_np_payment_onto_due_bills` and wired subsequent `amort_post_near_payoff` payments onto due open bills so `billAllocations`, `paidPrincipalCents`, `daysPastDue`, and final-bill `totalDueCents` stay conserved; extracted `apply_post_maturity_amort_refund_to_bills` across both forward-refund sites to cap added principal by unbilled running principal (`running_loan_principal - open_bill_prin`).
+- **`ServicingOpeningUnpaidBill.originalTotalDueCents?: number` (`#259`):** Additive optional field preserving the original Rule `L-1` threshold base across handoffs.
+- **Tests & Docs:** Added `crates/twinpencils-core/tests/integration/issues_259_to_265_suite.rs`, Law 4 semi-monthly ICMA check in `scripts/ci/laws-on-every-event.test.mjs`, and updated ADR `0007`, `docs/CALCULATION_SPEC.md`, and `packages/twinpencils-core/index.d.ts`.
+
 ## [0.21.0] - 2026-12-28
 
 ### Behavioral & Numeric Changes (Before vs. After per #95)

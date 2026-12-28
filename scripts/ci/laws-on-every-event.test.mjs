@@ -690,3 +690,22 @@ test('Zero-tolerance early-ending schedule keeps past-due bill delinquent with l
   }
   assert.deepEqual(wrong, []);
 });
+
+test('Semi-monthly ICMA MONTHLY_ON_BALANCE BY_DAYS obeys Law 4 ($1 payment lowers payoff, #262)', () => {
+  const base = {
+    id: 'SM262', name: 'SM262', principalCents: 1000000, annualRatePct: 12, startDate: '2025-05-23',
+    snapshotDate: '2025-06-08', termMonths: 12, convention: 'ACTUAL_ACTUAL_ICMA',
+    roundingMode: 'ROUND_HALF_UP', allocationStrategy: 'FIFO', paymentFrequency: 'SEMI_MONTHLY',
+    dueDays: [8, 23], billingModel: 'MONTHLY_ON_BALANCE', earlyPaymentWindowDays: 0, partialMonths: 'BY_DAYS',
+  };
+  const noPay = tp.evaluateServicingLoan({ ...base, deposits: [] }).summary.payoffQuoteCents;
+  const wrong = [];
+  for (let d = 1; d <= 15; d++) {
+    const effectiveDate = 23 + d <= 31
+      ? `2025-05-${String(23 + d).padStart(2, '0')}`
+      : `2025-06-${String(23 + d - 31).padStart(2, '0')}`;
+    const paid = tp.evaluateServicingLoan({ ...base, deposits: [{ id: 'p', effectiveDate, amountCents: 100 }] }).summary.payoffQuoteCents;
+    if (paid >= noPay) wrong.push(`${effectiveDate}: paid=${paid} >= noPay=${noPay}`);
+  }
+  assert.deepEqual(wrong, []);
+});

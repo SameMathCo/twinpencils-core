@@ -497,13 +497,18 @@ pub(super) fn prepare_loan<'a>(
         .as_ref()
         .is_some_and(|op| op.payments_left == 0 && op.next_due_date.trim().is_empty())
         && input.term_extension_months == 0;
-    let is_settled_opening = is_zero_term_opening
-        && input
-            .opening
-            .as_ref()
-            .is_some_and(|op| op.principal_cents == 0 && op.unpaid_bills.is_empty());
+    let is_zero_principal_opening = input.opening.as_ref().is_some_and(|op| {
+        op.principal_cents == 0
+            && op.unpaid_bills.iter().all(|ub| {
+                match (ub.remaining_principal_cents, ub.remaining_interest_cents) {
+                    (Some(rp), _) => rp == 0,
+                    (None, Some(ri)) => ri >= ub.remaining_cents,
+                    (None, None) => ub.remaining_cents == 0,
+                }
+            })
+    });
     if !(0..=MAX_MONETARY_CENTS).contains(&input.principal_cents)
-        || (input.principal_cents == 0 && !is_settled_opening)
+        || (input.principal_cents == 0 && !is_zero_principal_opening)
     {
         return Err(format!("principalCents must be 1..{}", MAX_MONETARY_CENTS));
     }
@@ -795,6 +800,11 @@ pub(super) fn prepare_loan<'a>(
             if let Some(rp) = ub.remaining_principal_cents {
                 if !(0..=ub.remaining_cents).contains(&rp) {
                     return Err("opening.unpaidBills remainingPrincipalCents out of range".into());
+                }
+            }
+            if let Some(orig) = ub.original_total_due_cents {
+                if orig < ub.remaining_cents || orig > MAX_MONETARY_CENTS {
+                    return Err("opening.unpaidBills originalTotalDueCents out of range".into());
                 }
             }
             if let Some(ri) = ub.remaining_interest_cents {
@@ -1512,7 +1522,7 @@ pub(super) fn prepare_loan<'a>(
     // Skip computing TILA when `include` omits `TILA` and `MARKDOWN_EXPLANATION` (#90)!
     let need_tila = wants_section(ServicingReportSection::Tila)
         || wants_section(ServicingReportSection::Markdown);
-    let tila = if need_tila && total_terms > 0 {
+    let tila = if need_tila && total_terms > 0 && input.principal_cents > 0 {
         // Collect planned future advances disclosed at consummation (#145 Missing #6).
         let mut planned_advs: Vec<(Ymd, i64)> = Vec::new();
         for bm in &input.balance_modifications {

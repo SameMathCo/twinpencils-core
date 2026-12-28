@@ -544,7 +544,9 @@ fn run_single_pass(
     let mut accrued_up_to_period: u32 = 0;
     let mut period_tender_paid: HashMap<u32, i64> = HashMap::new();
     let mut period_prior_fees_siphoned: HashMap<u32, i64> = HashMap::new();
-    let mut period_qualifying_payments: HashMap<u32, Vec<(Ymd, i64)>> = HashMap::new();
+    let mut period_qualifying_payments: HashMap<u32, Vec<(Ymd, i64, bool)>> = HashMap::new();
+    let mut period_opening_debt: HashMap<u32, i64> = HashMap::new();
+    let mut debt_cleared_date: Option<Ymd> = None;
 
     let mut steps: Vec<FeeLedgerStep> = Vec::new();
 
@@ -628,7 +630,7 @@ fn run_single_pass(
             | FeeLedgerEvent::InterestAdjust { period, .. } => *period,
         };
         if ev_period > 1 {
-            let _ = accrue_through(
+            let newly = accrue_through(
                 ev_period - 1,
                 &mut accrued_up_to_period,
                 principal_cents,
@@ -638,6 +640,9 @@ fn run_single_pass(
                 ev.sequence(),
                 Some(ev.id()),
             )?;
+            if newly > 0 {
+                debt_cleared_date = None;
+            }
         }
         let opening_principal = principal_cents;
         match ev {
@@ -733,12 +738,19 @@ fn run_single_pass(
                             .get(period)
                             .map(|list| {
                                 list.iter()
-                                    .filter(|(pd, _)| *pd <= cutoff)
-                                    .map(|(_, amt)| *amt)
+                                    .filter(|(pd, _, _)| *pd <= cutoff)
+                                    .map(|(_, amt, _)| *amt)
                                     .fold(0i64, i64::saturating_add)
                             })
                             .unwrap_or(0);
-                        if qualifying_on_time >= regular_payment_cents {
+                        let cleared_on_time = period_qualifying_payments
+                            .get(period)
+                            .is_some_and(|list| {
+                                list.iter()
+                                    .any(|&(pd, _, cleared)| pd <= cutoff && cleared)
+                            })
+                            || debt_cleared_date.is_some_and(|d| d <= cutoff);
+                        if qualifying_on_time >= regular_payment_cents || cleared_on_time {
                             return Err(fail_value(
                                 "RULE_VIOLATION",
                                 "GRACE_PERIOD_ACTIVE",
@@ -758,7 +770,11 @@ fn run_single_pass(
                 if rule.anti_pyramiding == Some(true) {
                     let paid_tender = *period_tender_paid.get(period).unwrap_or(&0);
                     let siphoned = *period_prior_fees_siphoned.get(period).unwrap_or(&0);
-                    if paid_tender >= regular_payment_cents && siphoned > 0 {
+                    let req = period_opening_debt
+                        .get(period)
+                        .copied()
+                        .map_or(regular_payment_cents, |d| regular_payment_cents.min(d));
+                    if req > 0 && paid_tender >= req && siphoned > 0 {
                         return Err(fail_value(
                             "RULE_VIOLATION",
                             "FEE_PYRAMIDING",
@@ -844,6 +860,9 @@ fn run_single_pass(
                         ));
                     }
                     principal_cents = next_p;
+                    if principal_cents > 0 {
+                        debt_cleared_date = None;
+                    }
                 }
 
                 let inst = FeeInstance {
@@ -915,6 +934,13 @@ fn run_single_pass(
                     at,
                     Some(id),
                 )?;
+                if accrued_now > 0 {
+                    debt_cleared_date = None;
+                }
+                if !period_opening_debt.contains_key(period) {
+                    let open_debt = principal_cents.saturating_add(unpaid_interest_cents);
+                    period_opening_debt.insert(*period, open_debt);
+                }
 
                 let mut cash_rem = *amount_cents;
                 let mut alloc_int = 0i64;
@@ -1002,11 +1028,17 @@ fn run_single_pass(
                 let eff_ymd = Ymd::parse(effective_date).unwrap();
                 let qualifying_amt =
                     checked_add_ev(alloc_int, alloc_prin, at, Some(id), "qualifyingPaymentCents")?;
-                if qualifying_amt > 0 {
+                let cleared_debt = principal_cents == 0 && unpaid_interest_cents == 0;
+                if cleared_debt {
+                    debt_cleared_date = debt_cleared_date.or(Some(eff_ymd));
+                } else {
+                    debt_cleared_date = None;
+                }
+                if qualifying_amt > 0 || cleared_debt {
                     period_qualifying_payments
                         .entry(*period)
                         .or_default()
-                        .push((eff_ymd, qualifying_amt));
+                        .push((eff_ymd, qualifying_amt, cleared_debt));
                 }
 
                 let scheduled_principal = opening_principal
@@ -1291,6 +1323,11 @@ fn run_single_pass(
                     ));
                 }
                 principal_cents = next_p;
+                if principal_cents == 0 && unpaid_interest_cents == 0 {
+                    debt_cleared_date = debt_cleared_date.or_else(|| Ymd::parse(effective_date));
+                } else {
+                    debt_cleared_date = None;
+                }
                 steps.push(FeeLedgerStep {
                     sequence: at,
                     event_id: id.clone(),

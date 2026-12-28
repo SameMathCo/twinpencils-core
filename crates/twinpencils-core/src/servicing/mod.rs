@@ -58,7 +58,7 @@ pub(crate) use self::engine::{
     evaluate_servicing_loan_post_snapshot_replay,
 };
 pub(crate) use self::helpers::{
-    bill_delinquency_limit_cents, calc_origination_fee_rebate, cash_to_catch_up,
+    bill_delinquency_limit_cents, bill_pct_rule_base, calc_origination_fee_rebate, cash_to_catch_up,
     cash_to_clear_principal, fees_only, payment_order, pct_rule_status_remaining,
     solve_level_payment_on_dates, split_period_mods,
 };

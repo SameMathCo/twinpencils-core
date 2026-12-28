@@ -981,6 +981,10 @@ pub struct ServicingOpeningUnpaidBill {
     /// Preserves mid-life handoff continuity without forgiving `remainingCents`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delinquency_satisfied: Option<bool>,
+    /// Original scheduled `totalDueCents` of this bill before partial payment (or Rule L-1 tolerance
+    /// base for a woken `$0.00` maturity bill), preserved across handoffs (#259).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_total_due_cents: Option<i64>,
 }
 
 /// Mid-life onboarding state (and closing handoff snapshot emitted on every report, #35, #52, #57, #69).

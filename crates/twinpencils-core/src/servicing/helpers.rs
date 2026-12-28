@@ -99,6 +99,24 @@ pub(crate) fn bill_delinquency_limit_cents(
     }
 }
 
+/// Returns the original contractual `totalDueCents` used as the Rule `L-1` percentage threshold
+/// base, preserving the pre-partial-payment base across mid-life handoffs (#259).
+pub(crate) fn bill_pct_rule_base(
+    bill: &ServicingBill,
+    opening: Option<&ServicingOpeningState>,
+) -> i64 {
+    opening
+        .and_then(|op| {
+            op.unpaid_bills
+                .iter()
+                .find(|ub| ub.due_date == bill.due_date)
+                .and_then(|ub| ub.original_total_due_cents)
+        })
+        .unwrap_or(bill.total_due_cents)
+        .max(bill.total_due_cents)
+        .max(0)
+}
+
 /// Rule `L-1` (90% rule, 65 FR 36903): what each bill still needs for days-past-due and late-fee checks
 /// when a single payment of at least `pct_bps` of a bill counts as a full payment.
 /// Walks deposits in deterministic `(effective_date, deposit_id)` order and fills bills in due order;
@@ -117,7 +135,7 @@ pub(crate) fn pct_rule_status_remaining(
     let pmi = post_maturity_interest_cents.max(0);
     let last_base = last_nz.map(|li| {
         base_last_total_due
-            .unwrap_or_else(|| bills[li].total_due_cents.max(0).saturating_sub(pmi))
+            .unwrap_or_else(|| bill_pct_rule_base(&bills[li], opening).saturating_sub(pmi))
             .max(0)
     });
     let mut order: Vec<(String, String)> = Vec::new();
@@ -143,6 +161,7 @@ pub(crate) fn pct_rule_status_remaining(
                 return 0;
             }
             let full = b.total_due_cents.max(0);
+            let tol_base = bill_pct_rule_base(b, opening);
             let slice_sum = b
                 .payments
                 .iter()
@@ -153,7 +172,7 @@ pub(crate) fn pct_rule_status_remaining(
                 .saturating_sub(slice_sum)
                 .max(0);
             let init = full.saturating_sub(non_slice).max(0);
-            let tol = bill_delinquency_limit_cents(0, Some(pct_bps), full);
+            let tol = bill_delinquency_limit_cents(0, Some(pct_bps), tol_base);
             if non_slice > 0 && init <= tol {
                 0
             } else {
@@ -174,7 +193,7 @@ pub(crate) fn pct_rule_status_remaining(
             let full = if Some(k) == last_nz {
                 last_base.unwrap_or(0)
             } else {
-                bills[k].total_due_cents.max(0)
+                bill_pct_rule_base(&bills[k], opening)
             };
             let tol = bill_delinquency_limit_cents(0, Some(pct_bps), full);
             let eff_need = if Some(k) == last_nz {

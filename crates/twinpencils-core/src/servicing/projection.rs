@@ -27,7 +27,7 @@ pub(super) fn classify_bills_and_payoff(
     let pmi_now = ctx.post_maturity_interest_cents.max(0);
     let last_nz_idx_init = state.bills.iter().rposition(|b| b.total_due_cents > 0);
     let last_bill_orig_total_due: Option<i64> =
-        last_nz_idx_init.map(|i| state.bills[i].total_due_cents);
+        last_nz_idx_init.map(|i| bill_pct_rule_base(&state.bills[i], ctx.input.opening.as_ref()));
 
     if ctx.input.billing_model == BillingModel::Amortized
         && ctx.input.waterfall_scope == Some(WaterfallScope::AllDueBills)
@@ -69,7 +69,11 @@ pub(super) fn classify_bills_and_payoff(
                     > super::helpers::bill_delinquency_limit_cents(
                         ctx.input.delinquency_threshold_cents,
                         ctx.input.delinquency_threshold_pct_bps,
-                        inst_due,
+                        if ctx.input.delinquency_threshold_pct_bps.is_some() {
+                            bill_pct_rule_base(b, ctx.input.opening.as_ref())
+                        } else {
+                            inst_due
+                        },
                     )
             {
                 let dpd = days_between_convention(eff_due_ymd, ctx.snapshot, DayCountConvention::ActualActual).max(0);
@@ -146,7 +150,11 @@ pub(super) fn classify_bills_and_payoff(
                     > super::helpers::bill_delinquency_limit_cents(
                         ctx.input.delinquency_threshold_cents,
                         ctx.input.delinquency_threshold_pct_bps,
-                        b.total_due_cents,
+                        if ctx.input.delinquency_threshold_pct_bps.is_some() {
+                            bill_pct_rule_base(b, ctx.input.opening.as_ref())
+                        } else {
+                            b.total_due_cents
+                        },
                     )
             {
                 let dpd = days_between_convention(eff_due_ymd, ctx.snapshot, DayCountConvention::ActualActual).max(0);
@@ -771,9 +779,18 @@ pub(super) fn classify_bills_and_payoff(
                         extra_total,
                         "totalScheduledInterestCents",
                     )?;
-                    // #245 Q5 / ADR 0016: When the term's last bill was originally $0.00 (early-ending
-                    // schedule), judge Rule L-1 tolerance against the last non-zero bill's total due.
-                    let base_last_total = if orig_last_total > 0 {
+                    // #245 Q5 / ADR 0016 & #259: When the term's last bill was originally $0.00
+                    // (early-ending schedule), judge Rule L-1 tolerance against the last non-zero
+                    // bill's original total due (preserved across handoffs via `originalTotalDueCents`).
+                    let opening_last_orig = ctx.input.opening.as_ref().and_then(|op| {
+                        op.unpaid_bills
+                            .iter()
+                            .find(|ub| ub.due_date == state.bills[last_idx].due_date)
+                            .and_then(|ub| ub.original_total_due_cents)
+                    });
+                    let base_last_total = if let Some(orig) = opening_last_orig {
+                        orig.max(orig_last_total)
+                    } else if orig_last_total > 0 {
                         orig_last_total
                     } else {
                         last_bill_orig_total_due.unwrap_or(orig_last_total)

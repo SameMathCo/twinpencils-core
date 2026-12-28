@@ -43,15 +43,16 @@ pub(super) fn build_closing_handoff(
                 // Neither part can be more than what is still due on the bill, or the next `opening` refuses this snapshot (#158).
                 let interest = (b.scheduled_interest_cents - b.paid_interest_cents).clamp(0, b.remaining_due_cents);
                 let principal = (b.scheduled_principal_cents - b.paid_principal_cents).clamp(0, b.remaining_due_cents - interest);
-                let bill_total_for_limit = if Some(i) == last_nz {
-                    cls.last_bill_orig_total_due.unwrap_or(b.total_due_cents)
+                let orig_base = if Some(i) == last_nz {
+                    cls.last_bill_orig_total_due
+                        .unwrap_or_else(|| bill_pct_rule_base(b, ctx.input.opening.as_ref()))
                 } else {
-                    b.total_due_cents
+                    bill_pct_rule_base(b, ctx.input.opening.as_ref())
                 };
                 let delinq_limit = bill_delinquency_limit_cents(
                     ctx.input.delinquency_threshold_cents,
                     ctx.input.delinquency_threshold_pct_bps,
-                    bill_total_for_limit,
+                    orig_base,
                 );
                 let delinquency_satisfied = if let Some(s) = pct_status.as_ref() {
                     (s.get(i).copied().unwrap_or(b.remaining_due_cents) <= delinq_limit)
@@ -84,6 +85,8 @@ pub(super) fn build_closing_handoff(
                         .filter(|&day| day > due)
                         .map(|day| day.to_iso()),
                     delinquency_satisfied,
+                    original_total_due_cents: (orig_base > b.remaining_due_cents)
+                        .then_some(orig_base),
                 }
             })
             .collect()

@@ -46,6 +46,7 @@ mod issues_235_to_238_suite;
 mod issues_240_241_suite;
 mod issues_243_to_246_suite;
 mod issues_249_to_257_suite;
+mod issues_259_to_265_suite;
 mod issues_23_to_40_suite;
 mod issues_47_to_60_suite;
 mod issues_65_to_78_suite;
