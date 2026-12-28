@@ -7,13 +7,6 @@ use crate::rounding::{round_rational, RoundingMode};
 use crate::{checked_add_i64, checked_sub_i64, i128_to_i64_checked};
 use std::collections::{HashMap, HashSet};
 
-/// Unified post-payoff reopening rule across DSI, MONTHLY_ON_BALANCE, and AMORTIZED
-/// (#147 Example A, #145 Small #16/#17/#18/#19):
-/// 1. Consolidates any payment slices spilled onto bills strictly after the settlement bill back onto `own_idx`.
-/// 2. Collapses interim bills with `bi > own_idx && due <= reopen_d` to `$0.00` (`PAID`).
-/// 3. Rebuilds open bills strictly after `reopen_d` from `reopen_prin`/`reopen_int` (`openingBalanceCents = 0`
-///    and `balanceModCents = reopen_prin` for `balanceModifications`, or `openingBalanceCents = reopen_prin`
-///    for `#147` cash refunds), ensuring the reopened balance is billed on the very next scheduled bill.
 /// A paid-off loan that a refund opened again. The next refund goes on with it as long as nothing else happens in between (#279).
 #[derive(Clone, Copy)]
 pub(super) struct RefundChain {
@@ -25,6 +18,13 @@ pub(super) struct RefundChain {
     pub(super) interest: i64,
 }
 
+/// Unified post-payoff reopening rule across DSI, MONTHLY_ON_BALANCE, and AMORTIZED
+/// (#147 Example A, #145 Small #16/#17/#18/#19):
+/// 1. Consolidates any payment slices spilled onto bills strictly after the settlement bill back onto `own_idx`.
+/// 2. Collapses interim bills with `bi > own_idx && due <= reopen_d` to `$0.00` (`PAID`).
+/// 3. Rebuilds open bills strictly after `reopen_d` from `reopen_prin`/`reopen_int` (`openingBalanceCents = 0`
+///    and `balanceModCents = reopen_prin` for `balanceModifications`, or `openingBalanceCents = reopen_prin`
+///    for `#147` cash refunds), ensuring the reopened balance is billed on the very next scheduled bill.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn rebuild_reopened_bills_after_payoff(
     settled_on: Ymd,
