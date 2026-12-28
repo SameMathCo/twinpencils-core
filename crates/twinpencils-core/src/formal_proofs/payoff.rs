@@ -3346,7 +3346,23 @@ pub(super) fn verify_payoff_invariant(
                     inside = 0;
                     cb
                 } else {
-                    rem_prin_raw.saturating_add(future_prepaid_prin)
+                    // #245 Q1 / ADR 0016: Match `helpers.rs`: while an unpaid $0.00 tail bill remains
+                    // ahead of `snapshot` and due bills already cover all remaining principal, do not
+                    // accrue phantom stub interest before `maturityDate` (term's last due date).
+                    let due_unpaid_prin: i64 = report.bills[..next_bill_idx.min(report.bills.len())]
+                        .iter()
+                        .map(|db| (db.scheduled_principal_cents - db.paid_principal_cents).max(0))
+                        .sum();
+                    let all_prin_on_due_bills = report
+                        .bills
+                        .get(next_bill_idx)
+                        .is_some_and(|b| b.opening_balance_cents == 0 && b.scheduled_principal_cents == 0)
+                        && due_unpaid_prin >= rem_prin_raw;
+                    if all_prin_on_due_bills {
+                        0
+                    } else {
+                        rem_prin_raw.saturating_add(future_prepaid_prin)
+                    }
                 }
             } else {
                 0

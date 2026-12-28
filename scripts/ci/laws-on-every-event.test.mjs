@@ -230,7 +230,7 @@ const LAWS = {
       + (x.loan.lateFeeRule?.applyToLoan ? (rep?.lateFees ?? []).filter(f => f.feeDate === day).reduce((s, f) => s + f.chargedFeeCents, 0) : 0)
       - (x.loan.changes ?? []).filter(c => c.type === 'FORGIVE' && c.effectiveDate === day).reduce((s, c) => s + c.principalCents, 0) - x.extra.filter(p => p.effectiveDate === day).reduce((s, p) => s + p.amountCents, 0);
     const waivedAgreed = day => (x.loan.changes ?? []).some(c => c.type === 'SKIP' && c.interest === 'WAIVED' && c.effectiveDate === day);
-    const monthly = x.loan.billingModel === 'MONTHLY_ON_BALANCE', rate = Math.max(x.loan.annualRatePct, ...(x.loan.changes ?? []).map(c => c.annualRatePct ?? 0));
+    const monthly = x.loan.billingModel === 'MONTHLY_ON_BALANCE', rate = Math.max(x.loan.annualRatePct, ...(x.loan.changes ?? []).map(c => c.annualRatePct ?? 0), ...(x.loan.rateOverrides ?? []).map(r => r.annualRatePct ?? (r.annualRateBps != null ? r.annualRateBps / 100 : 0)));
     let beforeRep = seen({ ...x.loan, deposits: byDay([...deposits, ...x.extra.filter(p => !deposits.includes(p))].filter(p => p.effectiveDate <= from)) }, from);
     let before = beforeRep.summary;
     for (let k = 1; k <= 45; k++) {
@@ -599,6 +599,93 @@ test('After maturity with nothing paid, days past due rise by 1/day (or stay 0 w
       if (after.summary.remainingPrincipalCents > tolLimit && after.highlights.daysPastDue === 0) {
         wrong.push(`${billingModel} ${tol.label}: owed ${after.summary.remainingPrincipalCents} > tol ${tolLimit} after maturity yet dpd=0`);
       }
+    }
+  }
+  // #243, #244, #245, #246: early-ending schedule maturityDate, zero-tolerance past-due & post-maturity refund-above-extra.
+  for (const billingModel of MODELS) {
+    const base = {
+      id: 'EE', name: 'EE', startDate: '2027-01-01', firstDueDate: '2027-02-01',
+      principalCents: 100000, annualRatePct: 12, termMonths: 12, billingModel,
+      convention: 'ACTUAL_365', roundingMode: 'ROUND_HALF_UP', allocationStrategy: 'FIFO',
+      paymentOverrides: Array.from({ length: 12 }, (_, i) => ({ period: i + 1, paymentCents: 13000 })),
+    };
+    const paid8 = ['2027-02-01', '2027-03-01', '2027-04-01', '2027-05-01', '2027-06-01', '2027-07-01', '2027-08-01', '2027-09-01']
+      .map((effectiveDate, i) => ({ id: `P${i}`, effectiveDate, amountCents: 13000 }));
+    const r = seen({ ...base, deposits: paid8 }, '2028-01-15');
+    if (r.summary.maturityDate !== '2028-01-01') {
+      wrong.push(`${billingModel} early-ending: maturityDate=${r.summary.maturityDate} != 2028-01-01`);
+    }
+    const last = r.bills[r.bills.length - 1];
+    if (last.remainingDueCents > 0 && (last.daysPastDue !== 14 || r.summary.totalPastDueCents !== r.summary.payoffQuoteCents)) {
+      wrong.push(`${billingModel} early-ending #246: last dpd=${last.daysPastDue}, pd=${r.summary.totalPastDueCents}, po=${r.summary.payoffQuoteCents}`);
+    }
+    const cert = tp.certifyServicingLoan({ ...base, snapshotDate: '2028-01-15', deposits: paid8 });
+    if (cert.status !== 'CERTIFIED' || cert.closureChecked !== true) {
+      wrong.push(`${billingModel} early-ending: cert=${cert.status}, closureChecked=${cert.closureChecked}`);
+    }
+    // #244: post-maturity refund 20¢ above extra keeps bills exact and advances DPD by 1/day from refund date.
+    const po = seen({ ...base, deposits: paid8 }, '2028-02-15');
+    const payAmt = po.summary.payoffQuoteCents + 10000;
+    const paidOff = [...paid8, { id: 'PAY', effectiveDate: '2028-02-15', amountCents: payAmt,
+      refunds: [{ id: 'RF', effectiveDate: '2028-03-16', amountCents: 10020 }] }];
+    const refRep = seen({ ...base, deposits: paidOff }, '2028-06-30');
+    if (refRep.bills.some(b => b.totalDueCents - b.totalPaidCents !== b.remainingDueCents)) {
+      wrong.push(`${billingModel} #244 refund: bill arithmetic mismatch`);
+    }
+    if (refRep.highlights.daysPastDue !== 106) {
+      wrong.push(`${billingModel} #244 refund: expected dpd=106, got ${refRep.highlights.daysPastDue}`);
+    }
+  }
+  assert.deepEqual(wrong, []);
+});
+
+test('$1.00-inside-payment and same-day split match on DSI, AMORTIZED, and MOB BY_DAYS (#241/#243)', () => {
+  const wrong = [];
+  const configs = [
+    { billingModel: 'DAILY_SIMPLE_INTEREST', extra: {} },
+    { billingModel: 'AMORTIZED', extra: {} },
+    { billingModel: 'MONTHLY_ON_BALANCE', extra: { partialMonths: 'BY_DAYS' } },
+  ];
+  for (const cfg of configs) {
+    const base = {
+      id: 'SP', name: 'SP', startDate: '2027-01-01', firstDueDate: '2027-02-01',
+      principalCents: 100000, annualRatePct: 12, termMonths: 12, billingModel: cfg.billingModel,
+      convention: 'ACTUAL_365', roundingMode: 'ROUND_HALF_UP', allocationStrategy: 'FIFO',
+      ...cfg.extra,
+    };
+    const one = seen({ ...base, deposits: [{ id: 'A', effectiveDate: '2027-02-01', amountCents: 20000 }] }, '2027-03-01');
+    const two = seen({ ...base, deposits: [
+      { id: 'A', effectiveDate: '2027-02-01', amountCents: 100 },
+      { id: 'B', effectiveDate: '2027-02-01', amountCents: 19900 },
+    ] }, '2027-03-01');
+    if (one.summary.payoffQuoteCents !== two.summary.payoffQuoteCents) {
+      wrong.push(`${cfg.billingModel}: 1-pay po=${one.summary.payoffQuoteCents} != split po=${two.summary.payoffQuoteCents}`);
+    }
+    const less = seen({ ...base, deposits: [{ id: 'A', effectiveDate: '2027-02-01', amountCents: 19900 }] }, '2027-03-01');
+    if (one.summary.payoffQuoteCents >= less.summary.payoffQuoteCents) {
+      wrong.push(`${cfg.billingModel}: $1.00 more raised payoff (${one.summary.payoffQuoteCents} >= ${less.summary.payoffQuoteCents})`);
+    }
+  }
+  assert.deepEqual(wrong, []);
+});
+
+test('Zero-tolerance early-ending schedule keeps past-due bill delinquent with late fee (#246)', () => {
+  const wrong = [];
+  for (const billingModel of ['DAILY_SIMPLE_INTEREST', 'MONTHLY_ON_BALANCE']) {
+    const base = {
+      id: 'Z246', name: 'Z246', startDate: '2027-01-01', firstDueDate: '2027-02-01',
+      principalCents: 100000, annualRatePct: 12, termMonths: 12, billingModel,
+      convention: 'ACTUAL_365', roundingMode: 'ROUND_HALF_UP', allocationStrategy: 'FIFO',
+      paymentOverrides: Array.from({ length: 12 }, (_, i) => ({ period: i + 1, paymentCents: 13000 })),
+      lateFeeRule: { graceDays: 10, calculation: { mode: 'FLAT_CENTS', flatCents: 1500 } },
+      deposits: ['2027-02-01', '2027-03-01', '2027-04-01', '2027-05-01', '2027-06-01', '2027-07-01', '2027-08-01', '2027-09-01']
+        .map((effectiveDate, i) => ({ id: `P${i}`, effectiveDate, amountCents: 13000 })),
+    };
+    const rep = seen(base, '2028-01-15');
+    const last = rep.bills[rep.bills.length - 1];
+    const fee = rep.lateFees.find(f => f.dueDate === '2028-01-01');
+    if (last.status !== 'PAST_DUE' || last.daysPastDue !== 14 || rep.summary.totalPastDueCents !== rep.summary.payoffQuoteCents || fee?.expectedFeeCents !== 1500) {
+      wrong.push(`${billingModel}: status=${last.status}, dpd=${last.daysPastDue}, pd=${rep.summary.totalPastDueCents}, po=${rep.summary.payoffQuoteCents}, fee=${fee?.expectedFeeCents}`);
     }
   }
   assert.deepEqual(wrong, []);

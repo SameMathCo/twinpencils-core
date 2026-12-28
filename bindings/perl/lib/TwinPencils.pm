@@ -11,7 +11,7 @@ use JSON::PP ();
 
 croak "TwinPencils Perl FFI requires a 64-bit Perl" unless $Config{ptrsize} == 8;
 
-our $VERSION = '0.19.0';
+our $VERSION = '0.20.0';
 use constant {
     EXPECTED_ABI_VERSION      => 1,
     STATUS_OK                 => 0,

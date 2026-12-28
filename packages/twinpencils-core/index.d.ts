@@ -1591,6 +1591,8 @@ export interface ServicingSummary {
   lateFeeCreditCents: number;
   /** Principal balance that daily payoff interest accrues on as of `snapshotDate` (#238). */
   payoffAccrualPrincipalCents: number;
+  /** Canonical maturity date: the term's last scheduled due date (`bill_dates.last()`, ISO `YYYY-MM-DD`, #245, ADR 0016). */
+  maturityDate?: string | null;
 }
 
 /**
@@ -1702,6 +1704,8 @@ export interface ProofCertificateV1 {
   warningCount: number;
   /** Sub-checks that were skipped or fell back to identity checks (empty `[]` when all independent checks ran, #117). */
   skippedChecks: string[];
+  /** True when the independent `open_bills_closure_replay` check ran (#245 Item 4, ADR 0016). */
+  closureChecked: boolean;
   coreVersion: string;
   invariants: FormalInvariantCheck[];
   engines: ProofEngineCapability[];

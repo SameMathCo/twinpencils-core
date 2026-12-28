@@ -355,6 +355,10 @@ assertObjectMatchesFields(servOut.depositTraces[0], ifaces.DepositAllocationTrac
 assertObjectMatchesFields(servOut.depositTraces[0].billAllocations[0], ifaces.DepositBillAllocation.fields, 'evaluateServicingLoan.depositTraces[0].billAllocations[0]');
 assert.equal(typeof servOut.summary.lateFeeCreditCents, 'number');
 assert.equal(typeof servOut.summary.payoffAccrualPrincipalCents, 'number');
+assert.ok(
+  servOut.summary.maturityDate === null || servOut.summary.maturityDate === undefined || typeof servOut.summary.maturityDate === 'string',
+  'ServicingSummary.maturityDate must be string | null | undefined',
+);
 assert.equal(typeof servOut.bills[0].lateFeeCreditCents, 'number');
 const servAsked = core.evaluateServicingLoan({
   ...servIn,
@@ -419,6 +423,7 @@ testedFunctions.add('generatePayoffSchedule');
 const certOut = core.certifyServicingLoan(servIn);
 assertObjectMatchesFields(certOut, ifaces.ProofCertificateV1.fields, 'certifyServicingLoan');
 assert.ok(Array.isArray(certOut.skippedChecks), 'ProofCertificateV1.skippedChecks must be an array');
+assert.equal(typeof certOut.closureChecked, 'boolean', 'ProofCertificateV1.closureChecked must be boolean');
 assertObjectMatchesFields(certOut.invariants[0], ifaces.FormalInvariantCheck.fields, 'certifyServicingLoan.invariants[0]');
 assertObjectMatchesFields(certOut.engines[0], ifaces.ProofEngineCapability.fields, 'certifyServicingLoan.engines[0]');
 testedFunctions.add('certifyServicingLoan');

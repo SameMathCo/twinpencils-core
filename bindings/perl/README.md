@@ -1,6 +1,6 @@
 # TwinPencils Core — Perl SDK (In-Repo, Unpublished)
 
-Perl `FFI::Platypus` bindings for `twinpencils-ffi` ABI v1 (via the portable pointer-ABI dispatcher `twinpencils_call_json` + `twinpencils_result_clear`), exposing all **43** `twinpencils-core` `v0.19.0` APIs plus metadata. Zero custom XS.
+Perl `FFI::Platypus` bindings for `twinpencils-ffi` ABI v1 (via the portable pointer-ABI dispatcher `twinpencils_call_json` + `twinpencils_result_clear`), exposing all **43** `twinpencils-core` `v0.20.0` APIs plus metadata. Zero custom XS.
 
 > **Status:** In-repo and CI-verified; **not published to CPAN**.
 

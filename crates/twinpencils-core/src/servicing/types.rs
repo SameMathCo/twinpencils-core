@@ -1634,6 +1634,11 @@ pub struct ServicingSummary {
     /// after extra principal payments). Zero when paid in full or cancelled.
     #[serde(default)]
     pub payoff_accrual_principal_cents: i64,
+    /// Canonical maturity date of the loan: the term's last scheduled due date (`bill_dates.last()`,
+    /// ADR 0016). Shared across `maturedBalanceCents`, `post_maturity_interest_cents`,
+    /// `ProofCertificateV1`, and CI laws. `None` only when the loan has no bills.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maturity_date: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

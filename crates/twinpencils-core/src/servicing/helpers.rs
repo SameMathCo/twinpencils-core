@@ -205,11 +205,21 @@ pub(crate) fn pct_rule_status_remaining(
         let owed_at_mat = raw_owed.saturating_sub(pmi).max(0);
         let tol = bill_delinquency_limit_cents(0, Some(pct_bps), last_base.unwrap_or(0));
         let opening_sat = opening.is_some_and(|op| {
-            op.unpaid_bills.iter().any(|ub| {
-                ub.due_date == bills[last].due_date
-                    && ub.delinquency_satisfied == Some(true)
-                    && owed_at_mat <= ub.remaining_cents.max(0)
-            })
+            let last_sat = op.unpaid_bills.iter().any(|ub| {
+                ub.due_date == bills[last].due_date && ub.delinquency_satisfied == Some(true)
+            });
+            let all_sat = !op.unpaid_bills.is_empty()
+                && op
+                    .unpaid_bills
+                    .iter()
+                    .all(|ub| ub.delinquency_satisfied == Some(true));
+            let sat_sum: i64 = op
+                .unpaid_bills
+                .iter()
+                .filter(|ub| ub.delinquency_satisfied == Some(true))
+                .map(|ub| ub.remaining_cents.max(0))
+                .fold(0i64, i64::saturating_add);
+            last_sat && all_sat && owed_at_mat <= sat_sum
         });
         if !opening_sat && owed_at_mat > tol {
             rem[last] = rem[last].max(bills[last].remaining_due_cents.max(0));

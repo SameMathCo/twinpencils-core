@@ -62,6 +62,9 @@ pub struct ProofCertificateV1 {
     /// Independent verification checks skipped for this loan (empty when all ran) (#117).
     #[serde(default)]
     pub skipped_checks: Vec<String>,
+    /// True iff the open-bills closure replay executed (or the loan is already paid in full) (#245).
+    #[serde(default)]
+    pub closure_checked: bool,
     pub core_version: String,
     pub invariants: Vec<FormalInvariantCheck>,
     pub engines: Vec<ProofEngineCapability>,

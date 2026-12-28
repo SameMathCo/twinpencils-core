@@ -8,7 +8,7 @@ require "thread"
 # Zero-dependency Ruby bindings for libtwinpencils_ffi (ABI v1) using stdlib Fiddle
 # and the portable pointer-ABI dispatcher (`twinpencils_call_json` / `twinpencils_result_clear`).
 module TwinPencils
-  VERSION = "0.19.0"
+  VERSION = "0.20.0"
   EXPECTED_ABI_VERSION = 1
 
   STATUS_OK = 0
