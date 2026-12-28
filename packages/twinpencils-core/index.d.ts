@@ -1545,6 +1545,8 @@ export interface ServicingHighlights {
   hasPreBillDays: boolean;
   accrualSuspended: boolean;
   isCanceled: boolean;
+  /** Payoff balance owed when open, non-canceled, and strictly past the last non-zero due date (`0` otherwise, #241). */
+  maturedBalanceCents: number;
 }
 
 export interface ServicingSummary {
@@ -2001,6 +2003,11 @@ export interface DatedCashFlow {
   amountCents: number;
 }
 
+/**
+ * Single-payment APR unit-period basis per Reg Z Appendix J `(b)(5)(vi)`.
+ * `'ACTUAL_DAYS'` uses `365 / actual_days` for terms under one year; terms of one year or more
+ * always follow `(b)(5)(v)` (`months / 12` for whole leftover months, `days / 365` otherwise).
+ */
 export type SinglePaymentBasis = 'WHOLE_MONTHS' | 'ACTUAL_DAYS';
 
 export interface DatedAprInput {

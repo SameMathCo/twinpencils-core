@@ -191,15 +191,51 @@ pub fn verify_servicing_report_invariants(
             sum_bill_late_fee_credit, s.late_fee_credit_cents
         );
     }
-    // #161 & #236: Verify delinquencyThresholdCents / delinquencyThresholdPctBps & highlights DPD consistency on open loans.
+    // #161, #236, #240 & #241: Verify delinquencyThresholdCents / delinquencyThresholdPctBps,
+    // maturedBalanceCents, post-maturity non-forgiveness, and highlights DPD consistency.
+    if bill_conservation_ok {
+        let last_nz_all = report.bills.iter().rposition(|b| b.total_due_cents > 0);
+        let snap_d_opt = Ymd::parse(&input.snapshot_date);
+        let last_due_opt = last_nz_all.and_then(|i| Ymd::parse(&report.bills[i].due_date));
+        let expected_matured = if !report.highlights.is_paid_in_full
+            && !report.highlights.is_canceled
+            && s.payoff_quote_cents > 0
+            && matches!((last_due_opt, snap_d_opt), (Some(ld), Some(sd)) if ld < sd)
+        {
+            s.payoff_quote_cents
+        } else {
+            0
+        };
+        if report.highlights.matured_balance_cents != expected_matured {
+            bill_conservation_ok = false;
+            bill_fail_detail = format!(
+                "highlights.maturedBalanceCents ({}¢) != expected ({}¢).",
+                report.highlights.matured_balance_cents, expected_matured
+            );
+        }
+    }
     if bill_conservation_ok && !report.highlights.is_paid_in_full && !report.bills.is_empty() {
         let is_all_due_amort = input.billing_model == BillingModel::Amortized
             && input.waterfall_scope == Some(crate::servicing::WaterfallScope::AllDueBills);
-        let pct_rem = input
-            .delinquency_threshold_pct_bps
-            .map(|p| crate::servicing::pct_rule_status_remaining(&report.bills, p, input.opening.as_ref()));
+        let last_nz = report.bills.iter().rposition(|b| b.total_due_cents > 0);
+        let snap_d_opt = Ymd::parse(&input.snapshot_date);
+        let pct_rem = input.delinquency_threshold_pct_bps.map(|p| {
+            crate::servicing::pct_rule_status_remaining(&report.bills, p, input.opening.as_ref(), 0, None)
+        });
         if !is_all_due_amort || pct_rem.is_some() {
             for (i, b) in report.bills.iter().enumerate() {
+                // Skip reverse check on last_nz past maturity for DSI/MOB where post-maturity
+                // interest inflates b.total_due_cents above the contractual due-date total (#241.1).
+                let due_d_opt = Ymd::parse(&b.due_date);
+                if Some(i) == last_nz
+                    && matches!(
+                        input.billing_model,
+                        BillingModel::DailySimpleInterest | BillingModel::MonthlyOnBalance
+                    )
+                    && matches!((due_d_opt, snap_d_opt), (Some(dd), Some(sd)) if dd < sd)
+                {
+                    continue;
+                }
                 let delinq_limit = crate::servicing::bill_delinquency_limit_cents(
                     input.delinquency_threshold_cents,
                     input.delinquency_threshold_pct_bps,
@@ -218,6 +254,50 @@ pub fn verify_servicing_report_invariants(
                         b.bill_no, eff_rem, b.remaining_due_cents, delinq_limit, b.days_past_due, b.status
                     );
                     break;
+                }
+            }
+        }
+        // #240 Post-maturity non-forgiveness law: an open non-canceled loan strictly past its last
+        // non-zero due date whose principal (+ set-aside) exceeds the tolerance upper bound must
+        // show daysPastDue > 0 (unless reopened on snapshot_date itself).
+        if bill_conservation_ok && !report.highlights.is_canceled {
+            if let (Some(last_i), Some(snap_d)) = (last_nz, snap_d_opt) {
+                if let Some(last_due) = Ymd::parse(&report.bills[last_i].due_date) {
+                    if last_due < snap_d {
+                        let has_same_day_reopen = input.deposits.iter().any(|d| {
+                            d.returned_date
+                                .as_deref()
+                                .and_then(Ymd::parse)
+                                == Some(snap_d)
+                                || d.refunds.iter().any(|r| Ymd::parse(&r.effective_date) == Some(snap_d))
+                        }) || input.balance_modifications.iter().any(|bm| {
+                            bm.amount_cents > 0 && Ymd::parse(&bm.effective_date) == Some(snap_d)
+                        }) || input.opening.as_ref().is_some_and(|op| {
+                            op.unpaid_bills.iter().any(|ub| {
+                                ub.past_due_since.as_deref().and_then(Ymd::parse) == Some(snap_d)
+                            })
+                        });
+                        if !has_same_day_reopen {
+                            let prin_owed = s
+                                .remaining_principal_cents
+                                .saturating_add(s.set_aside_cents);
+                            let tol_upper = crate::servicing::bill_delinquency_limit_cents(
+                                input.delinquency_threshold_cents,
+                                input.delinquency_threshold_pct_bps,
+                                report.bills[last_i].total_due_cents,
+                            );
+                            if prin_owed > tol_upper
+                                && prin_owed > input.small_balance_cents
+                                && report.highlights.days_past_due == 0
+                            {
+                                bill_conservation_ok = false;
+                                bill_fail_detail = format!(
+                                    "Post-maturity non-forgiveness violated: principal+setAside ({}¢) > tolerance ({}¢) on {} after last due {}, yet daysPastDue=0.",
+                                    prin_owed, tol_upper, input.snapshot_date, report.bills[last_i].due_date
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }

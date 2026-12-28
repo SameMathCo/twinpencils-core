@@ -175,8 +175,9 @@ pub enum SinglePaymentBasis {
     /// For whole-month terms under one year, use `12 / months` (default).
     #[default]
     WholeMonths,
-    /// For terms under one year, always use `365 / actual_days`; for terms >= one year with
-    /// leftover months, use `rest_days / 365` fractional unit periods.
+    /// For terms under one year, always use `365 / actual_days`. Terms of one year or more follow
+    /// Appendix J `(b)(5)(v)` either way: leftover whole months are `months / 12`, other leftovers
+    /// `days / 365`.
     ActualDays,
 }
 
@@ -208,7 +209,9 @@ pub(crate) fn single_payment_unit_periods_with_basis(
         return (1, 0.0, per_year);
     }
     let years = months / 12;
-    if whole && (!use_actual_days || months % 12 == 0) {
+    // Appendix J (b)(5)(v)(A): past a year, leftover whole months are months / 12. The days option
+    // of (b)(5)(vi) applies only to terms under a year.
+    if whole {
         return (years as u32, (months % 12) as f64 / 12.0, 1.0);
     }
     let rest_days = start.days_between(back(years * 12)).max(0);

@@ -411,6 +411,15 @@ fn fuzz_commercial_facilities_mca_and_asc842_leases() {
                 .unwrap();
                 assert_eq!(lease.currency_minor_units, mu);
                 assert_eq!(lease.payment_timing, timing);
+                let sum_pmt: i64 = lease.periods.iter().map(|r| r.lease_payment_minor_units).sum();
+                assert_eq!(sum_pmt, lease.total_lease_payments_minor_units);
+                if timing == LeasePaymentTiming::BeginningOfPeriod && res > 0 {
+                    assert_eq!(lease.periods.len(), (term + 1) as usize);
+                    assert_eq!(lease.periods.last().unwrap().lease_payment_minor_units, res);
+                    assert_eq!(lease.periods[(term - 1) as usize].lease_payment_minor_units, pmt);
+                } else {
+                    assert_eq!(lease.periods.len(), term as usize);
+                }
                 assert_eq!(lease.periods.last().unwrap().closing_liability_minor_units, 0);
                 assert_eq!(lease.periods.last().unwrap().closing_rou_asset_minor_units, 0);
                 assert_eq!(lease.total_rou_amortization_minor_units, lease.initial_rou_asset_minor_units);

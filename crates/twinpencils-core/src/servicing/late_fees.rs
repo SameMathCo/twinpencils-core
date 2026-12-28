@@ -120,12 +120,18 @@ pub(super) fn flush_late_fee_cutoffs(
             hook.delinquency_threshold_pct_bps,
             item.bill_total_due,
         );
-        if rem_on_grace.min(status_remaining_of(
-            bills,
-            item.bill_idx,
-            hook.delinquency_threshold_pct_bps,
-            hook.opening,
-        )) <= delinq_limit
+        let has_later_nz = bills
+            .get(item.bill_idx + 1..)
+            .is_some_and(|tail| tail.iter().any(|b| b.total_due_cents > 0));
+        if has_later_nz
+            && rem_on_grace.min(status_remaining_of(
+                bills,
+                item.bill_idx,
+                hook.delinquency_threshold_pct_bps,
+                hook.opening,
+                0,
+                None,
+            )) <= delinq_limit
         {
             item.unpaid_after_grace = 0;
             item.expected_fee_cents = 0;
@@ -137,9 +143,6 @@ pub(super) fn flush_late_fee_cutoffs(
             .iter()
             .map(|b| b.remaining_due_cents)
             .fold(0i64, |acc, v| acc.saturating_add(v));
-        let has_later_nz = bills
-            .get(item.bill_idx + 1..)
-            .is_some_and(|tail| tail.iter().any(|b| b.total_due_cents > 0));
         let amort_ok = !is_amort
             || bills[due_end..]
                 .iter()
@@ -461,22 +464,34 @@ pub(super) fn evaluate_contract_late_fees(
                         input.delinquency_threshold_pct_bps,
                         item.bill_total_due,
                     );
-                    let status = probe_rep
+                    let last_nz_p = probe_rep.bills.iter().rposition(|pb| pb.total_due_cents > 0);
+                    let bill_idx_p = probe_rep
                         .bills
                         .iter()
-                        .position(|pb| pb.due_date == item.due_ymd.to_iso())
-                        .map_or(0, |i| {
+                        .position(|pb| pb.due_date == item.due_ymd.to_iso());
+                    let u = if bill_idx_p.is_some_and(|i| Some(i) == last_nz_p && item.last_grace > item.due_ymd)
+                    {
+                        if probe_rep.bills[bill_idx_p.unwrap()].days_past_due == 0 {
+                            0
+                        } else {
+                            raw_u
+                        }
+                    } else {
+                        let status = bill_idx_p.map_or(0, |i| {
                             status_remaining_of(
                                 &probe_rep.bills,
                                 i,
                                 input.delinquency_threshold_pct_bps,
                                 input.opening.as_ref(),
+                                0,
+                                None,
                             )
                         });
-                    let u = if raw_u.min(status) <= delinq_limit {
-                        0
-                    } else {
-                        raw_u
+                        if raw_u.min(status) <= delinq_limit {
+                            0
+                        } else {
+                            raw_u
+                        }
                     };
                     let exp = calc_late_fee_amount(
                         rule,
@@ -607,23 +622,34 @@ pub(super) fn evaluate_contract_late_fees(
                         input.delinquency_threshold_pct_bps,
                         b.total_due_cents,
                     );
-                    let status = rep
-                        .bills
-                        .iter()
-                        .position(|pb| pb.due_date == b.due_date)
-                        .map_or(0, |i| {
+                    let last_nz_r = rep.bills.iter().rposition(|pb| pb.total_due_cents > 0);
+                    let bill_idx_r = rep.bills.iter().position(|pb| pb.due_date == b.due_date);
+                    let b_due_ymd = Ymd::parse(&b.due_date);
+                    if bill_idx_r.is_some_and(|i| {
+                        Some(i) == last_nz_r && b_due_ymd.is_some_and(|bd| last_grace > bd)
+                    }) {
+                        Ok(if rep.bills[bill_idx_r.unwrap()].days_past_due == 0 {
+                            0
+                        } else {
+                            raw_u
+                        })
+                    } else {
+                        let status = bill_idx_r.map_or(0, |i| {
                             status_remaining_of(
                                 &rep.bills,
                                 i,
                                 input.delinquency_threshold_pct_bps,
                                 input.opening.as_ref(),
+                                0,
+                                None,
                             )
                         });
-                    Ok(if raw_u.min(status) <= delinq_limit {
-                        0
-                    } else {
-                        raw_u
-                    })
+                        Ok(if raw_u.min(status) <= delinq_limit {
+                            0
+                        } else {
+                            raw_u
+                        })
+                    }
                 };
                 let mut unpaid = unpaid_on_grace(&probe)?;
                 if unpaid == 0 {

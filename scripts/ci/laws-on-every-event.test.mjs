@@ -544,3 +544,62 @@ test('calculateDatedApr matches explicit MONTHLY across every start day of 2027 
   }
   assert.deepEqual(wrong, []);
 });
+
+test('After maturity with nothing paid, days past due rise by 1/day (or stay 0 within tolerance) and maturedBalanceCents tracks payoff (#240, #241)', () => {
+  const wrong = [];
+  const tols = [
+    { label: 'none', opts: {} },
+    { label: '$5', opts: { delinquencyThresholdCents: 500 } },
+    { label: '80%', opts: { delinquencyThresholdPctBps: 8000 } },
+    { label: '90%', opts: { delinquencyThresholdPctBps: 9000 } },
+    { label: '95%', opts: { delinquencyThresholdPctBps: 9500 } },
+  ];
+  for (const billingModel of MODELS) {
+    for (const tol of tols) {
+      const base = {
+        id: 'PM', name: 'PM', startDate: '2027-01-01', firstDueDate: '2027-02-01',
+        principalCents: 100000, annualRatePct: 12, termMonths: 12, billingModel,
+        convention: 'ACTUAL_365', roundingMode: 'ROUND_HALF_UP', allocationStrategy: 'FIFO',
+        ...tol.opts,
+      };
+      const sched = seen({ ...base, snapshotDate: '2027-02-01', deposits: [] }, '2027-02-01');
+      const pmt = sched.summary.regularPaymentCents;
+      const frac = tol.opts.delinquencyThresholdPctBps ? tol.opts.delinquencyThresholdPctBps / 10000 : 1;
+      const deposits = sched.bills.map((b, i) => ({
+        id: `d${String(i).padStart(2, '0')}`,
+        effectiveDate: b.dueDate,
+        amountCents: tol.label === '$5' ? (i < 11 ? pmt : Math.max(0, b.totalDueCents - 490)) : Math.ceil(b.totalDueCents * frac),
+      }));
+      const lastDue = sched.bills[sched.bills.length - 1].dueDate; // 2028-01-01
+      let prevDpd = null;
+      for (let off = -40; off <= 100; off++) {
+        const snap = plus(lastDue, off);
+        const rep = seen({ ...base, deposits: deposits.filter(d => d.effectiveDate <= snap) }, snap);
+        const dpd = rep.highlights.daysPastDue;
+        const wantMat = (!rep.highlights.isPaidInFull && !rep.highlights.isCanceled && rep.summary.payoffQuoteCents > 0 && lastDue < snap)
+          ? rep.summary.payoffQuoteCents
+          : 0;
+        if (rep.highlights.maturedBalanceCents !== wantMat) {
+          wrong.push(`${billingModel} ${tol.label} ${snap}: maturedBalanceCents=${rep.highlights.maturedBalanceCents} != ${wantMat}`);
+          break;
+        }
+        if (off > 0 && prevDpd !== null) {
+          if (!(dpd === prevDpd + 1 || (dpd === 0 && prevDpd === 0))) {
+            wrong.push(`${billingModel} ${tol.label} ${snap}: dpd jumped ${prevDpd} -> ${dpd}`);
+            break;
+          }
+        }
+        prevDpd = dpd;
+      }
+      const after = seen({ ...base, deposits }, plus(lastDue, 31));
+      const lastBill = after.bills[after.bills.length - 1];
+      const tolLimit = tol.opts.delinquencyThresholdPctBps
+        ? Math.floor(lastBill.totalDueCents * (10000 - tol.opts.delinquencyThresholdPctBps) / 10000)
+        : (tol.opts.delinquencyThresholdCents ?? 0);
+      if (after.summary.remainingPrincipalCents > tolLimit && after.highlights.daysPastDue === 0) {
+        wrong.push(`${billingModel} ${tol.label}: owed ${after.summary.remainingPrincipalCents} > tol ${tolLimit} after maturity yet dpd=0`);
+      }
+    }
+  }
+  assert.deepEqual(wrong, []);
+});

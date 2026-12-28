@@ -567,7 +567,13 @@ pub(super) fn open_for_late_days(
             .collect()
     };
     if let Some(pct_bps) = loan.delinquency_threshold_pct_bps {
-        let pct_rem = super::helpers::pct_rule_status_remaining(bills, pct_bps, loan.opening.as_ref());
+        let pct_rem = super::helpers::pct_rule_status_remaining(
+            bills,
+            pct_bps,
+            loan.opening.as_ref(),
+            0,
+            None,
+        );
         base.into_iter()
             .zip(pct_rem)
             .map(|(r, p)| r.min(p))

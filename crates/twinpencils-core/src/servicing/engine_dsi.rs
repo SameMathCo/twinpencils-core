@@ -2305,6 +2305,50 @@ pub(super) fn run_dsi_engine(
             **out_slot = Some(pr_days);
         }
     }
+    let last_nz_due_dsi = bills
+        .iter()
+        .zip(bill_dates.iter())
+        .rev()
+        .find(|(b, _)| b.total_due_cents > 0)
+        .map(|(_, &(_, d))| d);
+    let cursor_before_adv = dsi_cursor;
+    let ui_before_adv = dsi_unpaid_interest;
+    let ui_at_last_due = if let Some(ld) = last_nz_due_dsi {
+        if ld < snapshot && cursor_before_adv < ld && dsi_principal > 0 {
+            let mut p = dsi_principal;
+            let mut ui = dsi_unpaid_interest;
+            let mut ae = dsi_at_end_deferred_int;
+            let mut ae_rel = dsi_at_end_released;
+            let mut cur = dsi_cursor;
+            let mut bm = dsi_bal_mod_idx;
+            let mut wbp = dsi_wbp_state.clone();
+            let mut sc = dsi_stretch_carry;
+            let mut tl = dsi_prin_timeline.clone();
+            let mut scratch_reopens = Vec::new();
+            let mut scratch_lines = Vec::new();
+            advance_dsi_to(
+                &mut scratch_reopens,
+                sched,
+                ld,
+                &mut p,
+                &mut ui,
+                &mut ae,
+                &mut ae_rel,
+                &mut cur,
+                &mut bm,
+                &mut wbp,
+                &mut sc,
+                &bill_dates,
+                &mut tl,
+                &mut scratch_lines,
+            )?;
+            Some(ui)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     if snapshot >= dsi_cursor {
         advance_dsi_to(&mut bal_mod_reopens_dsi, sched, 
             snapshot,
@@ -2320,6 +2364,16 @@ pub(super) fn run_dsi_engine(
             &mut dsi_prin_timeline,
             &mut accrual_lines,
         )?;
+    }
+    if let Some(ld) = last_nz_due_dsi {
+        if ld < snapshot {
+            let base_ui = if cursor_before_adv >= ld {
+                ui_before_adv
+            } else {
+                ui_at_last_due.unwrap_or(dsi_unpaid_interest)
+            };
+            run.post_maturity_interest_cents = dsi_unpaid_interest.saturating_sub(base_ui).max(0);
+        }
     }
     apply_int_adjs_up_to(
         snapshot,

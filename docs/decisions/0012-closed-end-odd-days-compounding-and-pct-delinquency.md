@@ -43,3 +43,13 @@ Additionally, Canadian mortgages and commercial notes require explicit intra-per
   - `DAILY` compounding with `ACTUAL_ACTUAL` or `THIRTY_ACTUAL` splits across calendar year boundaries (year-9999 safe).
   - `ignoreLeapDay: true` on `THIRTY_ACTUAL` uses a 365-day denominator and reports `leapDaysIgnored`.
   - `calculatePrecomputedRebate` (`ACTUARIAL`) rejects missing/zero rate when `totalPrecomputedInterestCents > 0` (even when `elapsedMonths == totalMonths`) and emits `ACTUARIAL_RATE_DOES_NOT_MATCH_PRECOMPUTED_INTEREST` when implied interest deviates beyond `totalMonths` cents.
+
+## Updates in `v0.19.0` (`#240`, `#241`)
+
+- **Post-maturity Rule `L-1` & fixed-dollar tolerance (`#240`, `#241.1`):**
+  - While the loan runs, a payment of at least `pct_bps` clears an installment for status checks and passes any shortfall forward to a later bill. The **last non-zero bill** has no later bill: it can count as satisfied only while what the loan owed at maturity (excluding post-maturity interest growth) is within that bill's contractual due-date tolerance. Otherwise it is past due from the last due date, late fees assess on the last bill once past grace, hand-overs do not set `delinquencySatisfied: true`, and `summary.totalPastDueCents` includes all earlier tolerated unpaid shortfalls (`#241` Q4, while keeping earlier satisfied bills at `0` DPD).
+  - Both percentage (`delinquencyThresholdPctBps`) and fixed-dollar (`delinquencyThresholdCents`) tolerances are judged against the last bill as it stood on its due date, preventing post-maturity interest accrual from causing sudden DPD jumps with no payment in between.
+  - `highlights.maturedBalanceCents` reports `payoffQuoteCents` whenever an open, non-canceled loan is strictly past its last non-zero due date (`0` otherwise), so servicers can still find matured loans kept at `0` DPD by a tolerance.
+  - `ProofCertificateV1` enforces both `maturedBalanceCents` accuracy and the post-maturity non-forgiveness law (still strictly 7 invariants).
+- **Single-payment Appendix J `(b)(5)(v)(A)` basis past one year (`#241.2`):**
+  - `singlePaymentBasis: 'ACTUAL_DAYS'` applies `(b)(5)(vi)` (`365 / actual_days`) strictly to terms under one year; terms of one year or more always follow `(b)(5)(v)` (`months / 12` for whole leftover months, `days / 365` otherwise).

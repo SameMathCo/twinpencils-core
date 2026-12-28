@@ -3629,6 +3629,15 @@ pub(super) fn run_mob_engine(
             }
             mob_closing_stub_interest = stub;
             dsi_unpaid_interest = checked_add_i64(dsi_unpaid_interest, stub, "mobPayoffStubCents")?;
+            let last_nz_due_mob = bills
+                .iter()
+                .zip(bill_dates.iter())
+                .rev()
+                .find(|(b, _)| b.total_due_cents > 0)
+                .map(|(_, &(_, d))| d);
+            if last_nz_due_mob.is_some_and(|ld| ld < snapshot) {
+                run.post_maturity_interest_cents = mob_closing_stub_interest.max(0);
+            }
         } else if input.credit_unused_days_on_payoff && snapshot < mob_last_assessed_date {
             let credit = compute_mob_partial_stub(mob_sm_pair, sched, 
                 snapshot,

@@ -24,6 +24,11 @@ pub(super) fn classify_bills_and_payoff(
     let mut last_satisfied_bill_no = None;
     let mut next_upcoming_due_date = None;
 
+    let pmi_now = ctx.post_maturity_interest_cents.max(0);
+    let last_nz_idx_init = state.bills.iter().rposition(|b| b.total_due_cents > 0);
+    let last_bill_orig_total_due: Option<i64> =
+        last_nz_idx_init.map(|i| state.bills[i].total_due_cents);
+
     if ctx.input.billing_model == BillingModel::Amortized
         && ctx.input.waterfall_scope == Some(WaterfallScope::AllDueBills)
         && !amort.amort_paid_off
@@ -31,10 +36,15 @@ pub(super) fn classify_bills_and_payoff(
         // #181: Under ALL_DUE_BILLS (Loan B3), track installment delinquency from the cash on due
         // bills in due order; what a later bill already received does not make a due bill less late.
         let open = open_for_late_days(ctx.input, state.bills, ctx.bill_dates, ctx.snapshot);
-        let pct_status = ctx
-            .input
-            .delinquency_threshold_pct_bps
-            .map(|p| super::helpers::pct_rule_status_remaining(state.bills, p, ctx.input.opening.as_ref()));
+        let pct_status = ctx.input.delinquency_threshold_pct_bps.map(|p| {
+            super::helpers::pct_rule_status_remaining(
+                state.bills,
+                p,
+                ctx.input.opening.as_ref(),
+                pmi_now,
+                last_bill_orig_total_due,
+            )
+        });
         for (bi, (b, &(open_ymd, due_ymd))) in state.bills.iter_mut().zip(ctx.bill_dates.iter()).enumerate() {
             let eff_due_ymd = ctx.bill_reopen_due_floor
                 .get(bi)
@@ -88,24 +98,42 @@ pub(super) fn classify_bills_and_payoff(
             }
         }
     } else {
-        let pct_status = ctx
-            .input
-            .delinquency_threshold_pct_bps
-            .map(|p| super::helpers::pct_rule_status_remaining(state.bills, p, ctx.input.opening.as_ref()));
+        let pct_status = ctx.input.delinquency_threshold_pct_bps.map(|p| {
+            super::helpers::pct_rule_status_remaining(
+                state.bills,
+                p,
+                ctx.input.opening.as_ref(),
+                pmi_now,
+                last_bill_orig_total_due,
+            )
+        });
         for (bi, (b, &(open_ymd, due_ymd))) in state.bills.iter_mut().zip(ctx.bill_dates.iter()).enumerate() {
             let eff_due_ymd = ctx.bill_reopen_due_floor
                 .get(bi)
                 .and_then(|o| *o)
                 .map_or(due_ymd, |fl| due_ymd.max(fl));
             b.split_payment = b.payments.len() > 1;
-            let status_rem = pct_status
-                .as_ref()
-                .map_or(b.remaining_due_cents, |s| {
-                    s.get(bi)
-                        .copied()
-                        .unwrap_or(b.remaining_due_cents)
-                        .min(b.remaining_due_cents)
+            let opening_sat_cents = ctx.input.delinquency_threshold_pct_bps.is_none()
+                && ctx.input.delinquency_threshold_cents > 0
+                && Some(bi) == last_nz_idx_init
+                && ctx.input.opening.as_ref().is_some_and(|op| {
+                    let owed_ex_pmi = b.remaining_due_cents.max(0).saturating_sub(pmi_now);
+                    op.unpaid_bills.iter().any(|ub| {
+                        ub.due_date == b.due_date
+                            && ub.delinquency_satisfied == Some(true)
+                            && owed_ex_pmi <= ub.remaining_cents.max(0)
+                    })
                 });
+            let status_rem = if let Some(s) = pct_status.as_ref() {
+                s.get(bi)
+                    .copied()
+                    .unwrap_or(b.remaining_due_cents)
+                    .min(b.remaining_due_cents)
+            } else if opening_sat_cents {
+                0
+            } else {
+                b.remaining_due_cents
+            };
             if b.remaining_due_cents == 0 {
                 b.status = "PAID".into();
                 // Issue #29: skip empty $0 trailing bills when counting `billsPaid` and `lastSatisfiedBillNo`
@@ -715,6 +743,7 @@ pub(super) fn classify_bills_and_payoff(
                 let extra_total = (mat_payoff_ex_fees - sum_unpaid_bill_total).max(0);
                 if extra_total > 0 && !state.bills.is_empty() {
                     let last_idx = state.bills.len() - 1;
+                    let orig_last_total = state.bills[last_idx].total_due_cents;
                     let was_paid;
                     let was_delinquent;
                     {
@@ -742,21 +771,39 @@ pub(super) fn classify_bills_and_payoff(
                         extra_total,
                         "totalScheduledInterestCents",
                     )?;
-                    let eff_rem = super::helpers::status_remaining_of(
-                        state.bills,
-                        last_idx,
-                        ctx.input.delinquency_threshold_pct_bps,
-                        ctx.input.opening.as_ref(),
-                    );
-                    let last_bill = &mut state.bills[last_idx];
-                    if last_due < ctx.snapshot
-                        && eff_rem
-                            > super::helpers::bill_delinquency_limit_cents(
-                                ctx.input.delinquency_threshold_cents,
+                    let (eff_rem, delinq_limit) = if ctx.input.delinquency_threshold_pct_bps.is_some() {
+                        (
+                            super::helpers::status_remaining_of(
+                                state.bills,
+                                last_idx,
                                 ctx.input.delinquency_threshold_pct_bps,
-                                last_bill.total_due_cents,
-                            )
-                    {
+                                ctx.input.opening.as_ref(),
+                                pmi_now,
+                                Some(orig_last_total),
+                            ),
+                            super::helpers::bill_delinquency_limit_cents(
+                                0,
+                                ctx.input.delinquency_threshold_pct_bps,
+                                orig_last_total,
+                            ),
+                        )
+                    } else {
+                        let raw_owed_last = state.bills[last_idx].remaining_due_cents.max(0);
+                        let owed_ex_pmi = raw_owed_last.saturating_sub(pmi_now).max(0);
+                        let opening_sat = ctx.input.opening.as_ref().is_some_and(|op| {
+                            op.unpaid_bills.iter().any(|ub| {
+                                ub.due_date == state.bills[last_idx].due_date
+                                    && ub.delinquency_satisfied == Some(true)
+                                    && owed_ex_pmi <= ub.remaining_cents.max(0)
+                            })
+                        });
+                        (
+                            if opening_sat { 0 } else { owed_ex_pmi },
+                            ctx.input.delinquency_threshold_cents,
+                        )
+                    };
+                    let last_bill = &mut state.bills[last_idx];
+                    if last_due < ctx.snapshot && eff_rem > delinq_limit {
                         let dpd = days_between_convention(
                             last_due,
                             ctx.snapshot,
@@ -813,6 +860,24 @@ pub(super) fn classify_bills_and_payoff(
         }
     }
 
+    // #241 Q4: After the last due date, when the last non-zero bill is past due, include earlier
+    // tolerated unpaid shortfalls in `totalPastDueCents` without changing their 0 DPD / late fees.
+    if !is_paid_in_full && ctx.input.billing_model == BillingModel::Amortized {
+        if let Some(last_idx) = state.bills.iter().rposition(|b| b.total_due_cents > 0) {
+            if ctx.bill_dates[last_idx].1 < ctx.snapshot && state.bills[last_idx].days_past_due > 0 {
+                for bill in state.bills.iter().take(last_idx) {
+                    if bill.days_past_due == 0 && bill.remaining_due_cents > 0 {
+                        total_past_due_cents = checked_add_i64(
+                            total_past_due_cents,
+                            bill.remaining_due_cents,
+                            "totalPastDueCents",
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+
     // Issue #67: Past due can NEVER exceed what the borrower owes to pay off the entire loan!
     if !is_paid_in_full {
         total_past_due_cents = total_past_due_cents.min(payoff_quote_cents);
@@ -843,6 +908,7 @@ pub(super) fn classify_bills_and_payoff(
         total_paid_fees,
         total_scheduled_interest_cents,
         total_scheduled_fees_cents,
+        last_bill_orig_total_due,
     })
 }
 
@@ -2517,6 +2583,21 @@ pub(super) fn build_forecast_and_summary(
     }
 
     let has_applied_modify = !ctx.modifications_records.is_empty();
+    let last_nz_due_hl = state.bills
+        .iter()
+        .zip(ctx.bill_dates.iter())
+        .rev()
+        .find(|(b, _)| b.total_due_cents > 0)
+        .map(|(_, &(_, d))| d);
+    let matured_balance_cents = if !cls.is_paid_in_full
+        && ctx.cancel_date_as_of.is_none()
+        && cls.payoff_quote_cents > 0
+        && last_nz_due_hl.is_some_and(|ld| ld < ctx.snapshot)
+    {
+        cls.payoff_quote_cents
+    } else {
+        0
+    };
     let highlights = ServicingHighlights {
         billing_model: ctx.input.billing_model,
         allocation_strategy: ctx.input.allocation_strategy,
@@ -2549,6 +2630,7 @@ pub(super) fn build_forecast_and_summary(
         has_pre_bill_days: ctx.input.pre_bill_days > 0,
         accrual_suspended: ctx.accrual_suspended_as_of_snapshot,
         is_canceled: ctx.cancel_date_as_of.is_some(),
+        matured_balance_cents,
     };
 
     let total_paid_cents = checked_add_i64(

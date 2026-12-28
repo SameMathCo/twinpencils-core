@@ -405,6 +405,32 @@ def verify_commercial_oracles() -> None:
             assert lease_due["periods"][-1]["closingLiabilityMinorUnits"] == 0
             assert lease_due["periods"][-1]["closingRouAssetMinorUnits"] == 0
 
+            # #241.3: BEGINNING_OF_PERIOD with residual places residual settlement on start + termMonths
+            res_amt = 200_000
+            lease_res = tp.evaluate_lease_schedule({
+                "startDate": "2027-01-01", "termMonths": 12,
+                "monthlyLeasePaymentMinorUnits": pmt, "discountRateBps": disc_bps,
+                "classification": cls, "paymentTiming": "BEGINNING_OF_PERIOD",
+                "guaranteedResidualMinorUnits": res_amt, "currencyMinorUnits": mu,
+            })
+            assert len(lease_res["periods"]) == 13
+            assert lease_res["periods"][11]["dueDate"] == "2027-12-01"
+            assert lease_res["periods"][11]["leasePaymentMinorUnits"] == pmt
+            assert lease_res["periods"][12]["dueDate"] == "2028-01-01"
+            assert lease_res["periods"][12]["leasePaymentMinorUnits"] == res_amt
+            assert lease_res["periods"][12]["closingLiabilityMinorUnits"] == 0
+            assert lease_res["periods"][12]["closingRouAssetMinorUnits"] == 0
+
+    # #241.2: Appendix J (b)(5)(v)(A) singlePaymentBasis >= 1 year whole months
+    for pay, want in (("2028-07-15", 12.7882), ("2028-12-15", 9.9603), ("2029-10-15", 6.8388)):
+        for basis in ("WHOLE_MONTHS", "ACTUAL_DAYS"):
+            r_apr = tp.calculate_dated_apr({
+                "advances": [{"date": "2027-01-15", "amountCents": 1_000_000}],
+                "payments": [{"date": pay, "amountCents": 1_200_000}],
+                "singlePaymentBasis": basis,
+            })
+            assert abs(r_apr["annualPercentageRatePct"] - want) < 0.00005, (pay, basis, r_apr)
+
 
 def main() -> None:
     app_j_count = verify_appendix_j_all_21()

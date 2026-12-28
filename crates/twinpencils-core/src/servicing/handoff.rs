@@ -22,10 +22,17 @@ pub(super) fn build_closing_handoff(
     let closing_unpaid_bills: Vec<ServicingOpeningUnpaidBill> = if cls.is_paid_in_full {
         Vec::new()
     } else {
-        let pct_status = ctx
-            .input
-            .delinquency_threshold_pct_bps
-            .map(|p| pct_rule_status_remaining(state.bills, p, ctx.input.opening.as_ref()));
+        let last_nz = state.bills.iter().rposition(|b| b.total_due_cents > 0);
+        let pmi = ctx.post_maturity_interest_cents.max(0);
+        let pct_status = ctx.input.delinquency_threshold_pct_bps.map(|p| {
+            pct_rule_status_remaining(
+                state.bills,
+                p,
+                ctx.input.opening.as_ref(),
+                pmi,
+                cls.last_bill_orig_total_due,
+            )
+        });
         state.bills
             .iter()
             .zip(ctx.bill_dates.iter())
@@ -36,15 +43,36 @@ pub(super) fn build_closing_handoff(
                 // Neither part can be more than what is still due on the bill, or the next `opening` refuses this snapshot (#158).
                 let interest = (b.scheduled_interest_cents - b.paid_interest_cents).clamp(0, b.remaining_due_cents);
                 let principal = (b.scheduled_principal_cents - b.paid_principal_cents).clamp(0, b.remaining_due_cents - interest);
+                let bill_total_for_limit = if Some(i) == last_nz {
+                    cls.last_bill_orig_total_due.unwrap_or(b.total_due_cents)
+                } else {
+                    b.total_due_cents
+                };
                 let delinq_limit = bill_delinquency_limit_cents(
                     ctx.input.delinquency_threshold_cents,
                     ctx.input.delinquency_threshold_pct_bps,
-                    b.total_due_cents,
+                    bill_total_for_limit,
                 );
-                let delinquency_satisfied = pct_status.as_ref().and_then(|s| {
+                let delinquency_satisfied = if let Some(s) = pct_status.as_ref() {
                     (s.get(i).copied().unwrap_or(b.remaining_due_cents) <= delinq_limit)
                         .then_some(true)
-                });
+                } else if ctx.input.delinquency_threshold_cents > 0
+                    && Some(i) == last_nz
+                    && due <= ctx.snapshot
+                {
+                    let owed_ex_pmi = b.remaining_due_cents.max(0).saturating_sub(pmi);
+                    let opening_sat = ctx.input.opening.as_ref().is_some_and(|op| {
+                        op.unpaid_bills.iter().any(|ub| {
+                            ub.due_date == b.due_date
+                                && ub.delinquency_satisfied == Some(true)
+                                && owed_ex_pmi <= ub.remaining_cents.max(0)
+                        })
+                    });
+                    (opening_sat || owed_ex_pmi <= ctx.input.delinquency_threshold_cents)
+                        .then_some(true)
+                } else {
+                    None
+                };
                 ServicingOpeningUnpaidBill {
                     due_date: b.due_date.clone(),
                     remaining_cents: b.remaining_due_cents,

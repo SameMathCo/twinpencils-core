@@ -156,6 +156,7 @@ pub(super) fn evaluate_servicing_loan_inner(
             settled_origination_fee_rebate_cents: run.settled_origination_fee_rebate_cents,
             closing_at_end_int: run.closing_at_end_int,
             closing_next_bill_paid_int: run.closing_next_bill_paid_int,
+            post_maturity_interest_cents: run.post_maturity_interest_cents,
         };
         let mut dsi_closing = DsiClosingState {
             dsi_principal: run.dsi_principal,

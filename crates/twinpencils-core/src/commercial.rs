@@ -689,7 +689,7 @@ pub fn evaluate_lease_schedule(input: &LeaseScheduleInput) -> Result<LeaseSchedu
         };
         let is_last = p == input.term_months;
         let opening_liab = liab;
-        let cash_pmt = if is_last {
+        let cash_pmt = if is_last && !is_annuity_due {
             checked_add_i64(
                 input.monthly_lease_payment_minor_units,
                 input.guaranteed_residual_minor_units,
@@ -743,7 +743,11 @@ pub fn evaluate_lease_schedule(input: &LeaseScheduleInput) -> Result<LeaseSchedu
                 )?
             };
             let closing = if is_last {
-                0
+                if input.guaranteed_residual_minor_units > 0 {
+                    input.guaranteed_residual_minor_units
+                } else {
+                    0
+                }
             } else {
                 checked_add_i64(post_pmt, int, "closingLeaseLiability")?
             };
@@ -818,6 +822,25 @@ pub fn evaluate_lease_schedule(input: &LeaseScheduleInput) -> Result<LeaseSchedu
             rou_amortization_minor_units: rou_amort,
             closing_rou_asset_minor_units: rou,
             total_lease_expense_minor_units: period_exp,
+        });
+    }
+
+    if input.payment_timing == LeasePaymentTiming::BeginningOfPeriod
+        && input.guaranteed_residual_minor_units > 0
+    {
+        periods.push(LeasePeriodRow {
+            period: input.term_months + 1,
+            due_date: start
+                .add_months(input.term_months as i32, Some(start.day))
+                .to_iso(),
+            opening_liability_minor_units: liab,
+            lease_payment_minor_units: input.guaranteed_residual_minor_units,
+            interest_expense_minor_units: 0,
+            liability_reduction_minor_units: liab,
+            closing_liability_minor_units: 0,
+            rou_amortization_minor_units: 0,
+            closing_rou_asset_minor_units: 0,
+            total_lease_expense_minor_units: 0,
         });
     }
 
