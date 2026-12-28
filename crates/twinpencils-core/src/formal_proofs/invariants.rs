@@ -114,15 +114,16 @@ pub fn verify_servicing_report_invariants(
                     cs.principal_cents, s.remaining_principal_cents, max_cs_prin
                 );
             } else if let Some(sd) = snap_opt {
-                if let Some(bad) = cs
-                    .unpaid_bills
-                    .iter()
-                    .find(|u| u.remaining_cents <= 0 || !Ymd::parse(&u.due_date).is_some_and(|d| d <= sd))
-                {
+                if let Some(bad) = cs.unpaid_bills.iter().find(|u| {
+                    u.remaining_cents <= 0
+                        || !Ymd::parse(&u.due_date).is_some_and(|d| d <= sd)
+                        || u.original_total_due_cents
+                            .is_some_and(|orig| orig < u.remaining_cents || orig > crate::MAX_MONETARY_CENTS)
+                }) {
                     bill_conservation_ok = false;
                     bill_fail_detail = format!(
-                        "closingSnapshot.unpaidBills entry due {} (remaining {}¢) is invalid for snapshotDate {}.",
-                        bad.due_date, bad.remaining_cents, input.snapshot_date
+                        "closingSnapshot.unpaidBills entry due {} (remaining {}¢, originalTotalDue {:?}) is invalid for snapshotDate {}.",
+                        bad.due_date, bad.remaining_cents, bad.original_total_due_cents, input.snapshot_date
                     );
                 }
             }
@@ -368,10 +369,15 @@ pub fn verify_servicing_report_invariants(
                 {
                     continue;
                 }
+                let base_for_limit = if input.delinquency_threshold_pct_bps.is_some() {
+                    crate::servicing::bill_pct_rule_base(b, input.opening.as_ref())
+                } else {
+                    b.total_due_cents
+                };
                 let delinq_limit = crate::servicing::bill_delinquency_limit_cents(
                     input.delinquency_threshold_cents,
                     input.delinquency_threshold_pct_bps,
-                    b.total_due_cents,
+                    base_for_limit,
                 );
                 let eff_rem = match &pct_rem {
                     Some(pr) => {
@@ -430,9 +436,12 @@ pub fn verify_servicing_report_invariants(
                             .iter()
                             .rev()
                             .find(|b| b.total_due_cents > 0)
-                            .map_or(report.bills[last_i].total_due_cents, |b| b.total_due_cents)
+                            .map_or(
+                                crate::servicing::bill_pct_rule_base(&report.bills[last_i], input.opening.as_ref()),
+                                |b| crate::servicing::bill_pct_rule_base(b, input.opening.as_ref()),
+                            )
                     } else {
-                        report.bills[last_i].total_due_cents
+                        crate::servicing::bill_pct_rule_base(&report.bills[last_i], input.opening.as_ref())
                     };
                     let tol_upper = crate::servicing::bill_delinquency_limit_cents(
                         input.delinquency_threshold_cents,

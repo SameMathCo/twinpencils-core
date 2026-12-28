@@ -1,8 +1,8 @@
 use super::helpers::DatedFeeState;
 use super::engine::{evaluate_servicing_loan_inner, evaluate_servicing_loan_with_opts};
 use super::helpers::{
-    bill_delinquency_limit_cents, event_known_on, non_slice_credits_for, status_remaining_of,
-    BillGapCreditRecord,
+    bill_delinquency_limit_cents, bill_pct_rule_base, event_known_on, non_slice_credits_for,
+    status_remaining_of, BillGapCreditRecord,
 };
 use super::refunds_and_reopen::{put_closing_payments_on_bills, split_bill_lines_like_payments, sync_bill_payment_slices_to_totals};
 use super::post_loop::{build_markdown_explanation, wants_report_section};
@@ -115,10 +115,17 @@ pub(super) fn flush_late_fee_cutoffs(
         let rem_on_grace = bills
             .get(item.bill_idx)
             .map_or(0, |b| b.remaining_due_cents);
+        let bill_base_for_limit = if hook.delinquency_threshold_pct_bps.is_some() {
+            bills
+                .get(item.bill_idx)
+                .map_or(item.bill_total_due, |b| bill_pct_rule_base(b, hook.opening).max(item.bill_total_due))
+        } else {
+            item.bill_total_due
+        };
         let delinq_limit = bill_delinquency_limit_cents(
             hook.delinquency_threshold_cents,
             hook.delinquency_threshold_pct_bps,
-            item.bill_total_due,
+            bill_base_for_limit,
         );
         let has_later_nz = bills
             .get(item.bill_idx + 1..)
@@ -459,10 +466,19 @@ pub(super) fn evaluate_contract_late_fees(
                     } else {
                         rem_on_grace.min(probe_rep.summary.payoff_quote_cents)
                     };
+                    let bill_base_p = if input.delinquency_threshold_pct_bps.is_some() {
+                        probe_rep
+                            .bills
+                            .iter()
+                            .find(|pb| pb.due_date == item.due_ymd.to_iso())
+                            .map_or(item.bill_total_due, |pb| bill_pct_rule_base(pb, input.opening.as_ref()).max(item.bill_total_due))
+                    } else {
+                        item.bill_total_due
+                    };
                     let delinq_limit = bill_delinquency_limit_cents(
                         input.delinquency_threshold_cents,
                         input.delinquency_threshold_pct_bps,
-                        item.bill_total_due,
+                        bill_base_p,
                     );
                     let last_nz_p = probe_rep.bills.iter().rposition(|pb| pb.total_due_cents > 0);
                     let bill_idx_p = probe_rep
@@ -617,10 +633,15 @@ pub(super) fn evaluate_contract_late_fees(
                         .find(|pb| pb.due_date == b.due_date)
                         .map_or(0, |pb| pb.remaining_due_cents);
                     let raw_u = rem.min(rep.summary.payoff_quote_cents.max(0));
+                    let bill_base_r = if input.delinquency_threshold_pct_bps.is_some() {
+                        bill_pct_rule_base(b, input.opening.as_ref())
+                    } else {
+                        b.total_due_cents
+                    };
                     let delinq_limit = bill_delinquency_limit_cents(
                         input.delinquency_threshold_cents,
                         input.delinquency_threshold_pct_bps,
-                        b.total_due_cents,
+                        bill_base_r,
                     );
                     let last_nz_r = rep.bills.iter().rposition(|pb| pb.total_due_cents > 0);
                     let bill_idx_r = rep.bills.iter().position(|pb| pb.due_date == b.due_date);

@@ -1546,6 +1546,7 @@ fn compute_single_step_split(
     rounding_mode: RoundingMode,
     anchor_day: u8,
     use_monthly_30_360: bool,
+    principal_only: bool,
 ) -> Result<(SplitCents, i64), String> {
     let accrued = if bal <= 0 {
         0
@@ -1582,6 +1583,19 @@ fn compute_single_step_split(
         0
     };
     let total_int = checked_add_i64(unpaid_int, accrued, "explainTotalInt")?;
+    if principal_only {
+        let pp = amt_cents.min(bal);
+        let next_bal = (bal - pp).max(0);
+        return Ok((
+            SplitCents {
+                fees: 0,
+                interest: 0,
+                principal: pp,
+                balance: next_bal,
+            },
+            total_int,
+        ));
+    }
     let mut rem = amt_cents;
     let pf = rem.min(fee_owed.max(0));
     rem -= pf;
@@ -1691,19 +1705,25 @@ pub fn explain_loan_differences(
                                alt_base_rate_m: i64,
                                alt_rates: &[(Ymd, i64)],
                                skip_fees: bool,
-                               extra_day_each_period: bool|
+                               extra_day_each_period: bool,
+                               ignore_principal_only: bool|
      -> usize {
         let mut matched = 0usize;
         let mut l_bal = steps[start_idx].3.balance;
         let mut l_cursor = steps[start_idx].0;
         let mut l_unpaid_int = 0i64;
-        for &(l_eff, _, l_amt, l_rep) in steps.iter().skip(start_idx + 1) {
+        for &(l_eff, l_p, l_amt, l_rep) in steps.iter().skip(start_idx + 1) {
             let shifted_eff = if extra_day_each_period {
                 l_eff.add_days(1)
             } else {
                 l_eff.add_days(day_shift)
             };
             let f_owed = if skip_fees { 0 } else { l_rep.fees };
+            let l_po = if ignore_principal_only {
+                false
+            } else {
+                l_p.principal_only
+            };
             if let Ok((cand, next_ui)) = compute_single_step_split(
                 l_bal,
                 l_unpaid_int,
@@ -1717,6 +1737,7 @@ pub fn explain_loan_differences(
                 alt_round,
                 anchor_day,
                 alt_monthly,
+                l_po,
             ) {
                 if cand == l_rep {
                     matched += 1;
@@ -1751,6 +1772,7 @@ pub fn explain_loan_differences(
             rounding_mode,
             anchor_day,
             expected_monthly_30_360,
+            false,
         )?;
 
         // #254: Drive expected splits, differing fields, and deltas directly from verify_loan
@@ -1780,7 +1802,7 @@ pub fn explain_loan_differences(
             balance: exp_bal,
         };
         let next_ui = if p.principal_only {
-            unpaid_int.saturating_add(non_po_exp.interest)
+            checked_add_i64(non_po_exp.interest, next_ui_step, "explainTotalInt")?
         } else {
             next_ui_step
         };
@@ -1804,12 +1826,24 @@ pub fn explain_loan_differences(
             let exp_val = usd_to_cents_safe(primary.expected, "expected")?;
             let rep_val = usd_to_cents_safe(primary.reported, "reported")?;
 
-            // Detect principalOnly ignored on reported posting (#254)
+            // Detect principalOnly ignored on reported posting (#254, #265)
             if p.principal_only && non_po_exp == rep {
+                let later = count_later_matches(
+                    idx,
+                    convention,
+                    expected_monthly_30_360,
+                    rounding_mode,
+                    0,
+                    base_rate_m,
+                    &rate_changes,
+                    false,
+                    false,
+                    true,
+                );
                 causes.push(DifferenceCause {
                     code: "PRINCIPAL_ONLY_IGNORED".into(),
                     detail: "Payment was marked principalOnly, but the reported posting applied fees/interest first.".into(),
-                    later_payments_explained: 0,
+                    later_payments_explained: later,
                     later_payments,
                 });
             }
@@ -1861,6 +1895,7 @@ pub fn explain_loan_differences(
                     rounding_mode,
                     anchor_day,
                     alt_monthly,
+                    p.principal_only,
                 ) {
                     if cand == rep {
                         let later = count_later_matches(
@@ -1871,6 +1906,7 @@ pub fn explain_loan_differences(
                             0,
                             base_rate_m,
                             &rate_changes,
+                            false,
                             false,
                             false,
                         );
@@ -1899,6 +1935,7 @@ pub fn explain_loan_differences(
                     rounding_mode,
                     anchor_day,
                     false,
+                    p.principal_only,
                 ) {
                     if cand == rep {
                         let later = count_later_matches(
@@ -1911,6 +1948,7 @@ pub fn explain_loan_differences(
                             &rate_changes,
                             false,
                             true,
+                            false,
                         );
                         if later > 0 || later_payments == 0 {
                             causes.push(DifferenceCause {
@@ -1946,12 +1984,13 @@ pub fn explain_loan_differences(
                         rounding_mode,
                         anchor_day,
                         false,
+                        p.principal_only,
                     ) {
                         if cand == rep {
                             // Check if a one-off shift on THIS payment alone explains subsequent step(s)
                             let mut one_off_later = 0usize;
                             if idx + 1 < steps.len() {
-                                let (n_eff, _, n_amt, n_rep) = steps[idx + 1];
+                                let (n_eff, n_p, n_amt, n_rep) = steps[idx + 1];
                                 if let Ok((nc, _)) = compute_single_step_split(
                                     rep.balance,
                                     0,
@@ -1965,12 +2004,13 @@ pub fn explain_loan_differences(
                                     rounding_mode,
                                     anchor_day,
                                     false,
+                                    n_p.principal_only,
                                 ) {
                                     if nc == n_rep {
                                         one_off_later = 1;
                                         // Count remaining unshifted matches too
                                         for k in (idx + 2)..steps.len() {
-                                            let (k_eff, _, k_amt, k_rep) = steps[k];
+                                            let (k_eff, k_p, k_amt, k_rep) = steps[k];
                                             if let Ok((kc, _)) = compute_single_step_split(
                                                 steps[k - 1].3.balance,
                                                 0,
@@ -1984,6 +2024,7 @@ pub fn explain_loan_differences(
                                                 rounding_mode,
                                                 anchor_day,
                                                 false,
+                                                k_p.principal_only,
                                             ) {
                                                 if kc == k_rep {
                                                     one_off_later += 1;
@@ -2003,6 +2044,7 @@ pub fn explain_loan_differences(
                                     offset,
                                     base_rate_m,
                                     &rate_changes,
+                                    false,
                                     false,
                                     false,
                                 )
@@ -2065,6 +2107,7 @@ pub fn explain_loan_differences(
                         rounding_mode,
                         anchor_day,
                         expected_monthly_30_360,
+                        p.principal_only,
                     ) {
                         if cand == rep {
                             let later = count_later_matches(
@@ -2075,6 +2118,7 @@ pub fn explain_loan_differences(
                                 0,
                                 base_rate_m,
                                 &omitted,
+                                false,
                                 false,
                                 false,
                             );
@@ -2120,6 +2164,7 @@ pub fn explain_loan_differences(
                             rounding_mode,
                             anchor_day,
                             false,
+                            p.principal_only,
                         ) {
                             if cand == rep {
                                 let offset = orig_d.days_between(shifted_d);
@@ -2131,6 +2176,7 @@ pub fn explain_loan_differences(
                                     0,
                                     base_rate_m,
                                     &alt_rc,
+                                    false,
                                     false,
                                     false,
                                 );
@@ -2209,6 +2255,7 @@ pub fn explain_loan_differences(
                             rounding_mode,
                             anchor_day,
                             expected_monthly_30_360,
+                            p.principal_only,
                         ) {
                             if cand == rep {
                                 let later = count_later_matches(
@@ -2219,6 +2266,7 @@ pub fn explain_loan_differences(
                                     0,
                                     alt_rate_m,
                                     &rate_changes,
+                                    false,
                                     false,
                                     false,
                                 );
@@ -2274,6 +2322,7 @@ pub fn explain_loan_differences(
                 rounding_mode,
                 anchor_day,
                 expected_monthly_30_360,
+                p.principal_only,
             )
             .is_ok_and(|(cand, _)| cand == rep);
             let is_dup_extra_bal_drop = rep.fees == exp.fees
@@ -2307,7 +2356,7 @@ pub fn explain_loan_differences(
                 });
             }
 
-            // 3e. INTEREST_CAPITALIZED (#88): prior unpaid interest shortfall added to principal
+            // 3e. INTEREST_CAPITALIZED (#88, #265): prior unpaid interest shortfall added to principal
             if unpaid_int > 0 {
                 let cap_bal = bal.saturating_add(unpaid_int);
                 let cap_match = compute_single_step_split(
@@ -2323,9 +2372,10 @@ pub fn explain_loan_differences(
                     rounding_mode,
                     anchor_day,
                     expected_monthly_30_360,
+                    p.principal_only,
                 )
                 .is_ok_and(|(cand, _)| cand == rep);
-                if cap_match || (rep.balance - exp.balance) == unpaid_int {
+                if cap_match || (rep.interest == exp.interest && (rep.balance - exp.balance) == unpaid_int) {
                     causes.push(DifferenceCause {
                         code: "INTEREST_CAPITALIZED".into(),
                         detail: format!(
@@ -2368,6 +2418,7 @@ pub fn explain_loan_differences(
                     rounding_mode,
                     anchor_day,
                     expected_monthly_30_360,
+                    p.principal_only,
                 ) {
                     if cand == rep {
                         let later = count_later_matches(
@@ -2379,6 +2430,7 @@ pub fn explain_loan_differences(
                             base_rate_m,
                             &rate_changes,
                             true,
+                            false,
                             false,
                         );
                         causes.push(DifferenceCause {
@@ -2412,6 +2464,7 @@ pub fn explain_loan_differences(
                     alt_rm,
                     anchor_day,
                     expected_monthly_30_360,
+                    p.principal_only,
                 ) {
                     if cand == rep {
                         let later = count_later_matches(
@@ -2422,6 +2475,7 @@ pub fn explain_loan_differences(
                             0,
                             base_rate_m,
                             &rate_changes,
+                            false,
                             false,
                             false,
                         );

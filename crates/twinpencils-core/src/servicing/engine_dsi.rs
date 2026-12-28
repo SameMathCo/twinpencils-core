@@ -4,7 +4,6 @@ use super::refunds_and_reopen::*;
 use super::schedule_state::*;
 use super::setup::*;
 use super::types::*;
-use crate::calendar::{encode_icma_anchor, encode_us30_anchor, us30_rest_clamps_31st, DayCountConvention};
 use crate::date::Ymd;
 use crate::dsi::{
     accrue_across_rates_and_anchors, accrue_across_rates_and_anchors_with_carry,
@@ -1222,6 +1221,16 @@ pub(super) fn run_dsi_engine(
                     )?;
                     dsi_stretch_carry = None;
                 }
+                sched.sync_frequency_anchors_up_to(
+                    d,
+                    frequency_events,
+                    frequency_idx,
+                    post_last_bill_anchor,
+                    active_sm_pair,
+                    &bill_dates,
+                    opening_parsed.as_ref().and_then(|po| po.current_period_start),
+                    schedule_start,
+                );
                 if dsi_principal != before_p {
                     dsi_stretch_carry = None;
                     dsi_prin_timeline.push((d, dsi_principal));
@@ -2059,100 +2068,17 @@ pub(super) fn run_dsi_engine(
                 )?;
                 dsi_stretch_carry = None;
             }
-            // Keep `anchor_schedule` synchronized for `FREQUENCY` events occurring before a forward refund (#205).
-            if matches!(
-                input.convention,
-                DayCountConvention::Thirty360Us
-                    | DayCountConvention::Thirty360
-                    | DayCountConvention::ActualActualIcma
-            ) {
-                for fe in frequency_events.iter().skip(frequency_idx) {
-                    if fe.eff > d {
-                        break;
-                    }
-                    let old_freq_rf = sched.active_freq;
-                    let old_anchor_rf = post_last_bill_anchor;
-                    let old_sm_rf = active_sm_pair;
-                    let new_freq_rf = fe.payment_frequency;
-                    let new_sm_rf = fe
-                        .due_days
-                        .unwrap_or_else(|| PaymentFrequency::default_semi_monthly_pair(fe.first_due.day));
-                    let new_anchor_rf = fe.due_day.unwrap_or(if new_freq_rf == PaymentFrequency::SemiMonthly {
-                        new_sm_rf[1]
-                    } else {
-                        fe.first_due.day
-                    });
-                    let new_anchor_rf = new_freq_rf.month_end_due_day(input.convention, new_anchor_rf, new_sm_rf);
-                    let new_use_anchor_rf = matches!(
-                        new_freq_rf,
-                        PaymentFrequency::Monthly | PaymentFrequency::SemiMonthly
-                    ) || input.convention == DayCountConvention::ActualActualIcma;
-                    let fps_rf = bill_dates
-                        .iter()
-                        .rev()
-                        .find(|&&(_, bd)| bd <= fe.eff)
-                        .map(|&(_, bd)| bd)
-                        .or_else(|| opening_parsed.as_ref().and_then(|po| po.current_period_start))
-                        .or(sched.opening_charged_through)
-                        .unwrap_or(schedule_start);
-                    let fps_rf = sched.last_agreement
-                        .map(|(ad, _)| ad)
-                        .filter(|&ad| ad > fps_rf && ad < fe.eff)
-                        .unwrap_or(fps_rf);
-                    let first_keeps_old_rf = (old_freq_rf != PaymentFrequency::SemiMonthly || old_sm_rf == new_sm_rf)
-                        && old_freq_rf.is_whole_period(fps_rf, fe.first_due, old_anchor_rf, old_sm_rf);
-                    let before_rf = sched.code_before(fe.eff);
-                    let code_rf = |is_first: bool| -> Option<u8> {
-                        if input.convention == DayCountConvention::ActualActualIcma {
-                            let (a_day, a_freq) = if is_first && first_keeps_old_rf {
-                                (old_anchor_rf, old_freq_rf)
-                            } else {
-                                (new_anchor_rf, new_freq_rf)
-                            };
-                            Some(encode_icma_anchor(a_day, is_364_freq(a_freq)))
-                        } else if input.convention == DayCountConvention::Thirty360Us {
-                            if !new_use_anchor_rf {
-                                Some(encode_us30_anchor(0, new_anchor_rf >= 30))
-                            } else if is_first {
-                                Some(encode_us30_anchor(
-                                    new_anchor_rf,
-                                    us30_rest_clamps_31st(before_rf, fe.eff, fe.first_due, new_anchor_rf),
-                                ))
-                            } else {
-                                Some(encode_us30_anchor(new_anchor_rf, new_anchor_rf >= 30))
-                            }
-                        } else if new_use_anchor_rf {
-                            Some(new_anchor_rf)
-                        } else {
-                            None
-                        }
-                    };
-                    let asch = &mut sched.anchor_schedule;
-                    if first_keeps_old_rf {
-                        asch.retain(|&(ad, _)| ad < fe.first_due);
-                        let prev_c = asch.last().map(|&(_, c)| c);
-                        if let Some(c1) = code_rf(false) {
-                            if prev_c != Some(c1) {
-                                asch.push((fe.first_due, c1));
-                            }
-                        } else if input.convention == DayCountConvention::Thirty360 {
-                            asch.push((fe.first_due, 0));
-                        }
-                    } else {
-                        asch.retain(|&(ad, _)| ad < fe.eff);
-                        if let Some(c0) = code_rf(true) {
-                            asch.push((fe.eff, c0));
-                            if let Some(c1) = code_rf(false) {
-                                if c1 != c0 {
-                                    asch.push((fe.first_due, c1));
-                                }
-                            }
-                        } else if input.convention == DayCountConvention::Thirty360 {
-                            asch.push((fe.eff, 0));
-                        }
-                    }
-                }
-            }
+            // Keep `anchor_schedule` synchronized for `FREQUENCY` events occurring before a forward refund (#205, #260).
+            sched.sync_frequency_anchors_up_to(
+                d,
+                frequency_events,
+                frequency_idx,
+                post_last_bill_anchor,
+                active_sm_pair,
+                &bill_dates,
+                opening_parsed.as_ref().and_then(|po| po.current_period_start),
+                schedule_start,
+            );
             if dsi_principal != before_p {
                 dsi_stretch_carry = None;
                 dsi_prin_timeline.push((d, dsi_principal));

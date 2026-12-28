@@ -1,6 +1,6 @@
 # TwinPencils Core — Go SDK (In-Repo, Unpublished)
 
-Zero-dependency Go 1.22+ `cgo` bindings for the hardened `twinpencils-ffi` C ABI (`v1`), exposing all **43** `twinpencils-core` `v0.21.0` APIs plus ABI metadata helpers.
+Zero-dependency Go 1.22+ `cgo` bindings for the hardened `twinpencils-ffi` C ABI (`v1`), exposing all **43** `twinpencils-core` `v0.22.0` APIs plus ABI metadata helpers.
 
 > **Status:** In-repo and CI-verified; **not published / tagged as a standalone Go module**.
 

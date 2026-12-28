@@ -1014,6 +1014,8 @@ export interface ServicingOpeningUnpaidBill {
   pastDueSince?: string;
   /** True when this bill was satisfied for delinquency/late-fee status under `delinquencyThresholdPctBps` (Rule `L-1`) prior to handoff (#236). */
   delinquencySatisfied?: boolean;
+  /** Original scheduled `totalDueCents` before partial payment (or Rule `L-1` tolerance base for a woken `$0.00` maturity bill), preserved across handoffs (#259). */
+  originalTotalDueCents?: number;
 }
 
 export interface ServicingOpeningPrepaidPeriod {

@@ -1639,44 +1639,192 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
             }
         }
         self.modify_phase_a_unpaid_int[mi] = Some((*unpaid_int).max(0));
-        // Keep `THIRTY_360_US` and `ACTUAL_ACTUAL_ICMA` anchor/frequency encoding synchronized
-        // when Phase A runs before `apply_modify_up_to` (e.g. ahead of a forward refund, #190/#195/#205).
-        if matches!(
-            self.input.convention,
-            DayCountConvention::Thirty360Us | DayCountConvention::ActualActualIcma
-        ) {
-            let mod_freq = self.active_freq;
-            let mod_use_anchor = matches!(
-                mod_freq,
-                PaymentFrequency::Monthly | PaymentFrequency::SemiMonthly
-            );
-            let mod_pair = PaymentFrequency::semi_monthly_pair_after(self.sm_pair, mv.first_due);
-            let mod_anchor = mod_freq.month_end_due_day(self.input.convention, mv.first_due.day, mod_pair);
-            let (c0, c1) = if self.input.convention == DayCountConvention::ActualActualIcma {
-                let c = encode_icma_anchor(mod_anchor, is_364_freq(mod_freq));
-                (c, c)
+        // Keep `THIRTY_360`, `THIRTY_360_US`, and `ACTUAL_ACTUAL_ICMA` anchor/frequency encoding
+        // synchronized when Phase A runs before `apply_modify_up_to` (e.g. ahead of a forward refund,
+        // #190/#195/#205/#260).
+        let mut mod_pair = self.sm_pair;
+        let _ = self.sync_modify_anchor_schedule(mv.eff, mv.first_due, &mut mod_pair);
+        Ok(true)
+    }
+
+    pub(super) fn sync_modify_anchor_schedule(
+        &mut self,
+        eff: Ymd,
+        first_due: Ymd,
+        sm_pair: &mut [u8; 2],
+    ) -> (u8, Option<u8>, Option<u8>) {
+        let mod_freq = self.active_freq;
+        let mod_use_anchor = matches!(
+            mod_freq,
+            PaymentFrequency::Monthly | PaymentFrequency::SemiMonthly
+        ) || self.input.convention == DayCountConvention::ActualActualIcma;
+        let mut mod_anchor = first_due.day;
+        if mod_freq == PaymentFrequency::SemiMonthly {
+            let matches_existing = sm_pair.iter().any(|&d| {
+                d.min(days_in_month(first_due.year, first_due.month)) == first_due.day
+            });
+            if matches_existing {
+                mod_anchor = (*sm_pair)[1];
             } else {
-                let c0 = if !mod_use_anchor {
-                    encode_us30_anchor(0, mod_anchor >= 30)
-                } else {
-                    let before = self.code_before(mv.eff);
-                    encode_us30_anchor(mod_anchor, us30_rest_clamps_31st(before, mv.eff, mv.first_due, mod_anchor))
-                };
-                let c1 = if !mod_use_anchor {
-                    encode_us30_anchor(0, mod_anchor >= 30)
-                } else {
-                    encode_us30_anchor(mod_anchor, mod_anchor >= 30)
-                };
-                (c0, c1)
-            };
-            let asch = &mut self.anchor_schedule;
-            asch.retain(|&(d, _)| d < mv.eff);
-            asch.push((mv.eff, c0));
-            if c1 != c0 {
-                asch.push((mv.first_due, c1));
+                *sm_pair = PaymentFrequency::default_semi_monthly_pair(mod_anchor);
             }
         }
-        Ok(true)
+        let mod_anchor = mod_freq.month_end_due_day(self.input.convention, mod_anchor, *sm_pair);
+        let before = self.code_before(eff);
+        let mod_anchor_opt_for_period = |is_first: bool| -> Option<u8> {
+            if self.input.convention == DayCountConvention::ActualActualIcma {
+                Some(encode_icma_anchor(mod_anchor, is_364_freq(mod_freq)))
+            } else if self.input.convention == DayCountConvention::Thirty360Us {
+                if !mod_use_anchor {
+                    Some(encode_us30_anchor(0, mod_anchor >= 30))
+                } else if is_first {
+                    Some(encode_us30_anchor(
+                        mod_anchor,
+                        us30_rest_clamps_31st(before, eff, first_due, mod_anchor),
+                    ))
+                } else {
+                    Some(encode_us30_anchor(mod_anchor, mod_anchor >= 30))
+                }
+            } else if mod_use_anchor {
+                Some(mod_anchor)
+            } else {
+                None
+            }
+        };
+        let c0 = mod_anchor_opt_for_period(true);
+        let c1 = mod_anchor_opt_for_period(false);
+        if matches!(
+            self.input.convention,
+            DayCountConvention::Thirty360Us
+                | DayCountConvention::Thirty360
+                | DayCountConvention::ActualActualIcma
+        ) && (self.input.convention == DayCountConvention::Thirty360Us || mod_use_anchor)
+        {
+            let asch = &mut self.anchor_schedule;
+            asch.retain(|&(d, _)| d < eff);
+            if let Some(v0) = c0 {
+                asch.push((eff, v0));
+                if let Some(v1) = c1 {
+                    if v1 != v0 {
+                        asch.push((first_due, v1));
+                    }
+                }
+            }
+        } else if self.input.convention == DayCountConvention::Thirty360 {
+            let asch = &mut self.anchor_schedule;
+            asch.retain(|&(d, _)| d < eff);
+            asch.push((eff, 0));
+        }
+        (mod_anchor, c0, c1)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn sync_frequency_anchors_up_to(
+        &mut self,
+        d: Ymd,
+        frequency_events: &[FrequencyEvent],
+        frequency_idx: usize,
+        post_last_bill_anchor: u8,
+        active_sm_pair: [u8; 2],
+        bill_dates: &[(Ymd, Ymd)],
+        opening_current_period_start: Option<Ymd>,
+        schedule_start: Ymd,
+    ) {
+        if !matches!(
+            self.input.convention,
+            DayCountConvention::Thirty360Us
+                | DayCountConvention::Thirty360
+                | DayCountConvention::ActualActualIcma
+        ) {
+            return;
+        }
+        for fe in frequency_events.iter().skip(frequency_idx) {
+            if fe.eff > d {
+                break;
+            }
+            let old_freq_rf = self.active_freq;
+            let old_anchor_rf = post_last_bill_anchor;
+            let old_sm_rf = active_sm_pair;
+            let new_freq_rf = fe.payment_frequency;
+            let new_sm_rf = fe
+                .due_days
+                .unwrap_or_else(|| PaymentFrequency::default_semi_monthly_pair(fe.first_due.day));
+            let new_anchor_rf = fe.due_day.unwrap_or(if new_freq_rf == PaymentFrequency::SemiMonthly {
+                new_sm_rf[1]
+            } else {
+                fe.first_due.day
+            });
+            let new_anchor_rf = new_freq_rf.month_end_due_day(self.input.convention, new_anchor_rf, new_sm_rf);
+            let new_use_anchor_rf = matches!(
+                new_freq_rf,
+                PaymentFrequency::Monthly | PaymentFrequency::SemiMonthly
+            ) || self.input.convention == DayCountConvention::ActualActualIcma;
+            let fps_rf = bill_dates
+                .iter()
+                .rev()
+                .find(|&&(_, bd)| bd <= fe.eff)
+                .map(|&(_, bd)| bd)
+                .or(opening_current_period_start)
+                .or(self.opening_charged_through)
+                .unwrap_or(schedule_start);
+            let fps_rf = self
+                .last_agreement
+                .map(|(ad, _)| ad)
+                .filter(|&ad| ad > fps_rf && ad < fe.eff)
+                .unwrap_or(fps_rf);
+            let first_keeps_old_rf = (old_freq_rf != PaymentFrequency::SemiMonthly || old_sm_rf == new_sm_rf)
+                && old_freq_rf.is_whole_period(fps_rf, fe.first_due, old_anchor_rf, old_sm_rf);
+            let before_rf = self.code_before(fe.eff);
+            let code_rf = |is_first: bool| -> Option<u8> {
+                if self.input.convention == DayCountConvention::ActualActualIcma {
+                    let (a_day, a_freq) = if is_first && first_keeps_old_rf {
+                        (old_anchor_rf, old_freq_rf)
+                    } else {
+                        (new_anchor_rf, new_freq_rf)
+                    };
+                    Some(encode_icma_anchor(a_day, is_364_freq(a_freq)))
+                } else if self.input.convention == DayCountConvention::Thirty360Us {
+                    if !new_use_anchor_rf {
+                        Some(encode_us30_anchor(0, new_anchor_rf >= 30))
+                    } else if is_first {
+                        Some(encode_us30_anchor(
+                            new_anchor_rf,
+                            us30_rest_clamps_31st(before_rf, fe.eff, fe.first_due, new_anchor_rf),
+                        ))
+                    } else {
+                        Some(encode_us30_anchor(new_anchor_rf, new_anchor_rf >= 30))
+                    }
+                } else if new_use_anchor_rf {
+                    Some(new_anchor_rf)
+                } else {
+                    None
+                }
+            };
+            let asch = &mut self.anchor_schedule;
+            if first_keeps_old_rf {
+                asch.retain(|&(ad, _)| ad < fe.first_due);
+                let prev_c = asch.last().map(|&(_, c)| c);
+                if let Some(c1) = code_rf(false) {
+                    if prev_c != Some(c1) {
+                        asch.push((fe.first_due, c1));
+                    }
+                } else if self.input.convention == DayCountConvention::Thirty360 {
+                    asch.push((fe.first_due, 0));
+                }
+            } else {
+                asch.retain(|&(ad, _)| ad < fe.eff);
+                if let Some(c0) = code_rf(true) {
+                    asch.push((fe.eff, c0));
+                    if let Some(c1) = code_rf(false) {
+                        if c1 != c0 {
+                            asch.push((fe.first_due, c1));
+                        }
+                    }
+                } else if self.input.convention == DayCountConvention::Thirty360 {
+                    asch.push((fe.eff, 0));
+                }
+            }
+        }
     }
 
     pub(super) fn end_replaced_changes(&mut self, agreed: Ymd, kept: usize) {
@@ -2236,56 +2384,12 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
 
             let mod_freq = self.active_freq;
             let mod_ppy = mod_freq.periods_per_year_u32();
-            let mod_use_anchor = matches!(
-                mod_freq,
-                PaymentFrequency::Monthly | PaymentFrequency::SemiMonthly
-            ) || self.input.convention == DayCountConvention::ActualActualIcma;
-            let mut mod_anchor = mv.first_due.day;
-            if mod_freq == PaymentFrequency::SemiMonthly {
-                let matches_existing = sm_pair.iter().any(|&d| {
-                    d.min(days_in_month(mv.first_due.year, mv.first_due.month)) == mv.first_due.day
-                });
-                if matches_existing {
-                    mod_anchor = (*sm_pair)[1];
-                } else {
-                    *sm_pair = PaymentFrequency::default_semi_monthly_pair(mod_anchor);
-                }
-            }
-            let mod_anchor = mod_freq.month_end_due_day(self.input.convention, mod_anchor, *sm_pair);
-            *post_anc = mod_anchor;
-            let before = self.code_before(mv.eff);
+            let (mod_anchor, mod_c0, mod_c1) =
+                self.sync_modify_anchor_schedule(mv.eff, mv.first_due, sm_pair);
             let mod_anchor_opt_for_period = |is_first: bool| -> Option<u8> {
-                if self.input.convention == DayCountConvention::ActualActualIcma {
-                    Some(encode_icma_anchor(mod_anchor, is_364_freq(mod_freq)))
-                } else if self.input.convention == DayCountConvention::Thirty360Us {
-                    if !mod_use_anchor {
-                        Some(encode_us30_anchor(0, mod_anchor >= 30))
-                    } else if is_first {
-                        Some(encode_us30_anchor(
-                            mod_anchor,
-                            us30_rest_clamps_31st(before, mv.eff, mv.first_due, mod_anchor),
-                        ))
-                    } else {
-                        Some(encode_us30_anchor(mod_anchor, mod_anchor >= 30))
-                    }
-                } else if mod_use_anchor {
-                    Some(mod_anchor)
-                } else {
-                    None
-                }
+                if is_first { mod_c0 } else { mod_c1 }
             };
-            if self.input.convention == DayCountConvention::Thirty360Us || mod_use_anchor {
-                let asch = &mut self.anchor_schedule;
-                asch.retain(|&(d, _)| d < mv.eff);
-                if let Some(c0) = mod_anchor_opt_for_period(true) {
-                    asch.push((mv.eff, c0));
-                    if let Some(c1) = mod_anchor_opt_for_period(false) {
-                        if c1 != c0 {
-                            asch.push((mv.first_due, c1));
-                        }
-                    }
-                }
-            }
+            *post_anc = mod_anchor;
             let mod_rate_m = mv
                 .annual_rate_m
                 .unwrap_or_else(|| self.rate_timeline.contract_rate_at(mv.eff).0);

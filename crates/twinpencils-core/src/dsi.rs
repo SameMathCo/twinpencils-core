@@ -1576,14 +1576,98 @@ pub fn evaluate_dsi_three_view(input: &DsiReamortInput) -> Result<DsiReamortRepo
         act_unpaid_int
     };
 
-    // View 3: DSI Re-Amortized View
+    // View 3: DSI Re-Amortized View (#252, #263)
+    // Consume every calendar day strictly once (`consumed_through`) using actual dated receipt
+    // balances before any projected principal reductions take effect.
     let mut rows = Vec::with_capacity(periods.len());
     let mut re_bal = input.principal_cents;
-    let mut last_pay_anchor: Option<Ymd> = None;
-    let mut used_extended_first_unpaid = false;
+    let mut consumed_through: Ymd = start;
+    let mut proj_prin_applied = false;
     let mut re_future_pmt: Option<i64> = None;
     let mut delinquent_term_count = 0usize;
     let mut paid_term_count = 0usize;
+
+    let rate_at = |d: Ymd| -> i64 {
+        rates_m
+            .iter()
+            .rev()
+            .find(|&&(rd, _)| rd <= d)
+            .map(|&(_, r)| r)
+            .unwrap_or(base_rate_m)
+    };
+    let accrue_window = |from: Ymd, to: Ymd, proj_bal: i64, use_proj: bool| -> Result<(i64, i64, i64), String> {
+        if to <= from {
+            return Ok((0, rate_at(to), 0));
+        }
+        let days = days_between_convention(from, to, input.convention).max(0);
+        if !use_proj && !receipt_bal_timeline.is_empty() {
+            let mut cur_date = from;
+            let mut cur_bal = input.principal_cents;
+            let mut total_int = 0i64;
+            let mut last_rate = rate_at(from);
+            for &(rd, r_bal) in &receipt_bal_timeline {
+                if rd <= from {
+                    cur_bal = r_bal;
+                    continue;
+                }
+                if rd >= to {
+                    break;
+                }
+                if rd > cur_date && cur_bal > 0 {
+                    let (seg_i, sr) = accrue_across_rates_exact(
+                        cur_bal,
+                        cur_date,
+                        rd,
+                        base_rate_m,
+                        &rates_m,
+                        input.convention,
+                        input.rounding_mode,
+                        None,
+                        12,
+                        None,
+                        None,
+                    )?;
+                    total_int = checked_add_i64(total_int, seg_i, "reAmortTermInterestCents")?;
+                    last_rate = sr;
+                }
+                cur_date = rd;
+                cur_bal = r_bal;
+            }
+            if to > cur_date && cur_bal > 0 {
+                let (tail_i, sr) = accrue_across_rates_exact(
+                    cur_bal,
+                    cur_date,
+                    to,
+                    base_rate_m,
+                    &rates_m,
+                    input.convention,
+                    input.rounding_mode,
+                    None,
+                    12,
+                    None,
+                    None,
+                )?;
+                total_int = checked_add_i64(total_int, tail_i, "reAmortTermInterestCents")?;
+                last_rate = sr;
+            }
+            Ok((total_int, last_rate, days))
+        } else {
+            let (interest, eff_rate) = accrue_across_rates_exact(
+                proj_bal,
+                from,
+                to,
+                base_rate_m,
+                &rates_m,
+                input.convention,
+                input.rounding_mode,
+                None,
+                12,
+                None,
+                None,
+            )?;
+            Ok((interest, eff_rate, days))
+        }
+    };
 
     let active_t = current_active_term.unwrap_or(0);
 
@@ -1606,135 +1690,35 @@ pub fn evaluate_dsi_three_view(input: &DsiReamortInput) -> Result<DsiReamortRepo
                 if is_full_paid {
                     paid_term_count += 1;
                     re_bal = a_end;
-                    last_pay_anchor = Some(a_date);
-                    used_extended_first_unpaid = false;
+                    consumed_through = consumed_through.max(a_date);
                     (a_start, a_int, a_prin, a_end, a_days, false, "PAID".to_string(), a_rate, a_date)
                 } else {
-                    // Partial payment: never mark PAID, and accrue day-by-day across every receipt
-                    // landing inside this term's window [anchor_from, p_end) (zero double-counting across terms!).
+                    // Partial payment: never mark PAID, consume each day strictly once over
+                    // [consumed_through, p_end), and keep projected principal aligned with a_end (#252, #263).
                     let past_due = p_end < as_of && (active_t == 0 || t <= active_t);
                     if past_due {
                         delinquent_term_count += 1;
                     }
-                    let anchor_from = if !used_extended_first_unpaid {
-                        last_pay_anchor.unwrap_or(p_start)
-                    } else {
-                        p_start
-                    };
-                    let mut cur_date = anchor_from;
-                    let mut cur_bal = a_start;
-                    let mut full_term_int = 0i64;
-                    let mut last_rate = a_rate;
-                    for &(rd, r_bal) in &receipt_bal_timeline {
-                        if rd <= anchor_from {
-                            cur_bal = r_bal;
-                            continue;
-                        }
-                        if rd > p_end {
-                            break;
-                        }
-                        if rd > cur_date && cur_bal > 0 {
-                            let (seg_i, sr) = accrue_across_rates_exact(
-                                cur_bal,
-                                cur_date,
-                                rd,
-                                base_rate_m,
-                                &rates_m,
-                                input.convention,
-                                input.rounding_mode,
-                                None,
-                                12,
-                                None,
-                                None,
-                            )?;
-                            full_term_int =
-                                checked_add_i64(full_term_int, seg_i, "partialTermInterestCents")?;
-                            last_rate = sr;
-                        }
-                        cur_date = rd;
-                        cur_bal = r_bal;
-                    }
-                    if p_end > cur_date && cur_bal > 0 {
-                        let (tail_int, r2) = accrue_across_rates_exact(
-                            cur_bal,
-                            cur_date,
-                            p_end,
-                            base_rate_m,
-                            &rates_m,
-                            input.convention,
-                            input.rounding_mode,
-                            None,
-                            12,
-                            None,
-                            None,
-                        )?;
-                        full_term_int =
-                            checked_add_i64(full_term_int, tail_int, "partialTermInterestCents")?;
-                        last_rate = r2;
-                    }
-                    let dsi_days = days_between_convention(anchor_from, p_end, input.convention);
-                    // Keep projected balance aligned with principal already posted onto this row
-                    // even when the partial payment arrived after `p_end` (#252).
-                    let row_end_bal = if a_date > p_end { a_end } else { cur_bal };
-                    re_bal = row_end_bal;
-                    last_pay_anchor = None;
-                    used_extended_first_unpaid = false;
+                    let (full_term_int, last_rate, dsi_days) =
+                        accrue_window(consumed_through, p_end, re_bal, false)?;
+                    consumed_through = consumed_through.max(p_end);
+                    re_bal = a_end;
                     let st = if past_due { "DELINQUENT" } else { "PARTIAL" };
-                    (a_start, full_term_int, a_prin, row_end_bal, dsi_days, past_due, st.to_string(), last_rate, p_end)
+                    (a_start, full_term_int, a_prin, a_end, dsi_days, past_due, st.to_string(), last_rate, p_end)
                 }
             } else if p_end < as_of && (active_t == 0 || t <= active_t) {
                 // Delinquent unpaid term: hold balance flat, zero principal reduction
                 delinquent_term_count += 1;
-                let (anchor_from, dsi_days) = if !used_extended_first_unpaid {
-                    if let Some(lp) = last_pay_anchor {
-                        used_extended_first_unpaid = true;
-                        (lp, days_between_convention(lp, p_end, input.convention))
-                    } else {
-                        (p_start, days_between_convention(p_start, p_end, input.convention))
-                    }
-                } else {
-                    (p_start, days_between_convention(p_start, p_end, input.convention))
-                };
-                let (interest, eff_rate) = accrue_across_rates_exact(
-                    re_bal,
-                    anchor_from,
-                    p_end,
-                    base_rate_m,
-                    &rates_m,
-                    input.convention,
-                    input.rounding_mode,
-                    None,
-                    12,
-                    None,
-                    None,
-                )?;
+                let (interest, eff_rate, dsi_days) =
+                    accrue_window(consumed_through, p_end, re_bal, proj_prin_applied)?;
+                consumed_through = consumed_through.max(p_end);
                 (re_bal, interest, 0, re_bal, dsi_days, true, "DELINQUENT".to_string(), eff_rate, p_end)
             } else {
                 // Current (not yet past due) or future term: re-amortize remaining balance over remaining terms
                 let rem_terms = input.term_months - t + 1;
-                let (anchor_from, dsi_days) = if !used_extended_first_unpaid {
-                    if let Some(lp) = last_pay_anchor {
-                        used_extended_first_unpaid = true;
-                        (lp, days_between_convention(lp, p_end, input.convention))
-                    } else {
-                        (p_start, days_between_convention(p_start, p_end, input.convention))
-                    }
-                } else {
-                    (p_start, days_between_convention(p_start, p_end, input.convention))
-                };
-                let (interest, eff_rate) = accrue_across_rates_exact(
-                    re_bal,
-                    anchor_from,
-                    p_end,
-                    base_rate_m,
-                    &rates_m,
-                    input.convention,
-                    input.rounding_mode,
-                    None,
-                    12,
-                    None,
-                    None,
-                )?;
+                let (interest, eff_rate, dsi_days) =
+                    accrue_window(consumed_through, p_end, re_bal, proj_prin_applied)?;
+                consumed_through = consumed_through.max(p_end);
                 let pmt = *re_future_pmt.get_or_insert_with(|| {
                     if re_bal > 0 && rem_terms > 0 {
                         crate::fixed_monthly::try_level_payment_cents_millionths(re_bal, eff_rate, rem_terms)
@@ -1752,6 +1736,9 @@ pub fn evaluate_dsi_three_view(input: &DsiReamortInput) -> Result<DsiReamortRepo
                 let st = if is_current { "CURRENT" } else { "FUTURE" };
                 let s_bal = re_bal;
                 re_bal = end_b;
+                if prin > 0 {
+                    proj_prin_applied = true;
+                }
                 (s_bal, interest, prin, end_b, dsi_days, false, st.to_string(), eff_rate, p_end)
             };
 
