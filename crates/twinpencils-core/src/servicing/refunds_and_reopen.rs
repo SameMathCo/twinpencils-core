@@ -439,17 +439,8 @@ pub(super) fn refund_steps(
         .iter()
         .map(|&ti| RefundStep::OnTopOfBills(ti))
         .collect();
-    // A payment meant explicitly for principal only stays untouched while other excess principal reverses.
-    let for_principal_only = |ti: usize| {
-        deposit(ti)
-            .is_some_and(|d| !d.apply_to.is_empty() && d.apply_to.iter().all(|b| b == "PRINCIPAL"))
-    };
-    steps.extend(
-        others
-            .iter()
-            .filter(|&&ti| !for_principal_only(ti))
-            .map(|&ti| RefundStep::ExcessToPrincipal(ti)),
-    );
+    // Unearned cash sitting on bills not yet due reverses before stealing excess principal from
+    // earlier payments (which may already have been absorbed by a MODIFY or RATE RECALCULATE).
     if !was_paid_off {
         for bi in (0..bill_dates.len()).rev().filter(|&bi| bill_dates[bi].1 > ref_date) {
             for &ti in &payments {
@@ -462,6 +453,17 @@ pub(super) fn refund_steps(
             }
         }
     }
+    // A payment meant explicitly for principal only stays untouched while other excess principal reverses.
+    let for_principal_only = |ti: usize| {
+        deposit(ti)
+            .is_some_and(|d| !d.apply_to.is_empty() && d.apply_to.iter().all(|b| b == "PRINCIPAL"))
+    };
+    steps.extend(
+        others
+            .iter()
+            .filter(|&&ti| !for_principal_only(ti))
+            .map(|&ti| RefundStep::ExcessToPrincipal(ti)),
+    );
     for &ti in &payments {
         steps.push(RefundStep::OnTopOfBills(ti));
         // #182: Include bills credited only via added-interest bill-gap credits so refunds after
@@ -599,8 +601,9 @@ pub(super) fn open_for_late_days(
 
 /// Apply a forward-dated cash refund (`mode == CASH_REFUND` or `isAdhocRefund == true`, #147, #163):
 /// 1. Held unallocated overpayment first (target payment, then other payments newest-first).
-/// 2. Target payment's own principal on top of bills, then other payments' `convertExcessToPrincipal`.
-/// 3. Money on bills not yet due (last bill first, skipped on payoffs).
+/// 2. Target payment's own principal on top of bills.
+/// 3. Money on bills not yet due (last bill first, target payment then others, skipped on payoffs),
+///    then other payments' `convertExcessToPrincipal` (newest-first, excluding `applyTo: ["PRINCIPAL"]`).
 /// 4. Payment's own bills backwards in reverse payment order (vertical for `ALL_DUE_BILLS` / payoff /
 ///    post-maturity), then other payments' bills newest-first.
 /// 5. Unbilled allocations (residual principal, unbilled interest, dated fees) — reversing any matching

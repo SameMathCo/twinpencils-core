@@ -181,10 +181,10 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
     pub(super) fn p1_clamp_31st(&self, feb_day: u8) -> bool {
         match self.opening_parsed.as_ref() {
             None => us30_period_clamps_31st(self.start, self.p1_due, feb_day),
-            Some(po) => match po.current_period_start {
+            Some(po) => po.op.current_period_clamp_31st.unwrap_or_else(|| match po.current_period_start {
                 Some(ps) => us30_period_clamps_31st(ps, self.p1_due, feb_day),
                 None => feb_day >= 30,
-            },
+            }),
         }
     }
 

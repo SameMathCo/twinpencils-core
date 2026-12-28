@@ -386,10 +386,12 @@ pub(super) fn verify_payoff_invariant(
     let p1_clamp_31st_fp = |feb: u8| -> bool {
         match input.opening.as_ref() {
             None => us30_period_clamps_31st(start, p1_due_fp, feb),
-            Some(o) => match o.current_period_start.as_deref().and_then(Ymd::parse) {
-                Some(ps) => us30_period_clamps_31st(ps, p1_due_fp, feb),
-                None => feb >= 30,
-            },
+            Some(o) => o.current_period_clamp_31st.unwrap_or_else(|| {
+                match o.current_period_start.as_deref().and_then(Ymd::parse) {
+                    Some(ps) => us30_period_clamps_31st(ps, p1_due_fp, feb),
+                    None => feb >= 30,
+                }
+            }),
         }
     };
     let us30_enc_fp = |clamp_31: bool, feb: u8| -> u8 {

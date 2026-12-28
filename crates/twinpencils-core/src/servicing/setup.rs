@@ -1396,10 +1396,10 @@ pub(super) fn prepare_loan<'a>(
         let clamp_31 = if use_anchor_for_conv {
             match opening_parsed.as_ref() {
                 None => us30_period_clamps_31st(start, orig_due_dates.first().copied(), first_due_anchor_day),
-                Some(po) => match po.current_period_start {
+                Some(po) => po.op.current_period_clamp_31st.unwrap_or_else(|| match po.current_period_start {
                     Some(ps) => us30_period_clamps_31st(ps, po.next_due, first_due_anchor_day),
                     None => first_due_anchor_day >= 30,
-                },
+                }),
             }
         } else {
             first_due_anchor_day >= 30
@@ -2496,10 +2496,10 @@ pub(super) fn prepare_loan<'a>(
     let p1_clamp_31st = |feb_day: u8| -> bool {
         match opening_parsed.as_ref() {
             None => us30_period_clamps_31st(start, p1_due, feb_day),
-            Some(po) => match po.current_period_start {
+            Some(po) => po.op.current_period_clamp_31st.unwrap_or_else(|| match po.current_period_start {
                 Some(ps) => us30_period_clamps_31st(ps, p1_due, feb_day),
                 None => feb_day >= 30,
-            },
+            }),
         }
     };
     let is_364_freq = |f: PaymentFrequency| {

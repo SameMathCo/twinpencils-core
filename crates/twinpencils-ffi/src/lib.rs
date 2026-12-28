@@ -1,4 +1,4 @@
-//! Hardened C ABI (`cdylib` / `staticlib` / `rlib`) boundary for `twinpencils-core` `v0.22.0`.
+//! Hardened C ABI (`cdylib` / `staticlib` / `rlib`) boundary for `twinpencils-core` `v0.23.0`.
 //!
 //! Exports 48 `extern "C"` symbols (3 metadata/lifecycle + 43 core APIs matching
 //! `crates/twinpencils-wasm/src/lib.rs` + 2 pointer-ABI dispatch helpers).

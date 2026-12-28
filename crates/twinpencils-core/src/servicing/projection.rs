@@ -888,6 +888,171 @@ pub(super) fn classify_bills_and_payoff(
                 }
             }
         }
+    } else if ctx.input.billing_model == BillingModel::Amortized {
+        // Issue #267: At or past maturity, when fee credits (`late_fee_credit_cents` / per-term fees under
+        // `fees_count_toward_delinquency = false`) displaced principal on earlier bills, keep those earlier
+        // bills' delinquency/anti-pyramiding history intact and bill any unbilled remaining principal onto
+        // the final maturity bill so paying listed open bills retires the loan at $0.00.
+        if let Some(&(_, last_due)) = ctx.bill_dates.last() {
+            if last_due <= ctx.snapshot && !state.bills.is_empty() {
+                let sum_open_prin: i64 = state
+                    .bills
+                    .iter()
+                    .map(|b| {
+                        (b.scheduled_principal_cents - b.paid_principal_cents)
+                            .max(0)
+                            .min(b.remaining_due_cents)
+                    })
+                    .fold(0i64, i64::saturating_add);
+                let prin_sa = remaining_principal.saturating_add(*state.set_aside_cents);
+                let io_reclass = amort.amort_io_overpaid_credit_final;
+                let post_mat_bal_mods: i64 = ctx
+                    .bal_mods_as_of_snapshot
+                    .iter()
+                    .filter(|&&(d, _)| d > last_due && d <= ctx.snapshot)
+                    .map(|&(_, a)| a)
+                    .fold(0i64, i64::saturating_add)
+                    .max(0);
+                let sum_unpaid_bill_total: i64 = state
+                    .bills
+                    .iter()
+                    .map(|b| b.remaining_due_cents)
+                    .fold(0i64, i64::saturating_add);
+                let mat_payoff_ex_fees = (payoff_quote_cents - unpaid_fees_now).max(0);
+                let extra_prin = (prin_sa - post_mat_bal_mods - io_reclass - sum_open_prin)
+                    .max(0)
+                    .min((mat_payoff_ex_fees - sum_unpaid_bill_total).max(0));
+                if extra_prin > 0 {
+                    let last_idx = state.bills.len() - 1;
+                    let orig_last_total = state.bills[last_idx].total_due_cents;
+                    let was_paid;
+                    let was_delinquent;
+                    {
+                        let last_bill = &mut state.bills[last_idx];
+                        was_paid = last_bill.remaining_due_cents == 0;
+                        was_delinquent = last_bill.days_past_due > 0;
+                        last_bill.scheduled_principal_cents = checked_add_i64(
+                            last_bill.scheduled_principal_cents,
+                            extra_prin,
+                            "lastBillScheduledPrincipalCents",
+                        )?;
+                        last_bill.total_due_cents = checked_add_i64(
+                            last_bill.total_due_cents,
+                            extra_prin,
+                            "lastBillTotalDueCents",
+                        )?;
+                        last_bill.remaining_due_cents = checked_add_i64(
+                            last_bill.remaining_due_cents,
+                            extra_prin,
+                            "lastBillRemainingDueCents",
+                        )?;
+                    }
+                    let opening_last_orig = ctx.input.opening.as_ref().and_then(|op| {
+                        op.unpaid_bills
+                            .iter()
+                            .find(|ub| ub.due_date == state.bills[last_idx].due_date)
+                            .and_then(|ub| ub.original_total_due_cents)
+                    });
+                    let base_last_total = if let Some(orig) = opening_last_orig {
+                        orig.max(orig_last_total)
+                    } else if orig_last_total > 0 {
+                        orig_last_total
+                    } else {
+                        last_bill_orig_total_due.unwrap_or(orig_last_total)
+                    };
+                    let (eff_rem, delinq_limit) = if ctx.input.delinquency_threshold_pct_bps.is_some() {
+                        (
+                            super::helpers::status_remaining_of(
+                                state.bills,
+                                last_idx,
+                                ctx.input.delinquency_threshold_pct_bps,
+                                ctx.input.opening.as_ref(),
+                                pmi_now,
+                                Some(base_last_total),
+                            ),
+                            super::helpers::bill_delinquency_limit_cents(
+                                0,
+                                ctx.input.delinquency_threshold_pct_bps,
+                                base_last_total,
+                            ),
+                        )
+                    } else {
+                        let raw_owed_last = state.bills[last_idx].remaining_due_cents.max(0);
+                        let owed_ex_pmi = raw_owed_last.saturating_sub(pmi_now).max(0);
+                        let opening_sat = ctx.input.opening.as_ref().is_some_and(|op| {
+                            op.unpaid_bills.iter().any(|ub| {
+                                ub.due_date == state.bills[last_idx].due_date
+                                    && ub.delinquency_satisfied == Some(true)
+                                    && owed_ex_pmi <= ub.remaining_cents.max(0)
+                            })
+                        });
+                        (
+                            if opening_sat { 0 } else { owed_ex_pmi },
+                            ctx.input.delinquency_threshold_cents,
+                        )
+                    };
+                    let last_eff_due = ctx
+                        .bill_reopen_due_floor
+                        .get(last_idx)
+                        .and_then(|o| *o)
+                        .map_or(last_due, |fl| last_due.max(fl));
+                    let last_bill = &mut state.bills[last_idx];
+                    if last_eff_due < ctx.snapshot && eff_rem > delinq_limit {
+                        let dpd = days_between_convention(
+                            last_eff_due,
+                            ctx.snapshot,
+                            DayCountConvention::ActualActual,
+                        )
+                        .max(0);
+                        last_bill.days_past_due = dpd;
+                        if dpd > max_days_past_due {
+                            max_days_past_due = dpd;
+                        }
+                        let add_pd = if was_delinquent {
+                            extra_prin
+                        } else {
+                            last_bill.remaining_due_cents
+                        };
+                        total_past_due_cents = checked_add_i64(
+                            total_past_due_cents,
+                            add_pd,
+                            "totalPastDueCents",
+                        )?;
+                        last_bill.status = if last_bill.total_paid_cents > 0 {
+                            "PARTIAL".into()
+                        } else {
+                            "PAST_DUE".into()
+                        };
+                    } else if last_eff_due < ctx.snapshot {
+                        last_bill.days_past_due = 0;
+                        last_bill.status = if last_bill.total_paid_cents > 0 {
+                            "PARTIAL".into()
+                        } else {
+                            "OPEN".into()
+                        };
+                    } else {
+                        last_bill.status = if last_bill.total_paid_cents > 0 {
+                            "PARTIAL".into()
+                        } else {
+                            "OPEN".into()
+                        };
+                        if next_upcoming_due_date.is_none() {
+                            next_upcoming_due_date = Some(last_bill.due_date.clone());
+                        }
+                    }
+                    if was_paid {
+                        bills_paid = bills_paid.saturating_sub(1);
+                        open_bill_count += 1;
+                        last_satisfied_bill_no = state
+                            .bills
+                            .iter()
+                            .rev()
+                            .find(|b| b.remaining_due_cents == 0 && b.total_due_cents > 0)
+                            .map(|b| b.bill_no);
+                    }
+                }
+            }
+        }
     }
 
     // #241 Q4 / ADR 0016: After maturity (term's last due date), when the last non-zero bill is

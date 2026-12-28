@@ -1,5 +1,5 @@
 // Package twinpencils provides zero-dependency cgo bindings for the hardened
-// TwinPencils Core C ABI (v1), exposing all 43 v0.22.0 core APIs plus metadata.
+// TwinPencils Core C ABI (v1), exposing all 43 v0.23.0 core APIs plus metadata.
 package twinpencils
 
 /*

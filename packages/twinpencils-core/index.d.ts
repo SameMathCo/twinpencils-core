@@ -1047,6 +1047,7 @@ export interface ServicingOpeningState {
   dueDay?: number;
   currentPeriodStart?: string;
   currentPeriodAnchorDay?: number;
+  currentPeriodClamp31st?: boolean;
   scheduledPrincipalCents?: number;
   accrualCarryExactNum?: string;
   accrualCarryExactDen?: string;

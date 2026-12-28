@@ -521,6 +521,21 @@ fn run_single_pass(
     let rate_m = resolve_rate_millionths(contract.annual_rate_bps, contract.annual_rate_pct).unwrap_or(0);
     let regular_payment_cents =
         try_level_payment_cents_millionths(contract.principal_cents, rate_m, contract.term_months).unwrap_or(0);
+    // Issue #273: Exact scheduled maturity obligation (may exceed `regular_payment_cents` by rounding remainder).
+    let final_scheduled_payment_cents = {
+        let mut bal = contract.principal_cents;
+        let mut final_pmt = regular_payment_cents;
+        for p in 1..=contract.term_months {
+            let int_c = try_monthly_interest_cents_millionths(bal, rate_m).unwrap_or(0);
+            if p == contract.term_months {
+                final_pmt = bal.saturating_add(int_c);
+            } else {
+                let prin = (regular_payment_cents - int_c).max(0).min(bal);
+                bal -= prin;
+            }
+        }
+        final_pmt
+    };
 
     let mut principal_cents = contract.principal_cents;
     let mut accrued_interest_total = 0i64;
@@ -542,8 +557,7 @@ fn run_single_pass(
     let mut lifetime_count: HashMap<String, i64> = HashMap::new();
 
     let mut accrued_up_to_period: u32 = 0;
-    let mut period_tender_paid: HashMap<u32, i64> = HashMap::new();
-    let mut period_prior_fees_siphoned: HashMap<u32, i64> = HashMap::new();
+    let mut period_tender_events: HashMap<u32, Vec<(Ymd, i64, i64)>> = HashMap::new();
     let mut period_qualifying_payments: HashMap<u32, Vec<(Ymd, i64, bool)>> = HashMap::new();
     let mut period_opening_debt: HashMap<u32, i64> = HashMap::new();
     let mut debt_cleared_date: Option<Ymd> = None;
@@ -695,9 +709,9 @@ fn run_single_pass(
                         ));
                     }
                 }
-                if let Some(grace) = rule.grace_days {
-                    if *period >= 1 {
-                        let due = start_ymd
+                let due_opt = if *period >= 1 && (rule.grace_days.is_some() || rule.anti_pyramiding == Some(true)) {
+                    Some(
+                        start_ymd
                             .try_add_months(*period as i32, Some(1))
                             .filter(|d| (0..=9999).contains(&d.year))
                             .ok_or_else(|| {
@@ -714,7 +728,33 @@ fn run_single_pass(
                                     None,
                                     None,
                                 )
-                            })?;
+                            })?,
+                    )
+                } else {
+                    None
+                };
+                // Issue #273: At maturity, require the full final obligation rather than `regular_payment_cents`.
+                let required_on_time = if *period == contract.term_months {
+                    period_opening_debt
+                        .get(period)
+                        .copied()
+                        .unwrap_or(final_scheduled_payment_cents)
+                } else {
+                    regular_payment_cents
+                };
+                let required_for_pyramiding = if *period == contract.term_months {
+                    period_opening_debt
+                        .get(period)
+                        .copied()
+                        .unwrap_or(final_scheduled_payment_cents)
+                } else {
+                    period_opening_debt
+                        .get(period)
+                        .copied()
+                        .map_or(regular_payment_cents, |d| regular_payment_cents.min(d))
+                };
+                if let Some(grace) = rule.grace_days {
+                    if let Some(due) = due_opt {
                         let eff = Ymd::parse(effective_date).unwrap();
                         let days_past = due.days_between(eff);
                         let in_grace = if grace > 0 { days_past <= grace } else { days_past < 0 };
@@ -750,7 +790,10 @@ fn run_single_pass(
                                     .any(|&(pd, _, cleared)| pd <= cutoff && cleared)
                             })
                             || debt_cleared_date.is_some_and(|d| d <= cutoff);
-                        if qualifying_on_time >= regular_payment_cents || cleared_on_time {
+                        let paid_full_on_time =
+                            (required_on_time > 0 && qualifying_on_time >= required_on_time)
+                                || cleared_on_time;
+                        if paid_full_on_time {
                             return Err(fail_value(
                                 "RULE_VIOLATION",
                                 "GRACE_PERIOD_ACTIVE",
@@ -768,20 +811,41 @@ fn run_single_pass(
                     }
                 }
                 if rule.anti_pyramiding == Some(true) {
-                    let paid_tender = *period_tender_paid.get(period).unwrap_or(&0);
-                    let siphoned = *period_prior_fees_siphoned.get(period).unwrap_or(&0);
-                    let req = period_opening_debt
+                    // Issue #274: Evaluate anti-pyramiding strictly on payments dated on or before
+                    // the grace cutoff so late payments never get misattributed to prior fees.
+                    let cutoff_opt = due_opt.map(|due| due.add_days(rule.grace_days.unwrap_or(0).max(0)));
+                    let (paid_tender_on_time, siphoned_on_time) = period_tender_events
                         .get(period)
-                        .copied()
-                        .map_or(regular_payment_cents, |d| regular_payment_cents.min(d));
-                    if req > 0 && paid_tender >= req && siphoned > 0 {
+                        .map(|list| {
+                            list.iter()
+                                .filter(|(pd, _, _)| cutoff_opt.is_none_or(|c| *pd <= c))
+                                .fold((0i64, 0i64), |(pt, sp), &(_, amt, sf)| {
+                                    (pt.saturating_add(amt), sp.saturating_add(sf))
+                                })
+                        })
+                        .unwrap_or((0, 0));
+                    let qualifying_on_time: i64 = period_qualifying_payments
+                        .get(period)
+                        .map(|list| {
+                            list.iter()
+                                .filter(|(pd, _, _)| cutoff_opt.is_none_or(|c| *pd <= c))
+                                .map(|(_, amt, _)| *amt)
+                                .fold(0i64, i64::saturating_add)
+                        })
+                        .unwrap_or(0);
+                    if required_for_pyramiding > 0
+                        && paid_tender_on_time >= required_for_pyramiding
+                        && siphoned_on_time > 0
+                        && qualifying_on_time < required_for_pyramiding
+                        && qualifying_on_time.saturating_add(siphoned_on_time) >= required_for_pyramiding
+                    {
                         return Err(fail_value(
                             "RULE_VIOLATION",
                             "FEE_PYRAMIDING",
                             at,
                             format!(
                                 "Illegal fee pyramiding blocked on period {}: borrower tendered full installment ({}¢), shortfall was caused solely by prior unpaid fees ({}¢).",
-                                period, paid_tender, siphoned
+                                period, paid_tender_on_time, siphoned_on_time
                             ),
                             Some(id),
                             Some(&rule.code),
@@ -1019,13 +1083,11 @@ fn run_single_pass(
                     unapplied_cash_total =
                         checked_add_ev(unapplied_cash_total, cash_rem, at, Some(id), "unappliedCashCents")?;
                 }
-                let tender_entry = period_tender_paid.entry(*period).or_insert(0);
-                *tender_entry = checked_add_ev(*tender_entry, *amount_cents, at, Some(id), "periodTenderPaidCents")?;
-                if prior_fees_paid > 0 {
-                    let siph_entry = period_prior_fees_siphoned.entry(*period).or_insert(0);
-                    *siph_entry = checked_add_ev(*siph_entry, prior_fees_paid, at, Some(id), "periodPriorFeesSiphonedCents")?;
-                }
                 let eff_ymd = Ymd::parse(effective_date).unwrap();
+                period_tender_events
+                    .entry(*period)
+                    .or_default()
+                    .push((eff_ymd, *amount_cents, prior_fees_paid));
                 let qualifying_amt =
                     checked_add_ev(alloc_int, alloc_prin, at, Some(id), "qualifyingPaymentCents")?;
                 let cleared_debt = principal_cents == 0 && unpaid_interest_cents == 0;

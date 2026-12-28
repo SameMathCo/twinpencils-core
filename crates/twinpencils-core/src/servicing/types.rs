@@ -962,7 +962,7 @@ pub enum ServicingChange {
 }
 
 /// Past-due bill carried in when onboarding a loan partway through (#35, #68, #69).
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ServicingOpeningUnpaidBill {
     pub due_date: String,
@@ -1034,6 +1034,11 @@ pub struct ServicingOpeningState {
     /// Optional active anchor day for the current billing period (e.g. transition period after a due-date move, #69 Case 7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_period_anchor_day: Option<u8>,
+    /// Optional 30/360 US 31st-day clamping flag for the opening active period (`currentPeriodStart -> nextDueDate`),
+    /// emitted on `closingSnapshot` when a mid-life `MODIFY` or schedule transition inherits a different
+    /// 31st-day clamping rule than `us30_period_clamps_31st(currentPeriodStart, nextDueDate, currentPeriodAnchorDay)` (#271).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_period_clamp_31st: Option<bool>,
     /// Optional scheduled balance on `asOf` for `AMORTIZED` loans so future scheduled interest stays on the contract schedule (#69 Case 3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduled_principal_cents: Option<i64>,

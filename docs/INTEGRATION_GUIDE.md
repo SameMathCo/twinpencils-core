@@ -10,10 +10,10 @@ All TwinPencils Core distributions compile from a single deterministic Rust crat
 
 ```
 crates/twinpencils-core (Rust, exact i128 + BigUint, deps: serde + serde_json)
-  ├── crates.io:   twinpencils-core (Wave 1 live, v0.22.0 — native Rust library)
-  ├── npm:         @samemathco/twinpencils-core (Wave 1 live, v0.22.0 — via crates/twinpencils-wasm, 43 WASM/JS APIs)
+  ├── crates.io:   twinpencils-core (Wave 1 live, v0.23.0 — native Rust library)
+  ├── npm:         @samemathco/twinpencils-core (Wave 1 live, v0.23.0 — via crates/twinpencils-wasm, 43 WASM/JS APIs)
   ├── npm:         @samemathco/specs (Wave 1 live, v0.1.0 — draft-07 JSON Schemas, 51 conformance vectors, 43 golden servicing loans, comparator)
-  ├── crates.io:   twinpencils-cli (Wave 1 live, v0.22.0 — native binary for conformance, eval-log, calculate, benchmark)
+  ├── crates.io:   twinpencils-cli (Wave 1 live, v0.23.0 — native binary for conformance, eval-log, calculate, benchmark)
   ├── In-repo (unpublished, CI G8/G9): crates/twinpencils-ffi (ABI v1, 48 extern "C" symbols), bindings/python (ctypes), bindings/go (cgo), bindings/java (FFM 22+), bindings/dotnet (P/Invoke net8.0), bindings/ruby (Fiddle), bindings/php (ext-ffi), bindings/perl (FFI::Platypus)
   └── Planned:     Registry publication for Waves 2–3, WASI Component (WIT), MCP server
 ```
@@ -143,7 +143,7 @@ const schedule = calculateLoanSchedule('2025-01-01', 1_200_000, 1200, 12);
 
 ---
 
-## Feature Recipes (`v0.22.0`)
+## Feature Recipes (`v0.23.0`)
 
 ### 1. Flexible Amortization (`MONTHLY_ON_BALANCE`), Early-Payment Windows & Partial-Month Payoffs
 Charge exact `1/12` of the annual rate on the real unpaid balance on each due date (day-of-payment invariant between due dates), with loan-wide or per-deposit `earlyPaymentWindowDays` (default `15`; set `0` to disable early billing), `partialMonths: 'WHOLE' | 'BY_DAYS'` (default `'WHOLE'`; set `'BY_DAYS'` to prorate uneven first/last periods and mid-month rate/principal changes using the contract `convention`), and optional `creditUnusedDaysOnPayoff`:
