@@ -544,7 +544,7 @@ fn run_single_pass(
     let mut accrued_up_to_period: u32 = 0;
     let mut period_tender_paid: HashMap<u32, i64> = HashMap::new();
     let mut period_prior_fees_siphoned: HashMap<u32, i64> = HashMap::new();
-    let mut period_on_time_full_paid: HashMap<u32, bool> = HashMap::new();
+    let mut period_qualifying_payments: HashMap<u32, Vec<(Ymd, i64)>> = HashMap::new();
 
     let mut steps: Vec<FeeLedgerStep> = Vec::new();
 
@@ -728,7 +728,17 @@ fn run_single_pass(
                                 Some(*amount_cents),
                             ));
                         }
-                        if *period_on_time_full_paid.get(period).unwrap_or(&false) {
+                        let cutoff = due.add_days(grace.max(0) as i64);
+                        let qualifying_on_time: i64 = period_qualifying_payments
+                            .get(period)
+                            .map(|list| {
+                                list.iter()
+                                    .filter(|(pd, _)| *pd <= cutoff)
+                                    .map(|(_, amt)| *amt)
+                                    .fold(0i64, i64::saturating_add)
+                            })
+                            .unwrap_or(0);
+                        if qualifying_on_time >= regular_payment_cents {
                             return Err(fail_value(
                                 "RULE_VIOLATION",
                                 "GRACE_PERIOD_ACTIVE",
@@ -989,30 +999,14 @@ fn run_single_pass(
                     let siph_entry = period_prior_fees_siphoned.entry(*period).or_insert(0);
                     *siph_entry = checked_add_ev(*siph_entry, prior_fees_paid, at, Some(id), "periodPriorFeesSiphonedCents")?;
                 }
-                let due_ymd = start_ymd
-                    .try_add_months(*period as i32, Some(1))
-                    .filter(|d| (0..=9999).contains(&d.year))
-                    .ok_or_else(|| {
-                        fail_value(
-                            "INVALID_INPUT",
-                            "CONTRACT",
-                            at,
-                            format!(
-                                "Due date for period {} exceeds supported 4-digit ISO year range 0000..=9999.",
-                                period
-                            ),
-                            Some(id),
-                            None,
-                            None,
-                            None,
-                        )
-                    })?;
                 let eff_ymd = Ymd::parse(effective_date).unwrap();
-                if eff_ymd <= due_ymd
-                    && *amount_cents >= regular_payment_cents
-                    && alloc_fees == 0
-                {
-                    period_on_time_full_paid.insert(*period, true);
+                let qualifying_amt =
+                    checked_add_ev(alloc_int, alloc_prin, at, Some(id), "qualifyingPaymentCents")?;
+                if qualifying_amt > 0 {
+                    period_qualifying_payments
+                        .entry(*period)
+                        .or_default()
+                        .push((eff_ymd, qualifying_amt));
                 }
 
                 let scheduled_principal = opening_principal

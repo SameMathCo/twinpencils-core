@@ -1476,9 +1476,14 @@ pub fn evaluate_dsi_three_view(input: &DsiReamortInput) -> Result<DsiReamortRepo
             None,
         )?;
         let int_due = checked_add_i64(act_unpaid_int, accrued, "actualInterestDueCents")?;
-        let paid_int = p.amount_cents.min(int_due);
-        act_unpaid_int = int_due - paid_int;
-        let paid_prin = (p.amount_cents - paid_int).min(act_bal);
+        let (paid_int, paid_prin) = if p.principal_only {
+            act_unpaid_int = int_due;
+            (0, p.amount_cents.min(act_bal))
+        } else {
+            let pi = p.amount_cents.min(int_due);
+            act_unpaid_int = int_due - pi;
+            (pi, (p.amount_cents - pi).min(act_bal))
+        };
         act_bal = (act_bal - paid_prin).max(0);
         prev_pay_date = *pay_date;
         receipt_bal_timeline.push((*pay_date, act_bal));
@@ -1507,6 +1512,7 @@ pub fn evaluate_dsi_three_view(input: &DsiReamortInput) -> Result<DsiReamortRepo
             };
             let alloc_int = rem_int.min(alloc_cash);
             let alloc_prin = rem_prin.min(alloc_cash - alloc_int);
+            let slice_opening = bal_cursor;
             rem_int -= alloc_int;
             rem_prin -= alloc_prin;
             rem_cash -= alloc_cash;
@@ -1527,7 +1533,7 @@ pub fn evaluate_dsi_three_view(input: &DsiReamortInput) -> Result<DsiReamortRepo
                 }
                 None => {
                     actual_per_term[idx] = Some(ActualTermAccum {
-                        opening_bal: opening,
+                        opening_bal: slice_opening,
                         paid_int: alloc_int,
                         paid_prin: alloc_prin,
                         end_bal: slice_end_bal,
@@ -1624,7 +1630,7 @@ pub fn evaluate_dsi_three_view(input: &DsiReamortInput) -> Result<DsiReamortRepo
                             cur_bal = r_bal;
                             continue;
                         }
-                        if rd >= p_end {
+                        if rd > p_end {
                             break;
                         }
                         if rd > cur_date && cur_bal > 0 {
@@ -1667,11 +1673,14 @@ pub fn evaluate_dsi_three_view(input: &DsiReamortInput) -> Result<DsiReamortRepo
                         last_rate = r2;
                     }
                     let dsi_days = days_between_convention(anchor_from, p_end, input.convention);
-                    re_bal = cur_bal;
+                    // Keep projected balance aligned with principal already posted onto this row
+                    // even when the partial payment arrived after `p_end` (#252).
+                    let row_end_bal = if a_date > p_end { a_end } else { cur_bal };
+                    re_bal = row_end_bal;
                     last_pay_anchor = None;
                     used_extended_first_unpaid = false;
                     let st = if past_due { "DELINQUENT" } else { "PARTIAL" };
-                    (a_start, full_term_int, a_prin, cur_bal, dsi_days, past_due, st.to_string(), last_rate, p_end)
+                    (a_start, full_term_int, a_prin, row_end_bal, dsi_days, past_due, st.to_string(), last_rate, p_end)
                 }
             } else if p_end < as_of && (active_t == 0 || t <= active_t) {
                 // Delinquent unpaid term: hold balance flat, zero principal reduction

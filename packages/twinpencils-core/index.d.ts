@@ -257,6 +257,7 @@ export interface LoanCase {
   seed?: SeedEvidence;
 }
 
+/** Callers may supply cent fields (`*Cents`), dollar fields, or both when they agree after rounding to cents; conflicting aliases fail closed (#255). */
 export interface ServicingPostedPayment {
   depositId: string;
   feesCents?: number;

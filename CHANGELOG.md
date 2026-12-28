@@ -4,6 +4,26 @@ All notable changes to `twinpencils-core`, `twinpencils-wasm`, `twinpencils-cli`
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.21.0] - 2026-12-28
+
+### Behavioral & Numeric Changes (Before vs. After per #95)
+
+| Area | Example Input | Prior (`v0.20.0`) Behavior | `v0.21.0` Behavior | Issue |
+| --- | --- | --- | --- | --- |
+| Post-maturity Rule `L-1` handoff (`DSI`/`MOB`) | `$1,000 @ 12%`, 12m, `90%` rule, `$15` late fee, cut `2028-01-02` vs uninterrupted `2028-03-01` | Uninterrupted: `$15` fees, `$97.96` payoff, `0` DPD on Jan bill; resumed: `$30` fees, `$112.96` payoff, `60` DPD on Jan bill | `pct_rule_status_remaining` sets `rem[last] = rem[last].max(owed_at_mat)` when `owed_at_mat > tol`: uninterrupted and resumed paths agree across cuts before/on/after maturity (`$30` fees, `$112.96` payoff, `$82.96` past due, matching `#240`/`#246`) | #249 |
+| `AMORTIZED` split/staggered post-maturity refunds | `$6,000 @ 15%`, 24m, paid `$9,500` on `2026-02-15`, refund `$3,406.55` split as `[$2,906.55, $500.00]` on `2026-03-16` | 2nd refund reaching principal dropped `$500` off open bills (certificate failed) | Both forward-refund sites in `engine_amort.rs` preserve previously reopened principal on the final bill and settle earlier underpaid bills at paid totals; split and single refunds agree and close cleanly | #250 |
+| `include` filter during verification & certification | `verifyPortfolio` / `certifyServicingLoan` with `include: ['SUMMARY']` | Dropped `deposit_traces`/`bills`: missing posting returned `matched: 1` and `certifyServicingLoan` returned `INVARIANT_FAILED` | Evaluates unfiltered internally in `verify_servicing_loan_case` and `certify_servicing_loan`; `verify_servicing_report_invariants` fails closed on externally supplied partial reports missing required sections | #251 |
+| `evaluateDsiThreeView` allocation & projection | `$1,200`, 12m, `$50` partial payment on due date; `$200` `principalOnly` at `12%`; `$200` multi-bill slice at `0%` | Projected `$1,250` principal on `$1,200` loan; ignored `principalOnly`; copied initial `opening` onto 2nd slice | Fixed `rd > p_end` boundary + `row_end_bal` on late partial rows, honored `p.principal_only` matching `replayDsiLoan` (`$12` unpaid interest carried), and preserved `slice_opening = bal_cursor` | #252 |
+| `replayFeeLedger` split on-time payment | `$100` installment paid as `$60 + $40` on `2026-02-01` (`graceDays: 5`), late fee `2026-02-07` | Checked single-event amount only: permitted `$15` late fee on split payment | Tracks cumulative qualifying (`alloc_int + alloc_prin`) payments per period through `due + graceDays`; blocks late fee on split, reversed, 3-receipt, and multi-date on-time payments | #253 |
+| `explainLoanDifferences` parity with `verifyLoan` | `$1,000 @ 12%`, `DSI`, `$100` `principalOnly: true` | Ignored `principalOnly`: erased `+$10.19` delta and invented `-$10.19` on exact posting | Drives expected rows, flagged changes, and `endingBalanceDeltaCents` directly from `verify_loan`; adds `PRINCIPAL_ONLY_IGNORED` cause | #254 |
+| `verifyPortfolio` conflicting cent/dollar aliases | `interestCents: 1000` + `interest: 100` | Silently kept `interestCents` and reported `matched: 1` | `posted_to_cents` validates both units whenever present and fails closed on disagreement (identifying loan, deposit, and field; tolerance cannot hide conflicts) | #255 |
+| `verify_servicing_report_invariants` identity & `closingSnapshot` | Supplied report with altered `loanId`, `snapshotDate`, or `closingSnapshot.principalCents + $500` | Returned `CERTIFIED` | Checks `loanId`, `snapshotDate`, required sections, `closingSnapshot.asOf`, `unpaidFeesCents`, `setAsideCents`, `principalCents` (allowing valid `AMORTIZED` prepaid future principal), and `unpaidBills` due dates | #256 |
+| Zero-term post-maturity handoff (`paymentsLeft = 0`) | Documented handoff recipe with `opening.paymentsLeft: 0` and `termMonths: s.paymentsLeft` | Rejected with `Total payments must be 1..480` across all 3 models | Accepts `termMonths: 0` (and `principalCents: 0` when settled) **only** when `opening` has `paymentsLeft == 0 && nextDueDate == ""` (fresh `termMonths: 0` stays rejected) | #257 |
+
+### Documentation
+- Clarified in `docs/CALCULATION_SPEC.md` that a `dueDates` list in `replayDsiLoan` / `verifyLoan` that ends before the last payment or `asOf` is automatically continued month by month (`#248` doc note; declined dual-ledger `payoffInterestRoundingRule: 'PER_STRETCH'`).
+- Documented `ServicingPostedPayment` alias agreement contract (`#255`) in `index.d.ts` and `docs/CALCULATION_SPEC.md`.
+
 ## [0.20.0] - 2026-12-28
 
 ### Behavioral & Numeric Changes (Before vs. After per #95)

@@ -222,7 +222,7 @@ pub(crate) fn pct_rule_status_remaining(
             last_sat && all_sat && owed_at_mat <= sat_sum
         });
         if !opening_sat && owed_at_mat > tol {
-            rem[last] = rem[last].max(bills[last].remaining_due_cents.max(0));
+            rem[last] = rem[last].max(owed_at_mat);
         }
     }
     rem
@@ -240,17 +240,20 @@ pub(crate) fn status_remaining_of(
 ) -> i64 {
     let rem = bills.get(idx).map_or(0, |b| b.remaining_due_cents);
     match pct_bps {
-        Some(p) => pct_rule_status_remaining(
-            bills,
-            p,
-            opening,
-            post_maturity_interest_cents,
-            base_last_total_due,
-        )
-        .get(idx)
-        .copied()
-        .unwrap_or(rem)
-        .min(rem),
+        Some(p) => {
+            let last_nz = bills.iter().rposition(|b| b.total_due_cents > 0);
+            let v = pct_rule_status_remaining(
+                bills,
+                p,
+                opening,
+                post_maturity_interest_cents,
+                base_last_total_due,
+            )
+            .get(idx)
+            .copied()
+            .unwrap_or(rem);
+            if Some(idx) == last_nz { v } else { v.min(rem) }
+        }
         None => rem,
     }
 }
