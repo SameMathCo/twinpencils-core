@@ -38,7 +38,7 @@ public final class ConformanceMain {
         assertEq(1, TwinPencils.abiVersion(), "abiVersion");
         assertTrue(TwinPencils.maxMonetaryCents() > 0, "maxMonetaryCents > 0");
         String ver = TwinPencils.coreVersion();
-        assertTrue(ver.contains("twinpencils-core 0.22.0"), "coreVersion: " + ver);
+        assertTrue(ver.contains("twinpencils-core 0.23.0"), "coreVersion: " + ver);
         assertTrue(ver.contains("Rust/FFI"), "coreVersion Rust/FFI: " + ver);
     }
 

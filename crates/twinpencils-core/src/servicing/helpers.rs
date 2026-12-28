@@ -1099,7 +1099,7 @@ pub(super) fn compute_amortized_payoff_as_of(
         }
     } else {
         match bills.get(next_bill_idx) {
-            Some(b) if rem_prin > 0 && b.opening_balance_cents > 0 => {
+            Some(b) if (rem_prin > 0 || set_aside_cents > 0) && b.opening_balance_cents > 0 => {
                 let next_due = bill_dates[next_bill_idx].1;
                 let is_last_next = next_bill_idx + 1 == bills.len();
                 let in_period: Vec<(Ymd, i64)> = bal_mods
@@ -1166,7 +1166,7 @@ pub(super) fn compute_amortized_payoff_as_of(
     let fully_waived = waived_months
         .iter()
         .any(|&(a, b)| accrual_anchor >= a && as_of <= b);
-    let mut payoff_accrual_principal_cents = if rem_prin <= 0 || fully_waived {
+    let mut payoff_accrual_principal_cents = if (rem_prin <= 0 && set_aside_cents <= 0) || fully_waived {
         0
     } else {
         stub_basis_prin.max(0)

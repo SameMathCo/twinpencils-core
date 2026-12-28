@@ -51,6 +51,7 @@ pub(super) fn run_dsi_engine(
     let mut paid_off_date = run.paid_off_date;
     let mut settled_on_any = run.settled_on_any;
     let mut reopened_on_any = run.reopened_on_any;
+    let mut refund_chain: Option<RefundChain> = None;
     let mut live_recalc_occurred = run.live_recalc_occurred;
     let mut modify_idx = run.modify_idx;
     let mut frequency_idx = run.frequency_idx;
@@ -1101,6 +1102,52 @@ pub(super) fn run_dsi_engine(
         __lifecycle_res
     };
 
+    // An advance after a payoff reopens the bills on its own day so later changes and payments find them open (#289).
+    macro_rules! reopen_by_advance_up_to {
+        ($to:expr) => {
+            while paid_off_date.is_some()
+                && bal_mods_as_of_snapshot
+                    .get(dsi_bal_mod_idx)
+                    .is_some_and(|&(md, _)| md <= $to && md >= dsi_cursor)
+            {
+                advance_dsi_to(
+                    &mut bal_mod_reopens_dsi,
+                    sched,
+                    bal_mods_as_of_snapshot[dsi_bal_mod_idx].0,
+                    &mut dsi_principal,
+                    &mut dsi_unpaid_interest,
+                    &mut dsi_at_end_deferred_int,
+                    &mut dsi_at_end_released,
+                    &mut dsi_cursor,
+                    &mut dsi_bal_mod_idx,
+                    &mut dsi_wbp_state,
+                    &mut dsi_stretch_carry,
+                    &bill_dates,
+                    &mut dsi_prin_timeline,
+                    &mut accrual_lines,
+                )?;
+                for (md, amt) in bal_mod_reopens_dsi.drain(..) {
+                    if let Some(po_d) = paid_off_date {
+                        settled_on_any = settled_on_any.or(Some(po_d));
+                        reopened_on_any = Some(reopened_on_any.map_or(md, |e| e.max(md)));
+                        sched.reopened_by_advance = true;
+                        sched.advance_payments.remove(&md);
+                        paid_off_date = None;
+                        rebuild_reopened_bills_after_payoff(
+                            po_d, md, amt, 0, true, false, active_regular_pmt,
+                            input.billing_model, input.convention, input.rounding_mode,
+                            use_anchor_for_conv, effective_first_anchor,
+                            effective_base_rate_m, rate_overrides_m, &sched.anchor_schedule,
+                            &period_anchor_days, &sched.period_freqs, &sched.period_sm_pairs, sched.active_freq,
+                            active_sm_pair, false, &mut bills, &bill_dates,
+                            &mut deposit_traces, &mut bill_reopen_due_floor, rate_timeline,
+                        )?;
+                    }
+                }
+            }
+        };
+    }
+
     let mut dep_queue = init_dep_queue(indexed_deposits);
     loop {
         let pick_idx = dep_queue
@@ -1249,6 +1296,8 @@ pub(super) fn run_dsi_engine(
                 if let Some(po_d) = paid_off_date {
                     settled_on_any = settled_on_any.or(Some(po_d));
                     reopened_on_any = Some(reopened_on_any.map_or(md, |e| e.max(md)));
+                    sched.reopened_by_advance = true;
+                    sched.advance_payments.remove(&md);
                     paid_off_date = None;
                     rebuild_reopened_bills_after_payoff(
                         po_d, md, amt, 0, true, false, active_regular_pmt,
@@ -1262,6 +1311,15 @@ pub(super) fn run_dsi_engine(
                 }
             }
             let was_paid_off = dsi_principal == 0 && set_aside_cents == 0 && dsi_unpaid_interest <= 0;
+            // Refunds of one payoff that follow one another are one refund: the bills carry all of it (#279).
+            let due_unpaid = bills.iter().zip(bill_dates.iter()).any(|(b, &(_, d))| d <= ref_d && b.remaining_due_cents > 0);
+            let goes_on = refund_chain.filter(|chain| {
+                !was_paid_off
+                    && !due_unpaid
+                    && chain.changes_seen == dsi_bal_mod_idx
+                    && !dsi_lifecycle_dates.iter().any(|&d| chain.last_refund <= d && d < ref_d)
+                    && bill_dates.last().is_some_and(|&(_, d)| d > ref_d)
+            });
             let nsc_rf = sched.non_slice_credits_for(&bills);
             sync_bill_payment_slices_to_totals(&mut bills, &mut deposit_traces, &nsc_rf);
             split_bill_lines_like_payments(&mut bills, &mut deposit_traces);
@@ -1271,7 +1329,7 @@ pub(super) fn run_dsi_engine(
                 &rf_ev.refund,
                 rf_ev.linked_dep_id.as_deref(),
                 rf_ev.adhoc_dep,
-                was_paid_off,
+                was_paid_off || goes_on.is_some(),
                 dsi_principal,
                 &mut total_refunded_cents,
                 &mut total_overpayment_cents,
@@ -1299,9 +1357,24 @@ pub(super) fn run_dsi_engine(
                     dsi_prin_timeline.push((ref_d, dsi_principal));
                     sched.principal_moves.push((ref_d, rev_prin));
                 }
-                if was_paid_off {
+                refund_chain = if was_paid_off {
+                    Some(RefundChain {
+                        paid_off_on: po_prev.unwrap_or(ref_d),
+                        last_refund: ref_d,
+                        changes_seen: dsi_bal_mod_idx,
+                        interest: 0,
+                    })
+                } else {
+                    goes_on.map(|chain| RefundChain { last_refund: ref_d, ..chain })
+                };
+                if let Some(chain) = refund_chain {
+                    let (open_prin, open_int) = if was_paid_off {
+                        (rev_prin, rev_int)
+                    } else {
+                        (dsi_principal, dsi_unpaid_interest.max(0))
+                    };
                     rebuild_reopened_bills_after_payoff(
-                        po_prev.unwrap_or(ref_d), ref_d, rev_prin, rev_int, false,
+                        chain.paid_off_on, ref_d, open_prin, open_int, false,
                         sched.paid_ahead_for_refund(rf_ev.linked_dep_id.as_deref()), active_regular_pmt,
                         input.billing_model, input.convention, input.rounding_mode,
                         use_anchor_for_conv, effective_first_anchor,
@@ -1329,6 +1402,7 @@ pub(super) fn run_dsi_engine(
         if dep.is_adhoc_refund {
             continue;
         }
+        refund_chain = None;
         if !q.initial_refund_counted {
             q.returned_as_of = deposit_returned_as_of(dep, snapshot, as_known_on)?;
             for r in &dep.refunds {
@@ -1406,8 +1480,10 @@ pub(super) fn run_dsi_engine(
             let d = dsi_lifecycle_dates[dsi_lc_idx];
             dsi_lc_idx += 1;
             dsi_rf_lc_idx = dsi_rf_lc_idx.max(dsi_lc_idx);
+            reopen_by_advance_up_to!(d);
             run_dsi_lifecycle_day(d, sched, &mut bal_mod_reopens_dsi, &mut forgive_idx, &mut int_adj_idx, &mut cap_idx, &mut sa_idx, &mut re_age_idx, &mut modify_idx, &mut frequency_idx, &mut live_recalc_idx, &mut live_recalc_occurred, &mut dsi_principal, &mut dsi_unpaid_interest, &mut dsi_at_end_deferred_int, &mut dsi_at_end_released, &mut dsi_cursor, &mut dsi_bal_mod_idx, &mut dsi_wbp_state, &mut dsi_stretch_carry, &mut set_aside_cents, &mut total_capitalized_principal_cents, &mut total_set_aside_from_principal_cents, &mut total_set_aside_from_interest_cents, &mut total_forgiven_cents, &mut unused_interest_credit_cents, &mut paid_off_date, &mut active_regular_pmt, &mut active_sm_pair, &mut post_last_bill_anchor, &mut bills, &mut bill_dates, &mut deferred_carried_after, &mut next_bill_carried_after, &mut at_end_carried_after, &mut period_anchor_days, &mut is_io_bill, &mut dsi_prin_timeline, &mut dated_fees, &mut accrual_lines, &mut deposit_traces, &mut modifications_records, &mut warnings)?;
         }
+        reopen_by_advance_up_to!(eff.add_days(-1));
         // Same-day partial FORGIVE (forgiveRemaining: false), ADD_TO_PRINCIPAL and SET_ASIDE come before today's payment (#134).
         apply_forgiveness_up_to(&mut bal_mod_reopens_dsi, sched, 
             *eff, true, &mut forgive_idx, &mut int_adj_idx, &mut dsi_principal, &mut dsi_unpaid_interest,
@@ -1493,6 +1569,8 @@ pub(super) fn run_dsi_engine(
             if let Some(po_d) = paid_off_date {
                 settled_on_any = settled_on_any.or(Some(po_d));
                 reopened_on_any = Some(reopened_on_any.map_or(md, |e| e.max(md)));
+                sched.reopened_by_advance = true;
+                sched.advance_payments.remove(&md);
                 paid_off_date = None;
                 rebuild_reopened_bills_after_payoff(
                     po_d, md, amt, 0, true, false, active_regular_pmt,
@@ -2097,6 +2175,8 @@ pub(super) fn run_dsi_engine(
             if let Some(po_d) = paid_off_date {
                 settled_on_any = settled_on_any.or(Some(po_d));
                 reopened_on_any = Some(reopened_on_any.map_or(md, |e| e.max(md)));
+                sched.reopened_by_advance = true;
+                sched.advance_payments.remove(&md);
                 paid_off_date = None;
                 rebuild_reopened_bills_after_payoff(
                     po_d, md, amt, 0, true, false, active_regular_pmt,
@@ -2110,6 +2190,15 @@ pub(super) fn run_dsi_engine(
             }
         }
         let was_paid_off = dsi_principal == 0 && set_aside_cents == 0 && dsi_unpaid_interest <= 0;
+        // Refunds of one payoff that follow one another are one refund: the bills carry all of it (#279).
+        let due_unpaid = bills.iter().zip(bill_dates.iter()).any(|(b, &(_, d))| d <= ref_d && b.remaining_due_cents > 0);
+        let goes_on = refund_chain.filter(|chain| {
+            !was_paid_off
+                && !due_unpaid
+                && chain.changes_seen == dsi_bal_mod_idx
+                && !dsi_lifecycle_dates.iter().any(|&d| chain.last_refund <= d && d < ref_d)
+                && bill_dates.last().is_some_and(|&(_, d)| d > ref_d)
+        });
         let nsc_rf = sched.non_slice_credits_for(&bills);
         sync_bill_payment_slices_to_totals(&mut bills, &mut deposit_traces, &nsc_rf);
         split_bill_lines_like_payments(&mut bills, &mut deposit_traces);
@@ -2119,7 +2208,7 @@ pub(super) fn run_dsi_engine(
             &rf_ev.refund,
             rf_ev.linked_dep_id.as_deref(),
             rf_ev.adhoc_dep,
-            was_paid_off,
+            was_paid_off || goes_on.is_some(),
             dsi_principal,
             &mut total_refunded_cents,
             &mut total_overpayment_cents,
@@ -2147,9 +2236,24 @@ pub(super) fn run_dsi_engine(
                 dsi_prin_timeline.push((ref_d, dsi_principal));
                 sched.principal_moves.push((ref_d, rev_prin));
             }
-            if was_paid_off {
+            refund_chain = if was_paid_off {
+                Some(RefundChain {
+                    paid_off_on: po_prev.unwrap_or(ref_d),
+                    last_refund: ref_d,
+                    changes_seen: dsi_bal_mod_idx,
+                    interest: 0,
+                })
+            } else {
+                goes_on.map(|chain| RefundChain { last_refund: ref_d, ..chain })
+            };
+            if let Some(chain) = refund_chain {
+                let (open_prin, open_int) = if was_paid_off {
+                    (rev_prin, rev_int)
+                } else {
+                    (dsi_principal, dsi_unpaid_interest.max(0))
+                };
                 rebuild_reopened_bills_after_payoff(
-                    po_prev.unwrap_or(ref_d), ref_d, rev_prin, rev_int, false,
+                    chain.paid_off_on, ref_d, open_prin, open_int, false,
                     sched.paid_ahead_for_refund(rf_ev.linked_dep_id.as_deref()), active_regular_pmt,
                     input.billing_model, input.convention, input.rounding_mode,
                     use_anchor_for_conv, effective_first_anchor,
@@ -2166,6 +2270,7 @@ pub(super) fn run_dsi_engine(
     while dsi_lc_idx < dsi_lifecycle_dates.len() && dsi_lifecycle_dates[dsi_lc_idx] <= snapshot {
         let d = dsi_lifecycle_dates[dsi_lc_idx];
         dsi_lc_idx += 1;
+        reopen_by_advance_up_to!(d);
         run_dsi_lifecycle_day(d, sched, &mut bal_mod_reopens_dsi, &mut forgive_idx, &mut int_adj_idx, &mut cap_idx, &mut sa_idx, &mut re_age_idx, &mut modify_idx, &mut frequency_idx, &mut live_recalc_idx, &mut live_recalc_occurred, &mut dsi_principal, &mut dsi_unpaid_interest, &mut dsi_at_end_deferred_int, &mut dsi_at_end_released, &mut dsi_cursor, &mut dsi_bal_mod_idx, &mut dsi_wbp_state, &mut dsi_stretch_carry, &mut set_aside_cents, &mut total_capitalized_principal_cents, &mut total_set_aside_from_principal_cents, &mut total_set_aside_from_interest_cents, &mut total_forgiven_cents, &mut unused_interest_credit_cents, &mut paid_off_date, &mut active_regular_pmt, &mut active_sm_pair, &mut post_last_bill_anchor, &mut bills, &mut bill_dates, &mut deferred_carried_after, &mut next_bill_carried_after, &mut at_end_carried_after, &mut period_anchor_days, &mut is_io_bill, &mut dsi_prin_timeline, &mut dated_fees, &mut accrual_lines, &mut deposit_traces, &mut modifications_records, &mut warnings)?;
     }
 
@@ -2308,6 +2413,8 @@ pub(super) fn run_dsi_engine(
         if let Some(po_d) = paid_off_date {
             settled_on_any = settled_on_any.or(Some(po_d));
             reopened_on_any = Some(reopened_on_any.map_or(md, |e| e.max(md)));
+            sched.reopened_by_advance = true;
+            sched.advance_payments.remove(&md);
             paid_off_date = None;
             rebuild_reopened_bills_after_payoff(
                 po_d, md, amt, 0, true, false, active_regular_pmt,

@@ -70,6 +70,8 @@ pub(super) struct LiveRecalcBatch {
     pub(super) first_due_override: Option<Ymd>,
     pub(super) recalc_payment: bool,
     pub(super) scra_reduction: Option<ScraReduction>, // (old_rate_m, new_rate_m, until_opt)
+    /// Only for a loan reopened by a post-payoff advance: its new bills do not know this day's `SKIP`/`PAYMENT` yet (#289).
+    pub(super) only_if_reopened: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -142,6 +144,8 @@ pub(super) struct ScheduleState<'a, 'b> {
     pub(super) at_end_skip_intervals: Vec<(Ymd, Ymd)>,
     pub(super) last_agreement: Option<(Ymd, usize)>,
     pub(super) advance_payments: BTreeMap<Ymd, i64>,
+    /// A new advance reopened the loan after a payoff (#289).
+    pub(super) reopened_by_advance: bool,
     pub(super) last_due: Option<Ymd>,
     pub(super) skipped_set: HashSet<u32>,
     pub(super) skipped_month_int: Vec<i64>,
@@ -161,6 +165,14 @@ pub(super) struct ScheduleState<'a, 'b> {
     pub(super) opening_deferred_int: i64,
     pub(super) opening_charged_through: Option<Ymd>,
     pub(super) reclass_paid_ahead: bool,
+    /// `AMORTIZED`: the last due date whose bill already asks all that was owed that day (#277).
+    pub(super) last_bill_asked_on: Option<Ymd>,
+    /// `(bill, principal added, interest turned into principal)` where bills were set to what is owed on the last due date (#277).
+    pub(super) last_due_changes: Vec<(usize, i64, i64)>,
+    /// `AMORTIZED`: a refund or advance reopened the loan and rebuilt the bills, so they carry what is owed (#278).
+    pub(super) bills_reopened: bool,
+    /// The day whose changes are in the bills already, before that day's payments (#280).
+    pub(super) rebuilt_on: Option<Ymd>,
     pub(super) interest_charged_to: Ymd,
     pub(super) modify_settled: Vec<bool>,
     pub(super) modify_phase_a_unpaid_int: Vec<Option<i64>>,
@@ -181,10 +193,10 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
     pub(super) fn p1_clamp_31st(&self, feb_day: u8) -> bool {
         match self.opening_parsed.as_ref() {
             None => us30_period_clamps_31st(self.start, self.p1_due, feb_day),
-            Some(po) => match po.current_period_start {
+            Some(po) => po.op.current_period_clamp_31st.unwrap_or_else(|| match po.current_period_start {
                 Some(ps) => us30_period_clamps_31st(ps, self.p1_due, feb_day),
                 None => feb_day >= 30,
-            },
+            }),
         }
     }
 
@@ -1407,13 +1419,16 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
         {
             let batch = self.live_recalc_batches[*lr_idx].clone();
             *lr_idx += 1;
+            if batch.only_if_reopened && !self.reopened_by_advance {
+                continue;
+            }
             self.take_advance_payment(batch.ev_date, cur_reg_pmt);
             let has_credit_spill = self.input.billing_model == BillingModel::Amortized
                 && self.amort_int_credit_spilled_dates.contains(&batch.ev_date);
             let has_other_amort_trigger = self.set_aside_events.iter().any(|e| e.eff == batch.ev_date)
                 || self.add_to_principal_events.iter().any(|e| e.eff == batch.ev_date)
                 || self.forgive_events.iter().any(|e| e.0 == batch.ev_date && e.2 > 0)
-                || self.re_age_events.iter().any(|e| e.0 == batch.ev_date && e.2)
+                || self.re_age_events.iter().any(|e| e.0 == batch.ev_date)
                 || self.term_recalc_after.iter().any(|e| e.0 == batch.ev_date)
                 || self.rate_timeline.permanent.iter().any(|&(d, _, _, _)| d == batch.ev_date)
                 || self.rate_timeline.temporary.iter().any(|&(d, u, _, _)| d == batch.ev_date || u == batch.ev_date);
@@ -1458,6 +1473,71 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
         Ok(())
     }
 
+    /// A partial `FORGIVE`, `ADD_TO_PRINCIPAL`, `SET_ASIDE`, and `RE_AGE` come before the payments
+    /// of their day (#98, #134, #280), so on `AMORTIZED` those payments go to the updated bills.
+    /// A `RATE`, `TERM`, or `PAYMENT` recalculation of the same day still follows the payments.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn rebuild_before_payments(
+        &mut self,
+        day: Ymd,
+        lr_idx: &mut usize,
+        did_recalc: &mut bool,
+        cur_reg_pmt: &mut i64,
+        ctx: LiveRecalcContext,
+        b_list: &mut [ServicingBill],
+        bd_list: &[(Ymd, Ymd)],
+        dc_list: &mut [i64],
+        nb_list: &mut [i64],
+        ae_list: &mut [i64],
+        pa_list: &[u8],
+        io_flags: &[bool],
+    ) -> Result<bool, String> {
+        let Some(batch) = self.live_recalc_batches.get(*lr_idx).filter(|b| b.ev_date == day) else {
+            return Ok(false);
+        };
+        let principal_moved = self.set_aside_events.iter().any(|e| e.eff == day)
+            || self.add_to_principal_events.iter().any(|e| e.eff == day)
+            || self.forgive_events.iter().any(|e| e.0 == day && e.2 > 0);
+        if self.rebuilt_on == Some(day)
+            || self.amort_int_credit_spilled_dates.contains(&day)
+            || !(principal_moved || self.re_age_events.iter().any(|e| e.0 == day))
+        {
+            return Ok(false);
+        }
+        let keeps_payment = LiveRecalcBatch {
+            ev_date: day,
+            first_due_override: None,
+            recalc_payment: false,
+            scra_reduction: None,
+            only_if_reopened: false,
+        };
+        self.rebuilt_on = Some(day);
+        if !batch.recalc_payment && batch.scra_reduction.is_none() && batch.first_due_override.is_none() {
+            *lr_idx += 1;
+        }
+        self.take_advance_payment(day.add_days(-1), cur_reg_pmt);
+        let rebuild_paid_future = principal_moved || !self.amort_paid_ahead.is_empty();
+        self.reclass_paid_ahead = rebuild_paid_future;
+        let res = self.apply_one_recalc_batch(
+            keeps_payment,
+            *lr_idx,
+            rebuild_paid_future,
+            did_recalc,
+            cur_reg_pmt,
+            ctx,
+            b_list,
+            bd_list,
+            dc_list,
+            nb_list,
+            ae_list,
+            pa_list,
+            io_flags,
+        );
+        self.reclass_paid_ahead = false;
+        res?;
+        Ok(true)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_re_age_up_to(&mut self, cutoff: Ymd,
                               r_idx: &mut usize,
@@ -1474,13 +1554,34 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
         while *r_idx < self.re_age_events.len() && self.re_age_events[*r_idx].0 <= cutoff {
             let (re_date, re_id, move_to_end) = self.re_age_events[*r_idx].clone();
             *r_idx += 1;
+            let missed = |(b, &(_, due)): (&ServicingBill, &(Ymd, Ymd))| due <= re_date && b.remaining_due_cents > 0;
+            if !move_to_end
+                && bd_list.last().is_some_and(|&(_, last)| last <= re_date)
+                && b_list.iter().zip(bd_list.iter()).any(missed)
+            {
+                warn_list.push(ServicingWarning {
+                    code: "RE_AGE_NO_BILL_LEFT".into(),
+                    id: Some(re_id.clone()),
+                    date: Some(re_date.to_iso()),
+                    message: format!(
+                        "RE_AGE '{}' on {}: with moveMissedToEnd: false what was missed is asked on the last bill, and every bill is due already, so nothing changed. Use moveMissedToEnd: true or MODIFY.",
+                        re_id, re_date
+                    ),
+                });
+                continue;
+            }
+            // `AMORTIZED` keeps what was missed only in its bills, so with `moveMissedToEnd: false` it has to leave them too (#280).
+            let amortized = self.input.billing_model == BillingModel::Amortized;
             let mut moved_count = 0usize;
             let mut moved_int = 0i64;
+            let mut moved_prin = 0i64;
             for (b, &(_, due_y)) in b_list.iter_mut().zip(bd_list.iter()) {
                 if due_y <= re_date && b.remaining_due_cents > 0 {
-                    if move_to_end {
-                        let missed = (b.scheduled_interest_cents - b.paid_interest_cents).max(0);
-                        moved_int = checked_add_i64(moved_int, missed, "reAgedInterest")?;
+                    if move_to_end || amortized {
+                        let missed_i = (b.scheduled_interest_cents - b.paid_interest_cents).max(0);
+                        moved_int = checked_add_i64(moved_int, missed_i, "reAgedInterest")?;
+                        let missed_p = (b.scheduled_principal_cents - b.paid_principal_cents).max(0);
+                        moved_prin = checked_add_i64(moved_prin, missed_p, "reAgedPrincipal")?;
                         b.scheduled_interest_cents = b.paid_interest_cents;
                         b.scheduled_principal_cents = b.paid_principal_cents;
                         b.total_due_cents = b.total_paid_cents;
@@ -1493,10 +1594,27 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                 }
             }
             // `AMORTIZED` keeps unpaid interest only in its bills, so the interest moved now waits for the last bill (#132).
-            if self.input.billing_model == BillingModel::Amortized && moved_int > 0 {
+            if amortized && moved_int > 0 {
                 let from = bd_list.iter().rposition(|&(_, due_y)| due_y <= re_date).unwrap_or(0);
                 for waiting in ae_list.iter_mut().skip(from) {
                     *waiting = checked_add_i64(*waiting, moved_int, "reAgedInterest")?;
+                }
+            }
+            // The principal moved bears scheduled interest from the day of the agreement, not from the due date before it (#280).
+            if amortized && moved_prin > 0 {
+                let aside: i64 = self.set_aside_events.iter().filter(|e| e.eff == re_date).map(|e| e.principal_cents).sum();
+                let added_today = |id: &String| {
+                    self.input.changes.iter().any(|c| {
+                        matches!(c, ServicingChange::Term { id: t, effective_date, .. }
+                            if t == id && Ymd::parse(effective_date) == Some(re_date))
+                    })
+                };
+                let bill_left = b_list
+                    .iter()
+                    .zip(bd_list.iter())
+                    .any(|(b, &(_, due_y))| due_y > re_date && !b.change_ids.iter().any(added_today));
+                if bill_left && moved_prin > aside {
+                    self.principal_moves.push((re_date, moved_prin - aside));
                 }
             }
             if moved_count == 0 {
@@ -1526,12 +1644,22 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                     let last_due = bd_list.last().map(|&(_, d)| d).unwrap_or(re_date);
                     let last_anc = pa_list.last().copied().unwrap_or(post_anc);
                     let last_freq = self.period_freqs.last().copied().unwrap_or(self.active_freq);
-                    let next_d = next_due_date_after(
+                    let mut next_d = next_due_date_after(
                         last_due,
                         last_freq,
                         last_anc,
                         sm_pair,
                     );
+                    // After the last due date the added bills still fall due after the day of the agreement (#285).
+                    let mut spans_more_than_one_period = false;
+                    while next_d <= re_date {
+                        let prev = next_d;
+                        next_d = next_due_date_after(next_d, last_freq, last_anc, sm_pair);
+                        if next_d <= prev {
+                            break;
+                        }
+                        spans_more_than_one_period = true;
+                    }
                     let open_d = if self.input.pre_bill_days > 0 {
                         let sh = next_d.add_days(-(self.input.pre_bill_days as i64));
                         if sh < last_due { last_due } else { sh }
@@ -1539,6 +1667,9 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                         next_d
                     };
                     let new_no = (b_list.len() + 1) as u32;
+                    if spans_more_than_one_period {
+                        self.mob_forced_by_days.insert(new_no);
+                    }
                     let last_rate_m = self.rate_timeline.effective_rate_at(last_due);
                     let prev_dc = dc_list.last().copied().unwrap_or(0);
                     let prev_nb = nb_list.last().copied().unwrap_or(0);
@@ -1555,6 +1686,7 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                     let last_pair = self.period_sm_pairs.last().copied().unwrap_or(self.sm_pair);
                     self.period_sm_pairs.push(last_pair);
                     b_list.push(ServicingBill {
+                        reopened: None,
                         bill_no: new_no,
                         period_start: last_due.to_iso(),
                         open_date: open_d.to_iso(),
@@ -1581,6 +1713,7 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                         late_fee_credit_cents: 0,
                     });
                 }
+                self.last_due = bd_list.last().map(|&(_, d)| d);
             }
         }
         Ok(())
@@ -1997,6 +2130,7 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
             };
             bd_list.push((open, due));
             b_list.push(ServicingBill {
+                reopened: None,
                 bill_no: (k + 1) as u32,
                 period_start: start.to_iso(),
                 open_date: open.to_iso(),
@@ -2735,6 +2869,7 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                 self.period_sm_pairs.push(*sm_pair);
                 self.bill_period_accrued_by_due.insert(due_d, p_int);
                 b_list.push(ServicingBill {
+                    reopened: None,
                     bill_no: new_no,
                     period_start: prev.to_iso(),
                     open_date: open_d.to_iso(),
@@ -3537,6 +3672,7 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                 self.bill_period_accrued_by_due.insert(due_d, p_int);
                 let bill_rate_m = self.rate_timeline.effective_rate_at(prev);
                 b_list.push(ServicingBill {
+                    reopened: None,
                     bill_no: (keep_len + j + 1) as u32,
                     period_start: prev.to_iso(),
                     open_date: open_d.to_iso(),

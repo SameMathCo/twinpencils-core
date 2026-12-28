@@ -260,6 +260,7 @@ impl<'a> LoanSetup<'a> {
             at_end_skip_intervals: init.at_end_skip_intervals,
             last_agreement: init.last_agreement,
             advance_payments: init.advance_payments,
+            reopened_by_advance: false,
             last_due: init.last_due,
             skipped_set: init.skipped_set,
             skipped_month_int: init.skipped_month_int,
@@ -279,6 +280,10 @@ impl<'a> LoanSetup<'a> {
             opening_deferred_int: init.opening_deferred_int,
             opening_charged_through: init.opening_charged_through,
             reclass_paid_ahead: init.reclass_paid_ahead,
+            last_bill_asked_on: None,
+            last_due_changes: Vec::new(),
+            bills_reopened: false,
+            rebuilt_on: None,
             interest_charged_to: init.interest_charged_to,
             modify_settled: init.modify_settled,
             modify_phase_a_unpaid_int: init.modify_phase_a_unpaid_int,
@@ -1396,10 +1401,10 @@ pub(super) fn prepare_loan<'a>(
         let clamp_31 = if use_anchor_for_conv {
             match opening_parsed.as_ref() {
                 None => us30_period_clamps_31st(start, orig_due_dates.first().copied(), first_due_anchor_day),
-                Some(po) => match po.current_period_start {
+                Some(po) => po.op.current_period_clamp_31st.unwrap_or_else(|| match po.current_period_start {
                     Some(ps) => us30_period_clamps_31st(ps, po.next_due, first_due_anchor_day),
                     None => first_due_anchor_day >= 30,
-                },
+                }),
             }
         } else {
             first_due_anchor_day >= 30
@@ -2496,10 +2501,10 @@ pub(super) fn prepare_loan<'a>(
     let p1_clamp_31st = |feb_day: u8| -> bool {
         match opening_parsed.as_ref() {
             None => us30_period_clamps_31st(start, p1_due, feb_day),
-            Some(po) => match po.current_period_start {
+            Some(po) => po.op.current_period_clamp_31st.unwrap_or_else(|| match po.current_period_start {
                 Some(ps) => us30_period_clamps_31st(ps, p1_due, feb_day),
                 None => feb_day >= 30,
-            },
+            }),
         }
     };
     let is_364_freq = |f: PaymentFrequency| {
@@ -2816,6 +2821,7 @@ pub(super) fn prepare_loan<'a>(
                 at_end_carried_after.push(opening_at_end_int);
                 is_io_bill.push(false);
                 bills.push(ServicingBill {
+                    reopened: None,
                     bill_no: period,
                     period_start: due.to_iso(),
                     open_date: open_ymd.to_iso(),
@@ -3590,6 +3596,7 @@ pub(super) fn prepare_loan<'a>(
         next_bill_carried_after.push(skip_next_bill_add);
         at_end_carried_after.push(skip_at_end_interest);
         bills.push(ServicingBill {
+            reopened: None,
             bill_no: period,
             period_start: period_start.to_iso(),
             open_date: open_ymd.to_iso(),
@@ -3666,6 +3673,7 @@ pub(super) fn prepare_loan<'a>(
             first_due_override: None,
             recalc_payment: false,
             scra_reduction: None,
+            only_if_reopened: false,
         })
     }
     for &(t_eff, t_rule, _, t_fd) in &term_recalc_after {
@@ -3749,10 +3757,11 @@ pub(super) fn prepare_loan<'a>(
             b.recalc_payment = true;
         }
     }
-    // Issue #98: Any RE_AGE(moveMissedToEnd) also triggers a clean tail rebuild on its date so the old last bill
-    // doesn't hold a premature remainder (and composes cleanly with same-day RATE/TERM/PAYMENT/SET_ASIDE/ADD_TO_PRINCIPAL)!
-    for &(re_d, _, move_to_end) in &re_age_events {
-        if move_to_end && re_d <= snapshot {
+    // Issue #98 & #280: Any RE_AGE triggers a clean tail rebuild on its date so the old last bill
+    // doesn't hold a premature remainder (without new bills, `moveMissedToEnd: false` puts missed
+    // amounts on the last bill or spills across trailing free bills under an agreed payment).
+    for &(re_d, _, _) in &re_age_events {
+        if re_d <= snapshot {
             ensure_batch(&mut live_recalc_map, re_d);
         }
     }
@@ -3781,6 +3790,25 @@ pub(super) fn prepare_loan<'a>(
         }
     }
     let mut live_recalc_batches: Vec<LiveRecalcBatch> = live_recalc_map.into_values().collect();
+    // SKIP and PAYMENT are planned into the first schedule. A new advance after a payoff makes
+    // new bills, so plan them again on the change's day when reopened by an advance (#289).
+    if input.billing_model != BillingModel::Amortized {
+        for d in skip_agreed_on
+            .values()
+            .copied()
+            .chain(dated_payment_changes.iter().map(|c| c.1))
+        {
+            if d <= snapshot && !live_recalc_batches.iter().any(|b| b.ev_date == d) {
+                live_recalc_batches.push(LiveRecalcBatch {
+                    ev_date: d,
+                    first_due_override: None,
+                    recalc_payment: false,
+                    scra_reduction: None,
+                    only_if_reopened: true,
+                });
+            }
+        }
+    }
     live_recalc_batches.sort_by_key(|b| b.ev_date);
 
     let mut active_regular_pmt = initial_pmt;

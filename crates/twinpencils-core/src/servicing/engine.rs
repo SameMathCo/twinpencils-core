@@ -189,6 +189,11 @@ pub(super) fn evaluate_servicing_loan_inner(
             amort_opening_prin_reclass: run.amort_opening_prin_reclass,
             amort_prin_timeline_final: run.amort_prin_timeline_final,
             amort_post_near_payoff_final: run.amort_post_near_payoff_final,
+            prin_asked_on_last_due: sched
+                .last_due_changes
+                .iter()
+                .map(|&(_, prin, moved)| prin + moved)
+                .sum(),
         };
 
         let mut pl_mut = PostLoopMut {
@@ -205,8 +210,9 @@ pub(super) fn evaluate_servicing_loan_inner(
             closing_at_end_int_for_snap: &mut run.closing_at_end_int_for_snap,
         };
         let mut cls = classify_bills_and_payoff(&ctx, &mut pl_mut, &dsi_closing, &mut amort_closing, payoff_out)?;
-        let closing_snapshot = build_closing_handoff(&ctx, &mut pl_mut, &mut dsi_closing, &mob_closing, &amort_closing, &cls)?;
+        let mut closing_snapshot = build_closing_handoff(&ctx, &mut pl_mut, &mut dsi_closing, &mob_closing, &amort_closing, &cls)?;
         let (highlights, summary) = build_forecast_and_summary(&ctx, &mut pl_mut, &dsi_closing, &mob_closing, &amort_closing, &mut cls)?;
+        super::handoff::refresh_closing_handoff_after_forecast(&ctx, pl_mut.bills, &amort_closing, &cls, &mut closing_snapshot);
         let nsc_final = sched.non_slice_credits_for(&run.bills);
         let bill_gap_credits_out = std::mem::take(&mut sched.bill_gap_credits);
         let skipped_set_out = std::mem::take(&mut sched.skipped_set);

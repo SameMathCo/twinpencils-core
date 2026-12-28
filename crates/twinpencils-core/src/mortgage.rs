@@ -550,6 +550,8 @@ pub struct ArmPeriodRow {
     pub period: u32,
     pub due_date: String,
     pub annual_rate_bps: i64,
+    /// Exact rate charged for this period, in percent (`annualRateBps` is rounded to whole bps, #288).
+    pub annual_rate_pct: f64,
     pub is_reset: bool,
     pub recast_reason: Option<String>,
     pub opening_balance_cents: i64,
@@ -575,9 +577,10 @@ pub struct ArmScheduleReport {
     pub periods: Vec<ArmPeriodRow>,
 }
 
-fn round_rate_to_increment_bps(raw_bps: i64, increment_pct: Option<f64>) -> Result<i64, String> {
+/// Rounds a rate in millionths (5.125% = 51_250) so increments like 0.125% survive (#288).
+fn round_rate_to_increment(raw_m: i64, increment_pct: Option<f64>) -> Result<i64, String> {
     let Some(inc_pct) = increment_pct else {
-        return Ok(raw_bps);
+        return Ok(raw_m);
     };
     if !inc_pct.is_finite() || inc_pct <= 0.0 || inc_pct > 5.0 {
         return Err("rateRoundingIncrementPct must be finite and in (0, 5]".into());
@@ -586,9 +589,8 @@ fn round_rate_to_increment_bps(raw_bps: i64, increment_pct: Option<f64>) -> Resu
     if inc_m <= 0 {
         return Err("rateRoundingIncrementPct rounded to zero millionths".into());
     }
-    let raw_m = (raw_bps as i128) * 100;
-    let rounded_m = round_rational(raw_m, inc_m, RoundingMode::RoundHalfUp) * inc_m;
-    i128_to_i64_checked(round_rational(rounded_m, 100, RoundingMode::RoundHalfUp), "roundedArmRateBps")
+    let rounded_m = round_rational(raw_m as i128, inc_m, RoundingMode::RoundHalfUp) * inc_m;
+    i128_to_i64_checked(rounded_m, "roundedArmRate")
 }
 
 /// Evaluate an Adjustable-Rate Mortgage schedule with caps, floor, rounding, and optional neg-amort recast.
@@ -620,12 +622,14 @@ pub fn evaluate_arm_schedule(input: &ArmScheduleInput) -> Result<ArmScheduleRepo
     }
 
     let init_m = resolve_rate_millionths(input.initial_annual_rate_bps, input.initial_annual_rate_pct)?;
-    let init_bps = i128_to_i64_checked(
-        round_rational(init_m as i128, 100, RoundingMode::RoundHalfUp),
-        "initialRateBps",
-    )?;
-    let ceiling_bps = checked_add_i64(init_bps, input.lifetime_cap_bps, "lifetimeCeilingBps")?;
-    let floor_bps = input.lifetime_floor_bps.min(ceiling_bps);
+    // Keep rates in millionths (5.125% = 51_250); `*Bps` fields are rounded copies (#288).
+    let to_bps = |m: i64| -> i64 {
+        round_rational(m as i128, 100, RoundingMode::RoundHalfUp) as i64
+    };
+    let life_cap_m = i128_to_i64_checked((input.lifetime_cap_bps as i128) * 100, "lifetimeCapM")?;
+    let ceiling_m = checked_add_i64(init_m, life_cap_m, "lifetimeCeilingM")?;
+    let floor_m = i128_to_i64_checked((input.lifetime_floor_bps as i128) * 100, "lifetimeFloorM")?
+        .min(ceiling_m);
 
     let neg_amort_limit = input
         .neg_amort_cap_pct
@@ -640,17 +644,13 @@ pub fn evaluate_arm_schedule(input: &ArmScheduleInput) -> Result<ArmScheduleRepo
         .collect();
     obs.sort_by_key(|&(p, _)| p);
 
-    let mut cur_bps = init_bps;
-    let mut cur_pmt = try_level_payment_cents_millionths(
-        input.principal_cents,
-        (cur_bps as i128 * 100) as i64,
-        input.term_months,
-    )?;
+    let mut cur_m = init_m;
+    let mut cur_pmt = try_level_payment_cents_millionths(input.principal_cents, cur_m, input.term_months)?;
     let mut bal = input.principal_cents;
     let mut total_int = 0i64;
     let mut total_pmt = 0i64;
-    let mut max_bps = cur_bps;
-    let mut min_bps = cur_bps;
+    let mut max_m = cur_m;
+    let mut min_m = cur_m;
     let mut peak_bal = bal;
     let mut resets_done = 0u32;
     let mut neg_amort_recast_periods = Vec::new();
@@ -663,14 +663,16 @@ pub fn evaluate_arm_schedule(input: &ArmScheduleInput) -> Result<ArmScheduleRepo
         let mut recast_reason = None;
 
         if is_reset {
-            let idx_bps = obs
+            let margin_m = i128_to_i64_checked((input.margin_bps as i128) * 100, "armMarginM")?;
+            let idx_m = obs
                 .iter()
                 .rev()
                 .find(|&&(ep, _)| ep <= p)
-                .map(|&(_, b)| b)
-                .unwrap_or(cur_bps.saturating_sub(input.margin_bps));
-            let fully_indexed = round_rate_to_increment_bps(
-                idx_bps.saturating_add(input.margin_bps),
+                .map(|&(_, b)| i128_to_i64_checked((b as i128) * 100, "armIndexM"))
+                .transpose()?
+                .unwrap_or(cur_m.saturating_sub(margin_m));
+            let fully_indexed = round_rate_to_increment(
+                checked_add_i64(idx_m, margin_m, "armFullyIndexedM")?,
                 input.rate_rounding_increment_pct,
             )?;
             let step_cap = if resets_done == 0 {
@@ -678,17 +680,14 @@ pub fn evaluate_arm_schedule(input: &ArmScheduleInput) -> Result<ArmScheduleRepo
             } else {
                 input.periodic_cap_bps
             };
-            let lo = cur_bps.saturating_sub(step_cap).max(floor_bps);
-            let hi = cur_bps.saturating_add(step_cap).min(ceiling_bps);
-            cur_bps = fully_indexed.clamp(lo, hi);
+            let step_m = i128_to_i64_checked((step_cap as i128) * 100, "armStepCapM")?;
+            let lo = cur_m.saturating_sub(step_m).max(floor_m);
+            let hi = cur_m.saturating_add(step_m).min(ceiling_m);
+            cur_m = fully_indexed.clamp(lo, hi);
             resets_done += 1;
 
             let rem_term = input.term_months - p + 1;
-            let full_recast_pmt = try_level_payment_cents_millionths(
-                bal,
-                (cur_bps as i128 * 100) as i64,
-                rem_term,
-            )?;
+            let full_recast_pmt = try_level_payment_cents_millionths(bal, cur_m, rem_term)?;
             if let Some(pcap) = input.payment_cap_bps {
                 let cap_up = i128_to_i64_checked(
                     round_rational(
@@ -706,18 +705,14 @@ pub fn evaluate_arm_schedule(input: &ArmScheduleInput) -> Result<ArmScheduleRepo
             }
         }
 
-        if cur_bps > max_bps {
-            max_bps = cur_bps;
-        }
-        if cur_bps < min_bps {
-            min_bps = cur_bps;
-        }
+        max_m = max_m.max(cur_m);
+        min_m = min_m.min(cur_m);
 
         let opening = bal;
         let interest = i128_to_i64_checked(
             round_rational(
-                (opening as i128) * (cur_bps as i128),
-                10_000 * 12,
+                (opening as i128) * (cur_m as i128),
+                1_000_000 * 12,
                 input.rounding_mode,
             ),
             "armInterestCents",
@@ -737,11 +732,7 @@ pub fn evaluate_arm_schedule(input: &ArmScheduleInput) -> Result<ArmScheduleRepo
             if let Some(limit) = neg_amort_limit {
                 if next_bal > limit {
                     let rem_term = input.term_months - p + 1;
-                    pay = try_level_payment_cents_millionths(
-                        opening,
-                        (cur_bps as i128 * 100) as i64,
-                        rem_term,
-                    )?;
+                    pay = try_level_payment_cents_millionths(opening, cur_m, rem_term)?;
                     cur_pmt = pay;
                     next_bal = checked_sub_i64(
                         checked_add_i64(opening, interest, "armRecastAccrued")?,
@@ -770,7 +761,8 @@ pub fn evaluate_arm_schedule(input: &ArmScheduleInput) -> Result<ArmScheduleRepo
         periods.push(ArmPeriodRow {
             period: p,
             due_date,
-            annual_rate_bps: cur_bps,
+            annual_rate_bps: to_bps(cur_m),
+            annual_rate_pct: cur_m as f64 / 10_000.0,
             is_reset,
             recast_reason,
             opening_balance_cents: opening,
@@ -782,13 +774,13 @@ pub fn evaluate_arm_schedule(input: &ArmScheduleInput) -> Result<ArmScheduleRepo
     }
 
     Ok(ArmScheduleReport {
-        initial_annual_rate_bps: init_bps,
-        lifetime_ceiling_bps: ceiling_bps,
-        lifetime_floor_bps: floor_bps,
+        initial_annual_rate_bps: to_bps(init_m),
+        lifetime_ceiling_bps: to_bps(ceiling_m),
+        lifetime_floor_bps: to_bps(floor_m),
         total_interest_cents: total_int,
         total_payment_cents: total_pmt,
-        max_rate_bps: max_bps,
-        min_rate_bps: min_bps,
+        max_rate_bps: to_bps(max_m),
+        min_rate_bps: to_bps(min_m),
         peak_balance_cents: peak_bal,
         neg_amort_recast_periods,
         periods,

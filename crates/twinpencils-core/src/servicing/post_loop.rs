@@ -65,6 +65,8 @@ pub(super) struct AmortClosingState {
     pub(super) amort_opening_prin_reclass: i64,
     pub(super) amort_prin_timeline_final: Vec<(Ymd, i64)>,
     pub(super) amort_post_near_payoff_final: Option<AmortPostNearPayoff>,
+    /// Principal the bills ask above the schedule since the last due date (#277).
+    pub(super) prin_asked_on_last_due: i64,
 }
 
 pub(super) struct PostLoopContext<'a> {

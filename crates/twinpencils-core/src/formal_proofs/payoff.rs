@@ -386,10 +386,12 @@ pub(super) fn verify_payoff_invariant(
     let p1_clamp_31st_fp = |feb: u8| -> bool {
         match input.opening.as_ref() {
             None => us30_period_clamps_31st(start, p1_due_fp, feb),
-            Some(o) => match o.current_period_start.as_deref().and_then(Ymd::parse) {
-                Some(ps) => us30_period_clamps_31st(ps, p1_due_fp, feb),
-                None => feb >= 30,
-            },
+            Some(o) => o.current_period_clamp_31st.unwrap_or_else(|| {
+                match o.current_period_start.as_deref().and_then(Ymd::parse) {
+                    Some(ps) => us30_period_clamps_31st(ps, p1_due_fp, feb),
+                    None => feb >= 30,
+                }
+            }),
         }
     };
     let us30_enc_fp = |clamp_31: bool, feb: u8| -> u8 {
@@ -1589,6 +1591,27 @@ pub(super) fn verify_payoff_invariant(
                         }
                     }
                 }
+                // The first bill `RE_AGE` adds after the last due date can cover several months (#285).
+                for &(eff_d, _, ch) in parsed_changes.iter().filter(|&&(d, _, _)| d <= snapshot) {
+                    if let ServicingChange::ReAge { id, .. } = ch {
+                        if let Some(bi) = bill_due_dates.iter().position(|&dd| dd > eff_d).filter(|&bi| bi > 0) {
+                            let added = report.bills.get(bi).is_some_and(|b| b.change_ids.contains(id));
+                            let anc = period_anchors.get(bi).copied().unwrap_or(anchor_day);
+                            let pair = bill_sm_pairs.get(bi).copied().unwrap_or(sm_first);
+                            // Days that a payment after the old last due date was charged for are not charged again.
+                            let charged_since = report.deposit_traces.iter().any(|t| {
+                                t.allocated_interest_cents + t.allocated_principal_cents > 0
+                                    && Ymd::parse(&t.effective_date).is_some_and(|d| d > bill_due_dates[bi - 1] && d <= eff_d)
+                            });
+                            if added
+                                && (charged_since
+                                    || !bill_freqs[bi].is_whole_period(bill_due_dates[bi - 1], bill_due_dates[bi], anc, pair))
+                            {
+                                freq_forced_by_days.insert(bi);
+                            }
+                        }
+                    }
+                }
                 // #192: Days inside a waived month cost nothing; days before and after are charged as usual.
                 let in_waived_month = |from: Ymd, to: Ymd| waived_months.iter().any(|&(a, b)| a < to && b > from);
                 let wps_for_bi = |from_d: Ymd, to_d: Ymd, bi: usize| -> Option<(Ymd, Ymd, u32)> {
@@ -1620,7 +1643,7 @@ pub(super) fn verify_payoff_invariant(
                         effective_base_rate_m,
                         from_d,
                         to_d,
-                        mob_period_by_days,
+                        mob_period_by_days || bill_due_dates.last().is_some_and(|&last| from_d >= last),
                         None,
                     );
                     let sr = eff_base_s;
@@ -3035,7 +3058,22 @@ pub(super) fn verify_payoff_invariant(
                             .map(|b| b.paid_interest_cents)
                             .fold(0i64, i64::saturating_add);
                         let net_stub_int = stub_int.saturating_sub(future_prepaid_int).max(0);
-                        let gross_unpaid_int = billed_unpaid_int.saturating_add(net_stub_int);
+                        // After a payment past the last due date interest runs by the day and is on no bill (#283).
+                        let by_day_int: i64 = report
+                            .accrual_lines
+                            .iter()
+                            .filter(|l| l.note.as_deref() == Some("Amortized post-near-payoff accrual"))
+                            .map(|l| l.interest_cents)
+                            .fold(0i64, i64::saturating_add);
+                        let on_bills_paid_int: i64 = report
+                            .bills
+                            .iter()
+                            .map(|b| b.paid_interest_cents)
+                            .fold(0i64, i64::saturating_add);
+                        let off_bills_paid_int = s.total_paid_interest_cents.saturating_sub(on_bills_paid_int).max(0);
+                        let gross_unpaid_int = billed_unpaid_int
+                            .saturating_add(net_stub_int)
+                            .saturating_add(by_day_int.saturating_sub(off_bills_paid_int).max(0));
                         let credit_applied_to_prin = expected_prin_raw.saturating_sub(s.remaining_principal_cents);
                         let credit_applied_to_int = gross_unpaid_int.saturating_sub(s.accrued_interest_to_snapshot_cents);
                         let total_credit_applied = credit_applied_to_prin

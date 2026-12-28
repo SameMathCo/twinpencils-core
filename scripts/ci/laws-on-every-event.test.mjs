@@ -333,6 +333,21 @@ const LAWS = {
     const skipDropped = r => r.warnings.some(w => w.code === 'SKIP_ALREADY_PAID');
     if (skipDropped(kept) !== skipDropped(given)) return [];
     const jump = given.summary.payoffQuoteCents - kept.summary.payoffQuoteCents;
+    const forgivenDelta = given.summary.totalForgivenCents - kept.summary.totalForgivenCents;
+    if (forgivenDelta !== 0) {
+      // Issue #275: Under ADR 0011 + ADR 0002, a same-day MODIFY with unpaidInterest='FORGIVE'
+      // forgives interest reinstated by the same-day refund.
+      const hasSameDayModifyForgive = chs.some(
+        c => c.type === 'MODIFY' && c.effectiveDate === backOn && c.unpaidInterest === 'FORGIVE'
+      );
+      if (!hasSameDayModifyForgive) {
+        return [`${usd(backAmt)} back on ${backOn}: forgiveness changed by ${usd(forgivenDelta)} without same-day MODIFY FORGIVE`];
+      }
+      if (forgivenDelta < 0 || Math.abs(jump + forgivenDelta - backAmt) > 2) {
+        return [`${usd(backAmt)} back on ${backOn}: payoff ${usd(kept.summary.payoffQuoteCents)} -> ${usd(given.summary.payoffQuoteCents)} (jump ${usd(jump)} + forgivenDelta ${usd(forgivenDelta)} = ${usd(jump + forgivenDelta)})`];
+      }
+      return [];
+    }
     return Math.abs(jump - backAmt) > 2
       ? [`${usd(backAmt)} back on ${backOn}: payoff ${usd(kept.summary.payoffQuoteCents)} -> ${usd(given.summary.payoffQuoteCents)} (jump ${usd(jump)})`]
       : [];
@@ -708,4 +723,42 @@ test('Semi-monthly ICMA MONTHLY_ON_BALANCE BY_DAYS obeys Law 4 ($1 payment lower
     if (paid >= noPay) wrong.push(`${effectiveDate}: paid=${paid} >= noPay=${noPay}`);
   }
   assert.deepEqual(wrong, []);
+});
+
+test('Issue #275: same-day MODIFY FORGIVE + refund conserves payoff + forgiveness; controls jump strictly by refund', () => {
+  const back = '2026-02-04';
+  const cases = [
+    [1200, back, 'FORGIVE', [100000, 100], [100000, 1100]],
+    [1200, back, 'KEEP', null, null],
+    [1200, '2026-02-03', 'FORGIVE', null, null],
+    [1200, '2026-02-05', 'FORGIVE', null, null],
+    [0, back, 'FORGIVE', null, null],
+  ];
+  for (const [rate, date, unpaidInterest, expKept, expGiven] of cases) {
+    const [kept, given] = [false, true].map(returned => {
+      const x = {
+        id: 'A', name: 'A', startDate: '2026-01-01', snapshotDate: back,
+        principalCents: 100000, annualRateBps: rate, termMonths: 12,
+        billingModel: 'DAILY_SIMPLE_INTEREST', convention: 'THIRTY_360',
+        roundingMode: 'ROUND_HALF_UP', allocationStrategy: 'FIFO',
+        deposits: [{
+          id: 'p', effectiveDate: '2026-02-01', amountCents: 1000,
+          refunds: returned ? [{ id: 'r', effectiveDate: back, amountCents: 1000, mode: 'CASH_REFUND' }] : [],
+        }],
+        changes: [{ type: 'MODIFY', id: 'm', effectiveDate: date, firstDueDate: '2026-03-01', payments: 11, unpaidInterest }],
+      };
+      const s = tp.evaluateServicingLoan(x).summary;
+      return [s.payoffQuoteCents, s.totalForgivenCents];
+    });
+    const jump = given[0] - kept[0];
+    const forgivenDelta = given[1] - kept[1];
+    if (expKept && expGiven) {
+      assert.deepEqual(kept, expKept);
+      assert.deepEqual(given, expGiven);
+      assert.equal(jump + forgivenDelta, 1000);
+    } else {
+      assert.equal(forgivenDelta, 0, `${rate}/${date}/${unpaidInterest}: unexpected forgivenDelta=${forgivenDelta}`);
+      assert.equal(jump, 1000, `${rate}/${date}/${unpaidInterest}: unexpected jump=${jump}`);
+    }
+  }
 });

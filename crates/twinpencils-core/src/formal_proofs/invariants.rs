@@ -114,7 +114,18 @@ pub fn verify_servicing_report_invariants(
                     cs.principal_cents, s.remaining_principal_cents, max_cs_prin
                 );
             } else if let Some(sd) = snap_opt {
-                if let Some(bad) = cs.unpaid_bills.iter().find(|u| {
+                let cs_unpaid_prin_sum: i64 = cs
+                    .unpaid_bills
+                    .iter()
+                    .filter_map(|u| u.remaining_principal_cents)
+                    .fold(0i64, i64::saturating_add);
+                if cs_unpaid_prin_sum > cs.principal_cents {
+                    bill_conservation_ok = false;
+                    bill_fail_detail = format!(
+                        "closingSnapshot.unpaidBills remainingPrincipal sum ({}¢) exceeds closingSnapshot.principalCents ({}¢) (#270).",
+                        cs_unpaid_prin_sum, cs.principal_cents
+                    );
+                } else if let Some(bad) = cs.unpaid_bills.iter().find(|u| {
                     u.remaining_cents <= 0
                         || !Ymd::parse(&u.due_date).is_some_and(|d| d <= sd)
                         || u.original_total_due_cents
@@ -1812,7 +1823,11 @@ pub fn verify_servicing_report_invariants(
             );
         } else {
             // #148: Loan-level unallocated overpayment conservation (exact whenever no standalone ad-hoc overflow occurred).
-            let prepaid_overpay_credit = (s.unearned_interest_paid_cents - s.remaining_principal_cents).max(0);
+            let prepaid_overpay_credit = s
+                .unearned_interest_paid_cents
+                .saturating_sub(s.remaining_principal_cents)
+                .saturating_sub(s.set_aside_cents)
+                .max(0);
             let exp_overpay = sum_trace_excess.checked_add(prepaid_overpay_credit);
             if !has_adhoc_refund_in_traces && exp_overpay != Some(s.unallocated_overpayment_cents) {
                 cash_ok = false;
@@ -2352,16 +2367,6 @@ pub fn verify_servicing_report_invariants(
                                     .summary
                                     .remaining_principal_cents
                                     .saturating_add(report.summary.set_aside_cents);
-                                // Under fees_count_toward_delinquency=false, fees paid inside a bill's
-                                // total_due_cents (per_term_fees via paid_fees_cents, or dated fees via
-                                // late_fee_credit_cents) reduce remaining_due_cents without reducing principal (#48/#154/#161).
-                                let fee_credited_on_bills = if !input.fees_count_toward_delinquency {
-                                    sum_bill_paid_fees
-                                        .saturating_add(sum_bill_late_fee_credit)
-                                        .min(report.summary.total_paid_fees_cents)
-                                } else {
-                                    0
-                                };
                                 // Positive balance modifications dated strictly after term_last_due increase
                                 // AMORTIZED principal after all scheduled bills have closed (setup.rs only
                                 // attaches mods with d <= tld to bills).
@@ -2408,10 +2413,11 @@ pub fn verify_servicing_report_invariants(
                                 let allowed_left = (report.summary.payoff_quote_cents - sum_open_bills)
                                     .max(0)
                                     .max(report.summary.unpaid_fees_cents);
+                                // Issue #267: Do NOT subtract `fee_credited_on_bills` — open bills on a post-maturity
+                                // AMORTIZED loan must still cover full remaining principal + set-aside.
                                 extra_overpay != 0
                                     || sum_open_bills
                                         < prin_sa
-                                            .saturating_sub(fee_credited_on_bills)
                                             .saturating_sub(post_mat_bal_mods)
                                             .saturating_sub(io_reclass_credit)
                                     || end_rep.summary.payoff_quote_cents > allowed_left
@@ -2607,10 +2613,12 @@ pub fn verify_servicing_report_invariants(
                 let p1_clamp_31st = |feb: u8| -> bool {
                     match input.opening.as_ref() {
                         None => us30_period_clamps_31st(s_d, p1_due, feb),
-                        Some(o) => match o.current_period_start.as_deref().and_then(Ymd::parse) {
-                            Some(ps) => us30_period_clamps_31st(ps, p1_due, feb),
-                            None => feb >= 30,
-                        },
+                        Some(o) => o.current_period_clamp_31st.unwrap_or_else(|| {
+                            match o.current_period_start.as_deref().and_then(Ymd::parse) {
+                                Some(ps) => us30_period_clamps_31st(ps, p1_due, feb),
+                                None => feb >= 30,
+                            }
+                        }),
                     }
                 };
                 let mut due_move_anc: std::collections::HashMap<Ymd, u8> = std::collections::HashMap::new();
