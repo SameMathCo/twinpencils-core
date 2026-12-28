@@ -865,11 +865,11 @@ pub(super) fn classify_bills_and_payoff(
     if !is_paid_in_full && ctx.input.billing_model == BillingModel::Amortized {
         if let Some(last_idx) = state.bills.iter().rposition(|b| b.total_due_cents > 0) {
             if ctx.bill_dates[last_idx].1 < ctx.snapshot && state.bills[last_idx].days_past_due > 0 {
-                for bi in 0..last_idx {
-                    if state.bills[bi].days_past_due == 0 && state.bills[bi].remaining_due_cents > 0 {
+                for bill in state.bills.iter().take(last_idx) {
+                    if bill.days_past_due == 0 && bill.remaining_due_cents > 0 {
                         total_past_due_cents = checked_add_i64(
                             total_past_due_cents,
-                            state.bills[bi].remaining_due_cents,
+                            bill.remaining_due_cents,
                             "totalPastDueCents",
                         )?;
                     }
