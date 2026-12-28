@@ -44,7 +44,7 @@ $repoRoot = realpath(__DIR__ . '/../../..');
 assertEq(1, TwinPencils::abiVersion(), 'abiVersion');
 if (TwinPencils::maxMonetaryCents() <= 0) { fwrite(STDERR, "FAIL maxMonetaryCents\n"); exit(1); }
 $ver = TwinPencils::coreVersion();
-if (!str_contains($ver, 'twinpencils-core 0.20.0') || !str_contains($ver, 'Rust/FFI')) {
+if (!str_contains($ver, 'twinpencils-core 0.21.0') || !str_contains($ver, 'Rust/FFI')) {
     fwrite(STDERR, "FAIL coreVersion: {$ver}\n"); exit(1);
 }
 

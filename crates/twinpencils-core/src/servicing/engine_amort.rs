@@ -1584,6 +1584,14 @@ pub(super) fn run_amort_engine(
                 }
                 let was_paid_off = amort_paid_off
                     || (running_loan_principal == 0 && set_aside_cents == 0 && amort_post_near_payoff.is_some_and(|(_, p, i)| p == 0 && i <= 0));
+                let (prev_last_unpaid_p, prev_last_unpaid_i) = bills
+                    .last()
+                    .map_or((0, 0), |b| {
+                        (
+                            (b.scheduled_principal_cents - b.paid_principal_cents).max(0),
+                            (b.scheduled_interest_cents - b.paid_interest_cents).max(0),
+                        )
+                    });
                 let nsc_rf = sched.non_slice_credits_for(&bills);
                 sync_bill_payment_slices_to_totals(&mut bills, &mut deposit_traces, &nsc_rf);
                 let rf_out = apply_cash_refund_event(
@@ -1764,6 +1772,57 @@ pub(super) fn run_amort_engine(
                                 &mut bill_reopen_due_floor,
                                 rate_timeline,
                             )?;
+                        }
+                    } else if !bills.is_empty()
+                        && bill_dates.last().is_some_and(|&(_, ld)| ref_d >= ld)
+                        && reopened_on_any.is_some()
+                        && (rev_prin > 0 || rev_int > 0)
+                    {
+                        // #250: Subsequent post-maturity refund on an already-reopened AMORTIZED
+                        // loan (same day or staggered). Keep previously reopened principal on the
+                        // final bill, settle earlier underpaid bills at paid totals (#244), and add
+                        // any reversed principal/interest not already placed on the final bill.
+                        let last_i = bills.len() - 1;
+                        for b in bills.iter_mut().take(last_i) {
+                            if b.total_paid_cents < b.total_due_cents {
+                                b.scheduled_fees_cents = b.paid_fees_cents;
+                                b.scheduled_interest_cents = b.paid_interest_cents;
+                                b.scheduled_principal_cents = b.paid_principal_cents;
+                                b.total_due_cents = b.total_paid_cents;
+                                b.remaining_due_cents = 0;
+                                b.days_past_due = 0;
+                                b.status = "PAID".into();
+                            }
+                        }
+                        let last_b = &mut bills[last_i];
+                        let already_on_last_p = ((last_b.scheduled_principal_cents
+                            - last_b.paid_principal_cents)
+                            .max(0)
+                            - prev_last_unpaid_p)
+                            .max(0);
+                        let already_on_last_i = ((last_b.scheduled_interest_cents
+                            - last_b.paid_interest_cents)
+                            .max(0)
+                            - prev_last_unpaid_i)
+                            .max(0);
+                        let add_p = (rev_prin - already_on_last_p).max(0);
+                        let add_i = (rev_int - already_on_last_i).max(0);
+                        let add_tot = checked_add_i64(add_p, add_i, "amortPostMatRefundTotal")?;
+                        if add_tot > 0 {
+                            let was_zero_rem = last_b.remaining_due_cents == 0;
+                            last_b.scheduled_principal_cents =
+                                checked_add_i64(last_b.scheduled_principal_cents, add_p, "amortPostMatRefundPrin")?;
+                            last_b.scheduled_interest_cents =
+                                checked_add_i64(last_b.scheduled_interest_cents, add_i, "amortPostMatRefundInt")?;
+                            last_b.total_due_cents =
+                                checked_add_i64(last_b.total_due_cents, add_tot, "amortPostMatRefundDue")?;
+                            last_b.remaining_due_cents =
+                                checked_add_i64(last_b.remaining_due_cents, add_tot, "amortPostMatRefundRem")?;
+                            if was_zero_rem {
+                                bill_reopen_due_floor[last_i] = Some(
+                                    bill_reopen_due_floor[last_i].map_or(ref_d, |e| e.max(ref_d)),
+                                );
+                            }
                         }
                     } else if !bills.is_empty()
                         && bill_dates.last().is_some_and(|&(_, ld)| ref_d >= ld)
@@ -3644,6 +3703,14 @@ pub(super) fn run_amort_engine(
             let ref_d = counts_on(ri);
             let was_paid_off = amort_paid_off
                 || (running_loan_principal == 0 && set_aside_cents == 0 && amort_post_near_payoff.is_some_and(|(_, p, i)| p == 0 && i <= 0));
+            let (prev_last_unpaid_p, prev_last_unpaid_i) = bills
+                .last()
+                .map_or((0, 0), |b| {
+                    (
+                        (b.scheduled_principal_cents - b.paid_principal_cents).max(0),
+                        (b.scheduled_interest_cents - b.paid_interest_cents).max(0),
+                    )
+                });
             let nsc_rf = sched.non_slice_credits_for(&bills);
             sync_bill_payment_slices_to_totals(&mut bills, &mut deposit_traces, &nsc_rf);
             let rf_out = apply_cash_refund_event(
@@ -3824,6 +3891,54 @@ pub(super) fn run_amort_engine(
                             &mut bill_reopen_due_floor,
                             rate_timeline,
                         )?;
+                    }
+                } else if !bills.is_empty()
+                    && bill_dates.last().is_some_and(|&(_, ld)| ref_d >= ld)
+                    && reopened_on_any.is_some()
+                    && (rev_prin > 0 || rev_int > 0)
+                {
+                    // #250: Subsequent post-maturity refund on an already-reopened AMORTIZED loan.
+                    let last_i = bills.len() - 1;
+                    for b in bills.iter_mut().take(last_i) {
+                        if b.total_paid_cents < b.total_due_cents {
+                            b.scheduled_fees_cents = b.paid_fees_cents;
+                            b.scheduled_interest_cents = b.paid_interest_cents;
+                            b.scheduled_principal_cents = b.paid_principal_cents;
+                            b.total_due_cents = b.total_paid_cents;
+                            b.remaining_due_cents = 0;
+                            b.days_past_due = 0;
+                            b.status = "PAID".into();
+                        }
+                    }
+                    let last_b = &mut bills[last_i];
+                    let already_on_last_p = ((last_b.scheduled_principal_cents
+                        - last_b.paid_principal_cents)
+                        .max(0)
+                        - prev_last_unpaid_p)
+                        .max(0);
+                    let already_on_last_i = ((last_b.scheduled_interest_cents
+                        - last_b.paid_interest_cents)
+                        .max(0)
+                        - prev_last_unpaid_i)
+                        .max(0);
+                    let add_p = (rev_prin - already_on_last_p).max(0);
+                    let add_i = (rev_int - already_on_last_i).max(0);
+                    let add_tot = checked_add_i64(add_p, add_i, "amortPostMatRefundTotal")?;
+                    if add_tot > 0 {
+                        let was_zero_rem = last_b.remaining_due_cents == 0;
+                        last_b.scheduled_principal_cents =
+                            checked_add_i64(last_b.scheduled_principal_cents, add_p, "amortPostMatRefundPrin")?;
+                        last_b.scheduled_interest_cents =
+                            checked_add_i64(last_b.scheduled_interest_cents, add_i, "amortPostMatRefundInt")?;
+                        last_b.total_due_cents =
+                            checked_add_i64(last_b.total_due_cents, add_tot, "amortPostMatRefundDue")?;
+                        last_b.remaining_due_cents =
+                            checked_add_i64(last_b.remaining_due_cents, add_tot, "amortPostMatRefundRem")?;
+                        if was_zero_rem {
+                            bill_reopen_due_floor[last_i] = Some(
+                                bill_reopen_due_floor[last_i].map_or(ref_d, |e| e.max(ref_d)),
+                            );
+                        }
                     }
                 } else if !bills.is_empty()
                     && bill_dates.last().is_some_and(|&(_, ld)| ref_d >= ld)
@@ -4013,7 +4128,7 @@ pub(super) fn run_amort_engine(
     if !amort_paid_off {
         if let Some(settled_on) = amort_settled_on {
             let last_bill_idx = bills.len().saturating_sub(1);
-            let past_maturity = bill_dates.last().is_some_and(|&(_, ld)| ld < snapshot);
+            let past_maturity = bill_dates.last().is_some_and(|&(_, ld)| ld <= snapshot);
             for (bi, (b, &(_, due_y))) in bills.iter_mut().zip(bill_dates.iter()).enumerate() {
                 let is_last_post_mat = past_maturity && bi == last_bill_idx;
                 let collapse_settled = due_y <= settled_on && b.remaining_due_cents == 0 && b.total_paid_cents < b.total_due_cents;

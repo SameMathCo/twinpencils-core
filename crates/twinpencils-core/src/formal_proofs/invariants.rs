@@ -23,10 +23,115 @@ pub fn verify_servicing_report_invariants(
     let mut open_bills_replay_ran_outer = false;
     let s = &report.summary;
 
-    // 1. Bill-level conservation & non-negative / non-wrapped monetary invariant:
+    // 1. Identity, snapshotDate, include completeness (#251, #256) & closingSnapshot integrity:
     let mut bill_conservation_ok = true;
     let mut bill_fail_detail = String::new();
-    if s.regular_payment_cents < 0
+    if report.loan_id != input.id {
+        bill_conservation_ok = false;
+        bill_fail_detail = format!(
+            "Report loanId ({}) does not match input id ({}).",
+            report.loan_id, input.id
+        );
+    } else if report.snapshot_date != input.snapshot_date {
+        bill_conservation_ok = false;
+        bill_fail_detail = format!(
+            "Report snapshotDate ({}) does not match input snapshotDate ({}).",
+            report.snapshot_date, input.snapshot_date
+        );
+    } else if let Some(ref inc) = input.include {
+        use crate::servicing::ServicingReportSection as S;
+        let missing: Vec<&str> = [
+            (S::Summary, "SUMMARY"),
+            (S::Highlights, "HIGHLIGHTS"),
+            (S::Tila, "TILA"),
+            (S::Bills, "BILLS"),
+            (S::DepositTraces, "DEPOSIT_TRACES"),
+            (S::ClosingSnapshot, "CLOSING_SNAPSHOT"),
+        ]
+        .into_iter()
+        .filter(|(sec, _)| !inc.contains(sec))
+        .map(|(_, name)| name)
+        .collect();
+        if !missing.is_empty() {
+            bill_conservation_ok = false;
+            bill_fail_detail = format!(
+                "Cannot verify partial report missing required section(s): {} (#251).",
+                missing.join(", ")
+            );
+        }
+    }
+    if bill_conservation_ok {
+        let cs = &report.closing_snapshot;
+        if cs.as_of != input.snapshot_date {
+            bill_conservation_ok = false;
+            bill_fail_detail = format!(
+                "closingSnapshot.asOf ({}) does not match input snapshotDate ({}).",
+                cs.as_of, input.snapshot_date
+            );
+        } else if cs.principal_cents < 0
+            || cs.unpaid_fees_cents != s.unpaid_fees_cents
+            || cs.set_aside_cents != s.set_aside_cents
+        {
+            bill_conservation_ok = false;
+            bill_fail_detail = format!(
+                "closingSnapshot mismatch: principal={}¢, unpaidFees={}¢ (summary {}¢), setAside={}¢ (summary {}¢).",
+                cs.principal_cents, cs.unpaid_fees_cents, s.unpaid_fees_cents, cs.set_aside_cents, s.set_aside_cents
+            );
+        } else if report.highlights.is_paid_in_full {
+            if cs.principal_cents != 0 || cs.payments_left != 0 || !cs.unpaid_bills.is_empty() {
+                bill_conservation_ok = false;
+                bill_fail_detail = format!(
+                    "Paid-in-full closingSnapshot must be empty/zero (principal={}¢, paymentsLeft={}, unpaidBills={}).",
+                    cs.principal_cents, cs.payments_left, cs.unpaid_bills.len()
+                );
+            }
+        } else if !report.highlights.is_canceled {
+            let snap_opt = Ymd::parse(&input.snapshot_date);
+            let future_prepaid_prin_cap: i64 = if input.billing_model == BillingModel::Amortized {
+                report
+                    .bills
+                    .iter()
+                    .filter(|b| {
+                        matches!((Ymd::parse(&b.due_date), snap_opt), (Some(bd), Some(sd)) if bd > sd)
+                    })
+                    .map(|b| b.paid_principal_cents)
+                    .fold(0i64, i64::saturating_add)
+            } else {
+                0
+            };
+            let max_cs_prin = s
+                .remaining_principal_cents
+                .saturating_add(future_prepaid_prin_cap);
+            let cs_prin_ok = if input.billing_model == BillingModel::Amortized {
+                cs.principal_cents >= s.remaining_principal_cents && cs.principal_cents <= max_cs_prin
+            } else {
+                cs.principal_cents == s.remaining_principal_cents
+            };
+            if !cs_prin_ok {
+                bill_conservation_ok = false;
+                bill_fail_detail = format!(
+                    "closingSnapshot.principalCents ({}¢) inconsistent with remainingPrincipalCents ({}¢, max allowed {}¢).",
+                    cs.principal_cents, s.remaining_principal_cents, max_cs_prin
+                );
+            } else if let Some(sd) = snap_opt {
+                if let Some(bad) = cs
+                    .unpaid_bills
+                    .iter()
+                    .find(|u| u.remaining_cents <= 0 || !Ymd::parse(&u.due_date).is_some_and(|d| d <= sd))
+                {
+                    bill_conservation_ok = false;
+                    bill_fail_detail = format!(
+                        "closingSnapshot.unpaidBills entry due {} (remaining {}¢) is invalid for snapshotDate {}.",
+                        bad.due_date, bad.remaining_cents, input.snapshot_date
+                    );
+                }
+            }
+        }
+    }
+    // 1b. Bill-level conservation & non-negative / non-wrapped monetary invariant:
+    if !bill_conservation_ok {
+        // Already failed identity, include completeness, or closingSnapshot check above.
+    } else if s.regular_payment_cents < 0
         || s.remaining_principal_cents < 0
         || s.total_scheduled_interest_cents < 0
         || s.total_scheduled_fees_cents < 0
@@ -244,6 +349,7 @@ pub fn verify_servicing_report_invariants(
         let pct_rem = input.delinquency_threshold_pct_bps.map(|p| {
             crate::servicing::pct_rule_status_remaining(&report.bills, p, input.opening.as_ref(), 0, None)
         });
+        let last_nz_inv = report.bills.iter().rposition(|b| b.total_due_cents > 0);
         let zero_tol = input.delinquency_threshold_cents == 0
             && input.delinquency_threshold_pct_bps.is_none();
         if !is_all_due_amort || pct_rem.is_some() {
@@ -268,7 +374,10 @@ pub fn verify_servicing_report_invariants(
                     b.total_due_cents,
                 );
                 let eff_rem = match &pct_rem {
-                    Some(pr) => b.remaining_due_cents.min(pr.get(i).copied().unwrap_or(b.remaining_due_cents)),
+                    Some(pr) => {
+                        let v = pr.get(i).copied().unwrap_or(b.remaining_due_cents);
+                        if Some(i) == last_nz_inv { v } else { b.remaining_due_cents.min(v) }
+                    }
                     None => b.remaining_due_cents,
                 };
                 if eff_rem <= delinq_limit

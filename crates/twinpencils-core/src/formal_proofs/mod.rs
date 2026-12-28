@@ -129,8 +129,11 @@ pub(super) fn period_due_days(
 
 /// Certify all runtime mathematical invariants on a `ServicingLoanInput` directly via the canonical Rust core.
 pub fn certify_servicing_loan(input: &ServicingLoanInput) -> Result<ProofCertificateV1, String> {
-    let report = evaluate_servicing_loan(input)?;
-    verify_servicing_report_invariants(input, &report)
+    // `include` is a response-shaping filter, never a loan rule (#251): evaluate unfiltered internally.
+    let mut full_input = input.clone();
+    full_input.include = None;
+    let report = evaluate_servicing_loan(&full_input)?;
+    verify_servicing_report_invariants(&full_input, &report)
 }
 
 /// Independently verify all runtime mathematical invariants against a `ServicingLoanInput` and

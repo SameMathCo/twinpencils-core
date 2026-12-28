@@ -54,9 +54,10 @@ pub(super) fn classify_bills_and_payoff(
             let inst_due = b.total_due_cents;
             let inst_rem = open[bi];
             let covered = inst_due - inst_rem;
-            let status_rem = pct_status
-                .as_ref()
-                .map_or(inst_rem, |s| s.get(bi).copied().unwrap_or(inst_rem).min(inst_rem));
+            let status_rem = pct_status.as_ref().map_or(inst_rem, |s| {
+                let v = s.get(bi).copied().unwrap_or(inst_rem);
+                if Some(bi) == last_nz_idx_init { v } else { v.min(inst_rem) }
+            });
             if inst_rem == 0 {
                 b.status = "PAID".into();
                 if b.total_due_cents > 0 {
@@ -126,10 +127,8 @@ pub(super) fn classify_bills_and_payoff(
                     })
                 });
             let status_rem = if let Some(s) = pct_status.as_ref() {
-                s.get(bi)
-                    .copied()
-                    .unwrap_or(b.remaining_due_cents)
-                    .min(b.remaining_due_cents)
+                let v = s.get(bi).copied().unwrap_or(b.remaining_due_cents);
+                if Some(bi) == last_nz_idx_init { v } else { v.min(b.remaining_due_cents) }
             } else if opening_sat_cents {
                 0
             } else {
@@ -883,15 +882,22 @@ pub(super) fn classify_bills_and_payoff(
     {
         if let Some(last_idx) = state.bills.iter().rposition(|b| b.total_due_cents > 0) {
             if ctx.bill_dates[last_idx].1 < ctx.snapshot && state.bills[last_idx].days_past_due > 0 {
-                for bill in state.bills.iter().take(last_idx) {
-                    if bill.days_past_due == 0 && bill.remaining_due_cents > 0 {
-                        total_past_due_cents = checked_add_i64(
-                            total_past_due_cents,
-                            bill.remaining_due_cents,
-                            "totalPastDueCents",
-                        )?;
+                let mut mat_pd = 0i64;
+                for (bi, (bill, &(_, due_ymd))) in state.bills[..=last_idx]
+                    .iter()
+                    .zip(ctx.bill_dates[..=last_idx].iter())
+                    .enumerate()
+                {
+                    let eff_due_ymd = ctx
+                        .bill_reopen_due_floor
+                        .get(bi)
+                        .and_then(|o| *o)
+                        .map_or(due_ymd, |fl| due_ymd.max(fl));
+                    if eff_due_ymd < ctx.snapshot && bill.remaining_due_cents > 0 {
+                        mat_pd = checked_add_i64(mat_pd, bill.remaining_due_cents, "totalPastDueCents")?;
                     }
                 }
+                total_past_due_cents = mat_pd;
             }
         }
     }

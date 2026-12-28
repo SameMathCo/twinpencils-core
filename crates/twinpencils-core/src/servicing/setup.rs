@@ -492,7 +492,19 @@ pub(super) fn prepare_loan<'a>(
             Ymd::parse(h).ok_or_else(|| format!("Invalid lateFeeRule.customHolidays date: {}", h))?;
         }
     }
-    if !(1..=MAX_MONETARY_CENTS).contains(&input.principal_cents) {
+    let is_zero_term_opening = input
+        .opening
+        .as_ref()
+        .is_some_and(|op| op.payments_left == 0 && op.next_due_date.trim().is_empty())
+        && input.term_extension_months == 0;
+    let is_settled_opening = is_zero_term_opening
+        && input
+            .opening
+            .as_ref()
+            .is_some_and(|op| op.principal_cents == 0 && op.unpaid_bills.is_empty());
+    if !(0..=MAX_MONETARY_CENTS).contains(&input.principal_cents)
+        || (input.principal_cents == 0 && !is_settled_opening)
+    {
         return Err(format!("principalCents must be 1..{}", MAX_MONETARY_CENTS));
     }
     if !(0..=MAX_MONETARY_CENTS).contains(&input.origination_fee_cents) {
@@ -610,17 +622,17 @@ pub(super) fn prepare_loan<'a>(
         .term_months
         .checked_add(input.term_extension_months)
         .ok_or_else(|| "Total payments overflowed u32".to_string())?;
-    if total_terms == 0 || total_terms > max_payments {
+    if (total_terms == 0 && !is_zero_term_opening) || total_terms > max_payments {
         return Err(format!(
             "Total payments must be 1..{} for {:?} (40-year limit)",
             max_payments, input.payment_frequency
         ));
     }
-    if input.interest_only_periods >= total_terms {
+    if input.interest_only_periods > 0 && input.interest_only_periods >= total_terms {
         return Err("interestOnlyPeriods must be less than total payments".into());
     }
     let balloon_cents = input.balloon_payment_cents.unwrap_or(0);
-    if balloon_cents < 0 || balloon_cents >= input.principal_cents {
+    if balloon_cents < 0 || (balloon_cents > 0 && balloon_cents >= input.principal_cents) {
         return Err("balloonPaymentCents must be >= 0 and < principalCents".into());
     }
 
@@ -1500,7 +1512,7 @@ pub(super) fn prepare_loan<'a>(
     // Skip computing TILA when `include` omits `TILA` and `MARKDOWN_EXPLANATION` (#90)!
     let need_tila = wants_section(ServicingReportSection::Tila)
         || wants_section(ServicingReportSection::Markdown);
-    let tila = if need_tila {
+    let tila = if need_tila && total_terms > 0 {
         // Collect planned future advances disclosed at consummation (#145 Missing #6).
         let mut planned_advs: Vec<(Ymd, i64)> = Vec::new();
         for bm in &input.balance_modifications {

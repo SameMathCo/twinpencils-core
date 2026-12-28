@@ -1667,11 +1667,19 @@ pub fn explain_loan_differences(
     }
     steps.sort_by_key(|(d, _, _, _)| *d);
 
+    let verified = verify_loan(case, as_of)?;
+    let verified_by_id: HashMap<&str, &VerifiedRow> = verified
+        .rows
+        .iter()
+        .map(|r| (r.id.as_str(), r))
+        .collect();
+    let ending_balance_delta_cents =
+        usd_to_cents_safe(verified.ending_balance_delta, "endingBalanceDelta")?;
+
     let mut bal = principal_cents;
     let mut unpaid_int = 0i64;
     let mut cursor = start_date;
     let mut differences: Vec<ExplainedDifference> = Vec::new();
-    let mut last_bal_delta = 0i64;
 
     // Helper to count how many later steps match a single alternative hypothesis (continuing from reported balance!)
     #[allow(clippy::too_many_arguments)]
@@ -1730,7 +1738,7 @@ pub fn explain_loan_differences(
             }
         }
 
-        let (exp, next_ui) = compute_single_step_split(
+        let (non_po_exp, next_ui_step) = compute_single_step_split(
             bal,
             unpaid_int,
             cursor,
@@ -1745,27 +1753,66 @@ pub fn explain_loan_differences(
             expected_monthly_30_360,
         )?;
 
-        last_bal_delta = rep.balance - exp.balance;
-        let differs = (rep.interest - exp.interest).abs() > tol_c
-            || (rep.fees - exp.fees).abs() > tol_c
-            || (rep.principal - exp.principal).abs() > tol_c
-            || (rep.balance - exp.balance).abs() > tol_c;
+        // #254: Drive expected splits, differing fields, and deltas directly from verify_loan
+        // so explainLoanDifferences and verifyLoan never disagree.
+        let vrow = verified_by_id
+            .get(p.id.as_str())
+            .ok_or_else(|| format!("{} missing verified row for {}", case.loan.id, p.id))?;
+        let comp_val = |field: &str| -> Result<(i64, i64), String> {
+            let c = vrow
+                .comparisons
+                .iter()
+                .find(|c| c.field == field)
+                .ok_or_else(|| format!("{} missing comparison field {}", p.id, field))?;
+            Ok((
+                usd_to_cents_safe(c.expected, "expected")?,
+                usd_to_cents_safe(c.reported, "reported")?,
+            ))
+        };
+        let (exp_fees, _) = comp_val("fees")?;
+        let (exp_int, _) = comp_val("interest")?;
+        let (exp_prin, _) = comp_val("principal")?;
+        let (exp_bal, _) = comp_val("balance")?;
+        let exp = SplitCents {
+            fees: exp_fees,
+            interest: exp_int,
+            principal: exp_prin,
+            balance: exp_bal,
+        };
+        let next_ui = if p.principal_only {
+            unpaid_int.saturating_add(non_po_exp.interest)
+        } else {
+            next_ui_step
+        };
+
+        let differs = !vrow.changes.is_empty();
 
         if differs {
             let later_payments = steps.len().saturating_sub(idx + 1);
             let mut causes: Vec<DifferenceCause> = Vec::new();
             let mut supported_side = "EXPECTED_CONTRACT".to_string();
 
-            // Primary differing field
-            let (field_name, exp_val, rep_val) = if (rep.fees - exp.fees).abs() > tol_c {
-                ("fees", exp.fees, rep.fees)
-            } else if (rep.interest - exp.interest).abs() > tol_c {
-                ("interest", exp.interest, rep.interest)
-            } else if (rep.principal - exp.principal).abs() > tol_c {
-                ("principal", exp.principal, rep.principal)
-            } else {
-                ("balance", exp.balance, rep.balance)
-            };
+            // Primary differing field directly from verify_loan's flagged changes
+            let primary = vrow
+                .changes
+                .iter()
+                .find(|c| c.field == "fees")
+                .or_else(|| vrow.changes.iter().find(|c| c.field == "interest"))
+                .or_else(|| vrow.changes.iter().find(|c| c.field == "principal"))
+                .unwrap_or(&vrow.changes[0]);
+            let field_name = primary.field.as_str();
+            let exp_val = usd_to_cents_safe(primary.expected, "expected")?;
+            let rep_val = usd_to_cents_safe(primary.reported, "reported")?;
+
+            // Detect principalOnly ignored on reported posting (#254)
+            if p.principal_only && non_po_exp == rep {
+                causes.push(DifferenceCause {
+                    code: "PRINCIPAL_ONLY_IGNORED".into(),
+                    detail: "Payment was marked principalOnly, but the reported posting applied fees/interest first.".into(),
+                    later_payments_explained: 0,
+                    later_payments,
+                });
+            }
 
             // Rule 5: Detect input limitation (e.g., reported fee when no dated fees were given)
             if rep.fees > 0 && case.loan.fees.is_empty() {
@@ -2392,18 +2439,19 @@ pub fn explain_loan_differences(
             // on ties (e.g. single-payment loans), exact-contract-rate causes outrank solved WRONG_RATE.
             let cause_priority = |code: &str| -> u8 {
                 match code {
-                    "DAY_COUNT" => 0,
-                    "RATE_CHANGE_MISSED" => 1,
-                    "RATE_CHANGE_DATE" => 2,
-                    "BOTH_ENDPOINTS_INCLUSIVE" => 3,
-                    "ROUNDING_MODE" => 4,
-                    "FEE_SKIPPED" => 5,
-                    "SPLIT_REVERSED" => 6,
-                    "DUPLICATE_PAYMENT" => 7,
-                    "INTEREST_CAPITALIZED" => 8,
-                    "PAYMENT_DATE" => 9,
-                    "WRONG_RATE" => 10,
-                    _ => 11,
+                    "PRINCIPAL_ONLY_IGNORED" => 0,
+                    "DAY_COUNT" => 1,
+                    "RATE_CHANGE_MISSED" => 2,
+                    "RATE_CHANGE_DATE" => 3,
+                    "BOTH_ENDPOINTS_INCLUSIVE" => 4,
+                    "ROUNDING_MODE" => 5,
+                    "FEE_SKIPPED" => 6,
+                    "SPLIT_REVERSED" => 7,
+                    "DUPLICATE_PAYMENT" => 8,
+                    "INTEREST_CAPITALIZED" => 9,
+                    "PAYMENT_DATE" => 10,
+                    "WRONG_RATE" => 11,
+                    _ => 12,
                 }
             };
             causes.sort_by(|a, b| {
@@ -2454,7 +2502,7 @@ pub fn explain_loan_differences(
         loan_id: case.loan.id.clone(),
         as_of: as_of.into(),
         differences,
-        ending_balance_delta_cents: last_bal_delta,
+        ending_balance_delta_cents,
         primary_cause,
     })
 }
@@ -2566,16 +2614,29 @@ fn posted_to_cents(
     usd_opt: Option<f64>,
     label: &str,
 ) -> Result<Option<i64>, String> {
-    if let Some(c) = cents_opt {
-        if c.abs() > crate::MAX_MONETARY_CENTS {
-            return Err(format!("{} out of range", label));
+    let from_cents = match cents_opt {
+        Some(c) => {
+            if c.abs() > crate::MAX_MONETARY_CENTS {
+                return Err(format!("{} out of range", label));
+            }
+            Some(c)
         }
-        return Ok(Some(c));
+        None => None,
+    };
+    let from_usd = match usd_opt {
+        Some(u) => Some(usd_to_cents(u, label)?),
+        None => None,
+    };
+    // Reject disagreeing cent/dollar aliases fail-closed (#255).
+    match (from_cents, from_usd) {
+        (Some(c), Some(u)) if c != u => Err(format!(
+            "{} has conflicting cent ({}¢) and dollar ({}¢) values",
+            label, c, u
+        )),
+        (Some(c), _) => Ok(Some(c)),
+        (None, Some(u)) => Ok(Some(u)),
+        (None, None) => Ok(None),
     }
-    if let Some(u) = usd_opt {
-        return Ok(Some(usd_to_cents(u, label)?));
-    }
-    Ok(None)
 }
 
 /// Verify any loan accepted by `evaluate_servicing_loan` (including weekly/biweekly/semi-monthly,
@@ -2590,6 +2651,8 @@ pub fn verify_servicing_loan_case(
         return Err(format!("{} toleranceCents out of range", case.servicing_loan.id));
     }
     let mut loan_in = case.servicing_loan.clone();
+    // `include` is a response-shaping filter, never a loan rule (#251).
+    loan_in.include = None;
     if !as_of.trim().is_empty() {
         loan_in.snapshot_date = as_of.to_string();
     }
@@ -2627,17 +2690,30 @@ pub fn verify_servicing_loan_case(
     let mut loan_payments = Vec::with_capacity(applied_traces.len());
     for t in &applied_traces {
         let actual = posted_map[t.deposit_id.as_str()];
-        let rep_f = posted_to_cents(actual.fees_cents, actual.fees, "posted.fees")?.unwrap_or(0);
-        let rep_i =
-            posted_to_cents(actual.interest_cents, actual.interest, "posted.interest")?.unwrap_or(0);
+        let rep_f = posted_to_cents(
+            actual.fees_cents,
+            actual.fees,
+            &format!("{} deposit {} posted.fees", loan_in.id, t.deposit_id),
+        )?
+        .unwrap_or(0);
+        let rep_i = posted_to_cents(
+            actual.interest_cents,
+            actual.interest,
+            &format!("{} deposit {} posted.interest", loan_in.id, t.deposit_id),
+        )?
+        .unwrap_or(0);
         let rep_p = posted_to_cents(
             actual.principal_cents,
             actual.principal,
-            "posted.principal",
+            &format!("{} deposit {} posted.principal", loan_in.id, t.deposit_id),
         )?
         .unwrap_or(0);
-        let rep_b = posted_to_cents(actual.balance_cents, actual.balance, "posted.balance")?
-            .unwrap_or(t.loan_principal_after_cents);
+        let rep_b = posted_to_cents(
+            actual.balance_cents,
+            actual.balance,
+            &format!("{} deposit {} posted.balance", loan_in.id, t.deposit_id),
+        )?
+        .unwrap_or(t.loan_principal_after_cents);
 
         let pairs = [
             ("interest", t.allocated_interest_cents, rep_i),
