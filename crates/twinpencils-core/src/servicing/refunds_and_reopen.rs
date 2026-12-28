@@ -347,6 +347,20 @@ pub(super) fn rebuild_reopened_bills_after_payoff(
         }
     } else if !bills.is_empty() {
         let last_i = bills.len() - 1;
+        // #244: Settle every partially reversed bill at its actual paid totals first (matching the
+        // pre-maturity branch above, #153 Part D), so the reopened amount on the final bill is not
+        // also left open on an earlier bill whose parts no longer add up.
+        for b in bills.iter_mut() {
+            if b.total_paid_cents < b.total_due_cents {
+                b.scheduled_fees_cents = b.paid_fees_cents;
+                b.scheduled_interest_cents = b.paid_interest_cents;
+                b.scheduled_principal_cents = b.paid_principal_cents;
+                b.total_due_cents = b.total_paid_cents;
+                b.remaining_due_cents = 0;
+                b.days_past_due = 0;
+                b.status = "PAID".into();
+            }
+        }
         let last_b = &mut bills[last_i];
         let add_tot = checked_add_i64(reopen_prin, reopen_int, "reopenPostMatTotal")?;
         if from_bal_mod {

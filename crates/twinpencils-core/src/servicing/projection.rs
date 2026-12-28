@@ -107,6 +107,7 @@ pub(super) fn classify_bills_and_payoff(
                 last_bill_orig_total_due,
             )
         });
+        let bills_len = state.bills.len();
         for (bi, (b, &(open_ymd, due_ymd))) in state.bills.iter_mut().zip(ctx.bill_dates.iter()).enumerate() {
             let eff_due_ymd = ctx.bill_reopen_due_floor
                 .get(bi)
@@ -115,7 +116,7 @@ pub(super) fn classify_bills_and_payoff(
             b.split_payment = b.payments.len() > 1;
             let opening_sat_cents = ctx.input.delinquency_threshold_pct_bps.is_none()
                 && ctx.input.delinquency_threshold_cents > 0
-                && Some(bi) == last_nz_idx_init
+                && bi + 1 == bills_len
                 && ctx.input.opening.as_ref().is_some_and(|op| {
                     let owed_ex_pmi = b.remaining_due_cents.max(0).saturating_sub(pmi_now);
                     op.unpaid_bills.iter().any(|ub| {
@@ -771,6 +772,13 @@ pub(super) fn classify_bills_and_payoff(
                         extra_total,
                         "totalScheduledInterestCents",
                     )?;
+                    // #245 Q5 / ADR 0016: When the term's last bill was originally $0.00 (early-ending
+                    // schedule), judge Rule L-1 tolerance against the last non-zero bill's total due.
+                    let base_last_total = if orig_last_total > 0 {
+                        orig_last_total
+                    } else {
+                        last_bill_orig_total_due.unwrap_or(orig_last_total)
+                    };
                     let (eff_rem, delinq_limit) = if ctx.input.delinquency_threshold_pct_bps.is_some() {
                         (
                             super::helpers::status_remaining_of(
@@ -779,12 +787,12 @@ pub(super) fn classify_bills_and_payoff(
                                 ctx.input.delinquency_threshold_pct_bps,
                                 ctx.input.opening.as_ref(),
                                 pmi_now,
-                                Some(orig_last_total),
+                                Some(base_last_total),
                             ),
                             super::helpers::bill_delinquency_limit_cents(
                                 0,
                                 ctx.input.delinquency_threshold_pct_bps,
-                                orig_last_total,
+                                base_last_total,
                             ),
                         )
                     } else {
@@ -802,10 +810,16 @@ pub(super) fn classify_bills_and_payoff(
                             ctx.input.delinquency_threshold_cents,
                         )
                     };
+                    // #244: A bill reopened by a post-maturity refund counts lateness from the
+                    // refund date (`max(last_due, reopen_floor)`), matching bill classification.
+                    let last_eff_due = ctx.bill_reopen_due_floor
+                        .get(last_idx)
+                        .and_then(|o| *o)
+                        .map_or(last_due, |fl| last_due.max(fl));
                     let last_bill = &mut state.bills[last_idx];
-                    if last_due < ctx.snapshot && eff_rem > delinq_limit {
+                    if last_eff_due < ctx.snapshot && eff_rem > delinq_limit {
                         let dpd = days_between_convention(
-                            last_due,
+                            last_eff_due,
                             ctx.snapshot,
                             DayCountConvention::ActualActual,
                         )
@@ -829,7 +843,7 @@ pub(super) fn classify_bills_and_payoff(
                         } else {
                             "PAST_DUE".into()
                         };
-                    } else if last_due < ctx.snapshot {
+                    } else if last_eff_due < ctx.snapshot {
                         last_bill.days_past_due = 0;
                         last_bill.status = if last_bill.total_paid_cents > 0 {
                             "PARTIAL".into()
@@ -860,9 +874,13 @@ pub(super) fn classify_bills_and_payoff(
         }
     }
 
-    // #241 Q4: After the last due date, when the last non-zero bill is past due, include earlier
-    // tolerated unpaid shortfalls in `totalPastDueCents` without changing their 0 DPD / late fees.
-    if !is_paid_in_full && ctx.input.billing_model == BillingModel::Amortized {
+    // #241 Q4 / ADR 0016: After maturity (term's last due date), when the last non-zero bill is
+    // past due, include earlier tolerated unpaid shortfalls in `totalPastDueCents` without changing
+    // their 0 DPD / late fees.
+    if !is_paid_in_full
+        && ctx.input.billing_model == BillingModel::Amortized
+        && ctx.bill_dates.last().is_some_and(|&(_, tld)| tld < ctx.snapshot)
+    {
         if let Some(last_idx) = state.bills.iter().rposition(|b| b.total_due_cents > 0) {
             if ctx.bill_dates[last_idx].1 < ctx.snapshot && state.bills[last_idx].days_past_due > 0 {
                 for bill in state.bills.iter().take(last_idx) {
@@ -2158,17 +2176,23 @@ pub(super) fn build_forecast_and_summary(
                             checked_add_i64(b.total_due_cents, shortfall, "maturityShortfallTotal")?;
                         b.remaining_due_cents =
                             checked_add_i64(b.remaining_due_cents, shortfall, "maturityShortfallRem")?;
-                    } else if ctx.reopened_on_any.is_some() {
-                        // #145 Small #18/#19: On reopened loans only, place exact residual shortfall on `d == snapshot`
-                        // if present, else wake the first zeroed future bill with residual principal + exact accrued
-                        // interest from `snapshot` to its due date.
+                    } else {
+                        // #145 Small #18/#19 & #243: Place exact residual shortfall on `d == snapshot`
+                        // if present, else wake the first zeroed future bill with exact accrued
+                        // interest to its due date so paying listed open bills closes at $0.00.
                         if let Some((b, _)) = state.bills
                             .iter_mut()
                             .zip(ctx.bill_dates.iter())
                             .find(|(b, &(_, d))| d == ctx.snapshot && (b.total_paid_cents == 0 || b.remaining_due_cents > 0))
                         {
-                            let residual_i = cls.accrued_interest_to_snapshot_cents.min(shortfall);
-                            let residual_p = (shortfall - residual_i).max(0);
+                            let (residual_i, residual_p) = if ctx.reopened_on_any.is_some() {
+                                let ri = cls.accrued_interest_to_snapshot_cents.min(shortfall);
+                                (ri, (shortfall - ri).max(0))
+                            } else {
+                                // On non-reopened early-ending schedules, earlier bills already
+                                // scheduled all principal (#15 Case 1 / #243).
+                                (shortfall, 0)
+                            };
                             b.scheduled_interest_cents =
                                 checked_add_i64(b.scheduled_interest_cents, residual_i, "reopenSnapInt")?;
                             b.scheduled_principal_cents =
@@ -2184,6 +2208,12 @@ pub(super) fn build_forecast_and_summary(
                             .iter()
                             .zip(ctx.bill_dates.iter())
                             .position(|(b, &(_, d))| d > ctx.snapshot && b.total_paid_cents == 0 && b.total_due_cents == 0)
+                            .or_else(|| {
+                                state.bills
+                                    .iter()
+                                    .zip(ctx.bill_dates.iter())
+                                    .position(|(b, &(_, d))| d > ctx.snapshot && b.remaining_due_cents == 0)
+                            })
                         {
                             let due_y = ctx.bill_dates[fi].1;
                             let is_mob = ctx.input.billing_model == BillingModel::MonthlyOnBalance;
@@ -2250,8 +2280,25 @@ pub(super) fn build_forecast_and_summary(
                             let _ = (f_left, i_left, sa_left, end_left);
                             let rem_p = p_left.min(eff_shortfall);
                             let prin_for_extra = rem_p;
-                            let extra_i = if is_mob && !clears_prin {
-                                let la = mob.mob_closing_last_assessed.unwrap_or(ctx.snapshot);
+                            let mob_la = mob.mob_closing_last_assessed.unwrap_or(ctx.snapshot);
+                            let mob_cleared_on_snap = is_mob
+                                && due_rem_sum > 0
+                                && cash_to_clear_principal(
+                                    &wake_order,
+                                    cls.unpaid_fees_now,
+                                    mob_billed_int,
+                                    checked_add_i64(cls.remaining_principal, *state.set_aside_cents, "reopenWakeClearPrin")?,
+                                )
+                                .is_some_and(|need| due_rem_sum >= need);
+                            let use_mob_projected = is_mob
+                                && due_y > mob_la
+                                && (!clears_prin
+                                    || (ctx.reopened_on_any.is_none() && !mob_cleared_on_snap));
+                            let extra_i = if is_mob && due_y <= mob_la {
+                                // Already assessed (e.g., paid inside earlyPaymentWindowDays, #243 comment 1).
+                                0
+                            } else if use_mob_projected {
+                                let la = mob_la;
                                 let paid_p = (cls.remaining_principal - rem_p).max(0);
                                 let wake_mods: Vec<(Ymd, i64)> = if ctx.snapshot > la && ctx.snapshot < due_y {
                                     let mut v: Vec<(Ymd, i64)> = ctx.principal_moves
@@ -2329,6 +2376,146 @@ pub(super) fn build_forecast_and_summary(
                                 } else {
                                     0
                                 }
+                            } else if ctx.input.billing_model == BillingModel::DailySimpleInterest
+                                && prin_for_extra > 0
+                                && due_y > ctx.snapshot
+                            {
+                                let anc = ctx.period_anchor_days.get(fi).copied().unwrap_or(ctx.effective_first_anchor);
+                                let anc_opt = if ctx.input.convention == DayCountConvention::Thirty360Us {
+                                    ctx.effective_anchor_opt
+                                } else if ctx.use_anchor_for_conv {
+                                    Some(anc)
+                                } else {
+                                    None
+                                };
+                                let pf = ctx.period_freqs
+                                    .get(fi)
+                                    .copied()
+                                    .unwrap_or(ctx.active_freq);
+                                // #243 & #243 comment 2: Continue from the closing rounding state so
+                                // paying the woken bill on its due date closes the loan at exact $0.00.
+                                match ctx.input.interest_rounding_rule {
+                                    DsiInterestRoundingRule::WithinBillingPeriod => {
+                                        let mut wbp = dsi
+                                            .dsi_wbp_closing_state
+                                            .clone()
+                                            .unwrap_or_else(WithinBillingPeriodAccrual::new);
+                                        let due_dates: Vec<Ymd> = ctx.bill_dates.iter().map(|&(_, d)| d).collect();
+                                        accrue_within_billing_period(
+                                            prin_for_extra,
+                                            ctx.snapshot,
+                                            due_y,
+                                            ctx.effective_base_rate_m,
+                                            ctx.rate_overrides_m,
+                                            ctx.input.convention,
+                                            ctx.input.rounding_mode,
+                                            anc,
+                                            ctx.anchor_schedule,
+                                            pf.periods_per_year_u32(),
+                                            &due_dates,
+                                            &mut wbp,
+                                            None,
+                                            None,
+                                        )?
+                                        .0
+                                    }
+                                    DsiInterestRoundingRule::KeepFraction => {
+                                        accrue_across_rates_and_anchors_with_carry(
+                                            prin_for_extra,
+                                            ctx.snapshot,
+                                            due_y,
+                                            ctx.effective_base_rate_m,
+                                            ctx.rate_overrides_m,
+                                            ctx.input.convention,
+                                            ctx.input.rounding_mode,
+                                            anc_opt,
+                                            ctx.anchor_schedule,
+                                            pf.periods_per_year_u32(),
+                                            dsi.dsi_closing_carry,
+                                            None,
+                                            None,
+                                        )?
+                                        .0
+                                    }
+                                    DsiInterestRoundingRule::PerPayment => {
+                                        if due_rem_sum == 0 && prin_for_extra == dsi.dsi_principal {
+                                            if ctx.input.convention == DayCountConvention::Thirty360Us {
+                                                if let Some((orig_d, orig_ui, orig_carry)) = dsi.dsi_closing_stretch_origin {
+                                                    let total_from_orig = accrue_across_rates_and_anchors_with_carry(
+                                                        prin_for_extra,
+                                                        orig_d,
+                                                        due_y,
+                                                        ctx.effective_base_rate_m,
+                                                        ctx.rate_overrides_m,
+                                                        ctx.input.convention,
+                                                        ctx.input.rounding_mode,
+                                                        anc_opt,
+                                                        ctx.anchor_schedule,
+                                                        pf.periods_per_year_u32(),
+                                                        orig_carry,
+                                                        None,
+                                                        None,
+                                                    )?
+                                                    .0;
+                                                    let already_snap = ((cls.accrued_interest_to_snapshot_cents
+                                                        - ctx.closing_at_end_int)
+                                                        - orig_ui)
+                                                        .max(0);
+                                                    total_from_orig.saturating_sub(already_snap).max(0)
+                                                } else {
+                                                    accrue_across_rates_and_anchors(
+                                                        prin_for_extra,
+                                                        ctx.snapshot,
+                                                        due_y,
+                                                        ctx.effective_base_rate_m,
+                                                        ctx.rate_overrides_m,
+                                                        ctx.input.convention,
+                                                        ctx.input.rounding_mode,
+                                                        anc_opt,
+                                                        ctx.anchor_schedule,
+                                                        pf.periods_per_year_u32(),
+                                                        None,
+                                                        None,
+                                                    )?
+                                                    .0
+                                                }
+                                            } else {
+                                                accrue_across_rates_and_anchors_with_carry(
+                                                    prin_for_extra,
+                                                    ctx.snapshot,
+                                                    due_y,
+                                                    ctx.effective_base_rate_m,
+                                                    ctx.rate_overrides_m,
+                                                    ctx.input.convention,
+                                                    ctx.input.rounding_mode,
+                                                    anc_opt,
+                                                    ctx.anchor_schedule,
+                                                    pf.periods_per_year_u32(),
+                                                    dsi.dsi_closing_carry,
+                                                    None,
+                                                    None,
+                                                )?
+                                                .0
+                                            }
+                                        } else {
+                                            accrue_across_rates_and_anchors(
+                                                prin_for_extra,
+                                                ctx.snapshot,
+                                                due_y,
+                                                ctx.effective_base_rate_m,
+                                                ctx.rate_overrides_m,
+                                                ctx.input.convention,
+                                                ctx.input.rounding_mode,
+                                                anc_opt,
+                                                ctx.anchor_schedule,
+                                                pf.periods_per_year_u32(),
+                                                None,
+                                                None,
+                                            )?
+                                            .0
+                                        }
+                                    }
+                                }
                             } else if prin_for_extra > 0 && due_y > ctx.snapshot {
                                 let period_start_y = Ymd::parse(&state.bills[fi].period_start);
                                 let full_mob_period = is_mob_whole
@@ -2379,16 +2566,38 @@ pub(super) fn build_forecast_and_summary(
                             } else {
                                 0
                             };
-                            let wake_i = checked_add_i64((eff_shortfall - rem_p).max(0), extra_i, "reopenWakeInt")?;
                             let wake_tot = checked_add_i64(eff_shortfall, extra_i, "reopenWakeTotal")?;
+                            // #243: On non-reopened early-ending schedules, earlier bills already
+                            // scheduled all of the loan principal, so bill the leftover as interest
+                            // (matching `#15 Case 1` at maturity).
+                            let (wake_i, wake_p) = if ctx.reopened_on_any.is_some() {
+                                (
+                                    checked_add_i64((eff_shortfall - rem_p).max(0), extra_i, "reopenWakeInt")?,
+                                    rem_p,
+                                )
+                            } else {
+                                (wake_tot, 0)
+                            };
                             let b = &mut state.bills[fi];
-                            b.scheduled_interest_cents = wake_i;
-                            b.scheduled_principal_cents = rem_p;
-                            b.total_due_cents = wake_tot;
-                            b.remaining_due_cents = wake_tot;
-                            b.opening_balance_cents = rem_p;
+                            b.scheduled_interest_cents =
+                                checked_add_i64(b.scheduled_interest_cents, wake_i, "reopenWakeSchedInt")?;
+                            b.scheduled_principal_cents =
+                                checked_add_i64(b.scheduled_principal_cents, wake_p, "reopenWakeSchedPrin")?;
+                            b.total_due_cents =
+                                checked_add_i64(b.total_due_cents, wake_tot, "reopenWakeDueTotal")?;
+                            b.remaining_due_cents =
+                                checked_add_i64(b.remaining_due_cents, wake_tot, "reopenWakeDueRem")?;
+                            if b.total_paid_cents == 0 {
+                                b.opening_balance_cents = rem_p;
+                            }
                             b.closing_balance_cents = 0;
-                            b.status = if ctx.bill_dates[fi].0 <= ctx.snapshot { "OPEN".into() } else { "UPCOMING".into() };
+                            b.status = if b.total_paid_cents > 0 {
+                                "PARTIAL".into()
+                            } else if ctx.bill_dates[fi].0 <= ctx.snapshot {
+                                "OPEN".into()
+                            } else {
+                                "UPCOMING".into()
+                            };
                             cls.total_scheduled_interest_cents =
                                 checked_add_i64(cls.total_scheduled_interest_cents, wake_i, "totalScheduledInterestCents")?;
                         }
@@ -2580,19 +2789,23 @@ pub(super) fn build_forecast_and_summary(
             .rev()
             .find(|b| b.remaining_due_cents == 0 && b.total_due_cents > 0)
             .map(|b| b.bill_no);
+        // #243: A bill woken by section 1b after classification is the next bill due.
+        if cls.next_upcoming_due_date.is_none() {
+            cls.next_upcoming_due_date = state.bills
+                .iter()
+                .zip(ctx.bill_dates.iter())
+                .find(|(b, &(_, d))| d >= ctx.snapshot && b.remaining_due_cents > 0)
+                .map(|(b, _)| b.due_date.clone());
+        }
     }
 
     let has_applied_modify = !ctx.modifications_records.is_empty();
-    let last_nz_due_hl = state.bills
-        .iter()
-        .zip(ctx.bill_dates.iter())
-        .rev()
-        .find(|(b, _)| b.total_due_cents > 0)
-        .map(|(_, &(_, d))| d);
+    // Canonical maturity date (ADR 0016): the term's last scheduled due date.
+    let term_last_due = ctx.bill_dates.last().map(|&(_, d)| d);
     let matured_balance_cents = if !cls.is_paid_in_full
         && ctx.cancel_date_as_of.is_none()
         && cls.payoff_quote_cents > 0
-        && last_nz_due_hl.is_some_and(|ld| ld < ctx.snapshot)
+        && term_last_due.is_some_and(|ld| ld < ctx.snapshot)
     {
         cls.payoff_quote_cents
     } else {
@@ -2689,6 +2902,7 @@ pub(super) fn build_forecast_and_summary(
         unearned_interest_paid_cents: cls.unearned_interest_paid_cents,
         set_aside_cents: if cls.is_paid_in_full { 0 } else { *state.set_aside_cents },
         origination_fee_rebate_cents: cls.origination_fee_rebate_cents,
+        maturity_date: term_last_due.map(|d| d.to_iso()),
     };
 
 

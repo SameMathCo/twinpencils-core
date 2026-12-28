@@ -20,6 +20,7 @@ pub fn verify_servicing_report_invariants(
     let input: &ServicingLoanInput = &merged_input;
     let mut invariants = Vec::new();
     let mut skipped_checks: Vec<String> = Vec::new();
+    let mut open_bills_replay_ran_outer = false;
     let s = &report.summary;
 
     // 1. Bill-level conservation & non-negative / non-wrapped monetary invariant:
@@ -191,16 +192,26 @@ pub fn verify_servicing_report_invariants(
             sum_bill_late_fee_credit, s.late_fee_credit_cents
         );
     }
-    // #161, #236, #240 & #241: Verify delinquencyThresholdCents / delinquencyThresholdPctBps,
-    // maturedBalanceCents, post-maturity non-forgiveness, and highlights DPD consistency.
+    // #161, #236, #240, #241, #245 & #246: Verify delinquencyThresholdCents / delinquencyThresholdPctBps,
+    // canonical summary.maturityDate, maturedBalanceCents, zero-tolerance DPD, post-maturity
+    // non-forgiveness, and highlights DPD consistency.
+    let term_last_due_opt = report.bills.last().and_then(|b| Ymd::parse(&b.due_date));
+    let snap_d_opt_global = Ymd::parse(&input.snapshot_date);
+    if bill_conservation_ok && !report.highlights.is_canceled && !report.bills.is_empty() {
+        let expected_maturity_date = report.bills.last().map(|b| b.due_date.clone());
+        if s.maturity_date != expected_maturity_date {
+            bill_conservation_ok = false;
+            bill_fail_detail = format!(
+                "summary.maturityDate ({:?}) != term's last due date ({:?}).",
+                s.maturity_date, expected_maturity_date
+            );
+        }
+    }
     if bill_conservation_ok {
-        let last_nz_all = report.bills.iter().rposition(|b| b.total_due_cents > 0);
-        let snap_d_opt = Ymd::parse(&input.snapshot_date);
-        let last_due_opt = last_nz_all.and_then(|i| Ymd::parse(&report.bills[i].due_date));
         let expected_matured = if !report.highlights.is_paid_in_full
             && !report.highlights.is_canceled
             && s.payoff_quote_cents > 0
-            && matches!((last_due_opt, snap_d_opt), (Some(ld), Some(sd)) if ld < sd)
+            && matches!((term_last_due_opt, snap_d_opt_global), (Some(ld), Some(sd)) if ld < sd)
         {
             s.payoff_quote_cents
         } else {
@@ -217,17 +228,32 @@ pub fn verify_servicing_report_invariants(
     if bill_conservation_ok && !report.highlights.is_paid_in_full && !report.bills.is_empty() {
         let is_all_due_amort = input.billing_model == BillingModel::Amortized
             && input.waterfall_scope == Some(crate::servicing::WaterfallScope::AllDueBills);
-        let last_nz = report.bills.iter().rposition(|b| b.total_due_cents > 0);
-        let snap_d_opt = Ymd::parse(&input.snapshot_date);
+        let snap_d_opt = snap_d_opt_global;
+        let has_same_day_reopen = snap_d_opt.is_some_and(|snap_d| {
+            input.deposits.iter().any(|d| {
+                d.returned_date.as_deref().and_then(Ymd::parse) == Some(snap_d)
+                    || d.refunds.iter().any(|r| Ymd::parse(&r.effective_date) == Some(snap_d))
+            }) || input.balance_modifications.iter().any(|bm| {
+                bm.amount_cents > 0 && Ymd::parse(&bm.effective_date) == Some(snap_d)
+            }) || input.opening.as_ref().is_some_and(|op| {
+                op.unpaid_bills.iter().any(|ub| {
+                    ub.past_due_since.as_deref().and_then(Ymd::parse) == Some(snap_d)
+                })
+            })
+        });
         let pct_rem = input.delinquency_threshold_pct_bps.map(|p| {
             crate::servicing::pct_rule_status_remaining(&report.bills, p, input.opening.as_ref(), 0, None)
         });
+        let zero_tol = input.delinquency_threshold_cents == 0
+            && input.delinquency_threshold_pct_bps.is_none();
         if !is_all_due_amort || pct_rem.is_some() {
             for (i, b) in report.bills.iter().enumerate() {
-                // Skip reverse check on last_nz past maturity for DSI/MOB where post-maturity
-                // interest inflates b.total_due_cents above the contractual due-date total (#241.1).
+                // Skip reverse check on the term's last bill past maturity for DSI/MOB where
+                // post-maturity interest inflates b.total_due_cents above the contractual due-date
+                // total (#241.1, #246 / ADR 0016).
                 let due_d_opt = Ymd::parse(&b.due_date);
-                if Some(i) == last_nz
+                let is_term_last = i + 1 == report.bills.len();
+                if is_term_last
                     && matches!(
                         input.billing_model,
                         BillingModel::DailySimpleInterest | BillingModel::MonthlyOnBalance
@@ -257,46 +283,73 @@ pub fn verify_servicing_report_invariants(
                 }
             }
         }
-        // #240 Post-maturity non-forgiveness law: an open non-canceled loan strictly past its last
-        // non-zero due date whose principal (+ set-aside) exceeds the tolerance upper bound must
-        // show daysPastDue > 0 (unless reopened on snapshot_date itself).
-        if bill_conservation_ok && !report.highlights.is_canceled {
-            if let (Some(last_i), Some(snap_d)) = (last_nz, snap_d_opt) {
-                if let Some(last_due) = Ymd::parse(&report.bills[last_i].due_date) {
-                    if last_due < snap_d {
-                        let has_same_day_reopen = input.deposits.iter().any(|d| {
-                            d.returned_date
-                                .as_deref()
-                                .and_then(Ymd::parse)
-                                == Some(snap_d)
-                                || d.refunds.iter().any(|r| Ymd::parse(&r.effective_date) == Some(snap_d))
-                        }) || input.balance_modifications.iter().any(|bm| {
-                            bm.amount_cents > 0 && Ymd::parse(&bm.effective_date) == Some(snap_d)
-                        }) || input.opening.as_ref().is_some_and(|op| {
-                            op.unpaid_bills.iter().any(|ub| {
-                                ub.past_due_since.as_deref().and_then(Ymd::parse) == Some(snap_d)
-                            })
-                        });
-                        if !has_same_day_reopen {
-                            let prin_owed = s
-                                .remaining_principal_cents
-                                .saturating_add(s.set_aside_cents);
-                            let tol_upper = crate::servicing::bill_delinquency_limit_cents(
-                                input.delinquency_threshold_cents,
-                                input.delinquency_threshold_pct_bps,
-                                report.bills[last_i].total_due_cents,
-                            );
-                            if prin_owed > tol_upper
-                                && prin_owed > input.small_balance_cents
-                                && report.highlights.days_past_due == 0
-                            {
+        // #246: With zero tolerance, any unpaid bill strictly past its due date must have
+        // daysPastDue > 0 (unless reopened on snapshot_date itself).
+        if bill_conservation_ok && zero_tol && !is_all_due_amort && !report.highlights.is_canceled && !has_same_day_reopen {
+            if let Some(snap_d) = snap_d_opt {
+                for b in &report.bills {
+                    if b.remaining_due_cents > 0 {
+                        if let Some(due_d) = Ymd::parse(&b.due_date) {
+                            if due_d < snap_d && b.days_past_due == 0 {
                                 bill_conservation_ok = false;
                                 bill_fail_detail = format!(
-                                    "Post-maturity non-forgiveness violated: principal+setAside ({}¢) > tolerance ({}¢) on {} after last due {}, yet daysPastDue=0.",
-                                    prin_owed, tol_upper, input.snapshot_date, report.bills[last_i].due_date
+                                    "Zero-tolerance unpaid bill #{} ({}¢ left, due {}) must have daysPastDue > 0 on {}.",
+                                    b.bill_no, b.remaining_due_cents, b.due_date, input.snapshot_date
                                 );
+                                break;
                             }
                         }
+                    }
+                }
+            }
+        }
+        // #240 / #245 / ADR 0016 Post-maturity non-forgiveness law: an open non-canceled loan
+        // strictly past its canonical maturityDate (term's last due date) whose principal (+ set-aside)
+        // exceeds the tolerance upper bound must show daysPastDue > 0 (unless reopened on
+        // snapshot_date or satisfied in full at handoff).
+        if bill_conservation_ok && !report.highlights.is_canceled {
+            if let (Some(term_last_due), Some(snap_d)) = (term_last_due_opt, snap_d_opt) {
+                let last_i = report.bills.len() - 1;
+                if term_last_due < snap_d && !has_same_day_reopen {
+                    let prin_owed = s
+                        .remaining_principal_cents
+                        .saturating_add(s.set_aside_cents);
+                    let base_total = if report.bills[last_i].scheduled_principal_cents == 0
+                        && report.bills[last_i].total_paid_cents == 0
+                    {
+                        report.bills[..last_i]
+                            .iter()
+                            .rev()
+                            .find(|b| b.total_due_cents > 0)
+                            .map_or(report.bills[last_i].total_due_cents, |b| b.total_due_cents)
+                    } else {
+                        report.bills[last_i].total_due_cents
+                    };
+                    let tol_upper = crate::servicing::bill_delinquency_limit_cents(
+                        input.delinquency_threshold_cents,
+                        input.delinquency_threshold_pct_bps,
+                        base_total,
+                    );
+                    let opening_all_sat = input.opening.as_ref().is_some_and(|op| {
+                        !op.unpaid_bills.is_empty()
+                            && op.unpaid_bills.iter().all(|ub| ub.delinquency_satisfied == Some(true))
+                            && prin_owed
+                                <= op
+                                    .unpaid_bills
+                                    .iter()
+                                    .map(|ub| ub.remaining_cents.max(0))
+                                    .fold(0i64, i64::saturating_add)
+                    });
+                    if !opening_all_sat
+                        && prin_owed > tol_upper
+                        && prin_owed > input.small_balance_cents
+                        && report.highlights.days_past_due == 0
+                    {
+                        bill_conservation_ok = false;
+                        bill_fail_detail = format!(
+                            "Post-maturity non-forgiveness violated: principal+setAside ({}¢) > tolerance ({}¢) on {} after last due {}, yet daysPastDue=0.",
+                            prin_owed, tol_upper, input.snapshot_date, report.bills[last_i].due_date
+                        );
                     }
                 }
             }
@@ -1996,16 +2049,24 @@ pub fn verify_servicing_report_invariants(
             .iter()
             .filter_map(|b| Ymd::parse(&b.due_date))
             .max();
-        if let (Some(sd), Some(lod)) = (snap_ymd, last_open_due) {
-            if !report.highlights.is_paid_in_full
-                && !opening_post_maturity
-                && !is_canceled_now
-                && report.summary.payoff_quote_cents > 0
-                && report.summary.held_early_payments_cents == 0
-                && report.summary.written_off_small_balance_cents == 0
-                && waterfall_covers_all
-                && lod >= sd
-            {
+        let closure_replay_eligible = !report.highlights.is_paid_in_full
+            && !opening_post_maturity
+            && !is_canceled_now
+            && report.summary.payoff_quote_cents > 0
+            && report.summary.held_early_payments_cents == 0
+            && report.summary.written_off_small_balance_cents == 0
+            && waterfall_covers_all;
+        if closure_replay_eligible && open_bills.is_empty() {
+            open_bills_replay_ran = true;
+            if report.summary.payoff_quote_cents > report.summary.unpaid_fees_cents {
+                open_bills_close_ok = false;
+                open_bills_detail = format!(
+                    "No open bills listed, yet payoffQuoteCents ({}¢) exceeds unpaidFeesCents ({}¢).",
+                    report.summary.payoff_quote_cents, report.summary.unpaid_fees_cents
+                );
+            }
+        } else if let (Some(sd), Some(lod)) = (snap_ymd, last_open_due) {
+            if closure_replay_eligible {
                 let mut replay = input.clone();
                 let end_d = lod.max(sd);
                 replay.snapshot_date = end_d.to_iso();
@@ -2077,14 +2138,31 @@ pub fn verify_servicing_report_invariants(
                 });
                 open_bills_replay_ran = true;
                 let synthetic_start = replay.deposits.len();
+                // Group all past-due/due-today open bills (`due_date <= sd`) into one combined
+                // synthetic payment on `sd` so MOB `WHOLE` partial-month stub accrual matches the
+                // reported payoff quote (ADR 0010, #241 comment 4).
+                let mut due_on_sd_sum = 0i64;
                 for b in &open_bills {
                     let pay_d = Ymd::parse(&b.due_date)
                         .map(|d| if d < sd { sd } else { d })
                         .unwrap_or(sd);
+                    if pay_d == sd {
+                        due_on_sd_sum = due_on_sd_sum.saturating_add(b.remaining_due_cents);
+                    } else {
+                        replay.deposits.push(crate::servicing::ServicingDeposit {
+                            id: format!("__CERT_OPEN_CLOSE_{}", b.bill_no),
+                            effective_date: pay_d.to_iso(),
+                            amount_cents: b.remaining_due_cents,
+                            active: true,
+                            ..Default::default()
+                        });
+                    }
+                }
+                if due_on_sd_sum > 0 {
                     replay.deposits.push(crate::servicing::ServicingDeposit {
-                        id: format!("__CERT_OPEN_CLOSE_{}", b.bill_no),
-                        effective_date: pay_d.to_iso(),
-                        amount_cents: b.remaining_due_cents,
+                        id: "__CERT_OPEN_CLOSE_DUE".into(),
+                        effective_date: sd.to_iso(),
+                        amount_cents: due_on_sd_sum,
                         active: true,
                         ..Default::default()
                     });
@@ -2113,14 +2191,127 @@ pub fn verify_servicing_report_invariants(
                             .summary
                             .unallocated_overpayment_cents
                             .saturating_sub(report.summary.unallocated_overpayment_cents);
-                        if end_rep.summary.payoff_quote_cents != 0 || extra_overpay != 0 {
-                            open_bills_close_ok = false;
-                            open_bills_detail = format!(
-                                "Open bills paid as listed leave payoff={}¢ and extra overpayment={}¢ on {}.",
-                                end_rep.summary.payoff_quote_cents,
-                                extra_overpay,
-                                end_d
-                            );
+                        if lod >= sd {
+                            if end_rep.summary.payoff_quote_cents != 0 || extra_overpay != 0 {
+                                open_bills_close_ok = false;
+                                open_bills_detail = format!(
+                                    "Open bills paid as listed leave payoff={}¢ and extra overpayment={}¢ on {}.",
+                                    end_rep.summary.payoff_quote_cents,
+                                    extra_overpay,
+                                    end_d
+                                );
+                            }
+                        } else if term_last_due_opt.is_some_and(|tld| sd <= tld) {
+                            // #245 Item 4 (before maturity, all open bills past due): paying them
+                            // must leave zero principal and zero extra overpayment (only unpaid dated fees).
+                            if extra_overpay != 0
+                                || end_rep.summary.remaining_principal_cents != 0
+                                || end_rep.summary.payoff_quote_cents > report.summary.unpaid_fees_cents
+                            {
+                                open_bills_close_ok = false;
+                                open_bills_detail = format!(
+                                    "Open bills paid as listed leave principal={}¢, payoff={}¢ (fees={}¢) and extra overpayment={}¢ on {}.",
+                                    end_rep.summary.remaining_principal_cents,
+                                    end_rep.summary.payoff_quote_cents,
+                                    report.summary.unpaid_fees_cents,
+                                    extra_overpay,
+                                    end_d
+                                );
+                            }
+                        } else {
+                            // #245 Item 4 (strictly past maturity, all open bills past due):
+                            // AMORTIZED allows only #141 post-maturity interest and unpaid dated fees
+                            // (never unbilled principal); DSI/MOB allow only unpaid dated fees.
+                            let sum_open_bills: i64 = open_bills
+                                .iter()
+                                .map(|b| b.remaining_due_cents)
+                                .fold(0i64, i64::saturating_add);
+                            let bad = if end_rep.summary.payoff_quote_cents == 0 && extra_overpay == 0 {
+                                // Paying the listed open bills closed the loan cleanly (e.g. negative interest credit, #157).
+                                false
+                            } else if input.billing_model == BillingModel::Amortized {
+                                let prin_sa = report
+                                    .summary
+                                    .remaining_principal_cents
+                                    .saturating_add(report.summary.set_aside_cents);
+                                // Under fees_count_toward_delinquency=false, fees paid inside a bill's
+                                // total_due_cents (per_term_fees via paid_fees_cents, or dated fees via
+                                // late_fee_credit_cents) reduce remaining_due_cents without reducing principal (#48/#154/#161).
+                                let fee_credited_on_bills = if !input.fees_count_toward_delinquency {
+                                    sum_bill_paid_fees
+                                        .saturating_add(sum_bill_late_fee_credit)
+                                        .min(report.summary.total_paid_fees_cents)
+                                } else {
+                                    0
+                                };
+                                // Positive balance modifications dated strictly after term_last_due increase
+                                // AMORTIZED principal after all scheduled bills have closed (setup.rs only
+                                // attaches mods with d <= tld to bills).
+                                let post_mat_bal_mods: i64 = term_last_due_opt.map_or(0, |tld| {
+                                    input
+                                        .balance_modifications
+                                        .iter()
+                                        .filter(|m| {
+                                            let known_ok = as_known_ymd.is_none_or(|ak| {
+                                                m.entered_date
+                                                    .as_deref()
+                                                    .filter(|s| !s.trim().is_empty())
+                                                    .and_then(Ymd::parse)
+                                                    .is_none_or(|ed| ed <= ak)
+                                            });
+                                            known_ok
+                                                && Ymd::parse(&m.effective_date)
+                                                    .is_some_and(|d| d > tld && d <= sd)
+                                        })
+                                        .map(|m| m.amount_cents)
+                                        .fold(0i64, i64::saturating_add)
+                                        .max(0)
+                                });
+                                // On IO loans, rebalance_io_bills shifts shrunk IO paid_interest onto later bills'
+                                // paid_principal_cents (`amort_io_overpaid_credit_final`) while keeping loan-level
+                                // remaining_principal_cents unchanged until payoff/settlement consumes that credit (#119.3/#164).
+                                let io_reclass_credit = if input.interest_only_periods > 0
+                                    || input
+                                        .opening
+                                        .as_ref()
+                                        .is_some_and(|o| o.interest_only_periods_left.is_some_and(|n| n > 0))
+                                {
+                                    let sum_bill_paid_prin: i64 = report
+                                        .bills
+                                        .iter()
+                                        .map(|b| b.paid_principal_cents)
+                                        .fold(0i64, i64::saturating_add);
+                                    sum_bill_paid_prin
+                                        .saturating_sub(report.summary.total_paid_principal_cents)
+                                        .max(0)
+                                } else {
+                                    0
+                                };
+                                let allowed_left = (report.summary.payoff_quote_cents - sum_open_bills)
+                                    .max(0)
+                                    .max(report.summary.unpaid_fees_cents);
+                                extra_overpay != 0
+                                    || sum_open_bills
+                                        < prin_sa
+                                            .saturating_sub(fee_credited_on_bills)
+                                            .saturating_sub(post_mat_bal_mods)
+                                            .saturating_sub(io_reclass_credit)
+                                    || end_rep.summary.payoff_quote_cents > allowed_left
+                            } else {
+                                extra_overpay != 0
+                                    || end_rep.summary.payoff_quote_cents > report.summary.unpaid_fees_cents
+                            };
+                            if bad {
+                                open_bills_close_ok = false;
+                                open_bills_detail = format!(
+                                    "Open bills paid as listed leave payoff={}¢ (fees={}¢, sumOpen={}¢) and extra overpayment={}¢ on {}.",
+                                    end_rep.summary.payoff_quote_cents,
+                                    report.summary.unpaid_fees_cents,
+                                    sum_open_bills,
+                                    extra_overpay,
+                                    end_d
+                                );
+                            }
                         }
                     }
                     Err(e) => {
@@ -2180,6 +2371,7 @@ pub fn verify_servicing_report_invariants(
             || !tila_ok
             || !open_bills_close_ok
         {
+            open_bills_replay_ran_outer = open_bills_replay_ran;
             sched_ok = false;
             if !open_bills_close_ok {
                 sched_detail = open_bills_detail;
@@ -2190,6 +2382,7 @@ pub fn verify_servicing_report_invariants(
                 );
             }
         } else {
+            open_bills_replay_ran_outer = open_bills_replay_ran;
             sched_detail = format!(
                 "Scheduled principal ({}¢) amortizes cleanly to 0¢ across {} bills; TILA disclosure balanced; open bills close at 0¢.",
                 sched_prin_sum,
@@ -2611,6 +2804,7 @@ pub fn verify_servicing_report_invariants(
         all_invariants_proved: all_ok,
         warning_count: report.warnings.len(),
         skipped_checks,
+        closure_checked: open_bills_replay_ran_outer || report.highlights.is_paid_in_full,
         core_version: format!("twinpencils-core {}", env!("CARGO_PKG_VERSION")),
         invariants,
         engines: vec![

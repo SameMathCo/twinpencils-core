@@ -72,7 +72,7 @@ All examples are $10,000.00 at 12%, so a month of interest is $100.00.
 
 | No. | Rule | Source | Status |
 |---|---|---|---|
-| **L-1** | For days past due, a lender MAY count 90% of a payment as a full one, or add up partial payments. Not both on one loan. | [65 FR 36903](https://www.govinfo.gov/content/pkg/FR-2000-06-12/pdf/00-14704.pdf) (June 12, 2000), for banks, [ADR 0012](./decisions/0012-closed-end-odd-days-compounding-and-pct-delinquency.md) | Checked (adding up partial payments and 90% rule via `delinquencyThresholdPctBps: 9000`; mutually exclusive with non-zero `delinquencyThresholdCents`) |
+| **L-1** | For days past due, a lender MAY count 90% of a payment as a full one, or add up partial payments. Not both on one loan. | [65 FR 36903](https://www.govinfo.gov/content/pkg/FR-2000-06-12/pdf/00-14704.pdf) (June 12, 2000), for banks, [ADR 0012](./decisions/0012-closed-end-odd-days-compounding-and-pct-delinquency.md), [ADR 0016](./decisions/0016-maturity-date-and-early-ending-schedules.md) | Checked (adding up partial payments and 90% rule via `delinquencyThresholdPctBps: 9000`; mutually exclusive with non-zero `delinquencyThresholdCents`; early-ending woken term-end bills use last non-zero bill total) |
 | **L-2** | A payment that is full and on time MUST NOT get a late fee because an earlier late fee is unpaid. | [16 CFR 444.4](https://www.law.cornell.edu/cfr/text/16/444.4) | Checked |
 | **L-3** | When military service limits the rate to 6%, each payment goes down by the interest forgiven for its period (`REDUCE_BY_INTEREST_SAVED`). The law counts most fees as interest too, that part is up to the caller. | [50 U.S.C. 3937(a)](https://www.law.cornell.edu/uscode/text/50/3937) | Checked |
 
@@ -121,6 +121,7 @@ We looked and found none for an unsecured consumer loan. Each one has a decision
 | What does a new agreement do with interest that is owed or not yet billed? | When a new loan replaces an old one: Illinois lets the interest go into the new principal (110.80(d), M-1), Florida at most 60 days of it ([516.031(5)](https://m.flsenate.gov/Statutes/516.031)) | [ADR 0002](./decisions/0002-mid-month-modify-and-frequency.md) |
 | What state travels across a mid-month hand-off (`closingSnapshot -> opening`)? | None | [ADR 0003](./decisions/0003-mid-month-handoff-and-pending-changes.md) |
 | On `AMORTIZED`, when does a late payment settle accrued interest to date vs keep scheduled interest? | None | [ADR 0005](./decisions/0005-amortized-near-payoff-vs-ordinary-bill.md) |
+| What is a loan's canonical maturity date on an early-ending schedule, and how are trailing `$0.00` bills woken and verified? | None | `summary.maturityDate` (`bill_dates.last()`), unconditional `closureChecked`, [ADR 0016](./decisions/0016-maturity-date-and-early-ending-schedules.md) |
 
 ## Names of the day counts
 

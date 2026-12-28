@@ -55,7 +55,7 @@ class TestTwinPencilsConformance(unittest.TestCase):
         self.assertEqual(tp.abi_version(), 1)
         self.assertGreater(tp.max_monetary_cents(), 0)
         ver = tp.core_version()
-        self.assertIn("twinpencils-core 0.19.0", ver)
+        self.assertIn("twinpencils-core 0.20.0", ver)
         self.assertIn("Rust/FFI", ver)
 
     def test_all_30_golden_installment_fixtures(self) -> None:

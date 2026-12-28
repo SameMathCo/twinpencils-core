@@ -36,7 +36,7 @@ Concise standing instructions for AI agents and contributors working on `twinpen
 | `tests/reports/` | Verbatim reporter-supplied `node:test` regressions run by `scripts/ci/run-reports.mjs`. |
 | `scripts/ci/` | CI gates (`verify-math-oracles.py`, `check-standards.mjs`, `laws-on-every-event.test.mjs`, `test-overflow-boundaries.mjs` + `overflow/`, `test-declaration-parity.mjs`, `test-binary-paths.mjs`, `test-doc-links.mjs`, `verify-apache2-candidate.mjs`, `test-js-runtime-modes.mjs`, `test-installed-bin.mjs`, `test-standalone-crates.mjs`). |
 | `scripts/release/` | Unified release orchestrator (`release-all.mjs`). |
-| `docs/` | `ARCHITECTURE.md`, `CALCULATION_SPEC.md`, `STANDARDS.md`, `QA.md`, `RELEASING.md`, `decisions/` (ADRs `0000`–`0015`), `INTEGRATION_GUIDE.md`, `LLM_INSTRUCTIONS.md`, `llms*.txt`. |
+| `docs/` | `ARCHITECTURE.md`, `CALCULATION_SPEC.md`, `STANDARDS.md`, `QA.md`, `RELEASING.md`, `decisions/` (ADRs `0000`–`0016`), `INTEGRATION_GUIDE.md`, `LLM_INSTRUCTIONS.md`, `llms*.txt`. |
 | `.github/workflows/` | `ci-verify.yml` (`G1`–`G9`: PR + main), `release.yml` (Release Gates 1–3 + publish), `nightly-formal.yml` (Kani/Z3/laws). |
 
 ## 1. Deep Understanding & Issue/Patch Triage (Never Trust Blindly)
@@ -69,6 +69,7 @@ Concise standing instructions for AI agents and contributors working on `twinpen
 ## 3. Verification & Negative/Adversarial Test Expansion
 
 - **The example is not the rule.** Verify across all 3 billing models + day-count conventions (`THIRTY_360`, `THIRTY_360_US`, `ACTUAL_365`, `ACTUAL_360`) and expand **negative/adversarial cases**: boundaries, invalid inputs, reversed ordering, multi-event/refund/handoff combos, paid-ahead bills, and `-C overflow-checks=off`.
+- **Canonical maturity date (`#245`, ADR `0016`):** Always use `bill_dates.last()` (`summary.maturityDate`) — never the last non-zero bill — for `maturedBalanceCents`, `post_maturity_interest_cents`, handoffs, and payoff stubs.
 - **When changing how bills are judged one by one** (delinquency, tolerances, late fees, status, waterfalls), tests MUST cover all five edges: **the first bill**, **the last bill** (where there is no next bill), **the days after the last due date** (post-maturity), **a hand-over in between** (mid-life and post-maturity), and **a refund that reopens a bill**.
 - **Verify tests kill mutations:** check that new tests catch single-operator flips (`<` vs `<=`, `+` vs `-`, swapped guards; use `cargo mutants --in-diff` when available).
 - Whenever a real bug slipped past `ProofCertificateV1`, add the **law** it broke, not a check for that one case and not a second copy of the engine's steps ([`docs/QA.md`](./docs/QA.md#6-the-certificate)). Strengthen [`crates/twinpencils-core/src/formal_proofs/`](./crates/twinpencils-core/src/formal_proofs/) (keeping `invariants.len() == 7`) and add **tamper-killer tests** proving the verifier fails closed.

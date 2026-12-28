@@ -2305,15 +2305,12 @@ pub(super) fn run_dsi_engine(
             **out_slot = Some(pr_days);
         }
     }
-    let last_nz_due_dsi = bills
-        .iter()
-        .zip(bill_dates.iter())
-        .rev()
-        .find(|(b, _)| b.total_due_cents > 0)
-        .map(|(_, &(_, d))| d);
+    // Measure post-maturity interest from the term's last due date (ADR 0016, #246):
+    // that is the bill `#15 Case 1` places residual shortfall on.
+    let term_last_due_dsi = bill_dates.last().map(|&(_, d)| d);
     let cursor_before_adv = dsi_cursor;
     let ui_before_adv = dsi_unpaid_interest;
-    let ui_at_last_due = if let Some(ld) = last_nz_due_dsi {
+    let ui_at_last_due = if let Some(ld) = term_last_due_dsi {
         if ld < snapshot && cursor_before_adv < ld && dsi_principal > 0 {
             let mut p = dsi_principal;
             let mut ui = dsi_unpaid_interest;
@@ -2365,7 +2362,7 @@ pub(super) fn run_dsi_engine(
             &mut accrual_lines,
         )?;
     }
-    if let Some(ld) = last_nz_due_dsi {
+    if let Some(ld) = term_last_due_dsi {
         if ld < snapshot {
             let base_ui = if cursor_before_adv >= ld {
                 ui_before_adv

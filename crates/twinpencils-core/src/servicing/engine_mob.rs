@@ -3629,13 +3629,10 @@ pub(super) fn run_mob_engine(
             }
             mob_closing_stub_interest = stub;
             dsi_unpaid_interest = checked_add_i64(dsi_unpaid_interest, stub, "mobPayoffStubCents")?;
-            let last_nz_due_mob = bills
-                .iter()
-                .zip(bill_dates.iter())
-                .rev()
-                .find(|(b, _)| b.total_due_cents > 0)
-                .map(|(_, &(_, d))| d);
-            if last_nz_due_mob.is_some_and(|ld| ld < snapshot) {
+            // Only once strictly past the term's last due date (ADR 0016, #246), where `#15 Case 1`
+            // places the stub on that final bill.
+            let term_last_due_mob = bill_dates.last().map(|&(_, d)| d);
+            if term_last_due_mob.is_some_and(|ld| ld < snapshot) {
                 run.post_maturity_interest_cents = mob_closing_stub_interest.max(0);
             }
         } else if input.credit_unused_days_on_payoff && snapshot < mob_last_assessed_date {

@@ -57,7 +57,7 @@ pub(super) fn build_closing_handoff(
                     (s.get(i).copied().unwrap_or(b.remaining_due_cents) <= delinq_limit)
                         .then_some(true)
                 } else if ctx.input.delinquency_threshold_cents > 0
-                    && Some(i) == last_nz
+                    && i + 1 == state.bills.len()
                     && due <= ctx.snapshot
                 {
                     let owed_ex_pmi = b.remaining_due_cents.max(0).saturating_sub(pmi);
