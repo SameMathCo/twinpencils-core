@@ -4,7 +4,7 @@ use ExtUtils::MakeMaker;
 
 WriteMakefile(
     NAME             => 'TwinPencils',
-    VERSION          => '0.18.0',
+    VERSION          => '0.19.0',
     ABSTRACT         => 'Perl FFI::Platypus bindings for TwinPencils Core (in-repo, unpublished)',
     LICENSE          => 'apache_2_0',
     MIN_PERL_VERSION => '5.020',

@@ -642,6 +642,19 @@ const leaseDueOut = core.evaluateLeaseSchedule({ ...leaseIn, paymentTiming: 'BEG
 assertObjectMatchesFields(leaseDueOut, ifaces.LeaseScheduleReport.fields, 'evaluateLeaseSchedule(BEGINNING_OF_PERIOD)');
 assert.equal(leaseDueOut.paymentTiming, 'BEGINNING_OF_PERIOD');
 assert.equal(leaseDueOut.initialLeaseLiabilityMinorUnits, 3_303_537);
+const leaseDueRes = core.evaluateLeaseSchedule({
+  ...leaseIn,
+  startDate: '2027-01-01',
+  termMonths: 12,
+  paymentTiming: 'BEGINNING_OF_PERIOD',
+  guaranteedResidualMinorUnits: 200_000,
+});
+assert.equal(leaseDueRes.periods.length, 13);
+assert.equal(leaseDueRes.periods[11].dueDate, '2027-12-01');
+assert.equal(leaseDueRes.periods[11].leasePaymentMinorUnits, 100_000);
+assert.equal(leaseDueRes.periods[12].dueDate, '2028-01-01');
+assert.equal(leaseDueRes.periods[12].leasePaymentMinorUnits, 200_000);
+assert.equal(typeof servOut.highlights.maturedBalanceCents, 'number');
 testedFunctions.add('evaluateLeaseSchedule');
 
 // Issue #57 & #159 CI gate: parse EVERY published string-literal enum from index.d.ts and send EVERY value to the live WASM engine,

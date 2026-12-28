@@ -1566,6 +1566,11 @@ pub struct ServicingHighlights {
     pub has_pre_bill_days: bool,
     pub accrual_suspended: bool,
     pub is_canceled: bool,
+    /// Total payoff balance owed when the loan is open, non-canceled, and strictly past its last
+    /// non-zero due date (`0` otherwise). Helps servicers spot matured loans even when a tolerance
+    /// rule keeps `daysPastDue == 0` (#241).
+    #[serde(default)]
+    pub matured_balance_cents: i64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1703,6 +1708,7 @@ impl Default for ServicingHighlights {
             has_pre_bill_days: false,
             accrual_suspended: false,
             is_canceled: false,
+            matured_balance_cents: 0,
         }
     }
 }

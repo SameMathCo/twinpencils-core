@@ -143,6 +143,7 @@ pub(super) struct PostLoopContext<'a> {
     pub(super) settled_origination_fee_rebate_cents: i64,
     pub(super) closing_at_end_int: i64,
     pub(super) closing_next_bill_paid_int: i64,
+    pub(super) post_maturity_interest_cents: i64,
 }
 
 pub(super) struct PostLoopMut<'a> {
@@ -183,6 +184,7 @@ pub(super) struct ClassifyBillsOutput {
     pub(super) total_paid_fees: i64,
     pub(super) total_scheduled_interest_cents: i64,
     pub(super) total_scheduled_fees_cents: i64,
+    pub(super) last_bill_orig_total_due: Option<i64>,
 }
 
 pub(super) fn wants_report_section(input: &ServicingLoanInput, sec: ServicingReportSection) -> bool {

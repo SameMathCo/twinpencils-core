@@ -399,6 +399,7 @@ pub(super) struct RunState {
     pub(super) amort_opening_prin_reclass: i64,
     pub(super) amort_prin_timeline_final: Vec<(Ymd, i64)>,
     pub(super) amort_post_near_payoff_final: Option<(Ymd, i64, i64)>,
+    pub(super) post_maturity_interest_cents: i64,
 }
 
 #[allow(unused_variables, unused_mut)]
@@ -4210,6 +4211,7 @@ pub(super) fn prepare_loan<'a>(
         amort_opening_prin_reclass,
         amort_prin_timeline_final,
         amort_post_near_payoff_final,
+        post_maturity_interest_cents: 0,
     };
     Ok((setup, sched_init, run))
 }

@@ -175,7 +175,22 @@ fn issue_235_dated_apr_monthly_across_feb_sweep_and_single_payment_basis() {
     .unwrap();
     assert!((sp_days.annual_percentage_rate_pct - 26.0714).abs() < 0.001);
 
-    // Multi-year whole-month term (18 months) with ActualDays uses rest_days / 365.
+    // Multi-year whole-month term (18 months): Appendix J (b)(5)(v)(A) uses months / 12 on both bases (#241).
+    let sp_18m_wm = calculate_dated_apr(&DatedAprInput {
+        advances: vec![DatedCashFlow {
+            date: "2027-01-01".into(),
+            amount_cents: 100_000,
+        }],
+        payments: vec![DatedCashFlow {
+            date: "2028-07-01".into(),
+            amount_cents: 115_000,
+        }],
+        prepaid_finance_charge_cents: 0,
+        unit_period: None,
+        custom_period_length: None,
+        single_payment_basis: Some(SinglePaymentBasis::WholeMonths),
+    })
+    .unwrap();
     let sp_18m = calculate_dated_apr(&DatedAprInput {
         advances: vec![DatedCashFlow {
             date: "2027-01-01".into(),
@@ -192,7 +207,7 @@ fn issue_235_dated_apr_monthly_across_feb_sweep_and_single_payment_basis() {
     })
     .unwrap();
     assert_eq!(sp_18m.periods_per_year, 1.0);
-    assert!(sp_18m.annual_percentage_rate_pct > 0.0);
+    assert_eq!(sp_18m.annual_percentage_rate_pct, sp_18m_wm.annual_percentage_rate_pct);
 
     // Negative: singlePaymentBasis refused on multi-payment loan (Law 10).
     let err = calculate_dated_apr(&DatedAprInput {

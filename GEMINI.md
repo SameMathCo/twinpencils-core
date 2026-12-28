@@ -69,6 +69,7 @@ Concise standing instructions for AI agents and contributors working on `twinpen
 ## 3. Verification & Negative/Adversarial Test Expansion
 
 - **The example is not the rule.** Verify across all 3 billing models + day-count conventions (`THIRTY_360`, `THIRTY_360_US`, `ACTUAL_365`, `ACTUAL_360`) and expand **negative/adversarial cases**: boundaries, invalid inputs, reversed ordering, multi-event/refund/handoff combos, paid-ahead bills, and `-C overflow-checks=off`.
+- **When changing how bills are judged one by one** (delinquency, tolerances, late fees, status, waterfalls), tests MUST cover all five edges: **the first bill**, **the last bill** (where there is no next bill), **the days after the last due date** (post-maturity), **a hand-over in between** (mid-life and post-maturity), and **a refund that reopens a bill**.
 - **Verify tests kill mutations:** check that new tests catch single-operator flips (`<` vs `<=`, `+` vs `-`, swapped guards; use `cargo mutants --in-diff` when available).
 - Whenever a real bug slipped past `ProofCertificateV1`, add the **law** it broke, not a check for that one case and not a second copy of the engine's steps ([`docs/QA.md`](./docs/QA.md#6-the-certificate)). Strengthen [`crates/twinpencils-core/src/formal_proofs/`](./crates/twinpencils-core/src/formal_proofs/) (keeping `invariants.len() == 7`) and add **tamper-killer tests** proving the verifier fails closed.
 

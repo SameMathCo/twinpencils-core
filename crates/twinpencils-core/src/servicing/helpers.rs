@@ -110,7 +110,16 @@ pub(crate) fn pct_rule_status_remaining(
     bills: &[ServicingBill],
     pct_bps: i64,
     opening: Option<&ServicingOpeningState>,
+    post_maturity_interest_cents: i64,
+    base_last_total_due: Option<i64>,
 ) -> Vec<i64> {
+    let last_nz = bills.iter().rposition(|b| b.total_due_cents > 0);
+    let pmi = post_maturity_interest_cents.max(0);
+    let last_base = last_nz.map(|li| {
+        base_last_total_due
+            .unwrap_or_else(|| bills[li].total_due_cents.max(0).saturating_sub(pmi))
+            .max(0)
+    });
     let mut order: Vec<(String, String)> = Vec::new();
     let mut amount: HashMap<String, i64> = HashMap::new();
     for b in bills {
@@ -162,9 +171,18 @@ pub(crate) fn pct_rule_status_remaining(
             if k >= rem.len() {
                 break;
             }
-            let full = bills[k].total_due_cents.max(0);
+            let full = if Some(k) == last_nz {
+                last_base.unwrap_or(0)
+            } else {
+                bills[k].total_due_cents.max(0)
+            };
             let tol = bill_delinquency_limit_cents(0, Some(pct_bps), full);
-            if credit < rem[k] && credit >= full.saturating_sub(tol) {
+            let eff_need = if Some(k) == last_nz {
+                rem[k].saturating_sub(pmi)
+            } else {
+                rem[k]
+            };
+            if credit < rem[k] && (credit >= eff_need || credit >= full.saturating_sub(tol)) {
                 credit = rem[k];
             }
             let take = credit.min(rem[k]);
@@ -173,6 +191,28 @@ pub(crate) fn pct_rule_status_remaining(
             if rem[k] == 0 {
                 k += 1;
             }
+        }
+    }
+    // #240 & #241.1: A payment of at least `pct_bps` counts as full for an installment, but the
+    // last non-zero bill has no later bill to pass shortfalls on to: it counts as satisfied only
+    // while what the loan owed at maturity (excluding post-maturity interest growth) is within
+    // that bill's contractual tolerance.
+    if let Some(last) = last_nz {
+        let raw_owed = bills
+            .iter()
+            .map(|b| b.remaining_due_cents.max(0))
+            .fold(0i64, i64::saturating_add);
+        let owed_at_mat = raw_owed.saturating_sub(pmi).max(0);
+        let tol = bill_delinquency_limit_cents(0, Some(pct_bps), last_base.unwrap_or(0));
+        let opening_sat = opening.is_some_and(|op| {
+            op.unpaid_bills.iter().any(|ub| {
+                ub.due_date == bills[last].due_date
+                    && ub.delinquency_satisfied == Some(true)
+                    && owed_at_mat <= ub.remaining_cents.max(0)
+            })
+        });
+        if !opening_sat && owed_at_mat > tol {
+            rem[last] = rem[last].max(bills[last].remaining_due_cents.max(0));
         }
     }
     rem
@@ -185,14 +225,22 @@ pub(crate) fn status_remaining_of(
     idx: usize,
     pct_bps: Option<i64>,
     opening: Option<&ServicingOpeningState>,
+    post_maturity_interest_cents: i64,
+    base_last_total_due: Option<i64>,
 ) -> i64 {
     let rem = bills.get(idx).map_or(0, |b| b.remaining_due_cents);
     match pct_bps {
-        Some(p) => pct_rule_status_remaining(bills, p, opening)
-            .get(idx)
-            .copied()
-            .unwrap_or(rem)
-            .min(rem),
+        Some(p) => pct_rule_status_remaining(
+            bills,
+            p,
+            opening,
+            post_maturity_interest_cents,
+            base_last_total_due,
+        )
+        .get(idx)
+        .copied()
+        .unwrap_or(rem)
+        .min(rem),
         None => rem,
     }
 }

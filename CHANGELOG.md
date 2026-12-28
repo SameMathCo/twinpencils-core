@@ -4,6 +4,22 @@ All notable changes to `twinpencils-core`, `twinpencils-wasm`, `twinpencils-cli`
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.19.0] - 2026-12-27
+
+### Behavioral & Numeric Changes (Before vs. After per #95)
+
+| Area | Example Input | Prior (`v0.18.0`) Behavior | `v0.19.0` Behavior | Issue |
+| --- | --- | --- | --- | --- |
+| Rule `L-1` (`delinquencyThresholdPctBps`) after the last due date | `$1,000 @ 12%`, 12m, `ACTUAL_365`, 12 × `$79.95` (90%) on `AMORTIZED` (or 11 × `$82.61` + `$88.83` on `DSI`/`MOB`), seen `2028-02-01` | `AMORTIZED`: `0` DPD forever, `$0.00` past due, no late fee, handoff sets `delinquencySatisfied: true`; `DSI`/`MOB`: `0` DPD for months then jumps `0 -> 237` / `0 -> 235` | Last non-zero bill stays satisfied only while matured balance (ex post-maturity interest) is `<=` tolerance: `AMORTIZED` `31` DPD, `$106.49` full shortfall (`#241` Q4), `$15.00` late fee on bill 12 only, handoff keeps bill 12 unsatisfied; `DSI`/`MOB` `31` DPD immediately; enforced by `ProofCertificateV1` post-maturity non-forgiveness law | #240, #241 |
+| Post-maturity tolerance judged against growing balance | `$1,000 @ 12%`, 12m, `DSI`, 11 × `$88.83`, last `$79.95` (`90%` rule) or `$83.86` (`$5` tolerance), seen Jan–Aug 2028 | Interest grew last bill past tolerance -> DPD jumped `0 -> 26` (`2028-01-27`) or `0 -> 66` (`2028-03-07`) with no payment | Judges maturity tolerance against the last bill as it stood on its due date (excluding post-maturity interest growth) across evaluation, handoff (`delinquencySatisfied`), and late fees: stays `0` DPD smoothly while `highlights.maturedBalanceCents` exposes the growing payoff balance | #241 |
+| `singlePaymentBasis: 'ACTUAL_DAYS'` on terms `>= 1` year ending in whole months | `$10,000` `2027-01-15` -> `$12,000` `2028-07-15` (18m), `2028-12-15` (23m), `2029-10-15` (33m) | Used `rest_days / 365`: `12.8247%`, `9.9687%`, `6.844%` | Follows Reg Z Appendix J `(b)(5)(v)(A)` (`months / 12` for whole leftover months past 1 year): matches `WHOLE_MONTHS` (`12.7882%`, `9.9603%`, `6.8388%`); `< 1` year keeps `(b)(5)(vi)` days choice | #241 |
+| `evaluateLeaseSchedule` `BEGINNING_OF_PERIOD` with guaranteed residual | 12m `$1,000` @ `6%` from `2027-01-01`, `$2,000` residual, `FINANCE` | Paid `$3,000` (rent + residual) on `2027-12-01` (one month early) | Period 12 (`2027-12-01`) pays `$1,000` rent only; adds period 13 settlement row on `2028-01-01` (end of lease) paying `$2,000` residual and closing liability & ROU to `0` (`END_OF_PERIOD` unchanged) | #241 |
+
+### Added
+- **`highlights.maturedBalanceCents` (`#241`):** Payoff balance owed when a loan is open, non-canceled, and strictly past its last non-zero due date (`0` otherwise), so servicers can locate matured loans even when a tolerance keeps `daysPastDue === 0`.
+- **Post-maturity non-forgiveness law in `ProofCertificateV1` (`#240`, `#241`):** Still strictly 7 invariants; fails closed if `maturedBalanceCents` disagrees with payoff/maturity or if an open matured loan with principal+set-aside exceeding tolerance reports `daysPastDue === 0` (barring same-day reopen).
+- **Pipeline & docs (`#240`, `#241`):** Added `tests/reports/{ninety-percent-at-the-end,running-list-11}.test.mjs`, `issues_240_241_suite.rs`, post-maturity DPD-monotonicity law in `scripts/ci/laws-on-every-event.test.mjs`, expanded `verify-math-oracles.py` & `test-declaration-parity.mjs`, and added the 5 bill-judgment test edges to `GEMINI.md`.
+
 ## [0.18.0] - 2026-12-27
 
 ### Behavioral & Numeric Changes (Before vs. After per #95)
