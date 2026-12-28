@@ -813,7 +813,12 @@ pub(super) fn classify_bills_and_payoff(
                         )
                     } else {
                         let raw_owed_last = state.bills[last_idx].remaining_due_cents.max(0);
-                        let owed_ex_pmi = raw_owed_last.saturating_sub(pmi_now).max(0);
+                        // Interest since the last due date only counts apart when there is a tolerance to compare with (#282).
+                        let owed_ex_pmi = if ctx.input.delinquency_threshold_cents > 0 {
+                            raw_owed_last.saturating_sub(pmi_now).max(0)
+                        } else {
+                            raw_owed_last
+                        };
                         let opening_sat = ctx.input.opening.as_ref().is_some_and(|op| {
                             op.unpaid_bills.iter().any(|ub| {
                                 ub.due_date == state.bills[last_idx].due_date
@@ -978,7 +983,12 @@ pub(super) fn classify_bills_and_payoff(
                         )
                     } else {
                         let raw_owed_last = state.bills[last_idx].remaining_due_cents.max(0);
-                        let owed_ex_pmi = raw_owed_last.saturating_sub(pmi_now).max(0);
+                        // Interest since the last due date only counts apart when there is a tolerance to compare with (#282).
+                        let owed_ex_pmi = if ctx.input.delinquency_threshold_cents > 0 {
+                            raw_owed_last.saturating_sub(pmi_now).max(0)
+                        } else {
+                            raw_owed_last
+                        };
                         let opening_sat = ctx.input.opening.as_ref().is_some_and(|op| {
                             op.unpaid_bills.iter().any(|ub| {
                                 ub.due_date == state.bills[last_idx].due_date
@@ -2371,7 +2381,7 @@ pub(super) fn build_forecast_and_summary(
                         if let Some((b, _)) = state.bills
                             .iter_mut()
                             .zip(ctx.bill_dates.iter())
-                            .find(|(b, &(_, d))| d == ctx.snapshot && (b.total_paid_cents == 0 || b.remaining_due_cents > 0))
+                            .find(|(b, &(_, d))| d == ctx.snapshot && (b.total_due_cents == 0 || b.remaining_due_cents > 0))
                         {
                             let (residual_i, residual_p) = if ctx.reopened_on_any.is_some() {
                                 let ri = cls.accrued_interest_to_snapshot_cents.min(shortfall);
@@ -2817,7 +2827,10 @@ pub(super) fn build_forecast_and_summary(
                     .skip(ctx.onboarding_unpaid_count)
                     .map(|b| b.balance_mod_cents)
                     .fold(0i64, i64::saturating_add);
-                let expected_prin = base_sched_prin.saturating_add(mod_sum).max(0);
+                let expected_prin = base_sched_prin
+                    .saturating_add(mod_sum)
+                    .saturating_add(amort.prin_asked_on_last_due)
+                    .max(0);
                 let sched_prin_sum: i64 = state.bills
                     .iter()
                     .skip(ctx.onboarding_unpaid_count)

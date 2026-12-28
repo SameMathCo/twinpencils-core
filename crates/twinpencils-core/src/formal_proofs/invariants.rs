@@ -1823,7 +1823,11 @@ pub fn verify_servicing_report_invariants(
             );
         } else {
             // #148: Loan-level unallocated overpayment conservation (exact whenever no standalone ad-hoc overflow occurred).
-            let prepaid_overpay_credit = (s.unearned_interest_paid_cents - s.remaining_principal_cents).max(0);
+            let prepaid_overpay_credit = s
+                .unearned_interest_paid_cents
+                .saturating_sub(s.remaining_principal_cents)
+                .saturating_sub(s.set_aside_cents)
+                .max(0);
             let exp_overpay = sum_trace_excess.checked_add(prepaid_overpay_credit);
             if !has_adhoc_refund_in_traces && exp_overpay != Some(s.unallocated_overpayment_cents) {
                 cash_ok = false;

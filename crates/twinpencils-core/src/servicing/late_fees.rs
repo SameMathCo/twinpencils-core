@@ -339,12 +339,29 @@ pub(super) fn evaluate_contract_late_fees(
                 Ok(total)
             };
 
+        let last_bill_due = bill_dates.last().map(|&(_, d)| d);
+        let last_asked_idx = bills.iter().rposition(|b| b.total_due_cents > 0);
+        // What a bill asked for on its own due date. The last bill takes in all later interest, and is $0.00 again after a payoff (#286).
+        let asked_on_due_date = |probe: &ServicingLoanInput, bi: usize, due: Ymd, now: i64| -> Result<i64, String> {
+            if rule.calculation.mode != LateFeeCalcMode::PercentOfInstallment {
+                return Ok(now);
+            }
+            if last_asked_idx.is_some_and(|l| bi < l) && Some(due) != last_bill_due {
+                return Ok(now);
+            }
+            let taken_over = probe.opening.as_ref().and_then(|o| Ymd::parse(&o.as_of));
+            let mut on_due = probe.clone();
+            on_due.snapshot_date = taken_over.map_or(due, |t| due.max(t)).to_iso();
+            let rep = evaluate_servicing_loan_with_opts(&on_due, true)?;
+            Ok(rep.bills.get(bi).map_or(now, |b| b.total_due_cents).max(0))
+        };
+
         // Issue #113: O(B) single chronological pass for eligible late-fee evaluations.
         if can_use_single_pass_late_fee(input) {
             let mut cutoff_items: Vec<LateFeeCutoffItem> = Vec::new();
             let mut not_due_checks: Vec<(usize, ServicingLateFeeCheck)> = Vec::new();
             for (bi, (b, &(_, due_ymd))) in bills.iter().zip(bill_dates.iter()).enumerate() {
-                if b.total_due_cents <= 0 {
+                if b.total_due_cents <= 0 && bi + 1 != bills.len() {
                     continue;
                 }
                 let mut last_grace = due_ymd.add_days(rule.grace_days as i64);
@@ -509,10 +526,15 @@ pub(super) fn evaluate_contract_late_fees(
                             raw_u
                         }
                     };
+                    let asked = if u > 0 {
+                        asked_on_due_date(&probe, item.bill_idx, item.due_ymd, item.bill_total_due)?
+                    } else {
+                        item.bill_total_due
+                    };
                     let exp = calc_late_fee_amount(
                         rule,
                         u,
-                        item.bill_total_due,
+                        asked,
                         input.rounding_mode,
                     )?;
                     if rule.apply_to_loan && exp > 0 && item.charged_fee_cents == 0 {
@@ -570,7 +592,7 @@ pub(super) fn evaluate_contract_late_fees(
         } else {
         let handoff = input.opening.as_ref().and_then(|o| Ymd::parse(&o.as_of));
         for (bi, (b, &(_, due_ymd))) in bills.iter().zip(bill_dates.iter()).enumerate() {
-            if b.total_due_cents <= 0 {
+            if b.total_due_cents <= 0 && bi + 1 != bills.len() {
                 continue;
             }
             let mut last_grace = due_ymd.add_days(rule.grace_days as i64);
@@ -613,6 +635,7 @@ pub(super) fn evaluate_contract_late_fees(
                 && (!suspended_on_fee_date || rule.assess_while_suspended)
                 && rule.max_occurrences_per_period > 0;
 
+            let mut asked = b.total_due_cents;
             let unpaid_after_grace = if eligible {
                 let mut probe = working.clone();
                 probe.snapshot_date = last_grace.to_iso();
@@ -707,13 +730,16 @@ pub(super) fn evaluate_contract_late_fees(
                         }
                     }
                 }
+                if unpaid > 0 {
+                    asked = asked_on_due_date(&probe, bi, due_ymd, b.total_due_cents)?;
+                }
                 unpaid
             } else {
                 0
             };
 
             let expected_fee_cents =
-                calc_late_fee_amount(rule, unpaid_after_grace, b.total_due_cents, input.rounding_mode)?;
+                calc_late_fee_amount(rule, unpaid_after_grace, asked, input.rounding_mode)?;
             let charged_fee_cents = match_caller_late_fees(due_ymd, next_due_opt, fee_date)?;
 
             if rule.apply_to_loan && expected_fee_cents > 0 && charged_fee_cents == 0 {

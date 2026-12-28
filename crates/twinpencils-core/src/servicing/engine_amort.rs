@@ -180,6 +180,142 @@ fn apply_post_maturity_amort_refund_to_bills(
     Ok(())
 }
 
+/// Adds interest or principal owed onto the last bill (#277).
+fn add_to_last_bill(b: &mut ServicingBill, int: i64, prin: i64) -> Result<(), String> {
+    let more = checked_add_i64(int, prin, "lastBillMore")?;
+    if more > 0 {
+        b.scheduled_interest_cents = checked_add_i64(b.scheduled_interest_cents, int, "lastBillInterest")?;
+        b.scheduled_principal_cents = checked_add_i64(b.scheduled_principal_cents, prin, "lastBillPrincipal")?;
+        b.total_due_cents = checked_add_i64(b.total_due_cents, more, "lastBillTotalDue")?;
+        b.remaining_due_cents = checked_add_i64(b.remaining_due_cents, more, "lastBillRemaining")?;
+        if b.status == "PAID" {
+            b.status = "OPEN".into();
+        }
+    }
+    Ok(())
+}
+
+/// Splits a payment made after the last due date the way bills are paid before it: one bill at a
+/// time (`PER_BILL`), or part by part over all bills (`ALL_DUE_BILLS`). Unbilled interest since the
+/// last due date belongs to the last slot (#281).
+#[allow(clippy::too_many_arguments)]
+fn split_after_last_due(
+    bills: &[ServicingBill],
+    bill_dates: &[(Ymd, Ymd)],
+    eff: Ymd,
+    parts: &[&str],
+    per_bill: bool,
+    mut cash: i64,
+    int_owed: i64,
+    prin_owed: i64,
+) -> (i64, i64, Vec<(usize, i64, i64)>) {
+    let mut put: Vec<(usize, i64, i64)> = bills
+        .iter()
+        .zip(bill_dates)
+        .enumerate()
+        .filter(|(_, (b, &(_, due)))| due <= eff && b.remaining_due_cents > 0)
+        .map(|(i, _)| (i, 0, 0))
+        .collect();
+    let n = put.len();
+    let mut steps: Vec<(usize, bool)> = Vec::with_capacity((n + 1) * parts.len());
+    if per_bill {
+        for k in 0..n.max(1) {
+            for is_int in parts.iter().map(|p| *p == "INTEREST") {
+                steps.push((k, is_int));
+                if k + 1 == n {
+                    steps.push((n, is_int));
+                }
+            }
+        }
+    } else {
+        for p in parts {
+            steps.extend((0..=n).map(|k| (k, *p == "INTEREST")));
+        }
+    }
+    let (mut int_left, mut prin_left) = (int_owed.max(0), prin_owed.max(0));
+    for (k, is_int) in steps {
+        let left = if is_int { &mut int_left } else { &mut prin_left };
+        let mut take = cash.min(*left).max(0);
+        if let Some(slot) = put.get_mut(k) {
+            let b = &bills[slot.0];
+            let asked = if is_int {
+                b.scheduled_interest_cents - b.paid_interest_cents
+            } else {
+                b.scheduled_principal_cents - b.paid_principal_cents
+            };
+            take = take.min(asked.max(0)).min((b.remaining_due_cents - slot.1 - slot.2).max(0));
+            if is_int {
+                slot.1 += take;
+            } else {
+                slot.2 += take;
+            }
+        }
+        cash -= take;
+        *left -= take;
+    }
+    (int_owed.max(0) - int_left, prin_owed.max(0) - prin_left, put)
+}
+
+/// Books `(bill index, interest, principal)` onto bills, slices, and deposit allocations (#278, #281).
+fn put_on_bills(
+    bills: &mut [ServicingBill],
+    put: &[(usize, i64, i64)],
+    dep_id: &str,
+    eff: Ymd,
+    touched: &mut Vec<u32>,
+    allocs: &mut Vec<DepositBillAllocation>,
+) -> Result<(), String> {
+    for &(i, pi, pp) in put {
+        let b = &mut bills[i];
+        let spent = checked_add_i64(pi, pp, "billSpentCents")?;
+        if spent > 0 {
+            b.paid_interest_cents = checked_add_i64(b.paid_interest_cents, pi, "paidInterestCents")?;
+            b.paid_principal_cents = checked_add_i64(b.paid_principal_cents, pp, "paidPrincipalCents")?;
+            b.total_paid_cents = checked_add_i64(b.total_paid_cents, spent, "billTotalPaidCents")?;
+            b.remaining_due_cents = (b.remaining_due_cents - spent).max(0);
+            if let Some(s) = b.payments.last_mut().filter(|s| s.deposit_id == dep_id) {
+                s.allocated_interest_cents = checked_add_i64(s.allocated_interest_cents, pi, "sliceInt")?;
+                s.allocated_principal_cents = checked_add_i64(s.allocated_principal_cents, pp, "slicePrin")?;
+                s.total_cents = checked_add_i64(s.total_cents, spent, "sliceTot")?;
+            } else {
+                b.payments.push(BillPaymentSlice {
+                    deposit_id: dep_id.to_string(),
+                    effective_date: eff.to_iso(),
+                    allocated_fees_cents: 0,
+                    allocated_interest_cents: pi,
+                    allocated_principal_cents: pp,
+                    total_cents: spent,
+                });
+            }
+            b.split_payment = b.payments.len() > 1;
+            if !touched.contains(&b.bill_no) {
+                touched.push(b.bill_no);
+            }
+            if let Some(a) = allocs.iter_mut().find(|a| a.bill_no == b.bill_no) {
+                a.allocated_interest_cents = checked_add_i64(a.allocated_interest_cents, pi, "baInt")?;
+                a.allocated_principal_cents = checked_add_i64(a.allocated_principal_cents, pp, "baPrin")?;
+                a.total_cents = checked_add_i64(a.total_cents, spent, "baTot")?;
+                a.bill_remaining_after_cents = b.remaining_due_cents;
+            } else {
+                allocs.push(DepositBillAllocation {
+                    bill_no: b.bill_no,
+                    due_date: b.due_date.clone(),
+                    allocated_fees_cents: 0,
+                    allocated_interest_cents: pi,
+                    allocated_principal_cents: pp,
+                    total_cents: spent,
+                    bill_remaining_after_cents: b.remaining_due_cents,
+                });
+            }
+        }
+        if b.remaining_due_cents == 0 {
+            b.days_past_due = 0;
+            b.status = "PAID".into();
+        }
+    }
+    Ok(())
+}
+
 #[allow(unused_variables, unused_mut, unused_assignments)]
 pub(super) fn run_amort_engine(
     setup: &LoanSetup<'_>,
@@ -219,6 +355,7 @@ pub(super) fn run_amort_engine(
     let mut paid_off_date = run.paid_off_date;
     let mut settled_on_any = run.settled_on_any;
     let mut reopened_on_any = run.reopened_on_any;
+    let mut refund_chain: Option<RefundChain> = None;
     let mut live_recalc_occurred = run.live_recalc_occurred;
     let mut modify_idx = run.modify_idx;
     let mut frequency_idx = run.frequency_idx;
@@ -346,20 +483,35 @@ pub(super) fn run_amort_engine(
                                       sa_cents: i64,
                                       tot_cap_prin: i64,
                                       tot_sa_prin: i64,
-                                      bills_ref: &[ServicingBill],
+                                      bills_ref: &mut [ServicingBill],
                                       bd_list: &[(Ymd, Ymd)],
                                       dc_list: &[i64],
                                       nb_list: &[i64],
                                       ae_list: &[i64],
                                       df_list: &[DatedFeeState],
                                       io_flags: &[bool],
-                                      prin_tl: &[(Ymd, i64)]|
+                                      prin_tl: &[(Ymd, i64)],
+                                      lines: &mut Vec<AccrualStretchLine>|
      -> Result<(), String> {
         while *a_idx < parsed_int_adjs.len() && parsed_int_adjs[*a_idx].0 <= up_to {
             let (adj_d, _, adj) = parsed_int_adjs[*a_idx];
             *a_idx += 1;
+            if input.interest_adjustment_credit_to_principal && adj.amount_cents < 0 {
+                // The credit can lower the balance, so charge interest up to its own day first (#283).
+                apply_bal_mod_to_amort_np(sched, adj_d, 0, post_np, lines)?;
+            }
+            // No bill is left for a charge booked after the last due date, so the last bill asks it (#277).
+            let last_bill = if adj.amount_cents > 0 && bd_list.last().is_some_and(|&(_, last)| last < adj_d) {
+                bills_ref.last_mut()
+            } else {
+                None
+            };
             if let Some((_, np_prin, np_int)) = post_np.as_mut() {
+                let used_credit = adj.amount_cents.min((-*np_int).max(0));
                 *np_int = checked_add_i64(*np_int, adj.amount_cents, "amortIntAdjCents")?;
+                if let Some(b) = last_bill {
+                    add_to_last_bill(b, adj.amount_cents - used_credit, 0)?;
+                }
                 if input.interest_adjustment_credit_to_principal && *np_int < 0 {
                     let spill = (-*np_int).min(*np_prin);
                     *np_prin -= spill;
@@ -444,7 +596,11 @@ pub(super) fn run_amort_engine(
             } else if adj.amount_cents > 0 {
                 let off_credit = adj.amount_cents.min(*int_credit);
                 *int_credit -= off_credit;
-                *open_int_rem = checked_add_i64(*open_int_rem, adj.amount_cents - off_credit, "amortOpenInt")?;
+                if let Some(b) = last_bill {
+                    add_to_last_bill(b, adj.amount_cents - off_credit, 0)?;
+                } else {
+                    *open_int_rem = checked_add_i64(*open_int_rem, adj.amount_cents - off_credit, "amortOpenInt")?;
+                }
             }
         }
         Ok(())
@@ -477,7 +633,8 @@ pub(super) fn run_amort_engine(
                                      ae_list: &[i64],
                                      io_flags: &[bool],
                                      prin_tl: &[(Ymd, i64)],
-                                     df_list: &mut [DatedFeeState]|
+                                     df_list: &mut [DatedFeeState],
+                                     lines: &mut Vec<AccrualStretchLine>|
      -> Result<(), String> {
         while *f_idx < forgive_events.len()
             && (forgive_events[*f_idx].0 < up_to
@@ -493,7 +650,7 @@ pub(super) fn run_amort_engine(
                 fd, a_idx, open_int_rem, int_credit, running_prin, int_credit_to_prin, post_np,
                 total_paid_prin_r, *fee_pushed_int, *io_credit, *forg_prin, *sa_cents,
                 *tot_cap_prin, *tot_sa_prin, bills_ref, bd_list, dc_list, nb_list, ae_list,
-                df_list, io_flags, prin_tl,
+                df_list, io_flags, prin_tl, lines,
             )?;
             if f_rem {
                 let (q_prin, q_int, q_total) = if let Some((np_d, np_p, np_i)) = *post_np {
@@ -596,8 +753,11 @@ pub(super) fn run_amort_engine(
                 }
                 *forg_prin = checked_add_i64(*forg_prin, df_p, "forgivenPrincipal")?;
                 *forg_int = checked_add_i64(*forg_int, fi, "forgivenInterest")?;
-                if let Some((_, np_prin, np_int)) = post_np.as_mut() {
-                    *np_prin = (*np_prin - df_p).max(0);
+                if df_p > 0 {
+                    // The balance is lower from `fd` on, not from the last payment on (#283).
+                    apply_bal_mod_to_amort_np(sched, fd, -df_p, post_np, lines)?;
+                }
+                if let Some((_, _, np_int)) = post_np.as_mut() {
                     *np_int = checked_sub_i64(*np_int, fi, "amortNpInt")?;
                 } else if fi > 0 {
                     let off_open = fi.min(*open_int_rem);
@@ -657,7 +817,9 @@ pub(super) fn run_amort_engine(
                                                tot_sa_int: &mut i64,
                                                b_list: &mut [ServicingBill],
                                                bd_list: &[(Ymd, Ymd)],
-                                               df_list: &mut [DatedFeeState]|
+                                               df_list: &mut [DatedFeeState],
+                                               post_np: &mut Option<(Ymd, i64, i64)>,
+                                               lines: &mut Vec<AccrualStretchLine>|
      -> Result<(), String> {
         while *c_idx < add_to_principal_events.len()
             && (if strict_before {
@@ -670,10 +832,15 @@ pub(super) fn run_amort_engine(
             *c_idx += 1;
             let mut added_p = 0i64;
             if let Some(amt) = ev.interest {
+                // Ensure post-near-payoff interest is accrued up to `ev.eff` before capping interest (#283).
+                apply_bal_mod_to_amort_np(sched, ev.eff, 0, post_np, lines)?;
                 let mut rem_i = match amt {
                     AddToPrincipalAmount::All => i64::MAX,
                     AddToPrincipalAmount::Cents(c) => c,
                 };
+                if let Some((_, _, np_int)) = post_np.as_ref() {
+                    rem_i = rem_i.min((*np_int).max(0));
+                }
                 let take_open = rem_i.min((*open_int_rem).max(0));
                 *open_int_rem -= take_open;
                 rem_i -= take_open;
@@ -691,6 +858,12 @@ pub(super) fn run_amort_engine(
                     &mut sched.io_taken_off,
                 );
                 added_p = checked_add_i64(added_p, taken_cap, "amortCapInt")?;
+                if let Some((_, _, np_int)) = post_np.as_mut() {
+                    // Interest charged since the last due date is on no bill (#283).
+                    let own = rem_i - taken_cap;
+                    added_p = checked_add_i64(added_p, own, "amortCapInt")?;
+                    *np_int = checked_sub_i64(*np_int, added_p, "amortNpInt")?;
+                }
             }
             if let Some(f_amt) = ev.fees {
                 let max_f = match f_amt {
@@ -704,6 +877,7 @@ pub(super) fn run_amort_engine(
                 *running_prin = checked_add_i64(*running_prin, added_p, "runningLoanPrincipalCents")?;
                 *tot_cap_prin = checked_add_i64(*tot_cap_prin, added_p, "totalCapitalizedPrincipal")?;
                 sched.principal_moves.push((ev.eff, added_p));
+                apply_bal_mod_to_amort_np(sched, ev.eff, added_p, post_np, lines)?;
             }
         }
         while *s_idx < set_aside_events.len()
@@ -719,10 +893,18 @@ pub(super) fn run_amort_engine(
             if sa_p > 0 {
                 *running_prin -= sa_p;
                 sched.principal_moves.push((ev.eff, -sa_p));
+                apply_bal_mod_to_amort_np(sched, ev.eff, -sa_p, post_np, lines)?;
                 *sa_cents = checked_add_i64(*sa_cents, sa_p, "setAsideCents")?;
                 *tot_sa_prin = checked_add_i64(*tot_sa_prin, sa_p, "totalSetAsideFromPrin")?;
             }
-            let rem_si = ev.interest_cents;
+            let mut rem_si = ev.interest_cents;
+            if rem_si > 0 {
+                // Ensure post-near-payoff interest is accrued up to `ev.eff` before setting aside interest (#283).
+                apply_bal_mod_to_amort_np(sched, ev.eff, 0, post_np, lines)?;
+                if let Some((_, _, np_int)) = post_np.as_ref() {
+                    rem_si = rem_si.min((*np_int).max(0));
+                }
+            }
             if rem_si > 0 {
                 let take_open = rem_si.min((*open_int_rem).max(0));
                 *open_int_rem -= take_open;
@@ -741,6 +923,10 @@ pub(super) fn run_amort_engine(
                     &mut sched.io_taken_off,
                 );
                 taken_si = checked_add_i64(taken_si, taken_b, "setAsideInt")?;
+                if let Some((_, _, np_int)) = post_np.as_mut() {
+                    taken_si = rem_si;
+                    *np_int = checked_sub_i64(*np_int, taken_si, "amortNpInt")?;
+                }
                 *sa_cents = checked_add_i64(*sa_cents, taken_si, "setAsideCents")?;
                 *tot_sa_int = checked_add_i64(*tot_sa_int, taken_si, "totalSetAsideFromInt")?;
             }
@@ -765,7 +951,14 @@ pub(super) fn run_amort_engine(
             .chain(re_age_events.iter().map(|&(d, ..)| d))
             .chain(live_recalc_batches.iter().filter(|b| b.ev_date <= snapshot).map(|b| b.ev_date))
             .chain(modify_events.iter().map(|e| e.eff))
-            .chain(frequency_events.iter().map(|e| e.eff)),
+            .chain(frequency_events.iter().map(|e| e.eff))
+            // After the last due date interest runs by the day, so a refund has to see a balance changed before it (#283).
+            .chain(
+                bal_mods_as_of_snapshot
+                    .iter()
+                    .map(|&(d, _)| d)
+                    .filter(|&d| bill_dates.last().is_some_and(|&(_, last)| d > last)),
+            ),
     );
     let mut amort_lc_idx = 0usize;
     // #184: Something agreed between a payment and its refund counts with the money that was
@@ -1040,6 +1233,114 @@ pub(super) fn run_amort_engine(
     };
 
     // Single-source-of-truth AMORTIZED lifecycle day step (shared by pre- and post-deposit loops).
+    // The last bill falls due with all that is still owed that day, as it was listed until then.
+    // Only the interest since that day stays off the bills (#141, #277).
+    let ask_the_rest_on_last_bill = |sched: &mut ScheduleState<'_, '_>,
+                                     day: Ymd,
+                                     paid_off: bool,
+                                     post_np: Option<(Ymd, i64, i64)>,
+                                     running_prin: i64,
+                                     sa_cents: i64,
+                                     open_int_rem: &mut i64,
+                                     fee_pushed_int: &mut i64,
+                                     io_credit: i64,
+                                     int_credit: i64,
+                                     total_paid_prin_r: i64,
+                                     forg_prin: i64,
+                                     int_credit_to_prin: i64,
+                                     tot_cap_prin: i64,
+                                     tot_sa_prin: i64,
+                                     b_list: &mut [ServicingBill],
+                                     bd_list: &[(Ymd, Ymd)],
+                                     dc_list: &[i64],
+                                     nb_list: &[i64],
+                                     ae_list: &[i64],
+                                     df_list: &[DatedFeeState],
+                                     io_flags: &[bool],
+                                     prin_tl: &[(Ymd, i64)]|
+     -> Result<(), String> {
+        let Some(last) = bd_list.last().map(|&(_, due)| due).filter(|&due| due <= day) else {
+            return Ok(());
+        };
+        if sched.last_bill_asked_on == Some(last) {
+            return Ok(());
+        }
+        sched.last_bill_asked_on = Some(last);
+        if paid_off
+            || last < schedule_start
+            || (running_prin <= 0 && sa_cents <= 0 && post_np.is_none_or(|(_, _, i)| i <= 0))
+        {
+            return Ok(());
+        }
+        let fees_on = |b: &ServicingBill| {
+            if input.fees_count_toward_delinquency {
+                (b.scheduled_fees_cents - b.paid_fees_cents).max(0)
+            } else {
+                0
+            }
+        };
+        let (owed, owed_prin) = if let Some((np_d, np_prin, np_int)) = post_np {
+            let since = accrue_across_rates_and_anchors(
+                np_prin, np_d, last, effective_base_rate_m, rate_overrides_m, input.convention, input.rounding_mode,
+                effective_anchor_opt, &sched.anchor_schedule, ppy_u32, None, None,
+            )?.0;
+            let prin = checked_add_i64(np_prin, sa_cents, "lastBillPrincipal")?;
+            (
+                checked_add_i64(prin, checked_add_i64(np_int, since, "lastBillInterest")?, "lastBillOwed")?,
+                prin,
+            )
+        } else {
+            let q = compute_amortized_payoff_as_of(
+                &sched.waived_skip_intervals, last, schedule_start, sched.opening_charged_through, opening_stub_opt,
+                opening_split_opt, &sched.opening_prepaid_periods, initial_balance, *open_int_rem, *fee_pushed_int, io_credit,
+                bal_mods_as_of_snapshot, total_paid_prin_r, forg_prin, int_credit_to_prin, sa_cents, tot_cap_prin, tot_sa_prin,
+                int_credit, &sched.principal_moves, &sched.amort_refund_moves, b_list, bd_list, dc_list, nb_list, ae_list,
+                sched.opening_deferred_int, opening_next_bill_int, opening_at_end_int, df_list, effective_base_rate_m,
+                rate_overrides_m, input.convention, input.rounding_mode, effective_anchor_opt, &sched.anchor_schedule, ppy_u32,
+                io_flags, prin_tl, None,
+            )?;
+            (
+                q.payoff_total - sum_unpaid_fees_at(last, b_list, bd_list, df_list)?,
+                checked_add_i64(q.effective_rem_prin, sa_cents, "lastBillPrincipal")?,
+            )
+        };
+        let asked: i64 = b_list.iter().map(|b| (b.remaining_due_cents - fees_on(b)).max(0)).sum();
+        let asked_prin: i64 = b_list
+            .iter()
+            .map(|b| (b.scheduled_principal_cents - b.paid_principal_cents).clamp(0, (b.remaining_due_cents - fees_on(b)).max(0)))
+            .sum();
+        let room = (owed - asked).max(0);
+        let prin = (owed_prin - asked_prin).clamp(0, room);
+        let int = if post_np.is_some() {
+            room - prin
+        } else {
+            let off_open = (room - prin).min((*open_int_rem).max(0));
+            *open_int_rem -= off_open;
+            let off_pushed = (room - prin - off_open).min((*fee_pushed_int).max(0));
+            *fee_pushed_int -= off_pushed;
+            off_open + off_pushed
+        };
+        sched.last_due_changes.clear();
+        if let Some(b) = b_list.last_mut() {
+            add_to_last_bill(b, int, prin)?;
+            sched.last_due_changes.push((b_list.len() - 1, prin, 0));
+        }
+        if post_np.is_some() && owed >= asked {
+            // Interest that these bills ask and a late payment already covered is principal by now.
+            let mut short = (owed_prin - asked_prin - prin).max(0);
+            for (k, b) in b_list.iter_mut().enumerate().rev() {
+                let moved = short.min((b.scheduled_interest_cents - b.paid_interest_cents).clamp(0, b.remaining_due_cents.max(0)));
+                if moved > 0 {
+                    b.scheduled_interest_cents -= moved;
+                    b.scheduled_principal_cents = checked_add_i64(b.scheduled_principal_cents, moved, "lastDuePrincipal")?;
+                    sched.last_due_changes.push((k, 0, moved));
+                    short -= moved;
+                }
+            }
+        }
+        Ok(())
+    };
+
     let run_amort_lifecycle_day = |d: Ymd, include_snap_extras: bool, mut sched: &mut ScheduleState<'_, '_>, __ref_am_mod_idx: &mut usize, __ref_am_forgive_idx: &mut usize, __ref_am_int_adj_idx: &mut usize, __ref_am_cap_idx: &mut usize, __ref_am_sa_idx: &mut usize, __ref_re_age_idx: &mut usize, __ref_modify_idx: &mut usize, __ref_frequency_idx: &mut usize, __ref_live_recalc_idx: &mut usize, __ref_live_recalc_occurred: &mut bool, __ref_running_loan_principal: &mut i64, __ref_amort_paid_off: &mut bool, __ref_amort_settled_on: &mut Option<Ymd>, __ref_paid_off_date: &mut Option<Ymd>, __ref_settled_on_any: &mut Option<Ymd>, __ref_reopened_on_any: &mut Option<Ymd>, __ref_total_paid_prin_running: &mut i64, __ref_amort_forgiven_prin: &mut i64, __ref_amort_forgiven_int: &mut i64, __ref_amort_int_credit_to_prin: &mut i64, __ref_amort_opening_int_remaining: &mut i64, __ref_amort_opening_prin_reclass: &mut i64, __ref_amort_unapplied_int_credit: &mut i64, __ref_amort_fee_pushed_int: &mut i64, __ref_amort_io_overpaid_credit: &mut i64, __ref_amort_post_near_payoff: &mut Option<(Ymd, i64, i64)>, mut amort_prin_timeline: &mut Vec<(Ymd, i64)>, __ref_opening_deferred_int: &mut i64, __ref_set_aside_cents: &mut i64, __ref_total_capitalized_principal_cents: &mut i64, __ref_total_set_aside_from_principal_cents: &mut i64, __ref_total_set_aside_from_interest_cents: &mut i64, __ref_total_forgiven_cents: &mut i64, __ref_total_overpayment_cents: &mut i64, __ref_unused_interest_credit_cents: &mut i64, __ref_active_regular_pmt: &mut i64, __ref_active_sm_pair: &mut [u8; 2], __ref_post_last_bill_anchor: &mut u8, mut bills: &mut Vec<ServicingBill>, mut bill_dates: &mut Vec<(Ymd, Ymd)>, mut bill_reopen_due_floor: &mut Vec<Option<Ymd>>, mut deferred_carried_after: &mut Vec<i64>, mut next_bill_carried_after: &mut Vec<i64>, mut at_end_carried_after: &mut Vec<i64>, mut period_anchor_days: &mut Vec<u8>, mut is_io_bill: &mut Vec<bool>, mut dated_fees: &mut Vec<DatedFeeState>, mut accrual_lines: &mut Vec<AccrualStretchLine>, mut deposit_traces: &mut Vec<DepositAllocationTrace>, mut modifications_records: &mut Vec<ServicingModificationRecord>, mut warnings: &mut Vec<ServicingWarning>| -> Result<(), String> {
         let mut am_mod_idx = *__ref_am_mod_idx;
         let mut am_forgive_idx = *__ref_am_forgive_idx;
@@ -1080,6 +1381,16 @@ pub(super) fn run_amort_engine(
         let mut post_last_bill_anchor = *__ref_post_last_bill_anchor;
         #[allow(clippy::redundant_closure_call)]
         let __lifecycle_res: Result<(), String> = (|| {
+            if bill_dates.last().is_some_and(|&(_, last)| last < d) {
+                ask_the_rest_on_last_bill(
+                    sched, d, amort_paid_off, amort_post_near_payoff, running_loan_principal, set_aside_cents,
+                    &mut amort_opening_int_remaining, &mut amort_fee_pushed_int, amort_io_overpaid_credit, amort_unapplied_int_credit,
+                    total_paid_prin_running, amort_forgiven_prin, amort_int_credit_to_prin, total_capitalized_principal_cents,
+                    total_set_aside_from_principal_cents, bills, bill_dates, deferred_carried_after, next_bill_carried_after,
+                    at_end_carried_after, dated_fees, is_io_bill, amort_prin_timeline,
+                )?;
+            }
+            let agreements_before = (modify_idx, frequency_idx);
             let mut earliest_lc_d: Option<Ymd> = None;
             while am_mod_idx < bal_mods_as_of_snapshot.len()
                 && bal_mods_as_of_snapshot[am_mod_idx].0 <= d
@@ -1100,6 +1411,7 @@ pub(super) fn run_amort_engine(
                         if let Some(sd) = po_prev {
                             settled_on_any = settled_on_any.or(Some(sd));
                             reopened_on_any = Some(reopened_on_any.map_or(md, |e| e.max(md)));
+                            sched.advance_payments.remove(&md);
                             rebuild_reopened_bills_after_payoff(
                                 sd, md, amt, 0, true, false, active_regular_pmt,
                                 input.billing_model, input.convention, input.rounding_mode,
@@ -1109,6 +1421,7 @@ pub(super) fn run_amort_engine(
                                 active_sm_pair, false, bills, bill_dates,
                                 deposit_traces, bill_reopen_due_floor, rate_timeline,
                             )?;
+                            sched.bills_reopened = true;
                         }
                     }
                 }
@@ -1143,6 +1456,7 @@ pub(super) fn run_amort_engine(
                 is_io_bill,
                 amort_prin_timeline,
                 dated_fees,
+                accrual_lines,
             )?;
             if amort_paid_off && amort_settled_on.is_none() {
                 amort_settled_on = paid_off_date;
@@ -1170,6 +1484,7 @@ pub(super) fn run_amort_engine(
                 dated_fees,
                 is_io_bill,
                 amort_prin_timeline,
+                accrual_lines,
             )?;
             let _ = try_close_amort_by_credit_on(sched, 
                 d, &mut running_loan_principal, total_paid_prin_running,
@@ -1197,6 +1512,8 @@ pub(super) fn run_amort_engine(
                 bills,
                 bill_dates,
                 dated_fees,
+                &mut amort_post_near_payoff,
+                accrual_lines,
             )?;
             if running_loan_principal != prev_p_lc {
                 amort_prin_timeline.push((d, running_loan_principal));
@@ -1609,6 +1926,10 @@ pub(super) fn run_amort_engine(
                 sched.opening_deferred_int = opening_deferred_int;
                 sched.sm_pair = active_sm_pair;
             }
+            // The bills of a new agreement carry what is owed (#278).
+            if (modify_idx, frequency_idx) != agreements_before && amort_post_near_payoff.is_some() {
+                sched.bills_reopened = true;
+            }
             Ok(())
         })();
         *__ref_am_mod_idx = am_mod_idx;
@@ -1753,8 +2074,24 @@ pub(super) fn run_amort_engine(
                     queue_changed = true;
                     break;
                 }
+                ask_the_rest_on_last_bill(
+                    sched, ref_d, amort_paid_off, amort_post_near_payoff, running_loan_principal, set_aside_cents,
+                    &mut amort_opening_int_remaining, &mut amort_fee_pushed_int, amort_io_overpaid_credit, amort_unapplied_int_credit,
+                    total_paid_prin_running, amort_forgiven_prin, amort_int_credit_to_prin, total_capitalized_principal_cents,
+                    total_set_aside_from_principal_cents, &mut bills, &bill_dates, &deferred_carried_after, &next_bill_carried_after,
+                    &at_end_carried_after, &dated_fees, &is_io_bill, &amort_prin_timeline,
+                )?;
                 let was_paid_off = amort_paid_off
                     || (running_loan_principal == 0 && set_aside_cents == 0 && amort_post_near_payoff.is_some_and(|(_, p, i)| p == 0 && i <= 0));
+                // Refunds of one payoff that follow one another are one refund: the bills carry all of it (#279).
+                let due_unpaid = bills.iter().zip(bill_dates.iter()).any(|(b, &(_, d))| d <= ref_d && b.remaining_due_cents > 0);
+                let goes_on = refund_chain.filter(|chain| {
+                    !was_paid_off
+                        && !due_unpaid
+                        && chain.changes_seen == am_mod_idx
+                        && !amort_lifecycle_dates.iter().any(|&d| chain.last_refund <= d && d < ref_d)
+                        && bill_dates.last().is_some_and(|&(_, d)| d > ref_d)
+                });
                 let (prev_last_unpaid_p, prev_last_unpaid_i) = bills
                     .last()
                     .map_or((0, 0), |b| {
@@ -1771,7 +2108,7 @@ pub(super) fn run_amort_engine(
                     &rf_ev.refund,
                     rf_ev.linked_dep_id.as_deref(),
                     rf_ev.adhoc_dep,
-                    was_paid_off,
+                    was_paid_off || goes_on.is_some(),
                     running_loan_principal,
                     &mut total_refunded_cents,
                     &mut total_overpayment_cents,
@@ -1809,11 +2146,33 @@ pub(super) fn run_amort_engine(
                         amort_paid_off = false;
                         paid_off_date = None;
                     }
+                    refund_chain = if was_paid_off {
+                        Some(RefundChain {
+                            paid_off_on: po_prev.unwrap_or(ref_d),
+                            last_refund: ref_d,
+                            changes_seen: am_mod_idx,
+                            interest: rev_int,
+                        })
+                    } else if let Some(chain) = goes_on {
+                        let since = accrue_across_rates_and_anchors(
+                            running_loan_principal, chain.last_refund, ref_d, effective_base_rate_m, rate_overrides_m,
+                            input.convention, input.rounding_mode, effective_anchor_opt,
+                            &sched.anchor_schedule, ppy_u32, None, None,
+                        )?.0;
+                        let owed = checked_add_i64(
+                            checked_add_i64(chain.interest, since, "amortRefundChainInt")?,
+                            rev_int,
+                            "amortRefundChainInt",
+                        )?;
+                        Some(RefundChain { last_refund: ref_d, interest: owed, ..chain })
+                    } else {
+                        None
+                    };
                     running_loan_principal = checked_add_i64(running_loan_principal, rev_prin, "amortRefundPrin")?;
                     total_paid_prin_running = (total_paid_prin_running - rev_prin).max(0);
                     if rev_prin > 0 {
                         amort_prin_timeline.push((ref_d, running_loan_principal));
-                        if was_paid_off {
+                        if refund_chain.is_some() {
                             sched.principal_moves.push((ref_d, rev_prin));
                         } else {
                             let absorbed = move_refunded_principal(
@@ -1834,6 +2193,7 @@ pub(super) fn run_amort_engine(
                                         recalc_payment: false,
                                         first_due_override: None,
                                         scra_reduction: None,
+                                        only_if_reopened: false,
                                     },
                                     live_recalc_idx,
                                     true,
@@ -1892,12 +2252,21 @@ pub(super) fn run_amort_engine(
                             checked_add_i64(np_p, rev_prin, "amortRefundNpPrin")?,
                             checked_add_i64(checked_add_i64(np_i, acc, "amortRefundNpInt")?, rev_int, "amortRefundNpInt")?,
                         ));
+                        // The refund opened the bills that payment had covered (#278).
+                        if rev_prin > 0 && bill_dates.last().is_some_and(|&(_, last)| ref_d < last) {
+                            sched.bills_reopened = true;
+                        }
                     } else if unbilled_rev_int > 0 {
                         amort_opening_int_remaining = checked_add_i64(amort_opening_int_remaining, unbilled_rev_int, "amortRefundOpenInt")?;
                     }
-                    if was_paid_off {
+                    if let Some(chain) = refund_chain {
+                        let (open_prin, open_int) = match amort_post_near_payoff {
+                            _ if was_paid_off => (rev_prin, rev_int),
+                            Some((_, np_p, np_i)) => (np_p, np_i.max(0)),
+                            None => (running_loan_principal, chain.interest.max(0)),
+                        };
                         rebuild_reopened_bills_after_payoff(
-                            po_prev.unwrap_or(ref_d), ref_d, rev_prin, rev_int, false,
+                            chain.paid_off_on, ref_d, open_prin, open_int, false,
                             sched.paid_ahead_for_refund(rf_ev.linked_dep_id.as_deref()), active_regular_pmt,
                             input.billing_model, input.convention, input.rounding_mode,
                             use_anchor_for_conv, effective_first_anchor,
@@ -1906,7 +2275,9 @@ pub(super) fn run_amort_engine(
                             active_sm_pair, false, &mut bills, &bill_dates,
                             &mut deposit_traces, &mut bill_reopen_due_floor, rate_timeline,
                         )?;
+                        sched.bills_reopened = true;
                     } else if reopened_on_any.is_some()
+                        && !due_unpaid
                         && bill_dates.iter().any(|&(_, d)| d > ref_d)
                         && bills
                             .iter()
@@ -1943,6 +2314,7 @@ pub(super) fn run_amort_engine(
                                 &mut bill_reopen_due_floor,
                                 rate_timeline,
                             )?;
+                            sched.bills_reopened = true;
                         }
                     } else if !bills.is_empty()
                         && bill_dates.last().is_some_and(|&(_, ld)| ref_d >= ld)
@@ -1980,6 +2352,7 @@ pub(super) fn run_amort_engine(
         if dep.is_adhoc_refund {
             continue;
         }
+        refund_chain = None;
         if !q.initial_refund_counted {
             q.returned_as_of = deposit_returned_as_of(dep, snapshot, as_known_on)?;
             for r in &dep.refunds {
@@ -2027,6 +2400,7 @@ pub(super) fn run_amort_engine(
                         if let Some(sd) = po_prev {
                             settled_on_any = settled_on_any.or(Some(sd));
                             reopened_on_any = Some(reopened_on_any.map_or(md, |e| e.max(md)));
+                            sched.advance_payments.remove(&md);
                             rebuild_reopened_bills_after_payoff(
                                 sd, md, amt, 0, true, false, active_regular_pmt,
                                 input.billing_model, input.convention, input.rounding_mode,
@@ -2036,6 +2410,7 @@ pub(super) fn run_amort_engine(
                                 active_sm_pair, false, &mut bills, &bill_dates,
                                 &mut deposit_traces, &mut bill_reopen_due_floor, rate_timeline,
                             )?;
+                            sched.bills_reopened = true;
                         }
                     }
                 }
@@ -2129,6 +2504,7 @@ pub(super) fn run_amort_engine(
             &is_io_bill,
             &amort_prin_timeline,
             &mut dated_fees,
+            &mut accrual_lines,
         )?;
         if amort_paid_off && amort_settled_on.is_none() {
             amort_settled_on = paid_off_date;
@@ -2148,6 +2524,8 @@ pub(super) fn run_amort_engine(
             &mut bills,
             &bill_dates,
             &mut dated_fees,
+            &mut amort_post_near_payoff,
+            &mut accrual_lines,
         )?;
         if running_loan_principal != prin_before_changes {
             amort_prin_timeline.push((*eff, running_loan_principal));
@@ -2226,7 +2604,7 @@ pub(super) fn run_amort_engine(
             set_aside_cents,
             total_capitalized_principal_cents,
             total_set_aside_from_principal_cents,
-            &bills,
+            &mut bills,
             &bill_dates,
             &deferred_carried_after,
             &next_bill_carried_after,
@@ -2234,6 +2612,7 @@ pub(super) fn run_amort_engine(
             &dated_fees,
             &is_io_bill,
             &amort_prin_timeline,
+            &mut accrual_lines,
         )?;
         if running_loan_principal != prin_before_ia {
             amort_prin_timeline.push((*eff, running_loan_principal));
@@ -2266,6 +2645,76 @@ pub(super) fn run_amort_engine(
             &deferred_carried_after, &next_bill_carried_after, &at_end_carried_after,
             &dated_fees, &is_io_bill, &mut amort_prin_timeline, &mut accrual_lines, &mut warnings,
         )?;
+
+        ask_the_rest_on_last_bill(
+            sched, *eff, amort_paid_off, amort_post_near_payoff, running_loan_principal, set_aside_cents,
+            &mut amort_opening_int_remaining, &mut amort_fee_pushed_int, amort_io_overpaid_credit, amort_unapplied_int_credit,
+            total_paid_prin_running, amort_forgiven_prin, amort_int_credit_to_prin, total_capitalized_principal_cents,
+            total_set_aside_from_principal_cents, &mut bills, &bill_dates, &deferred_carried_after, &next_bill_carried_after,
+            &at_end_carried_after, &dated_fees, &is_io_bill, &amort_prin_timeline,
+        )?;
+        // Today's payment goes to the bills as they are after today's changes (#98, #134, #280).
+        if !amort_paid_off && amort_post_near_payoff.is_none() {
+            let before: Vec<_> = bills
+                .iter()
+                .map(|b| (b.scheduled_interest_cents, b.scheduled_principal_cents, b.paid_interest_cents, b.paid_principal_cents, b.paid_fees_cents))
+                .collect();
+            let seen_today = *eff == snapshot;
+            let fees_first = default_waterfall.first().is_some_and(|b| b == "FEES") && !input.fees_count_toward_delinquency;
+            let rebuilt = sched.rebuild_before_payments(
+                *eff,
+                &mut live_recalc_idx,
+                &mut live_recalc_occurred,
+                &mut active_regular_pmt,
+                LiveRecalcContext {
+                    real_principal: running_loan_principal,
+                    interest_to: None,
+                    bal_mods_applied: am_mod_idx,
+                    cur_set_aside: set_aside_cents,
+                    future_unpaid_dated_fees: if seen_today && fees_first {
+                        dated_fees
+                            .iter()
+                            .filter(|df| df.effective_date <= *eff && df.waived_date.is_none_or(|w| *eff < w))
+                            .map(|df| (df.amount_cents - df.paid_cents).max(0))
+                            .sum()
+                    } else {
+                        0
+                    },
+                    future_opening_int: if seen_today { amort_opening_int_remaining.max(0) } else { 0 },
+                    future_int_credit: if seen_today { amort_unapplied_int_credit.max(0) } else { 0 },
+                    dsi_carry: None,
+                },
+                &mut bills,
+                &bill_dates,
+                &mut deferred_carried_after,
+                &mut next_bill_carried_after,
+                &mut at_end_carried_after,
+                &period_anchor_days,
+                &is_io_bill,
+            )?;
+            if rebuilt {
+                let principal_before_interest = input.allocation_strategy == AllocationStrategy::CustomOrder
+                    && default_waterfall.iter().position(|b| b == "PRINCIPAL")
+                        < default_waterfall.iter().position(|b| b == "INTEREST");
+                let (net_dp, unnamed_dp) = reconcile_amort_paid_ahead_after_prin_move(
+                    *eff,
+                    &before,
+                    input.fees_count_toward_delinquency,
+                    principal_before_interest,
+                    &mut bills,
+                    &bill_dates,
+                    &mut deposit_traces,
+                    &mut total_overpayment_cents,
+                )?;
+                amort_opening_prin_reclass =
+                    checked_add_i64(amort_opening_prin_reclass, unnamed_dp, "amortOpeningPrinReclass")?;
+                if net_dp != 0 {
+                    running_loan_principal = (running_loan_principal - net_dp).max(0);
+                    total_paid_prin_running = (total_paid_prin_running + net_dp).max(0);
+                    amort_prin_timeline.push((*eff, running_loan_principal));
+                }
+            }
+        }
 
         // Issue #135: Reopen a settled AMORTIZED loan when a later dated fee, interest adjustment, or advance arrives.
         if amort_paid_off
@@ -2366,11 +2815,44 @@ pub(super) fn run_amort_engine(
                     np_int = 0;
                 }
             }
+            let np_rem_before: Vec<i64> = bills.iter().map(|b| b.remaining_due_cents).collect();
+            let np_parts: Vec<&str> = active_buckets.iter().map(String::as_str).filter(|p| *p != "FEES").collect();
+            let pays_bills_in_order = !is_principal_only && bill_dates.last().is_some_and(|&(_, last)| *eff > last);
+            let mut np_split_done = false;
             for bucket in &active_buckets {
                 if remaining <= 0 {
                     break;
                 }
                 match bucket.as_str() {
+                    "INTEREST" | "PRINCIPAL" if pays_bills_in_order => {
+                        if np_split_done {
+                            continue;
+                        }
+                        np_split_done = true;
+                        let (pi, pp, put) = split_after_last_due(
+                            &bills,
+                            &bill_dates,
+                            *eff,
+                            &np_parts,
+                            input.waterfall_scope != Some(WaterfallScope::AllDueBills),
+                            remaining,
+                            np_int - amort_np_waiting,
+                            np_prin,
+                        );
+                        np_int -= pi;
+                        np_prin -= pp;
+                        remaining -= pi + pp;
+                        dep_int = checked_add_i64(dep_int, pi, "depositInterestCents")?;
+                        let aside = if np_prin == 0 && np_parts.contains(&"PRINCIPAL") {
+                            remaining.min(set_aside_cents)
+                        } else {
+                            0
+                        };
+                        set_aside_cents -= aside;
+                        remaining -= aside;
+                        dep_prin = checked_add_i64(dep_prin, pp + aside, "depositPrincipalCents")?;
+                        put_on_bills(&mut bills, &put, &dep.id, *eff, &mut touched, &mut bill_allocs)?;
+                    }
                     "FEES" => {
                         for df in &mut dated_fees {
                             if remaining <= 0 {
@@ -2461,7 +2943,50 @@ pub(super) fn run_amort_engine(
                 remaining -= pe;
                 dep_int = checked_add_i64(dep_int, pe, "depositInterestCents")?;
             }
-            if !is_principal_only {
+            if !is_principal_only && !pays_bills_in_order && sched.bills_reopened {
+                // The bills of a reopened loan carry what is owed, so this payment covers them in order (#278).
+                let order = match input.allocation_strategy {
+                    AllocationStrategy::Lifo => {
+                        let (mut due_now, future): (Vec<usize>, Vec<usize>) = (0..bills.len())
+                            .filter(|&i| bills[i].remaining_due_cents > 0)
+                            .partition(|&i| bill_dates[i].1 <= *eff);
+                        due_now.reverse();
+                        due_now.extend(future);
+                        due_now
+                    }
+                    _ => {
+                        let excess_to_prin = match dep.excess_to {
+                            Some(DepositExcessPolicy::Principal) => true,
+                            Some(DepositExcessPolicy::NextBills) => false,
+                            None => input.convert_excess_to_principal,
+                        };
+                        bills_covered(&bills, &bill_dates, *eff, excess_to_prin)
+                    }
+                };
+                let mut cash = checked_add_i64(dep_int, dep_prin, "reopenedBillBudgetCents")?.max(0);
+                let mut put: Vec<(usize, i64, i64)> = Vec::with_capacity(order.len());
+                for &i in &order {
+                    let b = &bills[i];
+                    let take = cash.min(b.remaining_due_cents);
+                    let pi = take.min((b.scheduled_interest_cents - b.paid_interest_cents).max(0));
+                    let pp = (take - pi).min((b.scheduled_principal_cents - b.paid_principal_cents).max(0));
+                    cash -= pi + pp;
+                    put.push((i, pi, pp));
+                }
+                put_on_bills(&mut bills, &put, &dep.id, *eff, &mut touched, &mut bill_allocs)?;
+                let fees_on_bills: i64 = bill_allocs.iter().map(|a| a.allocated_fees_cents).sum();
+                sched.credit_dated_fee_gaps(
+                    &dep.id,
+                    *eff,
+                    net_cash,
+                    if fees_only(dep) { 0 } else { (dep_fees - fees_on_bills).max(0) },
+                    0,
+                    &np_rem_before,
+                    &order,
+                    &mut bills,
+                    &bill_dates,
+                )?;
+            } else if !is_principal_only && !pays_bills_in_order {
                 spread_amort_np_payment_onto_due_bills(
                     *eff,
                     &dep.id,
@@ -2867,6 +3392,35 @@ pub(super) fn run_amort_engine(
             }
             let (mut remaining, mut int_due, mut dep_prin) = (0i64, 0i64, 0i64);
             let mut after_parts = net_cash;
+            // Bills are paid one at a time after the last due date too, as they are on it (#281).
+            let mut per_bill_put: Option<Vec<(usize, i64, i64)>> = None;
+            if !near_payoff && input.waterfall_scope != Some(WaterfallScope::AllDueBills) {
+                let parts: Vec<&str> = order.iter().copied().filter(|p| *p != "FEES").collect();
+                let fees_at = order.iter().position(|p| *p == "FEES");
+                if fees_at == Some(0) {
+                    remaining = after_parts.min(fees_owed.max(0));
+                    after_parts -= remaining;
+                }
+                let (i, p, put) = split_after_last_due(
+                    &bills,
+                    &bill_dates,
+                    *eff,
+                    &parts,
+                    true,
+                    after_parts,
+                    payoff_on_eff.total_unpaid_interest - waiting,
+                    payoff_on_eff.effective_rem_prin + set_aside_cents,
+                );
+                int_due = i;
+                dep_prin = p;
+                after_parts -= i + p;
+                if fees_at.is_some_and(|k| k > 0) {
+                    remaining = after_parts.min(fees_owed.max(0));
+                    after_parts -= remaining;
+                }
+                per_bill_put = Some(put);
+                order.clear();
+            }
             for part in order {
                 let (owed, cash) = match part {
                     "FEES" => (fees_owed, &mut remaining),
@@ -2970,6 +3524,7 @@ pub(super) fn run_amort_engine(
                 amort_prin_timeline.push((*eff, running_loan_principal));
             }
             amort_post_near_payoff = Some((*eff, rem_prin_after, rem_int_after));
+            sched.bills_reopened = false;
             amort_closing_deposits.push(dep.id.clone());
             accrual_lines.push(AccrualStretchLine {
                 from_date: eff.to_iso(),
@@ -2986,16 +3541,20 @@ pub(super) fn run_amort_engine(
             // Issue #73.1: Spread near-payoff interest & principal onto due bills so paid/remaining stay conserved!
             // Subtract IO overpaid credit already moved onto bills earlier (avoid double-counting, F3-2441).
             let io_credit_already_on_bills = (io_credit_before - unearned_applied).max(0);
-            spread_amort_np_payment_onto_due_bills(
-                *eff,
-                &dep.id,
-                dep_int_cash,
-                (dep_prin - io_credit_already_on_bills).max(0),
-                &mut bills,
-                &bill_dates,
-                &mut touched,
-                &mut bill_allocs,
-            )?;
+            if let Some(put) = per_bill_put {
+                put_on_bills(&mut bills, &put, &dep.id, *eff, &mut touched, &mut bill_allocs)?;
+            } else {
+                spread_amort_np_payment_onto_due_bills(
+                    *eff,
+                    &dep.id,
+                    dep_int_cash,
+                    (dep_prin - io_credit_already_on_bills).max(0),
+                    &mut bills,
+                    &bill_dates,
+                    &mut touched,
+                    &mut bill_allocs,
+                )?;
+            }
 
             // #141: Money that `applyTo` keeps from what is still owed is left over, as in every other branch.
             total_overpayment_cents =
@@ -3773,8 +4332,24 @@ pub(super) fn run_amort_engine(
 
             let rf_ev = &forward_refunds[ri];
             let ref_d = counts_on(ri);
+            ask_the_rest_on_last_bill(
+                sched, ref_d, amort_paid_off, amort_post_near_payoff, running_loan_principal, set_aside_cents,
+                &mut amort_opening_int_remaining, &mut amort_fee_pushed_int, amort_io_overpaid_credit, amort_unapplied_int_credit,
+                total_paid_prin_running, amort_forgiven_prin, amort_int_credit_to_prin, total_capitalized_principal_cents,
+                total_set_aside_from_principal_cents, &mut bills, &bill_dates, &deferred_carried_after, &next_bill_carried_after,
+                &at_end_carried_after, &dated_fees, &is_io_bill, &amort_prin_timeline,
+            )?;
             let was_paid_off = amort_paid_off
                 || (running_loan_principal == 0 && set_aside_cents == 0 && amort_post_near_payoff.is_some_and(|(_, p, i)| p == 0 && i <= 0));
+            // Refunds of one payoff that follow one another are one refund: the bills carry all of it (#279).
+            let due_unpaid = bills.iter().zip(bill_dates.iter()).any(|(b, &(_, d))| d <= ref_d && b.remaining_due_cents > 0);
+            let goes_on = refund_chain.filter(|chain| {
+                !was_paid_off
+                    && !due_unpaid
+                    && chain.changes_seen == am_mod_idx
+                    && !amort_lifecycle_dates.iter().any(|&d| chain.last_refund <= d && d < ref_d)
+                    && bill_dates.last().is_some_and(|&(_, d)| d > ref_d)
+            });
             let (prev_last_unpaid_p, prev_last_unpaid_i) = bills
                 .last()
                 .map_or((0, 0), |b| {
@@ -3791,7 +4366,7 @@ pub(super) fn run_amort_engine(
                 &rf_ev.refund,
                 rf_ev.linked_dep_id.as_deref(),
                 rf_ev.adhoc_dep,
-                was_paid_off,
+                was_paid_off || goes_on.is_some(),
                 running_loan_principal,
                 &mut total_refunded_cents,
                 &mut total_overpayment_cents,
@@ -3829,11 +4404,33 @@ pub(super) fn run_amort_engine(
                     amort_paid_off = false;
                     paid_off_date = None;
                 }
+                refund_chain = if was_paid_off {
+                    Some(RefundChain {
+                        paid_off_on: po_prev.unwrap_or(ref_d),
+                        last_refund: ref_d,
+                        changes_seen: am_mod_idx,
+                        interest: rev_int,
+                    })
+                } else if let Some(chain) = goes_on {
+                    let since = accrue_across_rates_and_anchors(
+                        running_loan_principal, chain.last_refund, ref_d, effective_base_rate_m, rate_overrides_m,
+                        input.convention, input.rounding_mode, effective_anchor_opt,
+                        &sched.anchor_schedule, ppy_u32, None, None,
+                    )?.0;
+                    let owed = checked_add_i64(
+                        checked_add_i64(chain.interest, since, "amortRefundChainInt")?,
+                        rev_int,
+                        "amortRefundChainInt",
+                    )?;
+                    Some(RefundChain { last_refund: ref_d, interest: owed, ..chain })
+                } else {
+                    None
+                };
                 running_loan_principal = checked_add_i64(running_loan_principal, rev_prin, "amortRefundPrin")?;
                 total_paid_prin_running = (total_paid_prin_running - rev_prin).max(0);
                 if rev_prin > 0 {
                     amort_prin_timeline.push((ref_d, running_loan_principal));
-                    if was_paid_off {
+                    if refund_chain.is_some() {
                         sched.principal_moves.push((ref_d, rev_prin));
                     } else {
                         let absorbed = move_refunded_principal(
@@ -3854,6 +4451,7 @@ pub(super) fn run_amort_engine(
                                     recalc_payment: false,
                                     first_due_override: None,
                                     scra_reduction: None,
+                                    only_if_reopened: false,
                                 },
                                 live_recalc_idx,
                                 true,
@@ -3912,12 +4510,21 @@ pub(super) fn run_amort_engine(
                         checked_add_i64(np_p, rev_prin, "amortRefundNpPrin")?,
                         checked_add_i64(checked_add_i64(np_i, acc, "amortRefundNpInt")?, rev_int, "amortRefundNpInt")?,
                     ));
+                    // The refund opened the bills that payment had covered (#278).
+                    if rev_prin > 0 && bill_dates.last().is_some_and(|&(_, last)| ref_d < last) {
+                        sched.bills_reopened = true;
+                    }
                 } else if unbilled_rev_int > 0 {
                     amort_opening_int_remaining = checked_add_i64(amort_opening_int_remaining, unbilled_rev_int, "amortRefundOpenInt")?;
                 }
-                if was_paid_off {
+                if let Some(chain) = refund_chain {
+                    let (open_prin, open_int) = match amort_post_near_payoff {
+                        _ if was_paid_off => (rev_prin, rev_int),
+                        Some((_, np_p, np_i)) => (np_p, np_i.max(0)),
+                        None => (running_loan_principal, chain.interest.max(0)),
+                    };
                     rebuild_reopened_bills_after_payoff(
-                        po_prev.unwrap_or(ref_d), ref_d, rev_prin, rev_int, false,
+                        chain.paid_off_on, ref_d, open_prin, open_int, false,
                         sched.paid_ahead_for_refund(rf_ev.linked_dep_id.as_deref()), active_regular_pmt,
                         input.billing_model, input.convention, input.rounding_mode,
                         use_anchor_for_conv, effective_first_anchor,
@@ -3926,7 +4533,9 @@ pub(super) fn run_amort_engine(
                         active_sm_pair, false, &mut bills, &bill_dates,
                         &mut deposit_traces, &mut bill_reopen_due_floor, rate_timeline,
                     )?;
+                    sched.bills_reopened = true;
                 } else if reopened_on_any.is_some()
+                    && !due_unpaid
                     && bill_dates.iter().any(|&(_, d)| d > ref_d)
                     && bills
                         .iter()
@@ -3963,6 +4572,7 @@ pub(super) fn run_amort_engine(
                             &mut bill_reopen_due_floor,
                             rate_timeline,
                         )?;
+                        sched.bills_reopened = true;
                     }
                 } else if !bills.is_empty()
                     && bill_dates.last().is_some_and(|&(_, ld)| ref_d >= ld)
@@ -4005,6 +4615,7 @@ pub(super) fn run_amort_engine(
                 if let Some(sd) = po_prev {
                     settled_on_any = settled_on_any.or(Some(sd));
                     reopened_on_any = Some(reopened_on_any.map_or(md, |e| e.max(md)));
+                    sched.advance_payments.remove(&md);
                     rebuild_reopened_bills_after_payoff(
                         sd, md, amt, 0, true, false, active_regular_pmt,
                         input.billing_model, input.convention, input.rounding_mode,
@@ -4014,6 +4625,7 @@ pub(super) fn run_amort_engine(
                         active_sm_pair, false, &mut bills, &bill_dates,
                         &mut deposit_traces, &mut bill_reopen_due_floor, rate_timeline,
                     )?;
+                    sched.bills_reopened = true;
                 }
             }
         }
@@ -4122,6 +4734,13 @@ pub(super) fn run_amort_engine(
             }
         }
     }
+    ask_the_rest_on_last_bill(
+        sched, snapshot, amort_paid_off, amort_post_near_payoff, running_loan_principal, set_aside_cents,
+        &mut amort_opening_int_remaining, &mut amort_fee_pushed_int, amort_io_overpaid_credit, amort_unapplied_int_credit,
+        total_paid_prin_running, amort_forgiven_prin, amort_int_credit_to_prin, total_capitalized_principal_cents,
+        total_set_aside_from_principal_cents, &mut bills, &bill_dates, &deferred_carried_after, &next_bill_carried_after,
+        &at_end_carried_after, &dated_fees, &is_io_bill, &amort_prin_timeline,
+    )?;
     if let Some(hook) = late_fee_hook {
         flush_late_fee_cutoffs(
             None,
@@ -4174,6 +4793,19 @@ pub(super) fn run_amort_engine(
                         b.closing_balance_cents = 0;
                     }
                 }
+            }
+        }
+    }
+    // Once the loan is paid off, bills show the principal of the contract, each its own share (#277).
+    if !sched.last_due_changes.is_empty()
+        && running_loan_principal == 0
+        && set_aside_cents == 0
+        && (amort_paid_off || amort_post_near_payoff.is_some_and(|(_, p, i)| p == 0 && i <= 0))
+    {
+        for (k, prin, moved) in std::mem::take(&mut sched.last_due_changes) {
+            if let Some(b) = bills.get_mut(k) {
+                b.scheduled_principal_cents = (b.scheduled_principal_cents - prin - moved).max(0);
+                b.scheduled_interest_cents = checked_add_i64(b.scheduled_interest_cents, moved, "lastDueInterest")?;
             }
         }
     }

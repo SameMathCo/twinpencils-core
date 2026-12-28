@@ -12,6 +12,7 @@ use std::collections::HashSet;
 /// Build `closingSnapshot.unpaidBills` with distributed `remainingPrincipalCents` capped by
 /// `remaining_principal` so a zero-principal loan (or capped maturity bill) never leaks stale
 /// principal onto `closingSnapshot.unpaidBills` (#270).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_closing_unpaid_bills(
     bills: &[ServicingBill],
     bill_dates: &[(Ymd, Ymd)],
@@ -109,8 +110,54 @@ pub(super) fn build_closing_unpaid_bills(
         .collect()
 }
 
+/// Reconcile `AMORTIZED` `amort_post_near_payoff_final` interest split against
+/// `closing_unpaid_bills` so billed interest is never double-counted (#268, #283).
+fn reconcile_amort_np_closing_interest(
+    closing_unpaid_bills: &mut Vec<ServicingOpeningUnpaidBill>,
+    np_d: Ymd,
+    np_i: i64,
+    closing_at_end_int: i64,
+    accrued_interest_to_snapshot_cents: i64,
+    snapshot: Ymd,
+) -> (i64, i64, Option<String>) {
+    let unpaid_bills_int_sum: i64 = closing_unpaid_bills
+        .iter()
+        .filter_map(|ub| ub.remaining_interest_cents)
+        .fold(0i64, i64::saturating_add);
+    let np_avail = (np_i - closing_at_end_int).max(0);
+    let snap_avail = (accrued_interest_to_snapshot_cents - closing_at_end_int).max(0);
+    if np_avail >= unpaid_bills_int_sum {
+        (
+            np_avail - unpaid_bills_int_sum,
+            (accrued_interest_to_snapshot_cents - np_i).max(0),
+            Some(np_d.to_iso()),
+        )
+    } else if snap_avail >= unpaid_bills_int_sum {
+        (
+            snap_avail - unpaid_bills_int_sum,
+            0,
+            Some(snapshot.to_iso()),
+        )
+    } else {
+        // #283: Unpaid bills over-list interest relative to what is still owed; trim them
+        // sequentially so the resumed loan never charges the same interest twice.
+        let mut rem_avail = snap_avail;
+        for ub in closing_unpaid_bills.iter_mut() {
+            let listed = ub.remaining_interest_cents.unwrap_or(0).max(0);
+            let owed = listed.min(rem_avail);
+            rem_avail -= owed;
+            if owed < listed {
+                ub.remaining_interest_cents = Some(owed);
+                ub.remaining_cents = (ub.remaining_cents - (listed - owed)).max(0);
+            }
+        }
+        closing_unpaid_bills.retain(|ub| ub.remaining_cents > 0);
+        (0, 0, Some(snapshot.to_iso()))
+    }
+}
+
 /// Recompute `closing_snapshot.unpaid_bills` (and `AMORTIZED` `amort_post_near_payoff_final`
-/// interest split per #268) after `build_forecast_and_summary` trims/caps due bills (`d <= snapshot`).
+/// interest split per #268/#283) after `build_forecast_and_summary` trims/caps due bills (`d <= snapshot`).
 /// Leaves `payments_left` untouched to preserve #68.
 pub(super) fn refresh_closing_handoff_after_forecast(
     ctx: &PostLoopContext<'_>,
@@ -139,23 +186,17 @@ pub(super) fn refresh_closing_handoff_after_forecast(
         closing_snapshot.unpaid_bills = refreshed;
         if ctx.input.billing_model == BillingModel::Amortized {
             if let Some((np_d, _np_p, np_i)) = amort.amort_post_near_payoff_final {
-                let unpaid_bills_int_sum: i64 = closing_snapshot
-                    .unpaid_bills
-                    .iter()
-                    .filter_map(|ub| ub.remaining_interest_cents)
-                    .fold(0i64, i64::saturating_add);
-                if np_i >= unpaid_bills_int_sum {
-                    closing_snapshot.unpaid_interest_cents =
-                        (np_i - ctx.closing_at_end_int - unpaid_bills_int_sum).max(0);
-                    closing_snapshot.accrued_since_due_date_cents =
-                        (cls.accrued_interest_to_snapshot_cents - np_i).max(0);
-                    closing_snapshot.interest_charged_through = Some(np_d.to_iso());
-                } else {
-                    closing_snapshot.unpaid_interest_cents =
-                        (cls.accrued_interest_to_snapshot_cents - ctx.closing_at_end_int - unpaid_bills_int_sum).max(0);
-                    closing_snapshot.accrued_since_due_date_cents = 0;
-                    closing_snapshot.interest_charged_through = Some(ctx.snapshot.to_iso());
-                }
+                let (unpaid_int, stub, charged_through) = reconcile_amort_np_closing_interest(
+                    &mut closing_snapshot.unpaid_bills,
+                    np_d,
+                    np_i,
+                    ctx.closing_at_end_int,
+                    cls.accrued_interest_to_snapshot_cents,
+                    ctx.snapshot,
+                );
+                closing_snapshot.unpaid_interest_cents = unpaid_int;
+                closing_snapshot.accrued_since_due_date_cents = stub;
+                closing_snapshot.interest_charged_through = charged_through;
             }
         }
     }
@@ -171,7 +212,7 @@ pub(super) fn build_closing_handoff(
 ) -> Result<ServicingOpeningState, String> {
     // Build closing handoff snapshot in the exact `ServicingOpeningState` shape (#35, #52, #68, #69, #76)
     // Computed BEFORE any extra-principal future-bill trimming so `paymentsLeft` keeps all contractual periods (#68)!
-    let closing_unpaid_bills: Vec<ServicingOpeningUnpaidBill> = if cls.is_paid_in_full {
+    let mut closing_unpaid_bills: Vec<ServicingOpeningUnpaidBill> = if cls.is_paid_in_full {
         Vec::new()
     } else {
         build_closing_unpaid_bills(
@@ -261,15 +302,29 @@ pub(super) fn build_closing_handoff(
             }
         }
     }
+    // After a payoff that was reopened, the payoff's money lies on the bill of its own month:
+    // that isn't paid ahead. What the lender kept covers the next bills without lying on them (#153, #291): that is.
     let closing_paid_ahead = if cls.is_paid_in_full {
         0
     } else if let Some(fi) = first_future_bill_idx {
         state.bills[fi..]
             .iter()
-            .map(|b| b.total_paid_cents)
+            .map(|b| {
+                b.total_paid_cents
+                    .saturating_sub(b.reopened.map_or(0, |r| r.settled_cents))
+            })
             .fold(0i64, i64::saturating_add)
+            .max(0)
     } else {
         0
+    };
+    let reopened_bill = |fi: usize| {
+        state.bills[fi]
+            .reopened
+            .filter(|r| r.shown_opening_cents == state.bills[fi].opening_balance_cents)
+    };
+    let plan_opening = |fi: usize| {
+        reopened_bill(fi).map_or(state.bills[fi].opening_balance_cents, |r| r.opening_balance_cents)
     };
 
     // Issue #69 Case 5 & 6: Preserve active contract rate, permanent rate, temporary rate expiry, and suspension!
@@ -328,12 +383,13 @@ pub(super) fn build_closing_handoff(
     // After an `AMORTIZED` near-payoff (`amort_post_near_payoff_final`), emit `None` so `setup.rs` uses actual
     // remaining principal instead of the stale pre-payment scheduled opening balance (#269).
     let closing_scheduled_principal_cents = if ctx.input.billing_model == BillingModel::Amortized && !cls.is_paid_in_full {
-        if amort.amort_post_near_payoff_final.is_some() {
+        if amort.amort_post_near_payoff_final.is_some()
+            && first_future_bill_idx.is_none_or(|fi| reopened_bill(fi).is_none())
+        {
             None
         } else {
             first_future_bill_idx.map(|fi| {
-                state.bills[fi]
-                    .opening_balance_cents
+                plan_opening(fi)
                     .saturating_add(closing_advances_this_period(fi))
                     .max(0)
             })
@@ -349,8 +405,7 @@ pub(super) fn build_closing_handoff(
             .fold(0i64, i64::saturating_add);
         let default_sched_prin = (cls.remaining_principal - unpaid_bills_prin_sum).max(0);
         first_future_bill_idx.and_then(|fi| {
-            let plan = state.bills[fi]
-                .opening_balance_cents
+            let plan = plan_opening(fi)
                 .saturating_add(closing_advances_this_period(fi))
                 .max(0);
             (plan != default_sched_prin).then_some(plan)
@@ -437,42 +492,41 @@ pub(super) fn build_closing_handoff(
         .filter(|&own| own > 0);
     let closing_current_period_scheduled_interest_cents =
         if ctx.input.billing_model == BillingModel::Amortized && !cls.is_paid_in_full {
-            if amort.amort_post_near_payoff_final.is_some() {
-                None
-            } else {
-                first_future_bill_idx.and_then(|fi| {
-                    if ctx.is_io_bill.get(fi).copied().unwrap_or(false) {
-                        return None;
-                    }
-                    let due_fi = ctx.bill_dates[fi].1;
-                    let pa = ctx.bill_period_accrued_by_due.get(&due_fi).copied()?;
-                    let ps_fi = Ymd::parse(&state.bills[fi].period_start)?;
-                    let anc_opt = if ctx.use_anchor_for_conv {
-                        ctx.period_anchor_days.get(fi).copied()
-                    } else {
-                        None
-                    };
-                    let flat_unsplit = accrue_across_rates_exact(
-                        state.bills[fi]
-                            .opening_balance_cents
-                            .saturating_add(closing_advances_this_period(fi))
-                            .max(0),
-                        ps_fi,
-                        due_fi,
-                        snap_contract_rate_m,
-                        &[],
-                        ctx.input.convention,
-                        ctx.input.rounding_mode,
-                        anc_opt,
-                        ctx.ppy_u32,
-                        None,
-                        None,
-                    )
-                    .ok()
-                    .map(|(v, _)| v)?;
-                    (pa != flat_unsplit).then_some(pa)
-                })
-            }
+            first_future_bill_idx.and_then(|fi| {
+                if ctx.is_io_bill.get(fi).copied().unwrap_or(false) {
+                    return None;
+                }
+                let due_fi = ctx.bill_dates[fi].1;
+                let pa = match reopened_bill(fi) {
+                    Some(r) => r.interest_cents,
+                    None if amort.amort_post_near_payoff_final.is_some() => return None,
+                    None => ctx.bill_period_accrued_by_due.get(&due_fi).copied()?,
+                };
+                let ps_fi = Ymd::parse(&state.bills[fi].period_start)?;
+                let anc_opt = if ctx.use_anchor_for_conv {
+                    ctx.period_anchor_days.get(fi).copied()
+                } else {
+                    None
+                };
+                let flat_unsplit = accrue_across_rates_exact(
+                    plan_opening(fi)
+                        .saturating_add(closing_advances_this_period(fi))
+                        .max(0),
+                    ps_fi,
+                    due_fi,
+                    snap_contract_rate_m,
+                    &[],
+                    ctx.input.convention,
+                    ctx.input.rounding_mode,
+                    anc_opt,
+                    ctx.ppy_u32,
+                    None,
+                    None,
+                )
+                .ok()
+                .map(|(v, _)| v)?;
+                (pa != flat_unsplit).then_some(pa)
+            })
         } else if !cls.is_paid_in_full {
             first_future_bill_idx.and_then(|fi| {
                 if fi + 1 >= state.bills.len() || ctx.is_io_bill.get(fi).copied().unwrap_or(false) {
@@ -480,8 +534,7 @@ pub(super) fn build_closing_handoff(
                 }
                 let due_fi = ctx.bill_dates[fi].1;
                 let ps_fi = Ymd::parse(&state.bills[fi].period_start)?;
-                let plan = state.bills[fi]
-                    .opening_balance_cents
+                let plan = plan_opening(fi)
                     .saturating_add(closing_advances_this_period(fi))
                     .max(0);
                 let freq_fi = ctx.period_freqs
@@ -530,7 +583,9 @@ pub(super) fn build_closing_handoff(
                     .ok()
                     .map(|(v, _)| v)?
                 };
-                let target_i = if ctx.skipped_set.contains(&state.bills[fi].bill_no) {
+                let target_i = if let Some(r) = reopened_bill(fi).filter(|r| r.settled_cents != 0) {
+                    r.interest_cents
+                } else if ctx.skipped_set.contains(&state.bills[fi].bill_no) {
                     ctx.bill_period_accrued_by_due.get(&due_fi).copied()?
                 } else if state.bills[fi].scheduled_interest_cents >= *state.closing_next_bill_int {
                     state.bills[fi].scheduled_interest_cents - *state.closing_next_bill_int
@@ -565,27 +620,17 @@ pub(super) fn build_closing_handoff(
             BillingModel::Amortized => {
                 if let Some((np_d, np_p, np_i)) = amort.amort_post_near_payoff_final {
                     *state.closing_at_end_int_for_snap = ctx.closing_at_end_int;
-                    // Issue #268: Exclude unpaid interest already carried in `closing_unpaid_bills`
-                    // so `opening` never double-counts billed interest on post-maturity AMORTIZED handoffs.
-                    let unpaid_bills_int_sum: i64 = closing_unpaid_bills
-                        .iter()
-                        .filter_map(|ub| ub.remaining_interest_cents)
-                        .fold(0i64, i64::saturating_add);
-                    if np_i >= unpaid_bills_int_sum {
-                        (
-                            np_p,
-                            (np_i - ctx.closing_at_end_int - unpaid_bills_int_sum).max(0),
-                            (cls.accrued_interest_to_snapshot_cents - np_i).max(0),
-                            Some(np_d.to_iso()),
-                        )
-                    } else {
-                        (
-                            np_p,
-                            (cls.accrued_interest_to_snapshot_cents - ctx.closing_at_end_int - unpaid_bills_int_sum).max(0),
-                            0,
-                            Some(ctx.snapshot.to_iso()),
-                        )
-                    }
+                    // Issue #268 & #283: Exclude unpaid interest already carried in `closing_unpaid_bills`
+                    // (and trim over-listed bill interest when needed) so `opening` never double-counts.
+                    let (unpaid_int, stub, charged_through) = reconcile_amort_np_closing_interest(
+                        &mut closing_unpaid_bills,
+                        np_d,
+                        np_i,
+                        ctx.closing_at_end_int,
+                        cls.accrued_interest_to_snapshot_cents,
+                        ctx.snapshot,
+                    );
+                    (np_p, unpaid_int, stub, charged_through)
                 } else {
                     // Issue #69 Case 2 & #117: Do NOT include unpaid interest already inside `closing_unpaid_bills`
                     // (otherwise `opening` charges that interest twice!). Carry `NEXT_PAYMENTS` deferred interest in

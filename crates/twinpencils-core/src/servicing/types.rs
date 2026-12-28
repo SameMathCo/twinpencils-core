@@ -1482,6 +1482,20 @@ pub struct ServicingBill {
     /// The bill stays closed, but the balance still includes this amount (#154).
     #[serde(default)]
     pub late_fee_credit_cents: i64,
+    /// Only for the closing snapshot: this bill was written again when a refund or an advance reopened a paid-off loan (#291).
+    #[serde(skip)]
+    pub(super) reopened: Option<ReopenedBill>,
+}
+
+/// Internal snapshot metadata for a bill rewritten when a payoff was reopened (#291).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ReopenedBill {
+    /// Money on the bill from before that day, less the part covered by kept money (#153).
+    pub(super) settled_cents: i64,
+    /// New bill's opening balance and interest; the payoff's own bill still shows `shown_opening_cents`.
+    pub(super) opening_balance_cents: i64,
+    pub(super) interest_cents: i64,
+    pub(super) shown_opening_cents: i64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

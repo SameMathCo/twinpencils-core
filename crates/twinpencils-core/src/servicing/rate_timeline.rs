@@ -656,6 +656,7 @@ pub(crate) fn build_effective_rate_timeline(
         permanent.push((d, rm, true, RateChangePaymentRule::Recalculate));
     }
 
+    let mut modified_on: Vec<Ymd> = Vec::new();
     for ch in &input.changes {
         match ch {
             ServicingChange::Rate {
@@ -738,21 +739,21 @@ pub(crate) fn build_effective_rate_timeline(
                     let rm = clamp_rate_with_flags(input, raw_m, *ignore_floor, *ignore_cap);
                     // MODIFY handles its own schedule/payment rebuild directly (#99) and ends any prior
                     // overlapping temporary rate on `eff` so the explicit modification agreement governs (#106).
-                    temporary.retain_mut(|(te, tu, _, _)| {
-                        if *te == eff {
-                            false
-                        } else {
-                            if *te < eff && eff < *tu {
-                                *tu = eff;
-                            }
-                            true
-                        }
-                    });
+                    // Collect and apply after the loop so input order never changes the result (#287).
+                    modified_on.push(eff);
                     permanent.push((eff, rm, true, RateChangePaymentRule::Keep));
                 }
             }
             _ => {}
         }
+    }
+    for eff in modified_on {
+        temporary.retain_mut(|(te, tu, _, _)| {
+            if *te < eff && eff < *tu {
+                *tu = eff;
+            }
+            *te != eff
+        });
     }
 
     let mut tl = EffectiveRateTimeline {

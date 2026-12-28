@@ -14,6 +14,17 @@ use std::collections::{HashMap, HashSet};
 /// 3. Rebuilds open bills strictly after `reopen_d` from `reopen_prin`/`reopen_int` (`openingBalanceCents = 0`
 ///    and `balanceModCents = reopen_prin` for `balanceModifications`, or `openingBalanceCents = reopen_prin`
 ///    for `#147` cash refunds), ensuring the reopened balance is billed on the very next scheduled bill.
+/// A paid-off loan that a refund opened again. The next refund goes on with it as long as nothing else happens in between (#279).
+#[derive(Clone, Copy)]
+pub(super) struct RefundChain {
+    pub(super) paid_off_on: Ymd,
+    pub(super) last_refund: Ymd,
+    /// Balance changes booked before the first refund.
+    pub(super) changes_seen: usize,
+    /// `AMORTIZED`: interest owed on the day of the last refund.
+    pub(super) interest: i64,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn rebuild_reopened_bills_after_payoff(
     settled_on: Ymd,
@@ -54,6 +65,9 @@ pub(super) fn rebuild_reopened_bills_after_payoff(
         .iter()
         .position(|&(_, d)| d >= settled_on)
         .unwrap_or(bills.len().saturating_sub(1));
+    for b in bills.iter_mut().skip(own_idx) {
+        b.reopened = None;
+    }
     let own_bill_no = bills[own_idx].bill_no;
     let own_due_iso = bills[own_idx].due_date.clone();
     // Under paid-ahead (`!convertExcessToPrincipal`), money the lender keeps continues covering subsequent bills (#153).
@@ -226,6 +240,27 @@ pub(super) fn rebuild_reopened_bills_after_payoff(
             } else if from_bal_mod {
                 b.balance_mod_cents = reopen_prin;
             }
+            // Kept money that covers this bill and the ones after it (#153, #291).
+            // AMORTIZED can't carry it in paidAheadCents: a next run would pay scheduled interest with it,
+            // and this money only lowered principal.
+            let covers = if billing_model == BillingModel::Amortized || kept <= 0 {
+                0
+            } else {
+                let spent_before = per_bill.saturating_mul(bi.saturating_sub(own_idx) as i64);
+                let max_remaining = per_bill.saturating_mul(last_idx.saturating_sub(bi) as i64);
+                kept.saturating_sub(spent_before).clamp(0, max_remaining)
+            };
+            let mut reopened = ReopenedBill {
+                settled_cents: b.total_paid_cents.saturating_sub(covers.min(per_bill)),
+                opening_balance_cents: if bi == fri && from_bal_mod {
+                    0
+                } else {
+                    bal.saturating_add(covers)
+                },
+                interest_cents: 0,
+                shown_opening_cents: b.opening_balance_cents,
+            };
+            b.reopened = Some(reopened);
             if bal == 0 && rem_int == 0 {
                 if !keep_own_paid {
                     b.scheduled_fees_cents = 0;
@@ -296,6 +331,8 @@ pub(super) fn rebuild_reopened_bills_after_payoff(
                 0
             };
             let tot_i = checked_add_i64(p_int, rem_int, "reopenTotInt")?;
+            reopened.interest_cents = tot_i;
+            b.reopened = Some(reopened);
             if bi < first_open && bi != last_idx {
                 rem_int = tot_i;
                 if !keep_own_paid {
@@ -487,7 +524,7 @@ pub(super) fn refund_steps(
         // `ALL_DUE_BILLS`, payoffs, and post-maturity payments allocate vertically across bills.
         let part_by_part = was_paid_off
             || loan.waterfall_scope == Some(WaterfallScope::AllDueBills)
-            || traces[ti].effective_date > last_due;
+            || (traces[ti].effective_date > last_due && loan.billing_model != BillingModel::Amortized);
         if part_by_part {
             for part in parts_back(ti) {
                 for &bi in &bills_back {

@@ -2222,6 +2222,7 @@ export interface ArmPeriodRow {
   period: number;
   dueDate: string;
   annualRateBps: number;
+  annualRatePct: number;
   isReset: boolean;
   recastReason: string | null;
   openingBalanceCents: number;

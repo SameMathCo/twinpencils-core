@@ -189,6 +189,11 @@ pub(super) fn evaluate_servicing_loan_inner(
             amort_opening_prin_reclass: run.amort_opening_prin_reclass,
             amort_prin_timeline_final: run.amort_prin_timeline_final,
             amort_post_near_payoff_final: run.amort_post_near_payoff_final,
+            prin_asked_on_last_due: sched
+                .last_due_changes
+                .iter()
+                .map(|&(_, prin, moved)| prin + moved)
+                .sum(),
         };
 
         let mut pl_mut = PostLoopMut {

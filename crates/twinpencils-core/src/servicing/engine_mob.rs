@@ -50,6 +50,7 @@ pub(super) fn run_mob_engine(
     let mut paid_off_date = run.paid_off_date;
     let mut settled_on_any = run.settled_on_any;
     let mut reopened_on_any = run.reopened_on_any;
+    let mut refund_chain: Option<RefundChain> = None;
     let mut live_recalc_occurred = run.live_recalc_occurred;
     let mut modify_idx = run.modify_idx;
     let mut frequency_idx = run.frequency_idx;
@@ -298,13 +299,15 @@ pub(super) fn run_mob_engine(
         if prin_at_to <= 0 || to_d <= from_d {
             return Ok(0);
         }
+        // After the last due date no whole month follows, so a new rate counts from its own date too (#141, #284).
+        let past_last_due = sched.last_due.is_some_and(|last| from_d >= last);
         let (has_mid_split, eff_base_for_stub, eff_rates_for_stub) = mob_period_rate_plan(
             rate_timeline,
             rate_overrides_m,
             effective_base_rate_m,
             from_d,
             to_d,
-            mob_period_by_days,
+            mob_period_by_days || past_last_due,
             None,
         );
         let start_rate_m = eff_base_for_stub;
@@ -335,7 +338,6 @@ pub(super) fn run_mob_engine(
         // Issue #77, #107, #115, #141, #158: Only split across mid-period balance changes marked `split == true`.
         // Include `d == to_d` so a same-day extra/late payment never lowers interest for prior days!
         // After the last due date no whole month follows, so every change counts from its own date.
-        let past_last_due = sched.last_due.is_some_and(|last| from_d >= last);
         let split_floor = active_open_split.map(|(sd, _)| sd).unwrap_or(from_d);
         let mut raw_mid_mods: Vec<(Ymd, i64)> = mod_hist
             .iter()
@@ -1515,11 +1517,16 @@ pub(super) fn run_mob_engine(
                 mob_bal_mod_history, &mut mob_paid_off_early, dated_fees, bills,
                 bill_dates, period_anchor_days, is_io_bill, accrual_lines,
             )?;
+            let bills_before = bills.len();
             sched.apply_re_age_up_to(
                 d, &mut re_age_idx, bills, bill_dates, deferred_carried_after,
                 next_bill_carried_after, at_end_carried_after,
                 period_anchor_days, is_io_bill, warnings, post_last_bill_anchor, active_sm_pair,
             )?;
+            // Days after the old last due date that a payment was charged for already are not charged again on the first bill added (#285).
+            if bills_before > 0 && bills.len() > bills_before && mob_last_assessed_date > bill_dates[bills_before - 1].1 {
+                sched.mob_forced_by_days.insert(bills[bills_before].bill_no);
+            }
             let mob_pre_ctx = LiveRecalcContext {
                 real_principal: dsi_principal,
                 interest_to: Some((mob_last_assessed_date, dsi_unpaid_interest, mob_at_end_deferred_int)),
@@ -1758,6 +1765,62 @@ pub(super) fn run_mob_engine(
         __lifecycle_res
     };
 
+    // An advance after a payoff reopens the bills on its own day so later changes and payments find them open (#289).
+    macro_rules! reopen_bills_after_advance {
+        () => {
+            for (md, amt) in bal_mod_reopens_mob.drain(..) {
+                if let Some(po_d) = paid_off_date {
+                    settled_on_any = settled_on_any.or(Some(po_d));
+                    reopened_on_any = Some(reopened_on_any.map_or(md, |e| e.max(md)));
+                    sched.reopened_by_advance = true;
+                    sched.advance_payments.remove(&md);
+                    paid_off_date = None;
+                    rebuild_reopened_bills_after_payoff(
+                        po_d, md, amt, 0, true, false, active_regular_pmt,
+                        input.billing_model, input.convention, input.rounding_mode,
+                        use_anchor_for_conv, effective_first_anchor,
+                        effective_base_rate_m, rate_overrides_m, &sched.anchor_schedule,
+                        &period_anchor_days, &sched.period_freqs, &sched.period_sm_pairs, sched.active_freq,
+                        active_sm_pair, mob_period_by_days, &mut bills, &bill_dates,
+                        &mut deposit_traces, &mut bill_reopen_due_floor, rate_timeline,
+                    )?;
+                }
+            }
+        };
+    }
+    macro_rules! reopen_by_advance_up_to {
+        ($to:expr) => {
+            while paid_off_date.is_some()
+                && bal_mods_as_of_snapshot
+                    .get(dsi_bal_mod_idx)
+                    .is_some_and(|&(md, _)| md <= $to)
+            {
+                advance_mob_to(
+                    &mut mob_open_billed_prin,
+                    mob_sm_pair,
+                    &mut bal_mod_reopens_mob,
+                    sched,
+                    bal_mods_as_of_snapshot[dsi_bal_mod_idx].0,
+                    &mut dsi_principal,
+                    &mut dsi_unpaid_interest,
+                    &mut mob_at_end_deferred_int,
+                    &mut mob_at_end_released,
+                    &mut mob_next_bill_idx,
+                    &mut mob_last_assessed_date,
+                    &mut dsi_bal_mod_idx,
+                    &mut mob_bal_mod_history,
+                    &mut mob_paid_off_early,
+                    &mut bills,
+                    &bill_dates,
+                    &period_anchor_days,
+                    &is_io_bill,
+                    &mut accrual_lines,
+                )?;
+                reopen_bills_after_advance!();
+            }
+        };
+    }
+
     let mut dep_queue = init_dep_queue(indexed_deposits);
     loop {
         let pick_idx = dep_queue
@@ -1897,24 +1960,18 @@ pub(super) fn run_mob_engine(
                 &mut dsi_bal_mod_idx, &mut mob_bal_mod_history, &mut mob_paid_off_early,
                 &mut bills, &bill_dates, &period_anchor_days, &is_io_bill, &mut accrual_lines,
             )?;
-            for (md, amt) in bal_mod_reopens_mob.drain(..) {
-                if let Some(po_d) = paid_off_date {
-                    settled_on_any = settled_on_any.or(Some(po_d));
-                    reopened_on_any = Some(reopened_on_any.map_or(md, |e| e.max(md)));
-                    paid_off_date = None;
-                    rebuild_reopened_bills_after_payoff(
-                        po_d, md, amt, 0, true, false, active_regular_pmt,
-                        input.billing_model, input.convention, input.rounding_mode,
-                        use_anchor_for_conv, effective_first_anchor,
-                        effective_base_rate_m, rate_overrides_m, &sched.anchor_schedule,
-                        &period_anchor_days, &sched.period_freqs, &sched.period_sm_pairs, sched.active_freq,
-                        active_sm_pair, mob_period_by_days, &mut bills, &bill_dates,
-                        &mut deposit_traces, &mut bill_reopen_due_floor, rate_timeline,
-                    )?;
-                }
-            }
+            reopen_bills_after_advance!();
             let was_paid_off = mob_paid_off_early
                 || (dsi_principal == 0 && set_aside_cents == 0 && dsi_unpaid_interest <= 0);
+            // Refunds of one payoff that follow one another are one refund: the bills carry all of it (#279).
+            let due_unpaid = bills.iter().zip(bill_dates.iter()).any(|(b, &(_, d))| d <= ref_d && b.remaining_due_cents > 0);
+            let goes_on = refund_chain.filter(|chain| {
+                !was_paid_off
+                    && !due_unpaid
+                    && chain.changes_seen == dsi_bal_mod_idx
+                    && !mob_lifecycle_dates.iter().any(|&d| chain.last_refund <= d && d < ref_d)
+                    && bill_dates.last().is_some_and(|&(_, d)| d > ref_d)
+            });
             let nsc_rf = sched.non_slice_credits_for(&bills);
             sync_bill_payment_slices_to_totals(&mut bills, &mut deposit_traces, &nsc_rf);
             split_bill_lines_like_payments(&mut bills, &mut deposit_traces);
@@ -1937,7 +1994,7 @@ pub(super) fn run_mob_engine(
                 &rf_ev.refund,
                 rf_ev.linked_dep_id.as_deref(),
                 rf_ev.adhoc_dep,
-                was_paid_off,
+                was_paid_off || goes_on.is_some(),
                 dsi_principal,
                 &mut total_refunded_cents,
                 &mut total_overpayment_cents,
@@ -2019,9 +2076,24 @@ pub(super) fn run_mob_engine(
                         break;
                     }
                 }
-                if was_paid_off {
+                refund_chain = if was_paid_off {
+                    Some(RefundChain {
+                        paid_off_on: po_prev.unwrap_or(ref_d),
+                        last_refund: ref_d,
+                        changes_seen: dsi_bal_mod_idx,
+                        interest: 0,
+                    })
+                } else {
+                    goes_on.map(|chain| RefundChain { last_refund: ref_d, ..chain })
+                };
+                if let Some(chain) = refund_chain {
+                    let (open_prin, open_int) = if was_paid_off {
+                        (rev_prin, rev_int)
+                    } else {
+                        (dsi_principal, dsi_unpaid_interest.max(0))
+                    };
                     rebuild_reopened_bills_after_payoff(
-                        po_prev.unwrap_or(ref_d), ref_d, rev_prin, rev_int, false,
+                        chain.paid_off_on, ref_d, open_prin, open_int, false,
                         sched.paid_ahead_for_refund(rf_ev.linked_dep_id.as_deref()), active_regular_pmt,
                         input.billing_model, input.convention, input.rounding_mode,
                         use_anchor_for_conv, effective_first_anchor,
@@ -2047,6 +2119,7 @@ pub(super) fn run_mob_engine(
         if dep.is_adhoc_refund {
             continue;
         }
+        refund_chain = None;
         if !q.initial_refund_counted {
             q.returned_as_of = deposit_returned_as_of(dep, snapshot, as_known_on)?;
             for r in &dep.refunds {
@@ -2123,8 +2196,10 @@ pub(super) fn run_mob_engine(
             let d = mob_lifecycle_dates[mob_lc_idx];
             mob_lc_idx += 1;
             mob_rf_lc_idx = mob_rf_lc_idx.max(mob_lc_idx);
+            reopen_by_advance_up_to!(d);
             run_mob_lifecycle_day(d, sched, &mut bal_mod_reopens_mob, &mut mob_open_billed_prin, &mut mob_sm_pair, &mut mob_forgive_idx, &mut mob_int_adj_idx, &mut mob_cap_idx, &mut mob_sa_idx, &mut re_age_idx, &mut modify_idx, &mut frequency_idx, &mut live_recalc_idx, &mut live_recalc_occurred, &mut dsi_principal, &mut dsi_unpaid_interest, &mut mob_at_end_deferred_int, &mut mob_at_end_released, &mut mob_next_bill_idx, &mut mob_last_assessed_date, &mut dsi_bal_mod_idx, &mut mob_bal_mod_history, &mut mob_paid_off_early, &mut set_aside_cents, &mut total_capitalized_principal_cents, &mut total_set_aside_from_principal_cents, &mut total_set_aside_from_interest_cents, &mut total_forgiven_cents, &mut unused_interest_credit_cents, &mut paid_off_date, &mut active_regular_pmt, &mut active_sm_pair, &mut post_last_bill_anchor, &mut bills, &mut bill_dates, &mut deferred_carried_after, &mut next_bill_carried_after, &mut at_end_carried_after, &mut period_anchor_days, &mut is_io_bill, &mut dated_fees, &mut accrual_lines, &mut deposit_traces, &mut modifications_records, &mut warnings)?;
         }
+        reopen_by_advance_up_to!(eff.add_days(-1));
         // Same-day partial FORGIVE (forgiveRemaining: false), ADD_TO_PRINCIPAL and SET_ASIDE come before today's payment (#134).
         apply_mob_forgiveness_up_to(&mut mob_open_billed_prin, mob_sm_pair, &mut bal_mod_reopens_mob, sched, 
             *eff, true, &mut mob_forgive_idx, &mut mob_int_adj_idx, &mut dsi_principal, &mut dsi_unpaid_interest,
@@ -2145,11 +2220,16 @@ pub(super) fn run_mob_engine(
             &bill_dates, &period_anchor_days, &is_io_bill, &mut accrual_lines,
         )?;
         // Issue #51: Chronological RE_AGE before this payment
+        let bills_before = bills.len();
         sched.apply_re_age_up_to(
             *eff, &mut re_age_idx, &mut bills, &mut bill_dates, &mut deferred_carried_after,
             &mut next_bill_carried_after, &mut at_end_carried_after,
             &mut period_anchor_days, &mut is_io_bill, &mut warnings, post_last_bill_anchor, active_sm_pair,
         )?;
+        // Days after the old last due date that a payment was charged for already are not charged again on the first bill added (#285).
+        if bills_before > 0 && bills.len() > bills_before && mob_last_assessed_date > bill_dates[bills_before - 1].1 {
+            sched.mob_forced_by_days.insert(bills[bills_before].bill_no);
+        }
 
         // Issue #75.3 & #183: Honor `earlyInstallments: ON_DUE_DATE` in MONTHLY_ON_BALANCE via `dep_queue`.
         let mob_eff = *eff;
@@ -2197,6 +2277,7 @@ pub(super) fn run_mob_engine(
             &mut paid_off_date, &mut bills, &bill_dates, &period_anchor_days, &is_io_bill,
             &dated_fees, &mut accrual_lines, &mut warnings,
         )?;
+        reopen_bills_after_advance!();
 
         let active_buckets: Vec<String> = if !dep.apply_to.is_empty() {
             dep.apply_to.clone()
@@ -2280,11 +2361,12 @@ pub(super) fn run_mob_engine(
             let pays_all = pays("PRINCIPAL")
                 && (pays("INTEREST") || quote_int_with_stub <= 0)
                 && (pays("FEES") || fees_due_now == 0);
+            // Money set aside bears no interest, so the month ends once the rest of the balance is paid (#280).
             let clears_principal = cash_to_clear_principal(
                 &active_buckets,
                 fees_due_now,
                 dsi_unpaid_interest,
-                checked_add_i64(dsi_principal, set_aside_cents, "mobPayoffNeed")?,
+                dsi_principal,
             );
             let mut settled_as_payoff_or_near_payoff = false;
             let mob_reb_eff = if pays_all
@@ -3148,24 +3230,18 @@ pub(super) fn run_mob_engine(
             &mut dsi_bal_mod_idx, &mut mob_bal_mod_history, &mut mob_paid_off_early,
             &mut bills, &bill_dates, &period_anchor_days, &is_io_bill, &mut accrual_lines,
         )?;
-        for (md, amt) in bal_mod_reopens_mob.drain(..) {
-            if let Some(po_d) = paid_off_date {
-                settled_on_any = settled_on_any.or(Some(po_d));
-                reopened_on_any = Some(reopened_on_any.map_or(md, |e| e.max(md)));
-                paid_off_date = None;
-                rebuild_reopened_bills_after_payoff(
-                    po_d, md, amt, 0, true, false, active_regular_pmt,
-                    input.billing_model, input.convention, input.rounding_mode,
-                    use_anchor_for_conv, effective_first_anchor,
-                    effective_base_rate_m, rate_overrides_m, &sched.anchor_schedule,
-                    &period_anchor_days, &sched.period_freqs, &sched.period_sm_pairs, sched.active_freq,
-                    active_sm_pair, mob_period_by_days, &mut bills, &bill_dates,
-                    &mut deposit_traces, &mut bill_reopen_due_floor, rate_timeline,
-                )?;
-            }
-        }
+        reopen_bills_after_advance!();
         let was_paid_off = mob_paid_off_early
             || (dsi_principal == 0 && set_aside_cents == 0 && dsi_unpaid_interest <= 0);
+        // Refunds of one payoff that follow one another are one refund: the bills carry all of it (#279).
+        let due_unpaid = bills.iter().zip(bill_dates.iter()).any(|(b, &(_, d))| d <= ref_d && b.remaining_due_cents > 0);
+        let goes_on = refund_chain.filter(|chain| {
+            !was_paid_off
+                && !due_unpaid
+                && chain.changes_seen == dsi_bal_mod_idx
+                && !mob_lifecycle_dates.iter().any(|&d| chain.last_refund <= d && d < ref_d)
+                && bill_dates.last().is_some_and(|&(_, d)| d > ref_d)
+        });
         let nsc_rf = sched.non_slice_credits_for(&bills);
         sync_bill_payment_slices_to_totals(&mut bills, &mut deposit_traces, &nsc_rf);
         split_bill_lines_like_payments(&mut bills, &mut deposit_traces);
@@ -3188,7 +3264,7 @@ pub(super) fn run_mob_engine(
             &rf_ev.refund,
             rf_ev.linked_dep_id.as_deref(),
             rf_ev.adhoc_dep,
-            was_paid_off,
+            was_paid_off || goes_on.is_some(),
             dsi_principal,
             &mut total_refunded_cents,
             &mut total_overpayment_cents,
@@ -3270,9 +3346,24 @@ pub(super) fn run_mob_engine(
                     break;
                 }
             }
-            if was_paid_off {
+            refund_chain = if was_paid_off {
+                Some(RefundChain {
+                    paid_off_on: po_prev.unwrap_or(ref_d),
+                    last_refund: ref_d,
+                    changes_seen: dsi_bal_mod_idx,
+                    interest: 0,
+                })
+            } else {
+                goes_on.map(|chain| RefundChain { last_refund: ref_d, ..chain })
+            };
+            if let Some(chain) = refund_chain {
+                let (open_prin, open_int) = if was_paid_off {
+                    (rev_prin, rev_int)
+                } else {
+                    (dsi_principal, dsi_unpaid_interest.max(0))
+                };
                 rebuild_reopened_bills_after_payoff(
-                    po_prev.unwrap_or(ref_d), ref_d, rev_prin, rev_int, false,
+                    chain.paid_off_on, ref_d, open_prin, open_int, false,
                     sched.paid_ahead_for_refund(rf_ev.linked_dep_id.as_deref()), active_regular_pmt,
                     input.billing_model, input.convention, input.rounding_mode,
                     use_anchor_for_conv, effective_first_anchor,
@@ -3287,6 +3378,7 @@ pub(super) fn run_mob_engine(
     while mob_lc_idx < mob_lifecycle_dates.len() && mob_lifecycle_dates[mob_lc_idx] <= snapshot {
         let d = mob_lifecycle_dates[mob_lc_idx];
         mob_lc_idx += 1;
+        reopen_by_advance_up_to!(d);
         run_mob_lifecycle_day(d, sched, &mut bal_mod_reopens_mob, &mut mob_open_billed_prin, &mut mob_sm_pair, &mut mob_forgive_idx, &mut mob_int_adj_idx, &mut mob_cap_idx, &mut mob_sa_idx, &mut re_age_idx, &mut modify_idx, &mut frequency_idx, &mut live_recalc_idx, &mut live_recalc_occurred, &mut dsi_principal, &mut dsi_unpaid_interest, &mut mob_at_end_deferred_int, &mut mob_at_end_released, &mut mob_next_bill_idx, &mut mob_last_assessed_date, &mut dsi_bal_mod_idx, &mut mob_bal_mod_history, &mut mob_paid_off_early, &mut set_aside_cents, &mut total_capitalized_principal_cents, &mut total_set_aside_from_principal_cents, &mut total_set_aside_from_interest_cents, &mut total_forgiven_cents, &mut unused_interest_credit_cents, &mut paid_off_date, &mut active_regular_pmt, &mut active_sm_pair, &mut post_last_bill_anchor, &mut bills, &mut bill_dates, &mut deferred_carried_after, &mut next_bill_carried_after, &mut at_end_carried_after, &mut period_anchor_days, &mut is_io_bill, &mut dated_fees, &mut accrual_lines, &mut deposit_traces, &mut modifications_records, &mut warnings)?;
     }
 
@@ -3328,22 +3420,7 @@ pub(super) fn run_mob_engine(
         &mut dsi_unpaid_interest,
         &mut mob_bal_mod_history,
     )?;
-    for (md, amt) in bal_mod_reopens_mob.drain(..) {
-        if let Some(po_d) = paid_off_date {
-            settled_on_any = settled_on_any.or(Some(po_d));
-            reopened_on_any = Some(reopened_on_any.map_or(md, |e| e.max(md)));
-            paid_off_date = None;
-            rebuild_reopened_bills_after_payoff(
-                po_d, md, amt, 0, true, false, active_regular_pmt,
-                input.billing_model, input.convention, input.rounding_mode,
-                use_anchor_for_conv, effective_first_anchor,
-                effective_base_rate_m, rate_overrides_m, &sched.anchor_schedule,
-                &period_anchor_days, &sched.period_freqs, &sched.period_sm_pairs, sched.active_freq,
-                active_sm_pair, mob_period_by_days, &mut bills, &bill_dates,
-                &mut deposit_traces, &mut bill_reopen_due_floor, rate_timeline,
-            )?;
-        }
-    }
+    reopen_bills_after_advance!();
     let mob_end_ctx = if dsi_bal_mod_idx == mob_pre_bm
         && mob_int_adj_idx == mob_pre_ia
         && mob_next_bill_idx == mob_pre_ni
