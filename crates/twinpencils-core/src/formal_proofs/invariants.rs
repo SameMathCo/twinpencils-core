@@ -2267,6 +2267,26 @@ pub fn verify_servicing_report_invariants(
                                         .fold(0i64, i64::saturating_add)
                                         .max(0)
                                 });
+                                // On IO loans, rebalance_io_bills shifts shrunk IO paid_interest onto later bills'
+                                // paid_principal_cents (`amort_io_overpaid_credit_final`) while keeping loan-level
+                                // remaining_principal_cents unchanged until payoff/settlement consumes that credit (#119.3/#164).
+                                let io_reclass_credit = if input.interest_only_periods > 0
+                                    || input
+                                        .opening
+                                        .as_ref()
+                                        .is_some_and(|o| o.interest_only_periods_left.is_some_and(|n| n > 0))
+                                {
+                                    let sum_bill_paid_prin: i64 = report
+                                        .bills
+                                        .iter()
+                                        .map(|b| b.paid_principal_cents)
+                                        .fold(0i64, i64::saturating_add);
+                                    sum_bill_paid_prin
+                                        .saturating_sub(report.summary.total_paid_principal_cents)
+                                        .max(0)
+                                } else {
+                                    0
+                                };
                                 let allowed_left = (report.summary.payoff_quote_cents - sum_open_bills)
                                     .max(0)
                                     .max(report.summary.unpaid_fees_cents);
@@ -2275,6 +2295,7 @@ pub fn verify_servicing_report_invariants(
                                         < prin_sa
                                             .saturating_sub(fee_credited_on_bills)
                                             .saturating_sub(post_mat_bal_mods)
+                                            .saturating_sub(io_reclass_credit)
                                     || end_rep.summary.payoff_quote_cents > allowed_left
                             } else {
                                 extra_overpay != 0
