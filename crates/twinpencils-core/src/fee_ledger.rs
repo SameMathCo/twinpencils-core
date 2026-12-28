@@ -728,7 +728,7 @@ fn run_single_pass(
                                 Some(*amount_cents),
                             ));
                         }
-                        let cutoff = due.add_days(grace.max(0) as i64);
+                        let cutoff = due.add_days(grace.max(0));
                         let qualifying_on_time: i64 = period_qualifying_payments
                             .get(period)
                             .map(|list| {
