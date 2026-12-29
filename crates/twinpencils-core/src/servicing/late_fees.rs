@@ -262,6 +262,46 @@ pub(super) struct LateFeeEvalArgs<'a> {
     pub(super) amort_closing_deposits: &'a [String],
 }
 
+/// The loan without any late fee, so an earlier late fee never makes a later one bigger (anti-pyramiding, #92, #293).
+/// What late fees took before a hand-over is in `opening.withoutLateFees`.
+fn without_late_fees(input: &ServicingLoanInput) -> ServicingLoanInput {
+    let mut plain = input.clone();
+    plain.late_fee_rule = None;
+    plain.fees.retain(|f| f.kind != DatedFeeKind::Late);
+    plain.per_term_fees.retain(|f| !is_late_per_term_fee(f));
+    if let Some(state) = plain.opening.as_mut().and_then(|op| op.without_late_fees.take()) {
+        plain.principal_cents = state.principal_cents;
+        plain.term_months = state.payments_left;
+        plain.changes.retain(|c| !state.pending_changes.iter().any(|p| p.id() == c.id()));
+        plain.opening = Some(*state);
+    }
+    plain
+}
+
+/// `closingSnapshot.withoutLateFees`: the state of the loan on the snapshot day without late fees, if they took anything from it (#293).
+fn closing_state_without_late_fees(
+    rule: &ServicingLateFeeRule,
+    charged: &ServicingLoanInput,
+) -> Result<Option<Box<ServicingOpeningState>>, String> {
+    let any = charged
+        .fees
+        .iter()
+        .any(|f| f.kind == DatedFeeKind::Late && f.effective_date <= charged.snapshot_date)
+        || charged.per_term_fees.iter().any(is_late_per_term_fee)
+        || charged
+            .opening
+            .as_ref()
+            .is_some_and(|op| op.without_late_fees.is_some());
+    if !rule.anti_pyramiding
+        || !any
+        || !wants_report_section(charged, ServicingReportSection::ClosingSnapshot)
+    {
+        return Ok(None);
+    }
+    let state = evaluate_servicing_loan_with_opts(&without_late_fees(charged), true)?.closing_snapshot;
+    Ok(Some(Box::new(state)))
+}
+
 pub(super) fn evaluate_contract_late_fees(
     args: LateFeeEvalArgs<'_>,
 ) -> Result<ServicingEvaluationReport, String> {
@@ -282,7 +322,7 @@ pub(super) fn evaluate_contract_late_fees(
         fee_ledger,
         interest_adjustment_records,
         accrual_lines,
-        closing_snapshot,
+        mut closing_snapshot,
         warnings,
         modifications_records,
         bill_gap_credits,
@@ -353,7 +393,8 @@ pub(super) fn evaluate_contract_late_fees(
             let mut on_due = probe.clone();
             on_due.snapshot_date = taken_over.map_or(due, |t| due.max(t)).to_iso();
             let rep = evaluate_servicing_loan_with_opts(&on_due, true)?;
-            Ok(rep.bills.get(bi).map_or(now, |b| b.total_due_cents).max(0))
+            let on_day = rep.bills.iter().find(|b| Ymd::parse(&b.due_date) == Some(due));
+            Ok(on_day.map_or(now, |b| bill_pct_rule_base(b, probe.opening.as_ref())))
         };
 
         // Issue #113: O(B) single chronological pass for eligible late-fee evaluations.
@@ -434,13 +475,10 @@ pub(super) fn evaluate_contract_late_fees(
             cutoff_items.sort_by_key(|it| (it.last_grace, it.bill_idx));
 
             let mut pass_in = working.clone();
-            pass_in.include = Some(vec![ServicingReportSection::Summary]);
             if rule.anti_pyramiding {
-                pass_in.fees.retain(|f| f.kind != DatedFeeKind::Late);
-                pass_in
-                    .per_term_fees
-                    .retain(|f| !is_late_per_term_fee(f));
+                pass_in = without_late_fees(&pass_in);
             }
+            pass_in.include = Some(vec![ServicingReportSection::Summary]);
             let mut hook = LateFeeCutoffHook {
                 items: cutoff_items,
                 next_idx: 0,
@@ -466,10 +504,7 @@ pub(super) fn evaluate_contract_late_fees(
                         ServicingReportSection::Summary,
                     ]);
                     if rule.anti_pyramiding {
-                        probe.fees.retain(|f| f.kind != DatedFeeKind::Late);
-                        probe
-                            .per_term_fees
-                            .retain(|f| !is_late_per_term_fee(f));
+                        probe = without_late_fees(&probe);
                     }
                     let probe_rep = evaluate_servicing_loan_with_opts(&probe, true)?;
                     let rem_on_grace = probe_rep
@@ -635,7 +670,7 @@ pub(super) fn evaluate_contract_late_fees(
                 && (!suspended_on_fee_date || rule.assess_while_suspended)
                 && rule.max_occurrences_per_period > 0;
 
-            let mut asked = b.total_due_cents;
+            let mut asked = bill_pct_rule_base(b, input.opening.as_ref());
             let unpaid_after_grace = if eligible {
                 let mut probe = working.clone();
                 probe.snapshot_date = last_grace.to_iso();
@@ -644,9 +679,8 @@ pub(super) fn evaluate_contract_late_fees(
                     ServicingReportSection::Summary,
                 ]);
                 if rule.anti_pyramiding {
-                    // Anti-pyramiding (#92): ignore prior LATE fees when deciding whether a bill is late!
-                    probe.fees.retain(|f| f.kind != DatedFeeKind::Late);
-                    probe.per_term_fees.retain(|f| !is_late_per_term_fee(f));
+                    // Anti-pyramiding (#92, #293): ignore prior LATE fees when deciding whether a bill is late!
+                    probe = without_late_fees(&probe);
                 }
                 let unpaid_on_grace = |p: &ServicingLoanInput| -> Result<i64, String> {
                     let rep = evaluate_servicing_loan_with_opts(p, true)?;
@@ -731,7 +765,7 @@ pub(super) fn evaluate_contract_late_fees(
                     }
                 }
                 if unpaid > 0 {
-                    asked = asked_on_due_date(&probe, bi, due_ymd, b.total_due_cents)?;
+                    asked = asked_on_due_date(&probe, bi, due_ymd, asked)?;
                 }
                 unpaid
             } else {
@@ -788,6 +822,7 @@ pub(super) fn evaluate_contract_late_fees(
 
         if auto_added_any {
             let mut applied_rep = evaluate_servicing_loan_with_opts(&working, skip_projection)?;
+            applied_rep.closing_snapshot.without_late_fees = closing_state_without_late_fees(rule, &working)?;
             if wants_report_section(input, ServicingReportSection::LateFees) {
                 applied_rep.late_fees = late_fee_checks;
             }
@@ -804,6 +839,7 @@ pub(super) fn evaluate_contract_late_fees(
         }
 
         let markdown_explanation = build_markdown_explanation(input, base_rate_m, &tila, &summary, &highlights);
+        closing_snapshot.without_late_fees = closing_state_without_late_fees(rule, &working)?;
 
         return Ok(ServicingEvaluationReport {
             core_version: env!("CARGO_PKG_VERSION").to_string(),

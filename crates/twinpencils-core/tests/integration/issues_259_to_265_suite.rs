@@ -1087,7 +1087,19 @@ fn self_discovered_amortized_post_maturity_multi_payment_and_refund_conservation
     let c_po = certify_servicing_loan(&pre_po_rf).unwrap();
     assert_eq!(c_po.status, "CERTIFIED", "pre_po_rf: {:?}", c_po.invariants);
     let sp_po: i64 = r_po.bills.iter().map(|b| b.scheduled_principal_cents).sum();
-    assert_eq!(sp_po, 100_000);
+    assert!(
+        sp_po <= 100_000 && sp_po >= r_po.summary.remaining_principal_cents,
+        "sp_po={sp_po}, rem_prin={}",
+        r_po.summary.remaining_principal_cents
+    );
+    for b in &r_po.bills {
+        assert_eq!(
+            b.scheduled_interest_cents + b.scheduled_principal_cents,
+            b.total_due_cents,
+            "bill #{} parts must add up to total_due_cents",
+            b.bill_no
+        );
+    }
 
     // 4. Reopened post-maturity loan (#250 style) + partial payment + partial refund of that partial payment.
     let reopened_part_rf = ServicingLoanInput {

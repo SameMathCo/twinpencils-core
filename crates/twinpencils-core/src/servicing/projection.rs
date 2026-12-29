@@ -1182,7 +1182,15 @@ pub(super) fn build_forecast_and_summary(
             };
             let left = (cls.payoff_quote_cents - due_now).max(0);
             proj_final_fees = cls.unpaid_fees_now.min(left);
-            if due_paid && left == 0 {
+            if due_paid
+                && (left == 0
+                    || (unpaid_future_bills.is_empty()
+                        && state
+                            .bills
+                            .iter()
+                            .zip(ctx.bill_dates.iter())
+                            .any(|(b, &(_, d))| d > ctx.snapshot && b.total_due_cents == 0)))
+            {
                 (None, None, 0)
             } else {
                 (Some(next_d), Some(left), if left > 0 { 1 } else { 0 })
@@ -1599,6 +1607,7 @@ pub(super) fn build_forecast_and_summary(
                         proj_fees = checked_add_i64(proj_fees, fee, "projFees")?;
                     }
                 }
+                // As for a payment: money set aside bears no interest, so the month ends once the rest is paid (#280, #296).
                 if ctx.input.billing_model == BillingModel::MonthlyOnBalance
                     && pay_now > 0
                     && ctx.snapshot > proj_cursor
@@ -1607,7 +1616,7 @@ pub(super) fn build_forecast_and_summary(
                         &["FEES", "INTEREST", "PRINCIPAL"],
                         proj_fees,
                         proj_int,
-                        checked_add_i64(proj_prin, proj_set_aside, "projMobClearPrin")?,
+                        proj_prin,
                     )
                     .is_some_and(|need| pay_now >= need)
                 {
@@ -2327,41 +2336,71 @@ pub(super) fn build_forecast_and_summary(
                     .map(|(b, _)| b.remaining_due_cents)
                     .sum();
                 let mut excess = (due_rem_sum - cls.payoff_quote_cents).max(0);
-                let mut open_prin: i64 = state.bills
+                let open_prin: i64 = state.bills
                     .iter()
                     .zip(ctx.bill_dates.iter())
                     .filter(|(b, &(_, d))| d <= ctx.snapshot && b.remaining_due_cents > 0)
                     .map(|(b, _)| open_principal(b))
                     .sum();
                 if excess > 0 {
-                    for (b, &(_, d)) in state.bills.iter_mut().zip(ctx.bill_dates.iter()).rev() {
-                        if excess <= 0 {
-                            break;
-                        }
-                        if d <= ctx.snapshot && b.remaining_due_cents > 0 {
-                            let cut = excess.min(b.remaining_due_cents);
-                            let own = open_principal(b);
-                            b.remaining_due_cents -= cut;
-                            b.total_due_cents = (b.total_due_cents - cut).max(b.total_paid_cents);
-                            // #140 / #145 Small #18: guard strictly on `amort_settled_on.is_some()` so F3-25/F3-88 stay untouched.
-                            if amort.amort_settled_on.is_some() {
-                                let unpaid = (b.remaining_due_cents - (b.scheduled_fees_cents - b.paid_fees_cents).max(0)).max(0);
-                                let prin = (cls.remaining_principal + *state.set_aside_cents - (open_prin - own)).clamp(0, unpaid);
-                                open_prin += prin - own;
-                                cls.total_scheduled_interest_cents = (cls.total_scheduled_interest_cents - b.scheduled_interest_cents
-                                    + b.paid_interest_cents
-                                    + (unpaid - prin))
-                                    .max(0);
-                                b.scheduled_principal_cents = b.paid_principal_cents + prin;
-                                b.scheduled_interest_cents = b.paid_interest_cents + (unpaid - prin);
+                    // #298.6: Two-pass trim keeps scheduledInterest + scheduledPrincipal == totalDue
+                    // without turning principal into fake interest when trimming across multiple bills.
+                    let prin_excess = (open_prin - cls.remaining_principal - *state.set_aside_cents).max(0);
+                    let mut p_to_cut = excess.min(prin_excess);
+                    if p_to_cut > 0 {
+                        for (b, &(_, d)) in state.bills.iter_mut().zip(ctx.bill_dates.iter()).rev() {
+                            if p_to_cut <= 0 {
+                                break;
                             }
-                            if b.remaining_due_cents == 0 {
-                                b.days_past_due = 0;
-                                b.status = "PAID".into();
+                            if d <= ctx.snapshot && b.remaining_due_cents > 0 {
+                                let p_rem = (b.scheduled_principal_cents - b.paid_principal_cents).max(0);
+                                let cut = p_to_cut.min(p_rem).min(b.remaining_due_cents);
+                                if cut > 0 {
+                                    b.scheduled_principal_cents -= cut;
+                                    b.remaining_due_cents -= cut;
+                                    b.total_due_cents = (b.total_due_cents - cut).max(b.total_paid_cents);
+                                    if b.remaining_due_cents == 0 {
+                                        b.days_past_due = 0;
+                                        b.status = "PAID".into();
+                                    }
+                                    p_to_cut -= cut;
+                                    excess -= cut;
+                                }
                             }
-                            excess -= cut;
                         }
                     }
+                    if excess > 0 {
+                        for (b, &(_, d)) in state.bills.iter_mut().zip(ctx.bill_dates.iter()).rev() {
+                            if excess <= 0 {
+                                break;
+                            }
+                            if d <= ctx.snapshot && b.remaining_due_cents > 0 {
+                                let cut = excess.min(b.remaining_due_cents);
+                                let i_rem = (b.scheduled_interest_cents - b.paid_interest_cents).max(0);
+                                let cut_i = cut.min(i_rem);
+                                let p_rem = (b.scheduled_principal_cents - b.paid_principal_cents).max(0);
+                                let cut_p = (cut - cut_i).min(p_rem);
+                                b.scheduled_interest_cents -= cut_i;
+                                b.scheduled_principal_cents -= cut_p;
+                                cls.total_scheduled_interest_cents =
+                                    (cls.total_scheduled_interest_cents - cut_i).max(0);
+                                b.remaining_due_cents -= cut;
+                                b.total_due_cents = (b.total_due_cents - cut).max(b.total_paid_cents);
+                                if b.remaining_due_cents == 0 {
+                                    b.days_past_due = 0;
+                                    b.status = "PAID".into();
+                                }
+                                excess -= cut;
+                            }
+                        }
+                    }
+                    let past_due_rem_sum: i64 = state
+                        .bills
+                        .iter()
+                        .filter(|b| b.days_past_due > 0)
+                        .map(|b| b.remaining_due_cents)
+                        .fold(0i64, i64::saturating_add);
+                    cls.total_past_due_cents = cls.total_past_due_cents.min(past_due_rem_sum);
                 } else if due_rem_sum < cls.payoff_quote_cents {
                     let shortfall = cls.payoff_quote_cents - due_rem_sum;
                     if let Some((b, _)) = state.bills
@@ -2405,7 +2444,19 @@ pub(super) fn build_forecast_and_summary(
                         } else if let Some(fi) = state.bills
                             .iter()
                             .zip(ctx.bill_dates.iter())
-                            .position(|(b, &(_, d))| d > ctx.snapshot && b.total_paid_cents == 0 && b.total_due_cents == 0)
+                            .enumerate()
+                            .position(|(idx, (b, &(_, d)))| {
+                                d > ctx.snapshot
+                                    && b.total_paid_cents == 0
+                                    && b.total_due_cents == 0
+                                    && !(idx + 1 < state.bills.len() && ctx.skipped_set.contains(&b.bill_no))
+                            })
+                            .or_else(|| {
+                                state.bills
+                                    .iter()
+                                    .zip(ctx.bill_dates.iter())
+                                    .position(|(b, &(_, d))| d > ctx.snapshot && b.total_paid_cents == 0 && b.total_due_cents == 0)
+                            })
                             .or_else(|| {
                                 state.bills
                                     .iter()
@@ -2431,7 +2482,7 @@ pub(super) fn build_forecast_and_summary(
                                     &wake_order,
                                     cls.unpaid_fees_now,
                                     mob_billed_int,
-                                    checked_add_i64(cls.remaining_principal, *state.set_aside_cents, "reopenWakeClearPrin")?,
+                                    cls.remaining_principal,
                                 )
                                 .is_some_and(|need| due_rem_sum >= need)
                             } else {
@@ -2485,7 +2536,7 @@ pub(super) fn build_forecast_and_summary(
                                     &wake_order,
                                     cls.unpaid_fees_now,
                                     mob_billed_int,
-                                    checked_add_i64(cls.remaining_principal, *state.set_aside_cents, "reopenWakeClearPrin")?,
+                                    cls.remaining_principal,
                                 )
                                 .is_some_and(|need| due_rem_sum >= need);
                             let use_mob_projected = is_mob
@@ -2494,6 +2545,13 @@ pub(super) fn build_forecast_and_summary(
                                     || (ctx.reopened_on_any.is_none() && !mob_cleared_on_snap));
                             let extra_i = if is_mob && due_y <= mob_la {
                                 // Already assessed (e.g., paid inside earlyPaymentWindowDays, #243 comment 1).
+                                0
+                            } else if ctx.input.billing_model == BillingModel::Amortized
+                                && ctx.reopened_on_any.is_none()
+                                && amort.amort_post_near_payoff_final.is_none()
+                            {
+                                // #298.8: On non-reopened, non-post-near-payoff AMORTIZED, paying a woken trailing bill
+                                // on its due date incurs $0 stub interest in `compute_amortized_payoff_as_of`.
                                 0
                             } else if use_mob_projected {
                                 let la = mob_la;
@@ -2976,6 +3034,9 @@ pub(super) fn build_forecast_and_summary(
     // Refresh aggregate DPD & bill counts after section 1b maturity/payoff trims (seed 20261232/38).
     if !cls.is_paid_in_full {
         cls.max_days_past_due = state.bills.iter().map(|b| b.days_past_due).max().unwrap_or(0);
+        if cls.max_days_past_due == 0 {
+            cls.total_past_due_cents = 0;
+        }
         cls.open_bill_count = state.bills
             .iter()
             .zip(ctx.bill_dates.iter())

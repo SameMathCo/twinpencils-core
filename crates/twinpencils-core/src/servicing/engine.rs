@@ -177,7 +177,6 @@ pub(super) fn evaluate_servicing_loan_inner(
         };
         let mut amort_closing = AmortClosingState {
             amort_paid_off: run.amort_paid_off,
-            amort_settled_on: run.amort_settled_on,
             amort_forgiven_prin: run.amort_forgiven_prin,
             amort_int_credit_to_prin: run.amort_int_credit_to_prin,
             amort_opening_int_remaining: run.amort_opening_int_remaining,

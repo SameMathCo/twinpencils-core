@@ -6,7 +6,7 @@ use crate::date::Ymd;
 use crate::dsi::{accrue_across_rates_and_anchors, AccrualStretchLine};
 use crate::rounding::{round_rational, RoundingMode};
 use crate::{checked_add_i64, checked_sub_i64, i128_to_i64_checked, MAX_MONETARY_CENTS};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Advance one due date from `last` honoring monthly anchor day or semi-monthly `[d1, d2]` pair (#85, #91).
 pub(crate) fn next_due_date_after(
@@ -138,18 +138,14 @@ pub(crate) fn pct_rule_status_remaining(
             .unwrap_or_else(|| bill_pct_rule_base(&bills[li], opening).saturating_sub(pmi))
             .max(0)
     });
-    let mut order: Vec<(String, String)> = Vec::new();
-    let mut amount: HashMap<String, i64> = HashMap::new();
+    // One payment made in two parts on one day counts like one payment, so add up each day's money (#297).
+    let mut paid_by_day: BTreeMap<String, i64> = BTreeMap::new();
     for b in bills {
         for s in &b.payments {
-            if !amount.contains_key(&s.deposit_id) {
-                order.push((s.effective_date.clone(), s.deposit_id.clone()));
-            }
-            let entry = amount.entry(s.deposit_id.clone()).or_insert(0);
-            *entry = entry.saturating_add(s.total_cents);
+            let day = paid_by_day.entry(s.effective_date.clone()).or_insert(0);
+            *day = day.saturating_add(s.total_cents);
         }
     }
-    order.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     let mut rem: Vec<i64> = bills
         .iter()
         .map(|b| {
@@ -181,8 +177,8 @@ pub(crate) fn pct_rule_status_remaining(
         })
         .collect();
     let mut k = 0usize;
-    for (_, id) in order {
-        let mut credit = amount.get(&id).copied().unwrap_or(0).max(0);
+    for paid in paid_by_day.into_values() {
+        let mut credit = paid.max(0);
         while credit > 0 {
             while k < rem.len() && rem[k] == 0 {
                 k += 1;
@@ -1127,10 +1123,17 @@ pub(super) fn compute_amortized_payoff_as_of(
                     .iter()
                     .map(|db| (db.scheduled_principal_cents - db.paid_principal_cents).max(0))
                     .sum();
+                // #298.4 / #298.8: Late-fee gap credits displace principal on due bills without removing
+                // that principal from the bills; count the principal portion (net of pushed interest).
+                let due_fee_credit_prin: i64 = bills[..next_bill_idx]
+                    .iter()
+                    .map(|db| db.late_fee_credit_cents.max(0))
+                    .fold(0i64, i64::saturating_add)
+                    .saturating_sub(fee_pushed_interest.max(0));
                 let all_prin_on_due_bills = bills
                     .get(next_bill_idx)
                     .is_some_and(|b| b.opening_balance_cents == 0 && b.scheduled_principal_cents == 0)
-                    && due_unpaid_prin >= rem_prin;
+                    && due_unpaid_prin.saturating_add(due_fee_credit_prin) >= rem_prin;
                 if rem_prin > 0 && !all_prin_on_due_bills {
                     mods_inside.extend(bal_mods.iter().copied().filter(|&(d, _)| d > accrual_anchor && d <= as_of));
                     mods_inside.extend(
