@@ -99,11 +99,40 @@ pub fn verify_servicing_report_invariants(
             } else {
                 0
             };
+            // An interest-only bill that goes down gives its money to the principal of a later bill. That isn't in
+            // `remainingPrincipalCents` yet, but the next `opening` needs it (#119, #164). It is the interest that was
+            // paid and is on no bill any more.
+            let paid_ahead = input.opening.as_ref().map_or(0, |o| {
+                if o.interest_only_periods_left.is_some_and(|n| n > 0) {
+                    o.paid_ahead_cents.max(0)
+                } else {
+                    0
+                }
+            });
+            let has_interest_only = input.interest_only_periods > 0
+                || input
+                    .opening
+                    .as_ref()
+                    .is_some_and(|o| o.interest_only_periods_left.is_some_and(|n| n > 0));
+            let io_moved: i64 = if input.billing_model == BillingModel::Amortized && has_interest_only {
+                let on_bills = report
+                    .bills
+                    .iter()
+                    .map(|b| b.paid_interest_cents)
+                    .fold(0i64, i64::saturating_add);
+                s.total_paid_interest_cents
+                    .saturating_add(paid_ahead)
+                    .saturating_sub(on_bills)
+                    .max(0)
+            } else {
+                0
+            };
             let max_cs_prin = s
                 .remaining_principal_cents
                 .saturating_add(future_prepaid_prin_cap);
             let cs_prin_ok = if input.billing_model == BillingModel::Amortized {
-                cs.principal_cents >= s.remaining_principal_cents && cs.principal_cents <= max_cs_prin
+                cs.principal_cents >= s.remaining_principal_cents.saturating_sub(io_moved)
+                    && cs.principal_cents <= max_cs_prin
             } else {
                 cs.principal_cents == s.remaining_principal_cents
             };
@@ -153,6 +182,17 @@ pub fn verify_servicing_report_invariants(
             }
         }
     }
+    // `AMORTIZED`: a payoff gives back interest that was paid ahead, also when that was before the hand-over.
+    let interest_paid_before_opening: i64 = input
+        .opening
+        .as_ref()
+        .filter(|_| input.billing_model == BillingModel::Amortized)
+        .map_or(0, |o| {
+            o.prepaid_future_periods
+                .iter()
+                .map(|p| p.paid_interest_cents.max(0))
+                .fold(o.paid_ahead_cents.max(0), i64::saturating_add)
+        });
     // 1b. Bill-level conservation & non-negative / non-wrapped monetary invariant:
     if !bill_conservation_ok {
         // Already failed identity, include completeness, or closingSnapshot check above.
@@ -163,7 +203,9 @@ pub fn verify_servicing_report_invariants(
         || s.total_paid_cents < 0
         || s.total_paid_principal_cents < 0
         || s.total_paid_interest_cents
-            < -s.unused_interest_credit_cents.saturating_add(s.unearned_interest_paid_cents)
+            < -s.unused_interest_credit_cents
+                .saturating_add(s.unearned_interest_paid_cents)
+                .saturating_add(interest_paid_before_opening)
         || s.total_paid_fees_cents < 0
         || s.total_past_due_cents < 0
         || s.unpaid_fees_cents < 0
@@ -939,6 +981,24 @@ pub fn verify_servicing_report_invariants(
                                 != b.closing_balance_cents
                     });
                     let fb = &report.bills[first_idx];
+                    // After a near payoff only what it left bears interest, by the day, from its own day on (#49).
+                    let np_settled: Vec<(Ymd, i64)> = report
+                        .accrual_lines
+                        .iter()
+                        .filter(|l| l.note.as_deref() == Some("Amortized near-payoff settlement"))
+                        .filter_map(|l| Ymd::parse(&l.to_date).map(|d| (d, l.principal_cents)))
+                        .collect();
+                    let np_before = np_settled.iter().copied().filter(|n| n.0 <= mv_eff).max_by_key(|n| n.0);
+                    // The last bill then lists what came by the day (paying the list proves its amount). And after the last
+                    // due date it also lists the interest paid since (#141).
+                    let last_no = report.bills.iter().rev().find(|b| b.total_due_cents > 0).map(|b| b.bill_no);
+                    let last_by_day = |b: &crate::servicing::ServicingBill| {
+                        last_no == Some(b.bill_no) && !np_settled.is_empty()
+                    };
+                    let last_and_over = |b: &crate::servicing::ServicingBill| {
+                        last_no == Some(b.bill_no)
+                            && Ymd::parse(&b.due_date).zip(snap_opt).is_some_and(|(due, sn)| due < sn)
+                    };
                     if let Some(fb_due) = Ymd::parse(&fb.due_date) {
                         let (prev_due, prev_bal, prev_anc_day) = if first_idx > 0 {
                             let pb = &report.bills[first_idx - 1];
@@ -1086,7 +1146,10 @@ pub fn verify_servicing_report_invariants(
                                 })
                                 .collect();
                             agreed.sort_by_key(|a| a.0);
-                            let (mut pre_int, mut pre_bal, mut pre_from, mut anc, mut ran_agreed) = (0i64, prev_bal, prev_due, anc_pre, false);
+                            agreed.retain(|a| np_before.is_none_or(|n| a.0 >= n.0));
+                            let (from, bal) = np_before.unwrap_or((prev_due, prev_bal));
+                            let (mut pre_int, mut pre_bal, mut pre_from, mut anc, mut ran_agreed) =
+                                (0i64, bal, from, anc_pre, false);
                             for (day, unpaid_interest, new_balance) in agreed {
                                 ran_agreed = true;
                                 pre_int = if unpaid_interest == ModifyUnpaidInterestRule::Keep && pre_bal > 0 {
@@ -1178,28 +1241,58 @@ pub fn verify_servicing_report_invariants(
                                     let max_released_int =
                                         off_bill_int_le_mv.saturating_add(opening_prepaid_int_avail);
                                     let exp = pre_int.saturating_add(post_int);
+                                    // The payment that nearly closed the loan before the agreement is listed on this bill, with its interest for earlier days.
+                                    let for_earlier_days = np_before.map_or(0, |n| {
+                                        fb.payments
+                                            .iter()
+                                            .filter(|p| Ymd::parse(&p.effective_date).is_some_and(|d| d <= n.0))
+                                            .map(|p| p.allocated_interest_cents)
+                                            .fold(0i64, i64::saturating_add)
+                                    });
+                                    // No principal was left for the new plan: its bills bear no interest.
+                                    let paid_off = report
+                                        .deposit_traces
+                                        .iter()
+                                        .filter(|t| t.active && t.applied_as_of_snapshot)
+                                        .filter_map(|t| {
+                                            Ymd::parse(&t.effective_date).map(|d| (d, t.loan_principal_after_cents))
+                                        })
+                                        .rfind(|&(d, _)| d <= mv_eff)
+                                        .is_some_and(|(paid, left)| {
+                                            left == 0
+                                                && !input.balance_modifications.iter().any(|m| {
+                                                    is_known_chk(&m.entered_date)
+                                                        && m.amount_cents > 0
+                                                        && Ymd::parse(&m.effective_date)
+                                                            .is_some_and(|d| d >= paid && d <= mv_eff)
+                                                })
+                                        });
+                                    let mut fb_int = fb.scheduled_interest_cents - for_earlier_days;
+                                    if last_and_over(fb) {
+                                        fb_int = fb_int.min(exp);
+                                    }
                                     let np_after_mv = report.accrual_lines.iter().any(|l| {
-                                    l.note.as_deref() == Some("Amortized near-payoff settlement")
-                                        && Ymd::parse(&l.to_date).is_some_and(|d| d >= mv_eff)
-                                });
-                                if np_after_mv {
-                                    // Near-payoff settlement legitimately collapses post-MODIFY balance and interest (#298.9).
-                                } else if forgive_in_post {
-                                        if fb.scheduled_interest_cents > exp.saturating_add(2) {
+                                        l.note.as_deref() == Some("Amortized near-payoff settlement")
+                                            && Ymd::parse(&l.to_date).is_some_and(|d| d >= mv_eff)
+                                    });
+                                    if np_after_mv || paid_off || last_by_day(fb) {
+                                        // Near-payoff settlement legitimately collapses post-MODIFY balance and interest (#298.9).
+                                    } else if forgive_in_post {
+                                        if fb_int > exp.saturating_add(2) {
                                             bill_conservation_ok = false;
                                             bill_fail_detail = format!(
                                                 "AMORTIZED post-MODIFY bill #{} interest ({}¢) exceeds pre+post ceiling ({}¢ = {}¢ + {}¢) (#189).",
-                                                fb.bill_no, fb.scheduled_interest_cents, exp, pre_int, post_int
+                                                fb.bill_no, fb_int, exp, pre_int, post_int
                                             );
                                         }
                                     } else if has_dep_in_pre {
-                                        if fb.scheduled_interest_cents < post_int.saturating_sub(2)
-                                            || fb.scheduled_interest_cents > exp.saturating_add(2)
+                                        if fb_int < post_int.saturating_sub(2)
+                                            || fb_int > exp.saturating_add(2)
                                         {
                                             bill_conservation_ok = false;
                                             bill_fail_detail = format!(
                                                 "AMORTIZED post-MODIFY bill #{} interest ({}¢) outside [post={}¢, pre+post={}¢] (#189).",
-                                                fb.bill_no, fb.scheduled_interest_cents, post_int, exp
+                                                fb.bill_no, fb_int, post_int, exp
                                             );
                                         }
                                     } else if max_released_int > 0 {
@@ -1207,20 +1300,20 @@ pub fn verify_servicing_report_invariants(
                                             .saturating_sub(max_released_int)
                                             .saturating_add(post_int)
                                             .saturating_sub(2);
-                                        if fb.scheduled_interest_cents < floor
-                                            || fb.scheduled_interest_cents > exp.saturating_add(2)
+                                        if fb_int < floor
+                                            || fb_int > exp.saturating_add(2)
                                         {
                                             bill_conservation_ok = false;
                                             bill_fail_detail = format!(
                                                 "AMORTIZED post-MODIFY bill #{} interest ({}¢) outside [floor={}¢, pre+post={}¢] with released prepaid interest cap {}¢ (#189).",
-                                                fb.bill_no, fb.scheduled_interest_cents, floor, exp, max_released_int
+                                                fb.bill_no, fb_int, floor, exp, max_released_int
                                             );
                                         }
-                                    } else if (fb.scheduled_interest_cents - exp).abs() > 2 {
+                                    } else if (fb_int - exp).abs() > 2 {
                                         bill_conservation_ok = false;
                                         bill_fail_detail = format!(
                                             "AMORTIZED post-MODIFY bill #{} interest ({}¢) disagrees with independent pre+post accrual ({}¢ = {}¢ + {}¢) (#189).",
-                                            fb.bill_no, fb.scheduled_interest_cents, exp, pre_int, post_int
+                                            fb.bill_no, fb_int, exp, pre_int, post_int
                                         );
                                     }
                                 }
@@ -1298,7 +1391,8 @@ pub fn verify_servicing_report_invariants(
                                     None,
                                     None,
                                 ) {
-                                    if (sb.scheduled_interest_cents - exp_sub).abs() > 2 {
+                                    let more = sb.scheduled_interest_cents - exp_sub;
+                                    if more.abs() > 2 && !last_by_day(sb) && !(more > 0 && last_and_over(sb)) {
                                         bill_conservation_ok = false;
                                         bill_fail_detail = format!(
                                             "AMORTIZED post-MODIFY bill #{} ({} -> {}) interest ({}¢) disagrees with effective rate timeline ({}¢) (#189).",
@@ -2063,6 +2157,34 @@ pub fn verify_servicing_report_invariants(
             })
         })
         .unwrap_or(input.principal_cents);
+    // `AMORTIZED`: a rate or an advance after the hand-over changes the interest of a month that was paid before it, and so the
+    // balance the next bill opens with. `opening.scheduledPrincipalCents` is still the balance from before.
+    let base_sched_prin = match (&input.opening, report.bills.get(onboarding_unpaid_skip)) {
+        (Some(o), Some(first)) if input.billing_model == BillingModel::Amortized && !o.prepaid_future_periods.is_empty() => {
+            let as_of = Ymd::parse(&o.as_of);
+            let ak_opt = input
+                .as_known_on_date
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .and_then(Ymd::parse);
+            let is_known_s = |ed: &Option<String>| -> bool {
+                match (ak_opt, ed.as_deref().filter(|s| !s.trim().is_empty())) {
+                    (Some(cutoff), Some(s)) => Ymd::parse(s).is_none_or(|d| d <= cutoff),
+                    _ => true,
+                }
+            };
+            let since = |day: &str| Ymd::parse(day).is_some_and(|d| as_of.is_some_and(|a| d > a));
+            if input.changes.iter().any(|c| is_known_s(c.entered_date()) && since(c.effective_date()))
+                || input.rate_overrides.iter().any(|ro| is_known_s(&ro.entered_date) && since(&ro.effective_date))
+                || input.balance_modifications.iter().any(|m| is_known_s(&m.entered_date) && since(&m.effective_date))
+            {
+                first.opening_balance_cents
+            } else {
+                base_sched_prin
+            }
+        }
+        _ => base_sched_prin,
+    };
     let opening_post_maturity = input
         .opening
         .as_ref()
@@ -2448,6 +2570,8 @@ pub fn verify_servicing_report_invariants(
                                         < prin_sa
                                             .saturating_sub(post_mat_bal_mods)
                                             .saturating_sub(io_reclass_credit)
+                                            // an interest credit can already cover some of the principal
+                                            .min((report.summary.payoff_quote_cents - report.summary.unpaid_fees_cents).max(0))
                                     || end_rep.summary.payoff_quote_cents > allowed_left
                             } else {
                                 extra_overpay != 0

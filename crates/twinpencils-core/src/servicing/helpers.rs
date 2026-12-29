@@ -1130,11 +1130,32 @@ pub(super) fn compute_amortized_payoff_as_of(
                     .map(|db| db.late_fee_credit_cents.max(0))
                     .fold(0i64, i64::saturating_add)
                     .saturating_sub(fee_pushed_interest.max(0));
-                let all_prin_on_due_bills = bills
-                    .get(next_bill_idx)
-                    .is_some_and(|b| b.opening_balance_cents == 0 && b.scheduled_principal_cents == 0)
-                    && due_unpaid_prin.saturating_add(due_fee_credit_prin) >= rem_prin;
-                if rem_prin > 0 && !all_prin_on_due_bills {
+                let bills_ended = bills.get(next_bill_idx).is_some_and(|b| b.opening_balance_cents == 0)
+                    && due_unpaid_prin.saturating_add(due_fee_credit_prin) > 0;
+                if rem_prin > 0 && bills_ended {
+                    // The due bills hold the principal of the schedule. Only what was added since the last due date bears
+                    // interest until the next one, from its own day, as the next bill will charge it.
+                    let since: Vec<(Ymd, i64)> = bal_mods
+                        .iter()
+                        .chain(amort_refund_moves)
+                        .copied()
+                        .filter(|&(d, _)| d >= accrual_anchor && d <= as_of)
+                        .collect();
+                    mods_inside.extend(since.iter().copied().filter(|&(d, _)| d > accrual_anchor));
+                    let moves = principal_moves.iter().filter(|&&(d, _)| d > accrual_anchor && d <= as_of);
+                    let moved_since: i64 = moves.clone().map(|m| m.1).fold(0i64, i64::saturating_add);
+                    // A later bill that was emptied since then held its part until that day.
+                    let taken: i64 = moves
+                        .chain(&since)
+                        .map(|m| m.1.min(0))
+                        .fold(0i64, i64::saturating_add)
+                        .saturating_neg();
+                    let held_before = last_billed_idx.map_or(0, |i| bills[i].closing_balance_cents.clamp(0, taken));
+                    since
+                        .iter()
+                        .map(|m| m.1)
+                        .fold(moved_since.saturating_add(held_before), i64::saturating_add)
+                } else if rem_prin > 0 {
                     mods_inside.extend(bal_mods.iter().copied().filter(|&(d, _)| d > accrual_anchor && d <= as_of));
                     mods_inside.extend(
                         amort_refund_moves
@@ -1142,7 +1163,12 @@ pub(super) fn compute_amortized_payoff_as_of(
                             .copied()
                             .filter(|&(d, _)| d > accrual_anchor && d <= as_of),
                     );
-                    checked_add_i64(rem_prin, future_prepaid_principal, "amortStubBasisPrin")?
+                    // #311: What interest-only bills gave back when they went down is principal paid, too.
+                    checked_add_i64(
+                        (rem_prin - io_overpaid_credit.max(0)).max(0),
+                        future_prepaid_principal,
+                        "amortStubBasisPrin",
+                    )?
                 } else {
                     0
                 }
@@ -1157,7 +1183,12 @@ pub(super) fn compute_amortized_payoff_as_of(
         .filter(|&(d, _)| d > accrual_anchor && d <= as_of)
         .collect();
     moved.extend(mods_inside);
-    let moved_sum: i64 = moved.iter().map(|m| m.1).sum();
+    let moved_sum: i64 = moved.iter().map(|m| m.1).fold(0i64, i64::saturating_add);
+    let stub_basis_prin = match active_prepaid_period {
+        // The balance a prepaid month opened with doesn't have what moved inside the month.
+        Some(_) if rem_prin > 0 => checked_add_i64(stub_basis_prin, moved_sum, "amortStubBasisPrin")?,
+        _ => stub_basis_prin,
+    };
     moved.extend(mods_beside);
     moved.sort_by_key(|&(d, _)| d);
     let mut closing_split_date: Option<Ymd> = None;

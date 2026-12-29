@@ -1,6 +1,6 @@
 # TwinPencils Core — .NET 8 SDK (In-Repo, Unpublished)
 
-Zero-dependency .NET 8 (`net8.0`) P/Invoke bindings for the hardened `twinpencils-ffi` C ABI (`v1`), exposing all **43** `twinpencils-core` `v0.24.0` APIs plus ABI metadata helpers.
+Zero-dependency .NET 8 (`net8.0`) P/Invoke bindings for the hardened `twinpencils-ffi` C ABI (`v1`), exposing all **43** `twinpencils-core` `v0.25.0` APIs plus ABI metadata helpers.
 
 > **Status:** In-repo and CI-verified; **not published to NuGet** (`<IsPackable>false</IsPackable>`).
 

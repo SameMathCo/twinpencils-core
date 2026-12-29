@@ -169,10 +169,14 @@ pub(super) struct ScheduleState<'a, 'b> {
     pub(super) opening_deferred_int: i64,
     pub(super) opening_charged_through: Option<Ymd>,
     pub(super) reclass_paid_ahead: bool,
+    /// While the later bills are rebuilt: part of what was set aside or forgiven came off due bills.
+    pub(super) taken_off_due_bills: bool,
     /// `AMORTIZED`: the last due date whose bill already asks all that was owed that day (#277).
     pub(super) last_bill_asked_on: Option<Ymd>,
     /// `(bill, principal added, interest turned into principal)` where bills were set to what is owed on the last due date (#277).
     pub(super) last_due_changes: Vec<(usize, i64, i64)>,
+    /// `AMORTIZED`: principal that late fees and added interest pushed onto the last bill, paid before its due date.
+    pub(super) asked_when_paid: Vec<(usize, i64)>,
     /// `AMORTIZED`: a refund or advance reopened the loan and rebuilt the bills, so they carry what is owed (#278).
     pub(super) bills_reopened: bool,
     /// The day whose changes are in the bills already, before that day's payments (#280).
@@ -183,6 +187,8 @@ pub(super) struct ScheduleState<'a, 'b> {
     pub(super) bill_gap_credits: Vec<BillGapCreditRecord>,
     pub(super) late_fee_credits: Vec<LateFeeCreditTuple>,
     pub(super) opening_prepaid_periods: Vec<PrepaidPeriodTuple>,
+    /// First day and balance of the month paid before the hand-over that a new payment frequency cuts.
+    pub(super) paid_month_cut: Option<(Ymd, i64)>,
 }
 
 impl<'a, 'b> ScheduleState<'a, 'b> {
@@ -619,8 +625,9 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                                 None,
                             )?;
                             acc_tot = checked_add_i64(acc_tot, seg_i, "recalcMobSegInt")?;
-                            seg_cur = md;
                         }
+                        // The next stretch starts on this day, also when nothing bore interest before it.
+                        seg_cur = seg_cur.max(md);
                         seg_bal = checked_add_i64(seg_bal, amt, "recalcMobSegBal")?.max(0);
                     }
                     if due > seg_cur && seg_bal > 0 {
@@ -705,6 +712,12 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                     .0
                 } else {
                     let moved_sum: i64 = moved_in_period.iter().map(|m| m.1).sum();
+                    // What the later bills held when the period began: no more than the last due bill left over.
+                    let most_at_start = if self.taken_off_due_bills && idx == first_fut && idx > 0 {
+                        b_list[idx - 1].closing_balance_cents.max(0)
+                    } else {
+                        i64::MAX
+                    };
                     let mut all_segs: Vec<(Ymd, i64)> = moved_in_period;
                     all_segs.extend(period_mods.iter().copied());
                     all_segs.sort_by_key(|&(d, _)| d);
@@ -714,7 +727,7 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                             all_segs.retain(|&(d, _)| d >= sd);
                             (sb0, sd, pre_int)
                         } else {
-                            ((opening_before_mod - moved_sum).max(0), p_start, 0i64)
+                            ((opening_before_mod - moved_sum).max(0).min(most_at_start), p_start, 0i64)
                         };
                     for (md, amt) in all_segs {
                         if md > seg_cur && seg_bal > 0 {
@@ -734,8 +747,8 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                                 None,
                             )?;
                             acc_tot = checked_add_i64(acc_tot, seg_i, "recalcModSegInt")?;
-                            seg_cur = md;
                         }
+                        seg_cur = seg_cur.max(md);
                         seg_bal = checked_add_i64(seg_bal, amt, "recalcModSegBal")?.max(0);
                     }
                     if due > seg_cur && seg_bal > 0 {
@@ -1190,18 +1203,23 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
             } else {
                 vec!["FEES", "INTEREST", "PRINCIPAL"]
             };
-            let mut fee_left = if ledger.is_none() && ev_date >= self.snapshot {
+            let is_post_payment_recalc = batch.recalc_payment
+                || batch.scra_reduction.is_some()
+                || batch.first_due_override.is_some();
+            let use_future_snap_extras = ledger.is_none()
+                && (ev_date > self.snapshot || (ev_date == self.snapshot && is_post_payment_recalc));
+            let mut fee_left = if use_future_snap_extras {
                 ctx.future_unpaid_dated_fees
             } else {
                 0
             };
             let mut open_int_left =
-                if ledger.is_none() && ev_date >= self.snapshot && lr_buckets.contains(&"INTEREST") {
+                if use_future_snap_extras && lr_buckets.contains(&"INTEREST") {
                     ctx.future_opening_int
                 } else {
                     0
                 };
-            let mut int_credit_left = if ledger.is_none() && ev_date >= self.snapshot {
+            let mut int_credit_left = if use_future_snap_extras {
                 ctx.future_int_credit
             } else {
                 0
@@ -1268,7 +1286,10 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
             let recalc_bal = if ledger.is_some() {
                 ctx.real_principal.max(0)
             } else {
-                (ctx.real_principal - unpaid_due_billed_prin + paid_ahead_prin - billed_before_first).max(0)
+                let left = ctx.real_principal - unpaid_due_billed_prin + paid_ahead_prin - billed_before_first;
+                // Below zero: some of what was set aside or forgiven was on due bills, not on the later ones.
+                self.taken_off_due_bills = self.input.billing_model == BillingModel::Amortized && left < 0;
+                left.max(0)
             };
             {
                 let arm = &mut self.amort_refund_moves;
@@ -1453,6 +1474,7 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                 pa_list,
                 io_flags,
             )?;
+            self.taken_off_due_bills = false;
             *did_recalc = true;
             Ok(())
     }
@@ -1558,9 +1580,9 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
         };
         let principal_moved = self.set_aside_events.iter().any(|e| e.eff == day)
             || self.add_to_principal_events.iter().any(|e| e.eff == day)
-            || self.forgive_events.iter().any(|e| e.0 == day && e.2 > 0);
+            || self.forgive_events.iter().any(|e| e.0 == day && e.2 > 0)
+            || self.amort_int_credit_spilled_dates.contains(&day);
         if self.rebuilt_on == Some(day)
-            || self.amort_int_credit_spilled_dates.contains(&day)
             || !(principal_moved || self.re_age_events.iter().any(|e| e.0 == day))
         {
             return Ok(false);
@@ -3026,11 +3048,13 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
             }
         }
         let counted = match replaced.filter(|_| !was_io) {
-            Some(b) => checked_add_i64(
-                checked_add_i64(b.opening_balance_cents, b.balance_mod_cents, "cutMonthCounted")?,
-                refunded,
-                "cutMonthCounted",
-            )?,
+            Some(b) => {
+                let planned = match self.paid_month_cut.filter(|&(first_day, _)| first_day == from) {
+                    Some((_, balance)) => balance,
+                    None => checked_add_i64(b.opening_balance_cents, b.balance_mod_cents, "cutMonthCounted")?,
+                };
+                checked_add_i64(planned, refunded, "cutMonthCounted")?
+            }
             None => new_balance,
         };
         if counted != new_balance {

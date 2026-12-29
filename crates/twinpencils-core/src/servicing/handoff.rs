@@ -426,9 +426,16 @@ pub(super) fn build_closing_handoff(
             None
         } else {
             first_future_bill_idx.map(|fi| {
-                plan_opening(fi)
-                    .saturating_add(closing_advances_this_period(fi))
-                    .max(0)
+                // Interest-only bills follow the principal that is owed. The plan's balance stands on the first bill after them.
+                let after_io = (fi..state.bills.len())
+                    .find(|&i| !ctx.is_io_bill.get(i).copied().unwrap_or(false))
+                    .filter(|&i| i > fi);
+                match after_io {
+                    Some(i) => state.bills[i].opening_balance_cents.max(0),
+                    None => plan_opening(fi)
+                        .saturating_add(closing_advances_this_period(fi))
+                        .max(0),
+                }
             })
         }
     } else if !cls.is_paid_in_full {
@@ -757,7 +764,9 @@ pub(super) fn build_closing_handoff(
                             .max(0)
                     });
                     (
-                        cls.amort_ledger_principal_for_handoff,
+                        // An interest-only bill that went down gave its money to the principal of a later bill.
+                        // The loan's own principal doesn't have it yet, so it comes off here.
+                        (cls.amort_ledger_principal_for_handoff - future_prepaid_int).max(0),
                         billed_unpaid_int,
                         stub_only,
                         Some(last_charged_due.to_iso()),
@@ -766,6 +775,20 @@ pub(super) fn build_closing_handoff(
             }
         }
     };
+
+    // What interest-only bills gave back is off the principal handed over, so the unpaid bills can't list it either (#270).
+    if ctx.input.billing_model == BillingModel::Amortized
+        && !cls.is_paid_in_full
+        && amort.amort_io_overpaid_credit_final > 0
+    {
+        let mut budget = closing_principal.saturating_add(*state.set_aside_cents).max(0);
+        for ub in closing_unpaid_bills.iter_mut() {
+            if let Some(p) = ub.remaining_principal_cents.as_mut() {
+                *p = (*p).min(budget);
+                budget -= *p;
+            }
+        }
+    }
 
     let closing_io_left = if cls.is_paid_in_full {
         0u32

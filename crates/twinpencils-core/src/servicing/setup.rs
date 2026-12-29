@@ -17,7 +17,7 @@ use crate::rounding::round_rational;
 use crate::tila::{
     generate_tila_disclosure_dated_multi_advance, TilaDisclosure, TilaPaymentRow,
 };
-use crate::{checked_add_i64, i128_to_i64_checked, MAX_MONETARY_CENTS};
+use crate::{checked_add_i64, checked_sub_i64, i128_to_i64_checked, MAX_MONETARY_CENTS};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(super) struct ForwardCashRefund<'a> {
@@ -290,8 +290,10 @@ impl<'a> LoanSetup<'a> {
             opening_deferred_int: init.opening_deferred_int,
             opening_charged_through: init.opening_charged_through,
             reclass_paid_ahead: init.reclass_paid_ahead,
+            taken_off_due_bills: false,
             last_bill_asked_on: None,
             last_due_changes: Vec::new(),
+            asked_when_paid: Vec::new(),
             bills_reopened: false,
             rebuilt_on: None,
             interest_charged_to: init.interest_charged_to,
@@ -300,6 +302,7 @@ impl<'a> LoanSetup<'a> {
             bill_gap_credits: init.bill_gap_credits,
             late_fee_credits: init.late_fee_credits,
             opening_prepaid_periods: init.opening_prepaid_periods,
+            paid_month_cut: None,
         }
     }
 }
@@ -423,6 +426,7 @@ pub(super) fn prepare_loan<'a>(
     input: &'a ServicingLoanInput,
     skip_projection: bool,
     post_snapshot_dep_start: Option<usize>,
+    paid_ahead_then: Option<(&ServicingLoanInput, i64)>,
 ) -> Result<(LoanSetup<'a>, ScheduleStateInit, RunState), String> {
     let start = Ymd::parse(&input.start_date)
         .ok_or_else(|| format!("Invalid startDate: {}", input.start_date))?;
@@ -2798,10 +2802,72 @@ pub(super) fn prepare_loan<'a>(
     }
     bal_mods.sort_by_key(|(d, _)| *d);
 
+    let mut opening_prepaid_periods: Vec<PrepaidPeriodTuple> = opening_parsed
+        .as_ref()
+        .map(|po| {
+            po.op
+                .prepaid_future_periods
+                .iter()
+                .filter_map(|pp| {
+                    let ps = Ymd::parse(&pp.period_start)?;
+                    let dd = Ymd::parse(&pp.due_date)?;
+                    Some((ps, dd, pp.opening_balance_cents, pp.paid_interest_cents))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    // A month that was paid in full before the hand-over takes its interest at the new rate and on the new balance too; the rest
+    // of that payment went to principal.
+    if let Some((then, _)) = paid_ahead_then.filter(|_| !opening_prepaid_periods.is_empty()) {
+        let rates_then = build_effective_rate_timeline(then, base_rate_m, as_known_on, &clamp_rate_m)?;
+        let mut moves: Vec<DatedCents> = bal_mods.iter().copied().filter(|&(d, _)| d >= schedule_start).collect();
+        moves.extend(set_aside_events.iter().map(|e| (e.eff, -e.principal_cents)));
+        moves.extend(forgive_events.iter().map(|e| (e.0, -e.2)));
+        moves.retain(|&(d, _)| d <= snapshot);
+        moves.sort_by_key(|&(d, _)| d);
+        let mut left = initial_balance;
+        for (_, amount) in &mut moves {
+            *amount = (*amount).max(-left);
+            left = checked_add_i64(left, *amount, "openingPrepaidMoves")?;
+        }
+        let mut shift = 0i64;
+        for (ps, dd, balance, paid_interest) in &mut opening_prepaid_periods {
+            let interest = |principal: i64, moved: Vec<DatedCents>, base: i64, rates: &[(Ymd, i64)]| {
+                CutMonth { from: *ps, so_far: 0, balance: principal, moved }.interest(*dd, |cents, from, to| {
+                    crate::dsi::accrue_across_rates_and_anchors(
+                        cents, from, to, base, rates, input.convention, input.rounding_mode,
+                        effective_anchor_opt, &anchor_schedule, ppy_u32, None, None,
+                    )
+                    .map(|(interest, _)| interest)
+                })
+            };
+            let before = interest(*balance, Vec::new(), rates_then.base_rate_m, &rates_then.effective_schedule)?;
+            *balance = checked_sub_i64(*balance, shift, "openingPrepaidBalance")?.max(0);
+            let now = interest(*balance, moves.clone(), effective_base_rate_m, &rate_overrides_m)?;
+            if *paid_interest == before && now != before {
+                *paid_interest = now;
+                shift = checked_add_i64(
+                    shift,
+                    checked_sub_i64(before, now, "openingPrepaidInterest")?,
+                    "openingPrepaidInterest",
+                )?;
+            }
+        }
+        initial_balance = checked_sub_i64(initial_balance, shift, "openingPrepaidInterest")?.max(0);
+        bill_build_start_balance =
+            checked_sub_i64(bill_build_start_balance, shift, "openingPrepaidInterest")?.max(0);
+    }
+
     // 1. Build scheduled bills (Issue #23: never bill more than agreed payment; carry excess interest forward)
     let mut current_pmt = initial_pmt;
     let mut current_rate_m = effective_base_rate_m;
     let mut balance = bill_build_start_balance;
+    // Interest-only bills are counted on the principal that is owed, the bills after them on the plan's balance.
+    let plan_over_principal = if input.billing_model == BillingModel::Amortized && opening_parsed.is_some() {
+        checked_sub_i64(bill_build_start_balance, initial_balance, "planOverPrincipal")?
+    } else {
+        0
+    };
     let mut prev_due = if let Some(po) = &opening_parsed {
         if input.billing_model != BillingModel::DailySimpleInterest {
             opening_charged_through
@@ -2947,8 +3013,14 @@ pub(super) fn prepare_loan<'a>(
             ));
         }
 
-        let opening_before_mod = balance;
+        let io_gap = if (idx.saturating_sub(onboarding_unpaid_count) as u32) < active_io_periods && period < total_terms {
+            plan_over_principal.min(balance)
+        } else {
+            0
+        };
+        let mut opening_before_mod = checked_sub_i64(balance, io_gap, "openingBalanceCents")?.max(0);
         let mut mod_delta = 0i64;
+        let mut mod_in_paid_month = false;
         let mut period_mods: Vec<(Ymd, i64)> = Vec::new();
         // #145 Small #2: A balance advance dated on a due date counts from the next bill onward (not the bill due that day).
         while mod_idx < bal_mods.len()
@@ -2958,6 +3030,12 @@ pub(super) fn prepare_loan<'a>(
             let (md, amt) = bal_mods[mod_idx];
             mod_idx += 1;
             if md <= snapshot {
+                if input.billing_model == BillingModel::Amortized && md < period_start {
+                    // A month that was paid before the hand-over: this bill's month opens with the new balance.
+                    opening_before_mod = checked_add_i64(opening_before_mod, amt, "openingBalanceCents")?.max(0);
+                    mod_in_paid_month = true;
+                    continue;
+                }
                 mod_delta = checked_add_i64(mod_delta, amt, "balanceModCents")?;
                 period_mods.push((md, amt));
             }
@@ -3299,7 +3377,12 @@ pub(super) fn prepare_loan<'a>(
         }
         bill_period_accrued_by_due_init.insert(due, period_accrued);
 
-        let adjusted_balance = checked_add_i64(opening_before_mod, mod_delta, "openingBalanceCents")?.max(0);
+        let adjusted_balance = checked_add_i64(
+            checked_add_i64(opening_before_mod, io_gap, "openingBalanceCents")?,
+            mod_delta,
+            "openingBalanceCents",
+        )?
+        .max(0);
         if adjusted_balance > MAX_MONETARY_CENTS {
             return Err(format!("Adjusted principal balance exceeds {}", MAX_MONETARY_CENTS));
         }
@@ -3376,7 +3459,7 @@ pub(super) fn prepare_loan<'a>(
         let rate_moved = new_rate_m != current_rate_m && !rate_waits;
         // Mid-period balance advances auto-recalculate immediately when no contractPaymentCents is set (#105).
         // Advances dated on a due date roll into the next bill (#145 Small #2).
-        let recalc_mod_now = mod_delta != 0 && input.contract_payment_cents.is_none();
+        let recalc_mod_now = (mod_delta != 0 || mod_in_paid_month) && input.contract_payment_cents.is_none();
         let mut scra_interest_reduction = 0i64;
         if rate_moved || recalc_mod_now {
             if rate_moved && rate_rule == RateChangePaymentRule::ReduceByInterestSaved {
@@ -3704,7 +3787,7 @@ pub(super) fn prepare_loan<'a>(
             paid_principal_cents: 0,
             total_paid_cents: 0,
             remaining_due_cents: total_due,
-            closing_balance_cents: closing,
+            closing_balance_cents: checked_sub_i64(closing, io_gap, "closingBalanceCents")?.max(0),
             status: "UPCOMING".into(),
             days_past_due: 0,
             split_payment: false,
@@ -3732,6 +3815,18 @@ pub(super) fn prepare_loan<'a>(
             b.total_paid_cents += spent;
             b.remaining_due_cents = (b.remaining_due_cents - spent).max(0);
             pa_rem -= spent;
+        }
+        if let Some((_, principal_then)) = paid_ahead_then {
+            let principal_now: i64 = bills
+                .iter()
+                .skip(onboarding_unpaid_count)
+                .map(|b| b.paid_principal_cents)
+                .fold(0i64, i64::saturating_add);
+            initial_balance = checked_sub_i64(
+                initial_balance,
+                checked_sub_i64(principal_now, principal_then, "openingPaidAheadSplit")?,
+                "openingPaidAheadSplit",
+            )?;
         }
     }
 
@@ -4127,20 +4222,7 @@ pub(super) fn prepare_loan<'a>(
         let pre = po.op.current_period_pre_split_interest_cents?;
         Some((sd, pre, po.op.current_period_stub_principal_cents))
     });
-    sched_init.opening_prepaid_periods = opening_parsed
-        .as_ref()
-        .map(|po| {
-            po.op
-                .prepaid_future_periods
-                .iter()
-                .filter_map(|pp| {
-                    let ps = Ymd::parse(&pp.period_start)?;
-                    let dd = Ymd::parse(&pp.due_date)?;
-                    Some((ps, dd, pp.opening_balance_cents, pp.paid_interest_cents))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    sched_init.opening_prepaid_periods = opening_prepaid_periods;
 
     let mut total_refunded_cents = 0i64;
     let mut total_overpayment_cents = 0i64;

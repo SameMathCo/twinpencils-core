@@ -1880,6 +1880,44 @@ pub struct ServicingPortfolioReport {
 }
 
 impl ServicingChange {
+    pub(crate) fn effective_date(&self) -> &str {
+        match self {
+            ServicingChange::Skip { effective_date, .. }
+            | ServicingChange::DueDate { effective_date, .. }
+            | ServicingChange::Payment { effective_date, .. }
+            | ServicingChange::Rate { effective_date, .. }
+            | ServicingChange::Term { effective_date, .. }
+            | ServicingChange::AccrualSuspend { effective_date, .. }
+            | ServicingChange::AccrualResume { effective_date, .. }
+            | ServicingChange::Forgive { effective_date, .. }
+            | ServicingChange::ReAge { effective_date, .. }
+            | ServicingChange::Cancel { effective_date, .. }
+            | ServicingChange::AddToPrincipal { effective_date, .. }
+            | ServicingChange::SetAside { effective_date, .. }
+            | ServicingChange::Modify { effective_date, .. }
+            | ServicingChange::Frequency { effective_date, .. } => effective_date,
+        }
+    }
+
+    pub(crate) fn entered_date(&self) -> &Option<String> {
+        match self {
+            ServicingChange::Skip { entered_date, .. }
+            | ServicingChange::DueDate { entered_date, .. }
+            | ServicingChange::Payment { entered_date, .. }
+            | ServicingChange::Rate { entered_date, .. }
+            | ServicingChange::Term { entered_date, .. }
+            | ServicingChange::AccrualSuspend { entered_date, .. }
+            | ServicingChange::AccrualResume { entered_date, .. }
+            | ServicingChange::Forgive { entered_date, .. }
+            | ServicingChange::ReAge { entered_date, .. }
+            | ServicingChange::Cancel { entered_date, .. }
+            | ServicingChange::AddToPrincipal { entered_date, .. }
+            | ServicingChange::SetAside { entered_date, .. }
+            | ServicingChange::Modify { entered_date, .. }
+            | ServicingChange::Frequency { entered_date, .. } => entered_date,
+        }
+    }
+
     pub(crate) fn id(&self) -> &str {
         match self {
             ServicingChange::Skip { id, .. }

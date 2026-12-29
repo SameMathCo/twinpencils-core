@@ -47,6 +47,41 @@ pub(crate) fn evaluate_servicing_loan_post_snapshot_replay(
     evaluate_servicing_loan_inner(input, false, None, None, post_snapshot_dep_start)
 }
 
+/// The loan as it was handed over: without the changes, rate overrides, and balance modifications
+/// after `opening.asOf`. Only for an `AMORTIZED` loan with money paid ahead; `None` when nothing has changed since.
+fn as_handed_over(input: &ServicingLoanInput) -> Option<ServicingLoanInput> {
+    let op = input.opening.as_ref()?;
+    let as_of = Ymd::parse(&op.as_of)?;
+    let since = |day: &str| Ymd::parse(day).is_some_and(|d| d > as_of);
+    if input.billing_model != BillingModel::Amortized
+        || (op.paid_ahead_cents <= 0 && op.prepaid_future_periods.is_empty())
+        || !(input.changes.iter().any(|c| since(c.effective_date()))
+            || input.rate_overrides.iter().any(|ro| since(&ro.effective_date))
+            || input.balance_modifications.iter().any(|m| since(&m.effective_date)))
+    {
+        return None;
+    }
+    let mut handed_over = input.clone();
+    handed_over.snapshot_date = op.as_of.clone();
+    handed_over.changes.retain(|c| !since(c.effective_date()));
+    handed_over.rate_overrides.retain(|ro| !since(&ro.effective_date));
+    handed_over.balance_modifications.retain(|m| !since(&m.effective_date));
+    handed_over.deposits.clear();
+    Some(handed_over)
+}
+
+/// How much of `opening.paidAheadCents` pays principal on the bills of this input.
+#[inline(never)]
+fn principal_paid_ahead(input: &ServicingLoanInput) -> Result<i64, String> {
+    let (setup, _, run) = prepare_loan(input, true, None, None)?;
+    Ok(run
+        .bills
+        .iter()
+        .skip(setup.onboarding_unpaid_count)
+        .map(|b| b.paid_principal_cents)
+        .fold(0i64, i64::saturating_add))
+}
+
 pub(super) fn evaluate_servicing_loan_inner(
     input: &ServicingLoanInput,
     skip_projection: bool,
@@ -61,7 +96,15 @@ pub(super) fn evaluate_servicing_loan_inner(
     }
     let merged_input = with_pending_changes(input);
     let input: &ServicingLoanInput = &merged_input;
-    let (setup, sched_init, mut run) = prepare_loan(input, skip_projection, post_snapshot_dep_start)?;
+    // `AMORTIZED`: money paid ahead was split into interest and principal on the terms of the hand-over. A rate, a due date, a
+    // skip, or an advance since then splits it differently, so the principal has to move by the difference.
+    let handed_over = as_handed_over(input);
+    let paid_ahead_then = match &handed_over {
+        Some(then) => Some((then, principal_paid_ahead(then)?)),
+        None => None,
+    };
+    let (setup, sched_init, mut run) =
+        prepare_loan(input, skip_projection, post_snapshot_dep_start, paid_ahead_then)?;
     let wants_section = |sec: ServicingReportSection| -> bool { wants_report_section(input, sec) };
     let mut payoff_out = payoff_out;
 
@@ -192,7 +235,14 @@ pub(super) fn evaluate_servicing_loan_inner(
                 .last_due_changes
                 .iter()
                 .map(|&(_, prin, moved)| prin + moved)
-                .sum(),
+                .fold(0i64, i64::saturating_add)
+                .saturating_add(
+                    sched
+                        .asked_when_paid
+                        .iter()
+                        .map(|&(_, prin)| prin)
+                        .fold(0i64, i64::saturating_add),
+                ),
         };
 
         let mut pl_mut = PostLoopMut {
