@@ -88,3 +88,5 @@ jobs:
           node scripts/stage-npm-packages.mjs --wasm-dir dist/wasm-pkg-out
           SEED="$(date -u +%Y%m%d)" N=20 TWINPENCILS_PKG="${PWD}/packages/twinpencils-core/index.mjs" \
             node --test scripts/ci/laws-on-every-event.test.mjs
+          SEED="$(date -u +%Y%m%d)" N=100 TWINPENCILS_PKG="${PWD}/packages/twinpencils-core/index.mjs" \
+            node --test scripts/ci/fuzz-irregular-laws.test.mjs

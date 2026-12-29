@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "twinpencils-core"
-version = "0.25.0"
+version = "0.26.0"
 description = "Zero-dependency Python ctypes bindings for the hardened TwinPencils Core C ABI (in-repo, unpublished)."
 readme = "README.md"
 license = { text = "Apache-2.0" }

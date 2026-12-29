@@ -41,7 +41,7 @@ func TestMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CoreVersion error: %v", err)
 	}
-	if !strings.Contains(ver, "twinpencils-core 0.25.0") || !strings.Contains(ver, "Rust/FFI") {
+	if !strings.Contains(ver, "twinpencils-core 0.26.0") || !strings.Contains(ver, "Rust/FFI") {
 		t.Fatalf("unexpected CoreVersion: %q", ver)
 	}
 }

@@ -53,7 +53,8 @@ Options:
   --work-dir <path>            Working directory for staged/live artifacts (default: temp dir)
   --skip-crates                Skip crates.io publish/yank steps
   --skip-npm                   Skip npm publish/deprecate steps
-  --oidc-npm                   Approve release.yml OIDC deployment for npm --provenance (falls back to local npm publish if Trusted Publisher is not configured)
+  --oidc-npm                   Approve release.yml OIDC deployment for npm --provenance (fails if missing unless --allow-local-npm-fallback is set)
+  --allow-local-npm-fallback   Permit local npm publish fallback when --oidc-npm did not publish with provenance
   --skip-github-release        Skip GitHub Release creation/upload
   --skip-nightly-check         Allow releasing even if the latest nightly-formal.yml run on main is red (use when the release fixes it)
   --skip-main-ci-wait          Push the release tag immediately after merge instead of waiting for main ci-verify.yml
@@ -87,6 +88,7 @@ function parseArgs(argv) {
     skipCrates: false,
     skipNpm: false,
     oidcNpm: false,
+    allowLocalNpmFallback: false,
     skipGithubRelease: false,
     skipNightlyCheck: false,
     skipMainCiWait: false,
@@ -161,6 +163,9 @@ function parseArgs(argv) {
         break;
       case '--oidc-npm':
         opts.oidcNpm = true;
+        break;
+      case '--allow-local-npm-fallback':
+        opts.allowLocalNpmFallback = true;
         break;
       case '--skip-github-release':
         opts.skipGithubRelease = true;
@@ -646,6 +651,43 @@ function waitForReleaseWorkflowAndOidc(opts, tag, mainSha, ciTgzPath, workDir, n
   throw new Error(`Timed out waiting for release.yml run ${runId} verification gates; refusing to publish unverified artifacts.`);
 }
 
+function isValidNpmAttestationsPayload(distAttRaw, apiBodyRaw) {
+  let distOk = false;
+  try {
+    const d = typeof distAttRaw === 'string' ? JSON.parse(distAttRaw) : distAttRaw;
+    distOk = Boolean(d && typeof d === 'object' && Object.keys(d).length > 0);
+  } catch {
+    distOk = false;
+  }
+  if (!distOk) return false;
+  try {
+    const a = typeof apiBodyRaw === 'string' ? JSON.parse(apiBodyRaw) : apiBodyRaw;
+    return Boolean(a && Array.isArray(a.attestations) && a.attestations.length > 0);
+  } catch {
+    return false;
+  }
+}
+
+function verifyNpmProvenance(pkg, version, npmCache, maxAttempts = 12, delayMs = 5000) {
+  const encoded = `${encodeURIComponent(pkg)}@${version}`;
+  const url = `https://registry.npmjs.org/-/npm/v1/attestations/${encoded}`;
+  for (let i = 0; i < maxAttempts; i += 1) {
+    const distRes = run(
+      'npm',
+      ['view', `${pkg}@${version}`, 'dist.attestations', '--json', '--cache', npmCache],
+      { allowFail: true },
+    );
+    const apiRes = run('curl', ['-fsS', url], { allowFail: true });
+    if (distRes.ok && apiRes.ok && isValidNpmAttestationsPayload(distRes.stdout, apiRes.stdout)) {
+      return true;
+    }
+    sleepMs(delayMs);
+  }
+  throw new Error(
+    `Missing npm OIDC provenance attestation for ${pkg}@${version}: dist.attestations or ${url} did not return a non-empty attestation payload.`,
+  );
+}
+
 function runSelfTest() {
   const pkg = JSON.parse(
     fs.readFileSync(path.join(REPO_ROOT, 'packages', 'twinpencils-core', 'package.json'), 'utf8'),
@@ -657,12 +699,19 @@ function runSelfTest() {
     '--supersede', '0.1.2',
     '--close-issues', '20,21',
     '--oidc-npm',
+    '--allow-local-npm-fallback',
     '--skip-nightly-check',
     '--skip-main-ci-wait',
     '--dry-run',
   ]);
-  if (!parsed.dryRun || parsed.execute || !parsed.oidcNpm || !parsed.skipNightlyCheck || !parsed.skipMainCiWait || parsed.closeIssues.length !== 2) {
+  if (!parsed.dryRun || parsed.execute || !parsed.oidcNpm || !parsed.allowLocalNpmFallback || !parsed.skipNightlyCheck || !parsed.skipMainCiWait || parsed.closeIssues.length !== 2) {
     throw new Error('Self-test failed: parseArgs produced unexpected result');
+  }
+  if (!isValidNpmAttestationsPayload('{"url":"https://registry.npmjs.org/-/npm/v1/attestations/x"}', '{"attestations":[{"predicateType":"slsa"}]}')) {
+    throw new Error('Self-test failed: valid npm attestations payload rejected');
+  }
+  if (isValidNpmAttestationsPayload('', '{"attestations":[{}]}') || isValidNpmAttestationsPayload('{"url":"x"}', '{"attestations":[]}') || isValidNpmAttestationsPayload('{}', '{"attestations":[{}]}')) {
+    throw new Error('Self-test failed: invalid npm attestations payload accepted');
   }
   let threw = false;
   try {
@@ -901,8 +950,12 @@ function main() {
     );
     if (alreadyOnNpm.ok && alreadyOnNpm.stdout === opts.version) {
       console.log(`  @samemathco/twinpencils-core@${opts.version} already published on npm${usedOidc ? ' (via OIDC --provenance)' : ''}; skipping.`);
+    } else if (opts.oidcNpm && !opts.allowLocalNpmFallback) {
+      throw new Error(
+        `OIDC publish in release.yml did not publish @samemathco/twinpencils-core@${opts.version} with --provenance. Fix the release.yml OIDC job (run ${rel.releaseRunId}) or pass --allow-local-npm-fallback to publish without provenance.`,
+      );
     } else {
-      console.warn(`  WARN: OIDC publish did not publish @samemathco/twinpencils-core@${opts.version} (e.g. Trusted Publisher not yet configured). Publishing verified CI tarball ${effectiveTgzPath} (run ${npmRunId}).`);
+      console.warn(`  WARN: OIDC publish did not publish @samemathco/twinpencils-core@${opts.version}. Publishing verified CI tarball ${effectiveTgzPath} (run ${npmRunId}) because --allow-local-npm-fallback was set.`);
       run('npm', ['publish', effectiveTgzPath, '--access', 'public', '--cache', npmCacheDir], {
         capture: false,
       });
@@ -939,6 +992,10 @@ function main() {
   const liveNpmSha = sha256File(liveCorePath);
   if (expectedNpmSha && liveNpmSha !== expectedNpmSha) {
     throw new Error(`CRITICAL MISMATCH: live npm SHA-256 (${liveNpmSha}) != CI artifact SHA-256 from run ${npmRunId} (${expectedNpmSha})`);
+  }
+  if (usedOidc) {
+    verifyNpmProvenance('@samemathco/twinpencils-core', opts.version, npmCacheDir);
+    console.log(`  Verified live npm OIDC provenance attestation for @samemathco/twinpencils-core@${opts.version}.`);
   }
   checksumEntries.push(`${liveNpmSha}  ${path.basename(liveCorePath)}`);
   checksumEntries.push(`${sha256File(liveSpecsPath)}  ${path.basename(liveSpecsPath)}`);

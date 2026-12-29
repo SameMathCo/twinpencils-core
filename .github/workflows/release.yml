@@ -295,11 +295,12 @@ jobs:
 
       - name: Publish Rust crates in dependency order (crates.io OIDC Trusted Publishing)
         if: needs.check-registry-state.outputs.crates_published != 'true'
+        continue-on-error: true
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1
         id: crates-auth
 
       - name: Upload crates to crates.io (idempotent)
-        if: needs.check-registry-state.outputs.crates_published != 'true'
+        if: needs.check-registry-state.outputs.crates_published != 'true' && steps.crates-auth.outputs.token != ''
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates-auth.outputs.token }}
         run: |
@@ -326,6 +327,21 @@ jobs:
           else
             npm publish dist/tarballs/samemathco-twinpencils-core-*.tgz --access public --provenance
           fi
+          ATT_OK="false"
+          for _ in $(seq 1 12); do
+            DIST_ATT="$(npm view "@samemathco/twinpencils-core@${VER}" dist.attestations --json 2>/dev/null || true)"
+            API_BODY="$(curl -fsS "https://registry.npmjs.org/-/npm/v1/attestations/@samemathco%2ftwinpencils-core@${VER}" 2>/dev/null || true)"
+            if [ -n "$DIST_ATT" ] && [ "$DIST_ATT" != "null" ] && [ "$DIST_ATT" != "{}" ] && echo "$API_BODY" | grep -q '"attestations"'; then
+              echo "Verified npm OIDC provenance attestation for @samemathco/twinpencils-core@${VER}."
+              ATT_OK="true"
+              break
+            fi
+            sleep 5
+          done
+          if [ "$ATT_OK" != "true" ]; then
+            echo "::error::Missing npm dist.attestations for @samemathco/twinpencils-core@${VER}"
+            exit 1
+          fi
 
       - name: Download live registry artifacts, smoke-test, and attach checksums to GitHub Release
         env:
@@ -334,14 +350,24 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           VER="${TAG#v}"
           mkdir -p dist/live-verify/npm-unpacked
-          curl -fsSL "https://static.crates.io/crates/twinpencils-core/twinpencils-core-${VER}.crate" -o "dist/live-verify/twinpencils-core-${VER}.crate"
-          curl -fsSL "https://static.crates.io/crates/twinpencils-wasm/twinpencils-wasm-${VER}.crate" -o "dist/live-verify/twinpencils-wasm-${VER}.crate"
-          curl -fsSL "https://static.crates.io/crates/twinpencils-cli/twinpencils-cli-${VER}.crate" -o "dist/live-verify/twinpencils-cli-${VER}.crate"
+          for CRATE in twinpencils-core twinpencils-wasm twinpencils-cli; do
+            if curl -fsSI "https://static.crates.io/crates/${CRATE}/${CRATE}-${VER}.crate" >/dev/null 2>&1; then
+              curl -fsSL "https://static.crates.io/crates/${CRATE}/${CRATE}-${VER}.crate" -o "dist/live-verify/${CRATE}-${VER}.crate"
+            else
+              echo "Note: ${CRATE}@${VER} not yet live on crates.io (crates.io OIDC not configured); skipping crate download in release.yml."
+            fi
+          done
           NPM_URL="$(npm view "@samemathco/twinpencils-core@${VER}" dist.tarball)"
+          DIST_ATT="$(npm view "@samemathco/twinpencils-core@${VER}" dist.attestations --json 2>/dev/null || true)"
+          if [ -z "$DIST_ATT" ] || [ "$DIST_ATT" = "null" ] || [ "$DIST_ATT" = "{}" ]; then
+            echo "::error::dist.attestations missing for @samemathco/twinpencils-core@${VER}"
+            exit 1
+          fi
+          curl -fsSL "https://registry.npmjs.org/-/npm/v1/attestations/@samemathco%2ftwinpencils-core@${VER}" | grep -q '"attestations"'
           curl -fsSL "$NPM_URL" -o "dist/live-verify/samemathco-twinpencils-core-${VER}.tgz"
           tar -xzf "dist/live-verify/samemathco-twinpencils-core-${VER}.tgz" --strip-components=1 -C dist/live-verify/npm-unpacked
           node scripts/ci/test-js-runtime-modes.mjs --npm-core dist/live-verify/npm-unpacked
-          (cd dist/live-verify && shasum -a 256 *.crate *.tgz > "release-${TAG}-tarballs.sha256")
+          (cd dist/live-verify && shasum -a 256 *.crate *.tgz 2>/dev/null || shasum -a 256 *.tgz) > "dist/live-verify/release-${TAG}-tarballs.sha256"
           cat "dist/live-verify/release-${TAG}-tarballs.sha256"
           gh release view "${TAG}" >/dev/null 2>&1 || gh release create "${TAG}" --title "${TAG}" --generate-notes
           gh release upload "${TAG}" "dist/live-verify/release-${TAG}-tarballs.sha256" --clobber

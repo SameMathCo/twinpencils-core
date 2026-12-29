@@ -952,20 +952,15 @@ pub(super) fn classify_bills_and_payoff(
                     .fold(0i64, i64::saturating_add);
                 let prin_sa = remaining_principal.saturating_add(*state.set_aside_cents);
                 let io_reclass = amort.amort_io_overpaid_credit_final;
-                let post_mat_bal_mods: i64 = ctx
-                    .bal_mods_as_of_snapshot
-                    .iter()
-                    .filter(|&&(d, _)| d > last_due && d <= ctx.snapshot)
-                    .map(|&(_, a)| a)
-                    .fold(0i64, i64::saturating_add)
-                    .max(0);
                 let sum_unpaid_bill_total: i64 = state
                     .bills
                     .iter()
                     .map(|b| b.remaining_due_cents)
                     .fold(0i64, i64::saturating_add);
                 let mat_payoff_ex_fees = (payoff_quote_cents - unpaid_fees_now).max(0);
-                let extra_prin = (prin_sa - post_mat_bal_mods - io_reclass - sum_open_prin)
+                // #319 Point 5: post-maturity advances are billed onto the final maturity bill just
+                // like DSI, MOB, and post-handoff AMORTIZED.
+                let extra_prin = (prin_sa - io_reclass - sum_open_prin)
                     .max(0)
                     .min((mat_payoff_ex_fees - sum_unpaid_bill_total).max(0));
                 if extra_prin > 0 {
@@ -1311,6 +1306,15 @@ pub(super) fn build_forecast_and_summary(
                 vec!["FEES", "INTEREST", "PRINCIPAL"]
             };
             let proj_fees_first = proj_buckets.first() == Some(&"FEES");
+            let proj_fees_before_prin = proj_buckets
+                .iter()
+                .position(|&b| b == "FEES")
+                .is_some_and(|fp| {
+                    proj_buckets
+                        .iter()
+                        .position(|&b| b == "PRINCIPAL")
+                        .is_none_or(|pp| fp < pp)
+                });
             let proj_has_fees = proj_buckets.contains(&"FEES");
             let proj_has_int = proj_buckets.contains(&"INTEREST");
             let mut proj_cursor = if ctx.input.billing_model == BillingModel::MonthlyOnBalance {
@@ -1419,6 +1423,12 @@ pub(super) fn build_forecast_and_summary(
                 for &bucket in &proj_buckets {
                     match bucket {
                         "FEES" => {
+                            if !proj_fees_first && proj_fees_before_prin {
+                                let pf_d = rem.min(*p_dated_fees);
+                                rem -= pf_d;
+                                *p_dated_fees -= pf_d;
+                                pf_dated += pf_d;
+                            }
                             let pf = rem.min(b_f_rem);
                             rem -= pf;
                             b_f_rem -= pf;
@@ -1484,7 +1494,7 @@ pub(super) fn build_forecast_and_summary(
                     rem -= ex;
                     *p_prin -= ex;
                 }
-                if !proj_fees_first && rem > 0 && proj_has_fees {
+                if !proj_fees_first && !proj_fees_before_prin && rem > 0 && proj_has_fees {
                     let pf2 = rem.min(*p_dated_fees);
                     *p_dated_fees -= pf2;
                 }
@@ -1694,7 +1704,12 @@ pub(super) fn build_forecast_and_summary(
                 }
             }
             // A past-due payment applied on `snapshot` terminates the current PER_PAYMENT DSI stretch (#108).
-            let mut proj_dsi_carry = if due_paid && pay_now_initial > 0 {
+            // Under KEEP_FRACTION, retain the fractional cent while unpaid interest remains.
+            let mut proj_dsi_carry = if due_paid
+                && pay_now_initial > 0
+                && (ctx.input.interest_rounding_rule != DsiInterestRoundingRule::KeepFraction
+                    || proj_int <= 0)
+            {
                 None
             } else {
                 dsi.dsi_closing_carry
@@ -1918,8 +1933,33 @@ pub(super) fn build_forecast_and_summary(
                         0
                     } else {
                         let forced_by_days = ctx.mob_forced_by_days.contains(&state.bills[bill_idx].bill_no);
+                        let has_open_mob_deltas = i == 0
+                            && ctx.opening_parsed.as_ref().is_some_and(|po| {
+                                if po.op.current_period_split_deltas.is_empty() {
+                                    return false;
+                                }
+                                let anchor = ctx
+                                    .opening_charged_through
+                                    .or(po.current_period_start)
+                                    .unwrap_or(ctx.schedule_start);
+                                if proj_cursor != anchor
+                                    || ctx.rate_timeline.has_suspension_in(anchor, po.as_of)
+                                    || ctx
+                                        .rate_overrides_m
+                                        .iter()
+                                        .any(|&(rd, _)| rd > anchor && rd <= po.as_of)
+                                {
+                                    return false;
+                                }
+                                po.op.current_period_split_deltas.iter().any(|item| {
+                                    Ymd::parse(&item.date).is_some_and(|d| {
+                                        d > anchor && d <= po.as_of && item.delta_cents != 0
+                                    })
+                                })
+                            });
                         let mob_i0_mods: Vec<(Ymd, i64)> = if i == 0 && ctx.snapshot > proj_cursor && ctx.snapshot < due_d {
-                            let mut v: Vec<(Ymd, i64)> = ctx.principal_moves
+                            let mut v: Vec<(Ymd, i64)> = ctx
+                                .principal_moves
                                 .iter()
                                 .copied()
                                 .filter(|&(d, a)| a != 0 && d > proj_cursor && d <= ctx.snapshot)
@@ -1944,7 +1984,7 @@ pub(super) fn build_forecast_and_summary(
                         } else {
                             Vec::new()
                         };
-                        let open_mob_split_proj = if i == 0 {
+                        let open_mob_split_proj = if i == 0 && !has_open_mob_deltas {
                             ctx.opening_parsed.as_ref().and_then(|po| {
                                 let sd = Ymd::parse(po.op.current_period_split_date.as_deref()?)?;
                                 let pre_int = po.op.current_period_pre_split_interest_cents?;
@@ -2026,10 +2066,13 @@ pub(super) fn build_forecast_and_summary(
                             None,
                         )?;
                         // No payment on a skipped due date: the exact fraction runs on to the next bill (#123).
+                        // Under KEEP_FRACTION, carry the exact fraction on regular bills too until unpaid interest clears.
                         if matches!(
                             skip,
                             Some(SkipInterestRule::NextPayments | SkipInterestRule::NextBill)
-                        ) {
+                        ) || (ctx.input.interest_rounding_rule == DsiInterestRoundingRule::KeepFraction
+                            && !matches!(skip, Some(SkipInterestRule::Waived | SkipInterestRule::AtEnd)))
+                        {
                             proj_dsi_carry = carry_out;
                         } else if matches!(skip, Some(SkipInterestRule::Waived | SkipInterestRule::AtEnd)) {
                             proj_dsi_carry = None;
@@ -2193,6 +2236,12 @@ pub(super) fn build_forecast_and_summary(
                     }
                     let p_before = proj_prin;
                     pay(eff_pmt_c, &mut proj_fees, &mut proj_int, &mut proj_prin, &mut proj_set_aside, &mut proj_end);
+                    if ctx.input.interest_rounding_rule == DsiInterestRoundingRule::KeepFraction
+                        && eff_pmt_c > 0
+                        && proj_int <= 0
+                    {
+                        proj_dsi_carry = None;
+                    }
                     if mob_due_date_proj {
                         let p_paid = p_before - proj_prin;
                         proj_open_billed = (proj_open_billed - p_paid).max(0).min(proj_prin);

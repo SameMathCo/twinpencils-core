@@ -11,7 +11,8 @@ use crate::calendar::{
 };
 use crate::date::{days_in_month, Ymd};
 use crate::dsi::{
-    accrue_across_rates_exact, AccrualStretchLine, DsiExactCarry, WithinBillingPeriodAccrual,
+    accrue_across_rates_exact, accrue_within_billing_period, AccrualStretchLine, DsiExactCarry,
+    DsiInterestRoundingRule, WithinBillingPeriodAccrual,
 };
 use crate::rounding::round_rational;
 use crate::tila::{
@@ -168,6 +169,7 @@ pub(super) struct LoanSetup<'a> {
     pub(super) effective_first_anchor: u8,
     pub(super) effective_anchor_opt: Option<u8>,
     pub(super) use_anchor_for_conv: bool,
+    pub(super) use_real_dates_solver: bool,
     pub(super) mob_period_by_days_sched: bool,
     pub(super) mob_extra_by_days_sched: bool,
     pub(super) active_io_periods: u32,
@@ -231,6 +233,7 @@ impl<'a> LoanSetup<'a> {
             effective_first_anchor: self.effective_first_anchor,
             effective_anchor_opt: self.effective_anchor_opt,
             use_anchor_for_conv: self.use_anchor_for_conv,
+            use_real_dates_solver: self.use_real_dates_solver,
             balloon_cents: self.balloon_cents,
             mob_period_by_days_sched: self.mob_period_by_days_sched,
             mob_extra_by_days_sched: self.mob_extra_by_days_sched,
@@ -303,7 +306,8 @@ impl<'a> LoanSetup<'a> {
             late_fee_credits: init.late_fee_credits,
             opening_prepaid_periods: init.opening_prepaid_periods,
             paid_month_cut: None,
-            recalc_bal_cap_before_payments: None,
+            recalc_day: None,
+            modify_keep_day: None,
         }
     }
 }
@@ -406,6 +410,7 @@ pub(super) struct RunState {
     pub(super) mob_closing_stub_interest: i64,
     pub(super) mob_closing_split: Option<(Ymd, i64, Option<i64>)>,
     pub(super) mob_closing_split_wps: Option<(Ymd, i64, Option<i64>)>,
+    pub(super) mob_closing_split_deltas: Vec<ServicingOpeningSplitDelta>,
     pub(super) amort_closing_split: Option<(Ymd, i64, Option<i64>)>,
     pub(super) amort_closing_stub_earned: Option<i64>,
     pub(super) dsi_closing_unpaid_interest: i64,
@@ -849,12 +854,25 @@ pub(super) fn prepare_loan<'a>(
                     return Err(format!("Invalid opening unpaidBill pastDueSince: {}", pds));
                 }
             }
+            if let Some(cl) = ub.charged_late_fee_cents {
+                if !(0..=MAX_MONETARY_CENTS).contains(&cl) {
+                    return Err("opening.unpaidBills chargedLateFeeCents out of range".into());
+                }
+            }
             parsed_unpaid_bills.push((
                 d,
                 ub.remaining_cents,
                 ub.remaining_principal_cents,
                 ub.remaining_interest_cents,
             ));
+        }
+        for sd in &op.current_period_split_deltas {
+            if Ymd::parse(&sd.date).is_none() {
+                return Err(format!("Invalid opening.currentPeriodSplitDeltas date: {}", sd.date));
+            }
+            if sd.delta_cents.abs() > MAX_MONETARY_CENTS {
+                return Err("opening.currentPeriodSplitDeltas deltaCents out of range".into());
+            }
         }
         let exact_carry = match (&op.accrual_carry_exact_num, &op.accrual_carry_exact_den) {
             (Some(rn_s), Some(rd_s)) => {
@@ -2789,6 +2807,7 @@ pub(super) fn prepare_loan<'a>(
             amount_cents: opening_unpaid_fees,
             kind: DatedFeeKind::Other,
             waived_date: None,
+            bill_due_date: None,
             paid_cents: 0,
             paid_by: Vec::new(),
         });
@@ -2823,20 +2842,19 @@ pub(super) fn prepare_loan<'a>(
             None => None,
         };
         let bill_due_date_opt = match f.bill_due_date.as_deref().filter(|s| !s.trim().is_empty()) {
-            Some(s) => {
-                let _ = Ymd::parse(s)
-                    .ok_or_else(|| format!("Invalid fee billDueDate for {}: {}", f.id, s))?;
-                Some(s)
-            }
+            Some(s) => Some(
+                Ymd::parse(s)
+                    .ok_or_else(|| format!("Invalid fee billDueDate for {}: {}", f.id, s))?,
+            ),
             None => None,
         };
-        let _ = bill_due_date_opt;
         dated_fees.push(DatedFeeState {
             id: f.id.clone(),
             effective_date: eff,
             amount_cents: f.amount_cents,
             kind: f.kind,
             waived_date: waived,
+            bill_due_date: bill_due_date_opt,
             paid_cents: 0,
             paid_by: Vec::new(),
         });
@@ -3397,25 +3415,56 @@ pub(super) fn prepare_loan<'a>(
                 } else {
                     (opening_before_mod, period_start)
                 };
+            let use_wbp_sched = input.billing_model == BillingModel::DailySimpleInterest
+                && input.interest_rounding_rule == DsiInterestRoundingRule::WithinBillingPeriod;
+            let mut wbp_period_state = if use_wbp_sched && idx == onboarding_unpaid_count {
+                opening_exact_carry
+                    .map(WithinBillingPeriodAccrual::from_carry)
+                    .unwrap_or_else(WithinBillingPeriodAccrual::new)
+            } else {
+                WithinBillingPeriodAccrual::new()
+            };
+            let wbp_due_slice = [due];
             for &(md, amt) in &period_mods {
                 if md < seg_cursor {
                     continue;
                 }
                 if md > seg_cursor {
                     if seg_bal > 0 {
-                        let (seg_int, _) = accrue_across_rates_exact(
-                            seg_bal,
-                            seg_cursor,
-                            md,
-                            effective_base_rate_m,
-                            &rate_overrides_m,
-                            input.convention,
-                            input.rounding_mode,
-                            anchor_d_opt,
-                            sched_ppy_u32,
-                            None,
-                            None,
-                        )?;
+                        let seg_int = if use_wbp_sched {
+                            accrue_within_billing_period(
+                                seg_bal,
+                                seg_cursor,
+                                md,
+                                effective_base_rate_m,
+                                &rate_overrides_m,
+                                input.convention,
+                                input.rounding_mode,
+                                anchor_d,
+                                &anchor_schedule,
+                                sched_ppy_u32,
+                                &wbp_due_slice,
+                                &mut wbp_period_state,
+                                None,
+                                None,
+                            )?
+                            .0
+                        } else {
+                            accrue_across_rates_exact(
+                                seg_bal,
+                                seg_cursor,
+                                md,
+                                effective_base_rate_m,
+                                &rate_overrides_m,
+                                input.convention,
+                                input.rounding_mode,
+                                anchor_d_opt,
+                                sched_ppy_u32,
+                                None,
+                                None,
+                            )?
+                            .0
+                        };
                         period_accrued = checked_add_i64(period_accrued, seg_int, "periodAccruedInterestCents")?;
                     }
                     seg_cursor = md;
@@ -3423,19 +3472,40 @@ pub(super) fn prepare_loan<'a>(
                 seg_bal = checked_add_i64(seg_bal, amt, "segmentBalanceCents")?.max(0);
             }
             if due > seg_cursor && seg_bal > 0 {
-                let (tail_int, _) = accrue_across_rates_exact(
-                    seg_bal,
-                    seg_cursor,
-                    due,
-                    effective_base_rate_m,
-                    &rate_overrides_m,
-                    input.convention,
-                    input.rounding_mode,
-                    anchor_d_opt,
-                    sched_ppy_u32,
-                    None,
-                    None,
-                )?;
+                let tail_int = if use_wbp_sched {
+                    accrue_within_billing_period(
+                        seg_bal,
+                        seg_cursor,
+                        due,
+                        effective_base_rate_m,
+                        &rate_overrides_m,
+                        input.convention,
+                        input.rounding_mode,
+                        anchor_d,
+                        &anchor_schedule,
+                        sched_ppy_u32,
+                        &wbp_due_slice,
+                        &mut wbp_period_state,
+                        None,
+                        None,
+                    )?
+                    .0
+                } else {
+                    accrue_across_rates_exact(
+                        seg_bal,
+                        seg_cursor,
+                        due,
+                        effective_base_rate_m,
+                        &rate_overrides_m,
+                        input.convention,
+                        input.rounding_mode,
+                        anchor_d_opt,
+                        sched_ppy_u32,
+                        None,
+                        None,
+                    )?
+                    .0
+                };
                 period_accrued = checked_add_i64(period_accrued, tail_int, "periodAccruedInterestCents")?;
             }
         }
@@ -4115,6 +4185,28 @@ pub(super) fn prepare_loan<'a>(
         AllocationStrategy::Fifo | AllocationStrategy::CustomOrder
     );
 
+    let init_principal_moves: Vec<(Ymd, i64)> = if input.billing_model == BillingModel::DailySimpleInterest {
+        opening_parsed
+            .as_ref()
+            .map(|po| {
+                let ps = po
+                    .current_period_start
+                    .or(opening_charged_through)
+                    .unwrap_or(schedule_start);
+                po.op
+                    .current_period_split_deltas
+                    .iter()
+                    .filter_map(|sd| {
+                        let d = Ymd::parse(&sd.date)?;
+                        (d > ps && d <= po.as_of && sd.delta_cents != 0)
+                            .then_some((d, sd.delta_cents))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let mut sched_init = ScheduleStateInit {
         agreement_warnings: agreement_warnings_init,
         anchor_schedule,
@@ -4130,7 +4222,7 @@ pub(super) fn prepare_loan<'a>(
         last_due: bill_dates.last().map(|&(_, d)| d),
         skipped_set,
         skipped_month_int,
-        principal_moves: Vec::new(),
+        principal_moves: init_principal_moves,
         amort_refund_moves: Vec::new(),
         amort_int_credit_spilled_dates: HashSet::new(),
         amort_paid_ahead: Vec::new(),
@@ -4368,6 +4460,7 @@ pub(super) fn prepare_loan<'a>(
     let mut mob_closing_stub_interest: i64 = 0;
     let mut mob_closing_split: Option<(Ymd, i64, Option<i64>)> = None;
     let mut mob_closing_split_wps: Option<(Ymd, i64, Option<i64>)> = None;
+    let mob_closing_split_deltas: Vec<ServicingOpeningSplitDelta> = Vec::new();
     let amort_closing_split: Option<(Ymd, i64, Option<i64>)> = None;
     let amort_closing_stub_earned: Option<i64> = None;
     let mut closing_regular_pmt: i64 = active_regular_pmt;
@@ -4404,6 +4497,7 @@ pub(super) fn prepare_loan<'a>(
         effective_first_anchor,
         effective_anchor_opt,
         use_anchor_for_conv,
+        use_real_dates_solver,
         mob_period_by_days_sched,
         mob_extra_by_days_sched,
         active_io_periods,
@@ -4511,6 +4605,7 @@ pub(super) fn prepare_loan<'a>(
         mob_closing_stub_interest,
         mob_closing_split,
         mob_closing_split_wps,
+        mob_closing_split_deltas,
         amort_closing_split,
         amort_closing_stub_earned,
         dsi_closing_unpaid_interest,

@@ -77,6 +77,7 @@ pub(super) fn run_mob_engine(
     let mut mob_closing_stub_interest = run.mob_closing_stub_interest;
     let mut mob_closing_split = run.mob_closing_split;
     let mut mob_closing_split_wps = run.mob_closing_split_wps;
+    let mut mob_closing_split_deltas = std::mem::take(&mut run.mob_closing_split_deltas);
     let mut dsi_closing_unpaid_interest = run.dsi_closing_unpaid_interest;
     let mut dsi_neg_int_adj_credits = run.dsi_neg_int_adj_credits;
     let mut dsi_closing_carry = run.dsi_closing_carry;
@@ -107,16 +108,46 @@ pub(super) fn run_mob_engine(
     let mut mob_next_bill_idx = onboarding_unpaid_count;
     let mut mob_last_assessed_date = sched.opening_charged_through.unwrap_or(schedule_start);
     let opening_mob_anchor = mob_last_assessed_date;
-    let opening_mob_split: Option<(Ymd, i64, Option<i64>)> = opening_parsed.as_ref().and_then(|po| {
-        let sd_str = po.op.current_period_split_date.as_deref()?;
-        let sd = Ymd::parse(sd_str)?;
-        let pre = po.op.current_period_pre_split_interest_cents?;
-        if sd >= opening_mob_anchor && sd <= po.as_of {
-            Some((sd, pre, po.op.current_period_pre_split_whole_share_interest_cents))
-        } else {
-            None
-        }
-    });
+    // #319 Point 3: when `opening.currentPeriodSplitDeltas` is present (and no rate/suspension/anchor
+    // change complicates the pre-handoff span), replay exact mid-period balance deltas from
+    // `opening_mob_anchor` instead of collapsing them into a rounded pre-split integer!
+    let opening_mob_deltas: Vec<(Ymd, i64)> = opening_parsed
+        .as_ref()
+        .and_then(|po| {
+            if po.op.current_period_split_deltas.is_empty() {
+                return None;
+            }
+            if rate_timeline.has_suspension_in(opening_mob_anchor, po.as_of)
+                || rate_overrides_m
+                    .iter()
+                    .any(|&(rd, _)| rd > opening_mob_anchor && rd <= po.as_of)
+            {
+                return None;
+            }
+            let mut out = Vec::with_capacity(po.op.current_period_split_deltas.len());
+            for item in &po.op.current_period_split_deltas {
+                let d = Ymd::parse(&item.date)?;
+                if d > opening_mob_anchor && d <= po.as_of && item.delta_cents != 0 {
+                    out.push((d, item.delta_cents));
+                }
+            }
+            (!out.is_empty()).then_some(out)
+        })
+        .unwrap_or_default();
+    let opening_mob_split: Option<(Ymd, i64, Option<i64>)> = if !opening_mob_deltas.is_empty() {
+        None
+    } else {
+        opening_parsed.as_ref().and_then(|po| {
+            let sd_str = po.op.current_period_split_date.as_deref()?;
+            let sd = Ymd::parse(sd_str)?;
+            let pre = po.op.current_period_pre_split_interest_cents?;
+            if sd >= opening_mob_anchor && sd <= po.as_of {
+                Some((sd, pre, po.op.current_period_pre_split_whole_share_interest_cents))
+            } else {
+                None
+            }
+        })
+    };
     let init_bd_known = sched.bill_dates_known_on(schedule_start, &bill_dates);
     while mob_next_bill_idx < bill_dates.len() && init_bd_known[mob_next_bill_idx].1 <= mob_last_assessed_date {
         mob_next_bill_idx += 1;
@@ -149,7 +180,10 @@ pub(super) fn run_mob_engine(
         mob_at_end_released = true;
     }
     // Each entry: (date, principal_delta_cents, split_by_days_for_extra_principal) (#77)
-    let mut mob_bal_mod_history: Vec<(Ymd, i64, bool)> = Vec::new();
+    let mut mob_bal_mod_history: Vec<(Ymd, i64, bool)> = opening_mob_deltas
+        .iter()
+        .map(|&(d, a)| (d, a, true))
+        .collect();
     let mut mob_paid_off_early = false;
     let mob_period_by_days = input.partial_months.period_length_is_by_days();
     let mob_extra_by_days_default = input.partial_months.extra_principal_is_by_days();
@@ -674,7 +708,7 @@ pub(super) fn run_mob_engine(
     };
     // Legacy fallback (#158): when handed off in mid-month without `currentPeriodSplitDate`,
     // honor the snapshot's own `accruedSinceDueDateCents` relative to today's principal.
-    if opening_mob_split.is_none() {
+    if opening_mob_split.is_none() && opening_mob_deltas.is_empty() {
         if let Some(po) = &opening_parsed {
             let next_due = bill_dates.get(mob_next_bill_idx).map(|&(_, d)| d);
             let is_io = is_io_bill.get(mob_next_bill_idx).copied().unwrap_or(false);
@@ -2032,6 +2066,7 @@ pub(super) fn run_mob_engine(
                 &mut dated_fees,
                 &mut sched.bill_gap_credits,
             )?;
+            sched.principal_beyond_bills(ref_d, -rf_out.rev_prin_on_top);
             let (rev_prin, rev_int) = (rf_out.rev_prin, rf_out.rev_int);
             if rev_prin > 0 || rev_int > 0 {
                 let po_prev = paid_off_date;
@@ -2296,6 +2331,41 @@ pub(super) fn run_mob_engine(
             &mut dsi_unpaid_interest,
             &mut mob_bal_mod_history,
         )?;
+        // #319 Point 9: on a `MODIFY` day with `pastDueBills: KEEP`, settle the pre-modify stub
+        // before same-day payments reduce the balance so paying an open bill on the MODIFY day
+        // cannot alter the new plan's monthly payment.
+        if modify_idx < modify_events.len()
+            && modify_events[modify_idx].eff == mob_eff
+            && modify_events[modify_idx].past_due_bills == ModifyPastDueBillsRule::Keep
+            && !sched.modify_settled[modify_idx]
+            && mob_eff > mob_last_assessed_date
+            && dsi_principal > 0
+        {
+            let wps = wps_for_bill(
+                mob_sm_pair,
+                sched,
+                mob_last_assessed_date,
+                mob_eff,
+                mob_next_bill_idx,
+                &bills,
+                &bill_dates,
+                &period_anchor_days,
+            );
+            let pre_stub = compute_mob_partial_stub(
+                mob_sm_pair,
+                sched,
+                mob_last_assessed_date,
+                mob_eff,
+                mob_basis(mob_open_billed_prin, dsi_principal, mob_next_bill_idx, bill_dates.len()),
+                &mob_bal_mod_history,
+                None,
+                wps,
+                Some(&mut accrual_lines),
+                "Monthly-on-balance pre-modify stub",
+            )?;
+            dsi_unpaid_interest = checked_add_i64(dsi_unpaid_interest, pre_stub, "mobPreModifyStub")?;
+            mob_last_assessed_date = mob_eff;
+        }
         let _ = try_close_mob_by_credit_on(&mut mob_open_billed_prin, mob_sm_pair, &mut bal_mod_reopens_mob, sched, 
             mob_eff, &mut dsi_principal, &mut dsi_unpaid_interest, &mut mob_at_end_deferred_int,
             &mut mob_at_end_released, &mut set_aside_cents, &mut mob_next_bill_idx,
@@ -2617,16 +2687,31 @@ pub(super) fn run_mob_engine(
         };
 
         if applied_now && net_cash > 0 {
-            sched.snapshot_recalc_cap_before_payments(
+            sched.snapshot_recalc_balance_before_payments(
                 mob_eff,
                 live_recalc_idx,
                 dsi_principal,
+                dsi_unpaid_interest,
                 &bills,
                 &bill_dates,
+            )?;
+            sched.snapshot_modify_keep_before_payments(
+                mob_eff,
+                modify_idx,
+                dsi_principal,
+                dsi_unpaid_interest,
+                set_aside_cents,
+                &bills,
+                &bill_dates,
+                &deferred_carried_after,
+                &next_bill_carried_after,
+                &at_end_carried_after,
+                Some(mob_at_end_deferred_int),
             )?;
         }
         let loan_prin_before = dsi_principal;
         let bill_rem_before: Vec<i64> = bills.iter().map(|b| b.remaining_due_cents).collect();
+        let moved_by_days_before = moved_by_days_on(&mob_bal_mod_history, mob_eff);
         let mut remaining = if overdue_part > 0 { overdue_part } else { net_cash };
         let mut held_cash = if overdue_part > 0 { net_cash - overdue_part } else { 0i64 };
         let mut dep_fees = 0i64;
@@ -3064,6 +3149,10 @@ pub(super) fn run_mob_engine(
         } else {
             0
         };
+        sched.principal_beyond_bills(mob_eff, excess_prin_reported);
+        let moved_by_days = moved_by_days_before - moved_by_days_on(&mob_bal_mod_history, mob_eff);
+        let beyond_by_days = if dep_split_by_days { excess_prin_reported } else { 0 };
+        sched.catch_up_counted_by_days(mob_eff, (moved_by_days - beyond_by_days).max(0));
         total_overpayment_cents =
             checked_add_i64(total_overpayment_cents, remaining, "unallocatedOverpaymentCents")?;
 
@@ -3313,6 +3402,7 @@ pub(super) fn run_mob_engine(
             &mut dated_fees,
             &mut sched.bill_gap_credits,
         )?;
+        sched.principal_beyond_bills(ref_d, -rf_out.rev_prin_on_top);
         let (rev_prin, rev_int) = (rf_out.rev_prin, rf_out.rev_int);
         if rev_prin > 0 || rev_int > 0 {
             let po_prev = paid_off_date;
@@ -3743,6 +3833,57 @@ pub(super) fn run_mob_engine(
                     )?;
                 }
             }
+            // #319 Point 3: capture exact dated mid-period split deltas inside `(mob_last_assessed_date, snapshot]`
+            // so the next run replays `WHOLE`-mode splits identically from `mob_last_assessed_date`.
+            let has_anchor_change_to_snap = matches!(
+                input.convention,
+                DayCountConvention::Thirty360
+                    | DayCountConvention::Thirty360Us
+                    | DayCountConvention::ActualActualIcma
+            ) && {
+                let as_sched = &sched.anchor_schedule;
+                let start_anc = as_sched
+                    .iter()
+                    .rev()
+                    .find(|(ad, _)| *ad <= mob_last_assessed_date)
+                    .map(|(_, a)| *a)
+                    .or(effective_anchor_opt);
+                as_sched
+                    .iter()
+                    .any(|&(ad, a)| ad > mob_last_assessed_date && ad <= snapshot && Some(a) != start_anc)
+            };
+            if !rate_timeline.has_suspension_in(mob_last_assessed_date, snapshot)
+                && !rate_overrides_m
+                    .iter()
+                    .any(|&(rd, _)| rd > mob_last_assessed_date && rd <= snapshot)
+                && !in_waived_month(sched, mob_last_assessed_date, snapshot)
+                && !(opening_mob_split.is_some() && mob_last_assessed_date == opening_mob_anchor)
+                && !has_anchor_change_to_snap
+            {
+                let mut agg: Vec<(Ymd, i64)> = mob_bal_mod_history
+                    .iter()
+                    .copied()
+                    .filter(|&(d, a, split)| split && a != 0 && d > mob_last_assessed_date && d <= snapshot)
+                    .map(|(d, a, _)| (d, a))
+                    .collect();
+                agg.sort_by_key(|&(d, _)| d);
+                let mut merged: Vec<(Ymd, i64)> = Vec::with_capacity(agg.len());
+                for (d, a) in agg {
+                    if let Some(last) = merged.last_mut().filter(|(ld, _)| *ld == d) {
+                        last.1 = last.1.saturating_add(a);
+                    } else {
+                        merged.push((d, a));
+                    }
+                }
+                mob_closing_split_deltas = merged
+                    .into_iter()
+                    .filter(|&(_, a)| a != 0)
+                    .map(|(d, delta_cents)| ServicingOpeningSplitDelta {
+                        date: d.to_iso(),
+                        delta_cents,
+                    })
+                    .collect();
+            }
             mob_closing_stub_interest = stub;
             dsi_unpaid_interest = checked_add_i64(dsi_unpaid_interest, stub, "mobPayoffStubCents")?;
             // Only once strictly past the term's last due date (ADR 0016, #246), where `#15 Case 1`
@@ -3819,6 +3960,7 @@ pub(super) fn run_mob_engine(
     run.mob_closing_stub_interest = mob_closing_stub_interest;
     run.mob_closing_split = mob_closing_split;
     run.mob_closing_split_wps = mob_closing_split_wps;
+    run.mob_closing_split_deltas = mob_closing_split_deltas;
     run.dsi_closing_unpaid_interest = dsi_closing_unpaid_interest;
     run.dsi_neg_int_adj_credits = dsi_neg_int_adj_credits;
     run.dsi_closing_carry = dsi_closing_carry;
