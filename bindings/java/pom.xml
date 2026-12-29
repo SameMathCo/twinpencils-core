@@ -6,7 +6,7 @@
 
     <groupId>co.samemath</groupId>
     <artifactId>twinpencils-core</artifactId>
-    <version>0.23.0</version>
+    <version>0.24.0</version>
     <packaging>jar</packaging>
     <name>TwinPencils Core Java FFM SDK (Unpublished)</name>
     <description>Zero-runtime-dependency Java 22+ Foreign Function &amp; Memory bindings for twinpencils-ffi ABI v1.</description>

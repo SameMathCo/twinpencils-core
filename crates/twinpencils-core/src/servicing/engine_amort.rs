@@ -228,8 +228,12 @@ fn split_after_last_due(
             }
         }
     } else {
+        // #298.3: Under ALL_DUE_BILLS, pay all due bills across buckets first, then the post-maturity slot.
         for p in parts {
-            steps.extend((0..=n).map(|k| (k, *p == "INTEREST")));
+            steps.extend((0..n).map(|k| (k, *p == "INTEREST")));
+        }
+        for p in parts {
+            steps.push((n, *p == "INTEREST"));
         }
     }
     let (mut int_left, mut prin_left) = (int_owed.max(0), prin_owed.max(0));
@@ -864,6 +868,19 @@ pub(super) fn run_amort_engine(
                     added_p = checked_add_i64(added_p, own, "amortCapInt")?;
                     *np_int = checked_sub_i64(*np_int, added_p, "amortNpInt")?;
                 }
+                if let AddToPrincipalAmount::Cents(c) = amt {
+                    if added_p < c {
+                        sched.agreement_warnings.push(ServicingWarning {
+                            code: "ADD_TO_PRINCIPAL_CAPPED".into(),
+                            id: None,
+                            date: Some(ev.eff.to_iso()),
+                            message: format!(
+                                "ADD_TO_PRINCIPAL requested {}¢ interest on {}, but only {}¢ is available to capitalize.",
+                                c, ev.eff, added_p
+                            ),
+                        });
+                    }
+                }
             }
             if let Some(f_amt) = ev.fees {
                 let max_f = match f_amt {
@@ -871,6 +888,19 @@ pub(super) fn run_amort_engine(
                     AddToPrincipalAmount::Cents(c) => c,
                 };
                 let take_f = consume_dated_fees_up_to(df_list, ev.eff, max_f);
+                if let AddToPrincipalAmount::Cents(c) = f_amt {
+                    if take_f < c {
+                        sched.agreement_warnings.push(ServicingWarning {
+                            code: "ADD_TO_PRINCIPAL_CAPPED".into(),
+                            id: None,
+                            date: Some(ev.eff.to_iso()),
+                            message: format!(
+                                "ADD_TO_PRINCIPAL requested {}¢ fees on {}, but only {}¢ is available to capitalize.",
+                                c, ev.eff, take_f
+                            ),
+                        });
+                    }
+                }
                 added_p = checked_add_i64(added_p, take_f, "amortCapFees")?;
             }
             if added_p > 0 {
@@ -3394,7 +3424,7 @@ pub(super) fn run_amort_engine(
             let mut after_parts = net_cash;
             // Bills are paid one at a time after the last due date too, as they are on it (#281).
             let mut per_bill_put: Option<Vec<(usize, i64, i64)>> = None;
-            if !near_payoff && input.waterfall_scope != Some(WaterfallScope::AllDueBills) {
+            if !near_payoff {
                 let parts: Vec<&str> = order.iter().copied().filter(|p| *p != "FEES").collect();
                 let fees_at = order.iter().position(|p| *p == "FEES");
                 if fees_at == Some(0) {
@@ -3406,7 +3436,7 @@ pub(super) fn run_amort_engine(
                     &bill_dates,
                     *eff,
                     &parts,
-                    true,
+                    input.waterfall_scope != Some(WaterfallScope::AllDueBills),
                     after_parts,
                     payoff_on_eff.total_unpaid_interest - waiting,
                     payoff_on_eff.effective_rem_prin + set_aside_cents,
@@ -3526,18 +3556,6 @@ pub(super) fn run_amort_engine(
             amort_post_near_payoff = Some((*eff, rem_prin_after, rem_int_after));
             sched.bills_reopened = false;
             amort_closing_deposits.push(dep.id.clone());
-            accrual_lines.push(AccrualStretchLine {
-                from_date: eff.to_iso(),
-                to_date: eff.to_iso(),
-                days: 0,
-                principal_cents: rem_prin_after,
-                annual_rate_bps: (rate_timeline.effective_rate_at(*eff) + 50) / 100,
-                annual_rate_pct: Some((rate_timeline.effective_rate_at(*eff) as f64) / 10_000.0),
-                convention: input.convention,
-                interest_cents: 0,
-                note: Some("Amortized near-payoff settlement".into()),
-            });
-
             // Issue #73.1: Spread near-payoff interest & principal onto due bills so paid/remaining stay conserved!
             // Subtract IO overpaid credit already moved onto bills earlier (avoid double-counting, F3-2441).
             let io_credit_already_on_bills = (io_credit_before - unearned_applied).max(0);
@@ -3555,6 +3573,53 @@ pub(super) fn run_amort_engine(
                     &mut bill_allocs,
                 )?;
             }
+            let unbilled_stub = if after_last_due && payoff_on_eff.stub_earned > 0 {
+                let put_int: i64 = bill_allocs
+                    .iter()
+                    .map(|a| a.allocated_interest_cents)
+                    .fold(0i64, i64::saturating_add);
+                payoff_on_eff
+                    .stub_earned
+                    .saturating_sub(dep_int_cash.saturating_sub(put_int).max(0))
+                    .max(0)
+            } else {
+                0
+            };
+            if let Some(&(_, last_due)) = bill_dates
+                .last()
+                .filter(|&&(_, ld)| unbilled_stub > 0 && *eff > ld)
+            {
+                accrual_lines.push(AccrualStretchLine {
+                    from_date: last_due.to_iso(),
+                    to_date: eff.to_iso(),
+                    days: crate::calendar::days_across_anchors(
+                        last_due,
+                        *eff,
+                        input.convention,
+                        effective_anchor_opt,
+                        &sched.anchor_schedule,
+                    ),
+                    principal_cents: payoff_on_eff.payoff_accrual_principal_cents,
+                    annual_rate_bps: (rate_timeline.effective_rate_at(*eff) + 50) / 100,
+                    annual_rate_pct: Some(
+                        (rate_timeline.effective_rate_at(*eff) as f64) / 10_000.0,
+                    ),
+                    convention: input.convention,
+                    interest_cents: unbilled_stub,
+                    note: Some("Amortized post-near-payoff accrual".into()),
+                });
+            }
+            accrual_lines.push(AccrualStretchLine {
+                from_date: eff.to_iso(),
+                to_date: eff.to_iso(),
+                days: 0,
+                principal_cents: rem_prin_after,
+                annual_rate_bps: (rate_timeline.effective_rate_at(*eff) + 50) / 100,
+                annual_rate_pct: Some((rate_timeline.effective_rate_at(*eff) as f64) / 10_000.0),
+                convention: input.convention,
+                interest_cents: 0,
+                note: Some("Amortized near-payoff settlement".into()),
+            });
 
             // #141: Money that `applyTo` keeps from what is still owed is left over, as in every other branch.
             total_overpayment_cents =

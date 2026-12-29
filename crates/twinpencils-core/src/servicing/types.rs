@@ -1126,6 +1126,11 @@ pub struct ServicingOpeningState {
     /// must be billed by days without a whole-period cap across handoffs.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub current_period_forced_by_days: bool,
+    /// The same loan on `asOf` as if no late fee had ever been charged, when late fees took money from it.
+    /// With `lateFeeRule` and `antiPyramiding`, the next run works out its late fees on this state so an
+    /// earlier late fee never makes a later one bigger (#293).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub without_late_fees: Option<Box<ServicingOpeningState>>,
 }
 
 /// Fully-paid future `AMORTIZED` period carried across `closingSnapshot -> opening` handoffs (#168 Case 8).

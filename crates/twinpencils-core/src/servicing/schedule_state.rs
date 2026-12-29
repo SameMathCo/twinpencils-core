@@ -138,6 +138,10 @@ pub(super) struct ScheduleState<'a, 'b> {
     pub(super) anchor_schedule: Vec<(Ymd, u8)>,
     pub(super) bill_period_accrued_by_due: HashMap<Ymd, i64>,
     pub(super) added_on: Vec<Ymd>,
+    /// The due dates before each change, by the day of the change (#294).
+    pub(super) due_dates_before: Vec<(Ymd, Vec<Ymd>)>,
+    /// `(firstDueDate, payment before it)` of each recalculated payment that starts with a later bill (#294).
+    pub(super) payments_until: Vec<(Ymd, i64)>,
     pub(super) skip_interest_rule_by_period: HashMap<u32, SkipInterestRule>,
     pub(super) skip_agreed_on: HashMap<u32, Ymd>,
     pub(super) waived_skip_intervals: Vec<(Ymd, Ymd)>,
@@ -302,6 +306,30 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
         }
     }
 
+    /// The regular payment of the bill due on `due`: a payment that starts with a later `firstDueDate` isn't in force yet (#294).
+    fn regular_payment_on(&self, due: Ymd, current: i64) -> i64 {
+        self.payments_until
+            .iter()
+            .find(|&&(first, _)| due < first)
+            .map_or(current, |&(_, before)| before)
+    }
+
+    /// The bill dates as they were agreed on `day`: a `DUE_DATE` agreed later isn't known yet (#105, #111, #294).
+    fn bill_dates_known_on(&self, day: Ymd, bd_list: &[(Ymd, Ymd)]) -> Vec<(Ymd, Ymd)> {
+        let known = self
+            .due_dates_before
+            .iter()
+            .find(|(eff, _)| *eff > day)
+            .map_or(&[][..], |(_, dates)| dates);
+        let mut dates = bd_list.to_vec();
+        for (i, d) in dates.iter_mut().enumerate() {
+            if let Some(&due) = known.get(i).filter(|&&due| due > day && d.1 > day) {
+                *d = (d.0.min(due), due);
+            }
+        }
+        dates
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_tail_bills(&mut self, ev_date: Ymd,
                           first_fut: usize,
@@ -393,6 +421,7 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
         let bal_applied_cutoff = sim_prev_due;
         // #194: The day of an advance that still has to set the payment.
         let mut advance_day: Option<Ymd> = None;
+        let mut set_by_advance = false;
         if !trial {
             while bm_idx < self.bal_mods_as_of_snapshot.len()
                 && self.bal_mods_as_of_snapshot[bm_idx].0 <= sim_prev_due
@@ -441,7 +470,11 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
             let period = b_list[idx].bill_no;
             let is_skipped = self.skipped_set.contains(&period) && idx < last_idx && agreed(period);
             let is_io = io_flags.get(idx).copied().unwrap_or(false) && idx < last_idx;
-            let paid_ahead = idx < first_fut || (!rebuild_paid_future && b_list[idx].total_paid_cents > 0);
+            let paid_ahead = idx < first_fut
+                || (!rebuild_paid_future
+                    && (b_list[idx].total_paid_cents > 0
+                        || (b_list[idx].remaining_due_cents == 0
+                            && b_list[idx].reopened.is_some_and(|r| r.settled_cents < 0))));
             if idx >= first_fut && !start_bal_captured && (!paid_ahead || ledger.is_some()) {
                 start_bal = sim_bal;
                 start_bal_captured = true;
@@ -758,6 +791,7 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                                 0
                             };
                             cur_pmt = base_p.saturating_add(bal_i);
+                            set_by_advance = true;
                             self.advance_payments.insert(md, cur_pmt);
                         }
                     }
@@ -937,6 +971,11 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                     sim_deferred = 0;
                     (tot_i, 0, 0)
                 } else {
+                    let regular = if set_by_advance {
+                        cur_pmt
+                    } else {
+                        self.regular_payment_on(due, cur_pmt)
+                    };
                     let target_base = if let Some(ov_p) =
                         dated_pmt_ov.or_else(|| {
                             self.pay_override_map
@@ -981,9 +1020,9 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                             0
                         };
                         let saved = (old_i - new_i).max(0);
-                        (cur_pmt - saved).max(0)
+                        (regular - saved).max(0)
                     } else {
-                        cur_pmt
+                        regular
                     };
                     let target = checked_add_i64(target_base, on_top, "recalcTargetPayment")?;
                     let ib = tot_i.min(target);
@@ -1018,11 +1057,26 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                 } else {
                     inst_due
                 };
-                let paid_for_due = if self.input.fees_count_toward_delinquency {
+                let kept_covered = b_list[idx]
+                    .reopened
+                    .map_or(0, |r| (-r.settled_cents).max(0));
+                let actual_paid_for_due = if self.input.fees_count_toward_delinquency {
                     b_list[idx].total_paid_cents
                 } else {
                     b_list[idx].paid_interest_cents + b_list[idx].paid_principal_cents
                 };
+                let paid_for_due = actual_paid_for_due.saturating_add(kept_covered);
+                if kept_covered > 0
+                    && b_list[idx].total_paid_cents == 0
+                    && b_list[idx].total_due_cents < td
+                    && idx < last_idx
+                {
+                    // #298.5: Reopened bill already had kept refund money deducted from its totalDueCents;
+                    // preserve it intact so paid + remaining == totalDue and sim_bal matches the bill.
+                    sim_bal = (sim_bal - b_list[idx].scheduled_principal_cents).max(0);
+                    sim_prev_due = due;
+                    continue;
+                }
                 if rebuild_paid_future
                     && !self.reclass_paid_ahead
                     && b_list[idx].total_paid_cents > 0
@@ -1050,7 +1104,7 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                 b_list[idx].scheduled_interest_cents = si;
                 b_list[idx].scheduled_principal_cents = sp;
                 b_list[idx].total_due_cents = td;
-                b_list[idx].remaining_due_cents = (td - paid_for_due).max(0);
+                b_list[idx].remaining_due_cents = (td - actual_paid_for_due).max(0);
                 b_list[idx].closing_balance_cents = closing;
                 self.bill_period_accrued_by_due.insert(due, p_accrued);
                 dc_list[idx] = sim_deferred;
@@ -1295,6 +1349,10 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
             };
 
             if batch.recalc_payment && rem_terms > 0 {
+                let starts = bd_list[first_fut].1;
+                let before = self.regular_payment_on(starts.add_days(-1), *cur_reg_pmt);
+                self.payments_until.retain(|&(first, _)| first < starts);
+                let bd_known = self.bill_dates_known_on(ev_date, bd_list);
                 let start_bal = self.run_tail_bills(
                     ev_date,
                     first_fut,
@@ -1311,7 +1369,7 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                     true,
                     rebuild_paid_future,
                     b_list,
-                    bd_list,
+                    &bd_known,
                     dc_list,
                     nb_list,
                     ae_list,
@@ -1339,7 +1397,7 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                             true,
                             rebuild_paid_future,
                             b_list,
-                            bd_list,
+                            &bd_known,
                             dc_list,
                             nb_list,
                             ae_list,
@@ -1365,6 +1423,9 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                         }
                         new_pmt = if gap(lo)?.abs() < gap(hi)?.abs() { lo } else { hi };
                     }
+                }
+                if batch.first_due_override.is_some() {
+                    self.payments_until.push((starts, before));
                 }
                 *cur_reg_pmt = new_pmt;
             }
@@ -1963,6 +2024,8 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
     pub(super) fn end_replaced_changes(&mut self, agreed: Ymd, kept: usize) {
         self.last_agreement = Some((agreed, kept));
         self.added_on.clear();
+        self.due_dates_before.clear();
+        self.payments_until.clear();
         self.skipped_set.retain(|&no| no as usize <= kept);
         self.skip_interest_rule_by_period.retain(|&no, _| no as usize <= kept);
         self.skip_agreed_on.retain(|&no, _| no as usize <= kept);
@@ -2010,6 +2073,7 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
         let mut ids: Vec<Vec<String>> = b_list.iter().map(|b| b.change_ids.clone()).collect();
         let mut pairs_list: Vec<[u8; 2]> = self.period_sm_pairs.clone();
         pairs_list.resize(dues.len(), *sm_pair);
+        let mut due_dates_before: Vec<(Ymd, Vec<Ymd>)> = Vec::new();
         let mut add_bills = |n: u32,
                              id: &str,
                              on: Ymd,
@@ -2041,6 +2105,7 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
             Ok(())
         };
         for (on, change) in changes {
+            due_dates_before.push((on, dues.clone()));
             match change {
                 ServicingChange::Skip { id, due_date, interest, extend_term, .. } => {
                     let target = Ymd::parse(due_date).ok_or_else(|| format!("Invalid SKIP dueDate: {}", due_date))?;
@@ -2106,6 +2171,7 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                 _ => {}
             }
         }
+        self.due_dates_before = due_dates_before;
         self.sm_pair = *sm_pair;
         let template = b_list[kept].clone();
         b_list.truncate(kept);
@@ -4096,9 +4162,16 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
             if take > 0 {
                 let i_rem = (b.scheduled_interest_cents - b.paid_interest_cents).max(0);
                 let p_rem = (b.scheduled_principal_cents - b.paid_principal_cents).max(0);
-                let ci = take.min(i_rem);
-                let cp = (take - ci).min(p_rem);
-                let cf = take - ci - cp;
+                // #297: Take late-fee gap credit off principal first so bill interest stays due
+                // for a second payment on the same day.
+                let f_cp = from_fee.min(p_rem);
+                let f_ci = from_fee.saturating_sub(f_cp).min(i_rem);
+                let f_cf = from_fee.saturating_sub(f_cp).saturating_sub(f_ci);
+                let a_ci = from_int.min(i_rem.saturating_sub(f_ci));
+                let a_cp = from_int.saturating_sub(a_ci).min(p_rem.saturating_sub(f_cp));
+                let ci = f_ci.saturating_add(a_ci);
+                let cp = f_cp.saturating_add(a_cp);
+                let cf = take.saturating_sub(ci).saturating_sub(cp);
                 b.paid_interest_cents = checked_add_i64(b.paid_interest_cents, ci, "paidInterestCents")?;
                 b.paid_principal_cents = checked_add_i64(b.paid_principal_cents, cp, "paidPrincipalCents")?;
                 b.paid_fees_cents = checked_add_i64(b.paid_fees_cents, cf, "paidFeesCents")?;
@@ -4109,9 +4182,6 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                     self.late_fee_credits
                         .push((dep_id.to_string(), eff, b.bill_no, from_fee));
                 }
-                let f_ci = from_fee.min(ci);
-                let f_cp = (from_fee - f_ci).min(cp);
-                let f_cf = from_fee - f_ci - f_cp;
                 if from_fee > 0 {
                     self.bill_gap_credits.push(BillGapCreditRecord {
                         deposit_id: dep_id.to_string(),

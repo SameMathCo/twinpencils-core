@@ -119,11 +119,12 @@ pub fn verify_servicing_report_invariants(
                     .iter()
                     .filter_map(|u| u.remaining_principal_cents)
                     .fold(0i64, i64::saturating_add);
-                if cs_unpaid_prin_sum > cs.principal_cents {
+                // Money set aside is on the bills as well (#292).
+                if cs_unpaid_prin_sum > cs.principal_cents.saturating_add(cs.set_aside_cents) {
                     bill_conservation_ok = false;
                     bill_fail_detail = format!(
-                        "closingSnapshot.unpaidBills remainingPrincipal sum ({}¢) exceeds closingSnapshot.principalCents ({}¢) (#270).",
-                        cs_unpaid_prin_sum, cs.principal_cents
+                        "closingSnapshot.unpaidBills remainingPrincipal sum ({}¢) exceeds closingSnapshot.principalCents ({}¢) + setAsideCents ({}¢) (#270).",
+                        cs_unpaid_prin_sum, cs.principal_cents, cs.set_aside_cents
                     );
                 } else if let Some(bad) = cs.unpaid_bills.iter().find(|u| {
                     u.remaining_cents <= 0
@@ -135,6 +136,18 @@ pub fn verify_servicing_report_invariants(
                     bill_fail_detail = format!(
                         "closingSnapshot.unpaidBills entry due {} (remaining {}¢, originalTotalDue {:?}) is invalid for snapshotDate {}.",
                         bad.due_date, bad.remaining_cents, bad.original_total_due_cents, input.snapshot_date
+                    );
+                } else if (cs.principal_cents > 0 || cs.set_aside_cents > 0)
+                    && cs.payments_left == 0
+                    && cs.next_due_date.trim().is_empty()
+                    && report.bills.iter().any(|b| Ymd::parse(&b.due_date).is_some_and(|d| d > sd))
+                {
+                    // #299: Reject dropping future bills with `paymentsLeft: 0` while principal/set-aside remains.
+                    // Post-maturity advances (no future bills exist on the loan) stay valid.
+                    bill_conservation_ok = false;
+                    bill_fail_detail = format!(
+                        "closingSnapshot reports paymentsLeft=0 and empty nextDueDate while {}¢ principal + {}¢ setAside remain and future bills exist (#299).",
+                        cs.principal_cents, cs.set_aside_cents
                     );
                 }
             }
@@ -1165,7 +1178,13 @@ pub fn verify_servicing_report_invariants(
                                     let max_released_int =
                                         off_bill_int_le_mv.saturating_add(opening_prepaid_int_avail);
                                     let exp = pre_int.saturating_add(post_int);
-                                    if forgive_in_post {
+                                    let np_after_mv = report.accrual_lines.iter().any(|l| {
+                                    l.note.as_deref() == Some("Amortized near-payoff settlement")
+                                        && Ymd::parse(&l.to_date).is_some_and(|d| d >= mv_eff)
+                                });
+                                if np_after_mv {
+                                    // Near-payoff settlement legitimately collapses post-MODIFY balance and interest (#298.9).
+                                } else if forgive_in_post {
                                         if fb.scheduled_interest_cents > exp.saturating_add(2) {
                                             bill_conservation_ok = false;
                                             bill_fail_detail = format!(
@@ -1455,7 +1474,16 @@ pub fn verify_servicing_report_invariants(
                             .enumerate()
                             .find(|(_, b)| b.due_date == *due_date)
                         {
+                            let paid_by_near_payoff = b.status == "PAID"
+                                && b.remaining_due_cents == 0
+                                && b.total_paid_cents > 0
+                                && report.accrual_lines.iter().any(|l| {
+                                    l.note.as_deref() == Some("Amortized near-payoff settlement")
+                                        && Ymd::parse(&l.from_date)
+                                            .is_some_and(|nd| nd >= eff && nd <= snap_d)
+                                });
                             if bi < last_bill_idx
+                                && !paid_by_near_payoff
                                 && (b.scheduled_interest_cents != 0 || b.scheduled_principal_cents != 0)
                             {
                                 bill_conservation_ok = false;

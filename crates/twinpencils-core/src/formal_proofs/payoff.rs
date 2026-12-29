@@ -3017,11 +3017,11 @@ pub(super) fn verify_payoff_invariant(
                             .saturating_add(bal_mod_sum)
                             .saturating_sub(s.total_paid_principal_cents)
                             .max(0);
-                        let billed_unpaid_int: i64 = report
+                        let billed_sched_int_le: i64 = report
                             .bills
                             .iter()
                             .filter(|b| Ymd::parse(&b.due_date).is_some_and(|d| d <= snapshot))
-                            .map(|b| (b.scheduled_interest_cents - b.paid_interest_cents).max(0))
+                            .map(|b| b.scheduled_interest_cents)
                             .fold(0i64, i64::saturating_add);
                         let stub_int: i64 = report
                             .accrual_lines
@@ -3051,29 +3051,99 @@ pub(super) fn verify_payoff_invariant(
                                 (b.scheduled_principal_cents - orig_prin).max(0)
                             })
                             .fold(0i64, i64::saturating_add);
-                        let future_prepaid_int: i64 = report
-                            .bills
-                            .iter()
-                            .filter(|b| Ymd::parse(&b.due_date).is_some_and(|d| d > snapshot))
-                            .map(|b| b.paid_interest_cents)
-                            .fold(0i64, i64::saturating_add);
-                        let net_stub_int = stub_int.saturating_sub(future_prepaid_int).max(0);
-                        // After a payment past the last due date interest runs by the day and is on no bill (#283).
+                        // After a payment past the last due date interest runs by the day and is on no bill (#283, #298.7).
                         let by_day_int: i64 = report
                             .accrual_lines
                             .iter()
                             .filter(|l| l.note.as_deref() == Some("Amortized post-near-payoff accrual"))
                             .map(|l| l.interest_cents)
                             .fold(0i64, i64::saturating_add);
-                        let on_bills_paid_int: i64 = report
-                            .bills
-                            .iter()
-                            .map(|b| b.paid_interest_cents)
-                            .fold(0i64, i64::saturating_add);
-                        let off_bills_paid_int = s.total_paid_interest_cents.saturating_sub(on_bills_paid_int).max(0);
-                        let gross_unpaid_int = billed_unpaid_int
-                            .saturating_add(net_stub_int)
-                            .saturating_add(by_day_int.saturating_sub(off_bills_paid_int).max(0));
+                        // Unpaid due bills trimmed by Pass 2 in projection.rs reduce scheduled_interest_cents
+                        // below contractual accrual; count that trimmed interest explicitly (#298.7, issue_156).
+                        let mut prev_cl = input.principal_cents;
+                        let mut credit_trimmed_on_bills = 0i64;
+                        for b in &report.bills {
+                            let is_due = Ymd::parse(&b.due_date).is_some_and(|d| d <= snapshot);
+                            if is_due && b.opening_balance_cents > 0 && b.total_paid_cents == 0 {
+                                if let (Some(ps), Some(pd)) =
+                                    (Ymd::parse(&b.period_start), Ymd::parse(&b.due_date))
+                                {
+                                    if pd > ps {
+                                        let split_ad = (input.balance_modifications.is_empty()
+                                            && b.opening_balance_cents < prev_cl)
+                                            .then(|| {
+                                                adjs_le
+                                                    .iter()
+                                                    .filter(|&&(d, c)| c < 0 && d > ps && d < pd)
+                                                    .map(|&(d, _)| d)
+                                                    .min()
+                                            })
+                                            .flatten();
+                                        let exp_bi = if let Some(ad) = split_ad {
+                                            let pre = accrue_across_rates_and_anchors(
+                                                prev_cl,
+                                                ps,
+                                                ad,
+                                                effective_base_rate_m,
+                                                &rate_overrides_m,
+                                                input.convention,
+                                                input.rounding_mode,
+                                                effective_anchor_opt,
+                                                &anchor_schedule,
+                                                ppy,
+                                                None,
+                                                None,
+                                            )
+                                            .map(|(v, _)| v)
+                                            .unwrap_or(0);
+                                            let post = accrue_across_rates_and_anchors(
+                                                b.opening_balance_cents,
+                                                ad,
+                                                pd,
+                                                effective_base_rate_m,
+                                                &rate_overrides_m,
+                                                input.convention,
+                                                input.rounding_mode,
+                                                effective_anchor_opt,
+                                                &anchor_schedule,
+                                                ppy,
+                                                None,
+                                                None,
+                                            )
+                                            .map(|(v, _)| v)
+                                            .unwrap_or(0);
+                                            pre.saturating_add(post)
+                                        } else {
+                                            accrue_across_rates_and_anchors(
+                                                b.opening_balance_cents,
+                                                ps,
+                                                pd,
+                                                effective_base_rate_m,
+                                                &rate_overrides_m,
+                                                input.convention,
+                                                input.rounding_mode,
+                                                effective_anchor_opt,
+                                                &anchor_schedule,
+                                                ppy,
+                                                None,
+                                                None,
+                                            )
+                                            .map(|(v, _)| v)
+                                            .unwrap_or(0)
+                                        };
+                                        credit_trimmed_on_bills = credit_trimmed_on_bills
+                                            .saturating_add((exp_bi - b.scheduled_interest_cents).max(0));
+                                    }
+                                }
+                            }
+                            prev_cl = b.closing_balance_cents;
+                        }
+                        let gross_unpaid_int = billed_sched_int_le
+                            .saturating_add(credit_trimmed_on_bills)
+                            .saturating_add(stub_int)
+                            .saturating_add(by_day_int)
+                            .saturating_sub(s.total_paid_interest_cents)
+                            .max(0);
                         let credit_applied_to_prin = expected_prin_raw.saturating_sub(s.remaining_principal_cents);
                         let credit_applied_to_int = gross_unpaid_int.saturating_sub(s.accrued_interest_to_snapshot_cents);
                         let total_credit_applied = credit_applied_to_prin

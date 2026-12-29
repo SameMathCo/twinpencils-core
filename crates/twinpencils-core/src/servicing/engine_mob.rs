@@ -1186,7 +1186,20 @@ pub(super) fn run_mob_engine(
                         let avail = (*unpaid_int).max(0);
                         let cap_i = match amt {
                             AddToPrincipalAmount::All => avail,
-                            AddToPrincipalAmount::Cents(c) => c.min(avail),
+                            AddToPrincipalAmount::Cents(c) => {
+                                if c > avail {
+                                    sched.agreement_warnings.push(ServicingWarning {
+                                        code: "ADD_TO_PRINCIPAL_CAPPED".into(),
+                                        id: None,
+                                        date: Some(cd.to_iso()),
+                                        message: format!(
+                                            "ADD_TO_PRINCIPAL requested {}¢ interest on {}, but only {}¢ is available to capitalize.",
+                                            c, cd, avail
+                                        ),
+                                    });
+                                }
+                                c.min(avail)
+                            }
                         };
                         if cap_i > 0 {
                             *unpaid_int -= cap_i;
@@ -1210,6 +1223,19 @@ pub(super) fn run_mob_engine(
                             AddToPrincipalAmount::Cents(c) => c,
                         };
                         let take_f = consume_dated_fees_up_to(df_list, cd, max_f);
+                        if let AddToPrincipalAmount::Cents(c) = f_amt {
+                            if take_f < c {
+                                sched.agreement_warnings.push(ServicingWarning {
+                                    code: "ADD_TO_PRINCIPAL_CAPPED".into(),
+                                    id: None,
+                                    date: Some(cd.to_iso()),
+                                    message: format!(
+                                        "ADD_TO_PRINCIPAL requested {}¢ fees on {}, but only {}¢ is available to capitalize.",
+                                        c, cd, take_f
+                                    ),
+                                });
+                            }
+                        }
                         added_p = checked_add_i64(added_p, take_f, "mobCapFees")?;
                     }
                     if added_p > 0 {

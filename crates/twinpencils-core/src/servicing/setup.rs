@@ -45,6 +45,14 @@ pub(super) fn park_deposit<'a>(queue: &mut Vec<QueuedDeposit<'a>>, q: QueuedDepo
     queue.insert(at, q);
 }
 
+/// The due dates known on `day`: a bill added or moved by a later change isn't known yet (#105, #111, #194, #294).
+fn dates_known_on<'d>(before: &'d [(Ymd, Vec<Ymd>)], now: &'d [Ymd], day: Ymd, idx: usize) -> &'d [Ymd] {
+    before
+        .iter()
+        .find(|(eff, dates)| *eff > day && dates.len() > idx)
+        .map_or(now, |(_, dates)| dates)
+}
+
 pub(super) fn init_dep_queue<'a>(indexed_deposits: &[(Ymd, usize, &'a ServicingDeposit)]) -> Vec<QueuedDeposit<'a>> {
     indexed_deposits
         .iter()
@@ -254,6 +262,8 @@ impl<'a> LoanSetup<'a> {
             anchor_schedule: init.anchor_schedule,
             bill_period_accrued_by_due: init.bill_period_accrued_by_due,
             added_on: init.added_on,
+            due_dates_before: init.due_dates_before,
+            payments_until: Vec::new(),
             skip_interest_rule_by_period: init.skip_interest_rule_by_period,
             skip_agreed_on: init.skip_agreed_on,
             waived_skip_intervals: init.waived_skip_intervals,
@@ -299,6 +309,7 @@ pub(super) struct ScheduleStateInit {
     pub(super) anchor_schedule: Vec<(Ymd, u8)>,
     pub(super) bill_period_accrued_by_due: HashMap<Ymd, i64>,
     pub(super) added_on: Vec<Ymd>,
+    pub(super) due_dates_before: Vec<(Ymd, Vec<Ymd>)>,
     pub(super) skip_interest_rule_by_period: HashMap<u32, SkipInterestRule>,
     pub(super) skip_agreed_on: HashMap<u32, Ymd>,
     pub(super) waived_skip_intervals: Vec<(Ymd, Ymd)>,
@@ -502,15 +513,16 @@ pub(super) fn prepare_loan<'a>(
         .as_ref()
         .is_some_and(|op| op.payments_left == 0 && op.next_due_date.trim().is_empty())
         && input.term_extension_months == 0;
+    // Money set aside is on the bills as well, as principal (#292).
     let is_zero_principal_opening = input.opening.as_ref().is_some_and(|op| {
-        op.principal_cents == 0
-            && op.unpaid_bills.iter().all(|ub| {
-                match (ub.remaining_principal_cents, ub.remaining_interest_cents) {
-                    (Some(rp), _) => rp == 0,
-                    (None, Some(ri)) => ri >= ub.remaining_cents,
-                    (None, None) => ub.remaining_cents == 0,
-                }
+        let on_bills = op.unpaid_bills.iter().fold(0i64, |sum, ub| {
+            sum.saturating_add(match (ub.remaining_principal_cents, ub.remaining_interest_cents) {
+                (Some(rp), _) => rp.max(0),
+                (None, Some(ri)) => ub.remaining_cents.saturating_sub(ri).max(0),
+                (None, None) => ub.remaining_cents.max(0),
             })
+        });
+        op.principal_cents == 0 && on_bills <= op.set_aside_cents.max(0)
     });
     if !(0..=MAX_MONETARY_CENTS).contains(&input.principal_cents)
         || (input.principal_cents == 0 && !is_zero_principal_opening)
@@ -657,6 +669,15 @@ pub(super) fn prepare_loan<'a>(
                 "snapshotDate {} precedes opening.asOf {}",
                 snapshot, op_as_of
             ));
+        }
+        // Hardening (#293): disallow nested `withoutLateFees` to prevent recursive DoS.
+        if let Some(wlf) = op.without_late_fees.as_deref() {
+            if wlf.without_late_fees.is_some() {
+                return Err("opening.withoutLateFees must not be nested".into());
+            }
+            if wlf.as_of != op.as_of {
+                return Err("opening.withoutLateFees.asOf must be the same day as opening.asOf".into());
+            }
         }
         let op_next_due = if op.payments_left == 0 && op.next_due_date.trim().is_empty() {
             None
@@ -1926,6 +1947,7 @@ pub(super) fn prepare_loan<'a>(
     let mut opening_deferred_int = 0i64;
     let mut opening_unpaid_fees = 0i64;
     let mut opening_set_aside_cents = 0i64;
+    let mut opening_sa_already_on_bills = 0i64;
     let mut onboarding_unpaid_count = 0usize;
     let mut opening_charged_through: Option<Ymd> = None;
     let mut opening_paid_ahead_cents = 0i64;
@@ -1987,6 +2009,10 @@ pub(super) fn prepare_loan<'a>(
         }
         opening_unpaid_fees = op.unpaid_fees_cents;
         opening_set_aside_cents = op.set_aside_cents;
+        opening_sa_already_on_bills = past_due_principal
+            .saturating_sub(op.principal_cents)
+            .max(0)
+            .min(opening_set_aside_cents);
         opening_charged_through = po.charged_through;
         opening_paid_ahead_cents = op.paid_ahead_cents;
         opening_exact_carry = po.exact_carry;
@@ -2086,6 +2112,63 @@ pub(super) fn prepare_loan<'a>(
         }
         post_last_bill_anchor = first_due_anchor_day;
     }
+    // #298.13: Align `paymentOverrides[].period` with `dueDateOverrides[].period` under `opening`:
+    // `period: 1` targets the first future bill (`nextDueDate`), skipping `opening.unpaidBills`.
+    let pay_override_offset: u32 = if opening_parsed.is_some() {
+        onboarding_unpaid_count as u32
+    } else {
+        0
+    };
+    let shifted_pay_override_map: HashMap<u32, i64> = if pay_override_offset > 0 {
+        pay_override_map
+            .into_iter()
+            .map(|(p, c)| (p.saturating_add(pay_override_offset), c))
+            .collect()
+    } else {
+        pay_override_map
+    };
+    let pay_override_map = shifted_pay_override_map;
+    let total_bills_init = active_due_dates.len() as u32;
+    let future_bills_init = active_due_dates.len().saturating_sub(onboarding_unpaid_count) as u32;
+    for po in &input.payment_overrides {
+        let target = po.period.saturating_add(pay_override_offset);
+        if po.period == 0 || target > total_bills_init {
+            warnings.push(ServicingWarning {
+                code: "UNUSED_PAYMENT_OVERRIDE".into(),
+                id: None,
+                date: None,
+                message: format!(
+                    "paymentOverrides entry for period {} matches no bill on the schedule.",
+                    po.period
+                ),
+            });
+        }
+    }
+    for dov in &input.due_date_overrides {
+        let valid_range = if opening_parsed.is_some() {
+            let has_pre_opening = due_override_map
+                .values()
+                .any(|&d| opening_parsed.as_ref().is_some_and(|op| d < op.as_of));
+            if has_pre_opening {
+                dov.period >= 1 && dov.period <= total_bills_init
+            } else {
+                dov.period >= 1 && dov.period <= future_bills_init
+            }
+        } else {
+            dov.period >= 1 && dov.period <= total_bills_init
+        };
+        if !valid_range {
+            warnings.push(ServicingWarning {
+                code: "UNUSED_DUE_DATE_OVERRIDE".into(),
+                id: None,
+                date: Some(dov.due_date.clone()),
+                message: format!(
+                    "dueDateOverrides entry for period {} ({}) matches no bill on the schedule.",
+                    dov.period, dov.due_date
+                ),
+            });
+        }
+    }
     let mut period_sm_pairs: Vec<[u8; 2]> = vec![active_sm_pair; active_due_dates.len()];
 
     // Re-solve initial_pmt for mid-life IO handoffs on real dates when no contractPaymentCents (#81, #82)
@@ -2140,16 +2223,14 @@ pub(super) fn prepare_loan<'a>(
     };
     let after_agreement = |d: Ymd| agreement_days.first().is_some_and(|&a| d > a);
     let mut later_changes: Vec<(Ymd, &ServicingChange)> = Vec::new();
-    // #194: The due dates before each change so an advance works out its payment with the dates known on its day.
+    // #194, #294: The due dates before each change so an advance, `TERM`, or `RATE` uses the dates known on its day.
     let mut due_dates_before: Vec<(Ymd, Vec<Ymd>)> = Vec::new();
 
     for pc in &parsed_changes {
         if pc.eff > snapshot {
             continue;
         }
-        if input.contract_payment_cents.is_none() && !input.balance_modifications.is_empty() {
-            due_dates_before.push((pc.eff, active_due_dates.clone()));
-        }
+        due_dates_before.push((pc.eff, active_due_dates.clone()));
         let is_later = after_agreement(pc.eff);
         match pc.change {
             ServicingChange::Skip {
@@ -2740,7 +2821,7 @@ pub(super) fn prepare_loan<'a>(
     let mut at_end_carried_after: Vec<i64> = Vec::with_capacity(total_terms as usize);
     let mut is_io_bill: Vec<bool> = Vec::with_capacity(total_terms as usize);
     let mut deferred_interest: i64 = opening_deferred_int;
-    let mut rem_opening_sa: i64 = opening_set_aside_cents;
+    let mut rem_opening_sa: i64 = (opening_set_aside_cents - opening_sa_already_on_bills).max(0);
     let mut skip_next_bill_add: i64 = opening_next_bill_int;
     let mut skip_at_end_interest: i64 = opening_at_end_int;
     let mut skipped_month_int: Vec<i64> = vec![0; active_due_dates.len()];
@@ -2773,6 +2854,13 @@ pub(super) fn prepare_loan<'a>(
         mod_idx += 1;
     }
 
+    // How many of the bills `from..to` were skipped by an agreement up to `day` (#294).
+    let skipped_by = |day: Ymd, from: usize, to: usize| {
+        (from..to)
+            .map(|k| (k + 1) as u32)
+            .filter(|p| skipped_set.contains(p) && skip_agreed_on.get(p).is_none_or(|&d| d <= day))
+            .count()
+    };
     for (idx, &due) in active_due_dates.iter().enumerate() {
         let period = (idx + 1) as u32;
         let sched_freq = if idx == onboarding_unpaid_count {
@@ -3230,13 +3318,19 @@ pub(super) fn prepare_loan<'a>(
                 applied_term_recalcs.insert(ti);
                 if *t_rule == TermChangePaymentRule::Recalculate && balance > 0 {
                     let non_io_start = idx.max(onboarding_unpaid_count + active_io_periods as usize);
-                    let rem_dates = if non_io_start < active_due_dates.len() {
-                        &active_due_dates[non_io_start..]
+                    let dates = dates_known_on(&due_dates_before, &active_due_dates, *t_eff, idx);
+                    let rem_dates = if non_io_start < dates.len() {
+                        &dates[non_io_start..]
                     } else {
-                        &active_due_dates[idx..]
+                        &dates[idx..]
                     };
+                    let skipped = skipped_by(
+                        *t_eff,
+                        dates.len().saturating_sub(rem_dates.len()),
+                        dates.len().saturating_sub(1),
+                    );
                     let r_now = rate_timeline.contract_rate_at(*t_eff).0;
-                    current_pmt = if use_real_dates_solver {
+                    current_pmt = if use_real_dates_solver && skipped == 0 {
                         solve_level_payment_on_dates(
                             balance,
                             r_now,
@@ -3248,7 +3342,7 @@ pub(super) fn prepare_loan<'a>(
                             balloon_cents,
                         )
                     } else {
-                        calc_pmt_equal(balance, r_now, rem_dates.len() as u32)
+                        calc_pmt_equal(balance, r_now, rem_dates.len().saturating_sub(skipped).max(1) as u32)
                     };
                     cids.push(t_id.clone());
                 }
@@ -3331,19 +3425,13 @@ pub(super) fn prepare_loan<'a>(
                     if bal_now == 0 {
                         continue;
                     }
-                    let dates = due_dates_before
-                        .iter()
-                        .find(|(eff, dates)| *eff > md && dates.len() > idx)
-                        .map_or(&active_due_dates, |(_, dates)| dates);
+                    let dates = dates_known_on(&due_dates_before, &active_due_dates, md, idx);
                     if dates.is_empty() || idx >= dates.len() {
                         continue;
                     }
                     let last = dates.len() - 1;
                     let first = idx.max(onboarding_unpaid_count + active_io_periods as usize).min(last);
-                    let skipped = (first..last)
-                        .map(|k| (k + 1) as u32)
-                        .filter(|p| skipped_set.contains(p) && skip_agreed_on.get(p).is_none_or(|&d| d <= md))
-                        .count();
+                    let skipped = skipped_by(md, first, last);
                     let r_now = rate_timeline.contract_rate_at(md).0;
                     let rem_terms = (last + 1).saturating_sub(first).saturating_sub(skipped).max(1) as u32;
                     current_pmt = if use_real_dates_solver && skipped == 0 {
@@ -3365,9 +3453,11 @@ pub(super) fn prepare_loan<'a>(
                     }
                 }
             } else if rate_moved && rate_rule == RateChangePaymentRule::Recalculate {
-                let rem_dates = &active_due_dates[idx..];
+                let agreed = new_rate_entry.map_or(snapshot, |(d, _)| d);
+                let rem_dates = &dates_known_on(&due_dates_before, &active_due_dates, agreed, idx)[idx..];
                 if balance > 0 && !rem_dates.is_empty() {
-                    current_pmt = if use_real_dates_solver {
+                    let skipped = skipped_by(agreed, idx, idx + rem_dates.len().saturating_sub(1));
+                    current_pmt = if use_real_dates_solver && skipped == 0 {
                         solve_level_payment_on_dates(
                             balance,
                             new_rate_m,
@@ -3379,7 +3469,7 @@ pub(super) fn prepare_loan<'a>(
                             balloon_cents,
                         )
                     } else {
-                        calc_pmt_equal(balance, new_rate_m, rem_dates.len() as u32)
+                        calc_pmt_equal(balance, new_rate_m, rem_dates.len().saturating_sub(skipped).max(1) as u32)
                     };
                 }
             }
@@ -3846,6 +3936,7 @@ pub(super) fn prepare_loan<'a>(
         anchor_schedule,
         bill_period_accrued_by_due: bill_period_accrued_by_due_init,
         added_on,
+        due_dates_before,
         skip_interest_rule_by_period,
         skip_agreed_on,
         waived_skip_intervals,

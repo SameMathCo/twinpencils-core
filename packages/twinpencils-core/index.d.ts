@@ -234,6 +234,7 @@ export interface Loan {
   /** Optional explicit ordered list of billing due dates (`YYYY-MM-DD`, #62). */
   dueDates?: string[];
   /** Optional per-period due-date overrides (`{ period, dueDate, reason? }`, #62). */
+  /** Optional per-period due-date overrides. `period` is 1-based; when `opening` is present, `period: 1` targets the first future bill (`nextDueDate`). Emits `UNUSED_DUE_DATE_OVERRIDE` if a period matches no bill. */
   dueDateOverrides?: ServicingDueDateOverride[];
   interestRoundingRule?: DsiInterestRoundingRule;
   rateChanges?: DsiRateSegment[];
@@ -833,6 +834,7 @@ export interface DsiInput {
   /** Optional explicit ordered list of billing due dates (`YYYY-MM-DD`, #62). */
   dueDates?: string[];
   /** Optional per-period due-date overrides (`{ period, dueDate, reason? }`, #62). */
+  /** Optional per-period due-date overrides. `period` is 1-based; when `opening` is present, `period: 1` targets the first future bill (`nextDueDate`). Emits `UNUSED_DUE_DATE_OVERRIDE` if a period matches no bill. */
   dueDateOverrides?: ServicingDueDateOverride[];
   openingUnpaidInterestCents?: number;
 }
@@ -1088,6 +1090,8 @@ export interface ServicingOpeningState {
   paymentFrequency?: PaymentFrequency;
   /** `MONTHLY_ON_BALANCE`: true when the open transition period (e.g. after mid-month `MODIFY`/`FREQUENCY`) is billed by days without a whole-period cap. */
   currentPeriodForcedByDays?: boolean;
+  /** The same loan on `asOf` without any late fee. The next run works out its late fees on it (`lateFeeRule.antiPyramiding`, #293). */
+  withoutLateFees?: ServicingOpeningState;
 }
 
 export type ServicingChange =
@@ -1380,6 +1384,7 @@ export interface ServicingLoanInput {
   /** Optional delinquency satisfaction rule in basis points (`1..=10000`, e.g., `9000` = 90% paid satisfies the bill for DPD/late fees per 65 FR 36903, Rule `L-1`). Mutually exclusive with non-zero `delinquencyThresholdCents`. */
   delinquencyThresholdPctBps?: number;
   rateOverrides?: ServicingRateOverride[];
+  /** Optional per-period payment overrides. `period` is 1-based; when `opening` is present, `period: 1` targets the first future bill (`nextDueDate`), matching `dueDateOverrides` (#298.13). Emits `UNUSED_PAYMENT_OVERRIDE` if a period matches no bill. */
   paymentOverrides?: ServicingPaymentOverride[];
   balanceModifications?: ServicingBalanceMod[];
   perTermFees?: ServicingFeeItem[];
@@ -1395,6 +1400,7 @@ export interface ServicingLoanInput {
   rateFloorBps?: number | null;
   rateCapBps?: number | null;
   skippedPeriods?: number[];
+  /** Optional per-period due-date overrides. `period` is 1-based; when `opening` is present, `period: 1` targets the first future bill (`nextDueDate`). Emits `UNUSED_DUE_DATE_OVERRIDE` if a period matches no bill. */
   dueDateOverrides?: ServicingDueDateOverride[];
   convertExcessToPrincipal?: boolean;
   preBillDays?: number;

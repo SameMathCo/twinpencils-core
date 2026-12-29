@@ -1005,6 +1005,54 @@ assert.throws(
   /annualInterestRate is a fraction: use 0\.12 for 12%/,
 );
 
+// Auto-audit (#298.14): ensure enum literal lists in llms.txt & docs/llms-full.txt match index.d.ts unions exactly.
+const parseUnionLiterals = (typeName) => {
+  const m = dts.match(new RegExp(`^export type ${typeName} =\\s*([\\s\\S]*?);`, 'm'));
+  if (!m || m[1].includes('{')) return null;
+  return [...m[1].matchAll(/'([^']+)'/g)].map((x) => x[1]);
+};
+const parseServicingChangeTypes = () => {
+  const m = dts.match(/^export type ServicingChange =([\s\S]*?)^export /m);
+  if (!m) return null;
+  return [...m[1].matchAll(/type:\s*'([^']+)'/g)].map((x) => x[1]);
+};
+const parseDifferenceCauseCodes = () => {
+  const m = dts.match(/^export type DifferenceCause =([\s\S]*?)^export /m);
+  if (!m) return null;
+  return [...m[1].matchAll(/code:\s*'([^']+)'/g)].map((x) => x[1]);
+};
+const getExpectedEnumSet = (name) => {
+  if (name === 'ServicingChange.type') return parseServicingChangeTypes();
+  if (name === 'DifferenceCause.code') return parseDifferenceCauseCodes();
+  return parseUnionLiterals(name);
+};
+const llmsFiles = [
+  { file: 'packages/twinpencils-core/llms.txt', re: /^- `([\w.]+)`: (.+)$/gm },
+  { file: 'docs/llms-full.txt', re: /^- \*\*`([\w.]+)`\*\*[^\n]*\n\s+([^\n]+)$/gm },
+];
+const repoRootForLlms = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../..');
+let llmsEnumsChecked = 0;
+for (const { file, re } of llmsFiles) {
+  const text = fs.readFileSync(path.join(repoRootForLlms, file), 'utf8');
+  for (const m of text.matchAll(re)) {
+    const [, enumName, line] = m;
+    const expected = getExpectedEnumSet(enumName);
+    if (!expected) continue;
+    // Strip explanatory parentheticals while keeping "(alias `REVERSAL`)" notes.
+    const cleaned = line.replace(/\((?!alias\b)[^)]*\)/gi, '');
+    const actual = [...cleaned.matchAll(/`([A-Z0-9_]+)`/g)].map((x) => x[1]);
+    const expSet = [...new Set(expected)].sort();
+    const actSet = [...new Set(actual)].sort();
+    assert.deepEqual(
+      actSet,
+      expSet,
+      `${file} enum ${enumName} drifted from index.d.ts: docs=[${actSet.join(', ')}] vs dts=[${expSet.join(', ')}]`,
+    );
+    llmsEnumsChecked += 1;
+  }
+}
+assert.ok(llmsEnumsChecked >= 20, `Expected >= 20 enum checks across llms files, got ${llmsEnumsChecked}`);
+
 assert.equal(testedFunctions.size, 43);
 
 console.log(
@@ -1016,6 +1064,7 @@ console.log(
       schemaParityChecksPassed: 8,
       wasmFunctionsParityTested: testedFunctions.size,
       enumValuesVerified,
+      llmsEnumsChecked,
       goldenCasesChecked: 30,
       fixedMonthlyVectorsChecked: 21,
       staleFieldsAbsent: ['recastPaymentCents', 'appliedCount'],

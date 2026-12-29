@@ -53,7 +53,6 @@ pub(super) struct MobClosingState {
 
 pub(super) struct AmortClosingState {
     pub(super) amort_paid_off: bool,
-    pub(super) amort_settled_on: Option<Ymd>,
     pub(super) amort_forgiven_prin: i64,
     pub(super) amort_int_credit_to_prin: i64,
     pub(super) amort_opening_int_remaining: i64,
