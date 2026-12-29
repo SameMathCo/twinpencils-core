@@ -1328,14 +1328,13 @@ fn carry_bills_with_their_own_amount(
         .parsed_changes
         .iter()
         .filter(|c| c.eff <= ctx.snapshot && ctx.agreement_days.last().is_none_or(|&a| c.eff > a))
-        .filter(|c| {
+        .rfind(|c| {
             matches!(
                 c.change,
                 ServicingChange::Rate { payment: RateChangePaymentRule::Recalculate, .. }
                     | ServicingChange::Term { payment: TermChangePaymentRule::Recalculate, .. }
             )
-        })
-        .next_back();
+        });
     let (Some(first), Some(recalculated), Some(regular)) =
         (first_future_bill_idx, recalculated, snap.regular_payment_cents)
     else {
