@@ -1335,7 +1335,7 @@ fn carry_bills_with_their_own_amount(
                     | ServicingChange::Term { payment: TermChangePaymentRule::Recalculate, .. }
             )
         })
-        .last();
+        .next_back();
     let (Some(first), Some(recalculated), Some(regular)) =
         (first_future_bill_idx, recalculated, snap.regular_payment_cents)
     else {
@@ -1360,7 +1360,7 @@ fn carry_bills_with_their_own_amount(
                 }
                 _ => None,
             })
-            .last()
+            .next_back()
             .unwrap_or(regular)
     };
     let own: Vec<ServicingChange> = (first..bills.len().saturating_sub(1))
