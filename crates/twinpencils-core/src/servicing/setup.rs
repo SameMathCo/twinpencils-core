@@ -2490,7 +2490,7 @@ pub(super) fn prepare_loan<'a>(
                             opening_prepaid_periods[pp_pos].1 = new_due;
                             let mut prev_shifted = new_due;
                             let mut step_idx = 0u32;
-                            for j in (pp_pos + 1)..opening_prepaid_periods.len() {
+                            for pp in opening_prepaid_periods.iter_mut().skip(pp_pos + 1) {
                                 step_idx += 1;
                                 let shifted = if input.payment_frequency == PaymentFrequency::Monthly {
                                     new_due.add_months(step_idx as i32, Some(target_anchor))
@@ -2499,8 +2499,8 @@ pub(super) fn prepare_loan<'a>(
                                 } else {
                                     input.payment_frequency.due_date_for_period(new_due, step_idx)
                                 };
-                                opening_prepaid_periods[j].0 = prev_shifted;
-                                opening_prepaid_periods[j].1 = shifted;
+                                pp.0 = prev_shifted;
+                                pp.1 = shifted;
                                 prev_shifted = shifted;
                             }
                             if opening_charged_through == old_last_pp_due {
