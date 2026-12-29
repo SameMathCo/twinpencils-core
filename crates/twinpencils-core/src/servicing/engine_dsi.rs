@@ -1613,6 +1613,15 @@ pub(super) fn run_dsi_engine(
 
         // Snapshot bill remaining balances BEFORE this deposit for #48 fee-gap check
         let bill_rem_before: Vec<i64> = bills.iter().map(|b| b.remaining_due_cents).collect();
+        if applied_now && net_cash > 0 {
+            sched.snapshot_recalc_cap_before_payments(
+                *eff,
+                live_recalc_idx,
+                dsi_principal,
+                &bills,
+                &bill_dates,
+            )?;
+        }
 
         let loan_prin_before = dsi_principal;
         let mut remaining = net_cash;

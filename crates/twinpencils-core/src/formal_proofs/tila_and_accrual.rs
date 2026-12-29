@@ -555,13 +555,22 @@ pub(super) fn verify_daily_accrual_sanity(
                         held = (held + delta).max(0);
                         lowest = lowest.min(held);
                     }
-                    let (num, den) = crate::calendar::year_fraction_with_anchor(
+                    let (mut num, mut den) = crate::calendar::year_fraction_with_anchor(
                         from,
                         due,
                         input.convention,
                         anchor_for_daily,
                         ppy_for_daily,
                     );
+                    if input.billing_model == BillingModel::MonthlyOnBalance
+                        && !input.partial_months.period_length_is_by_days()
+                        && ppy_for_daily > 0
+                        && den > 0
+                        && num.saturating_mul(ppy_for_daily as i128) > den
+                    {
+                        num = 1;
+                        den = ppy_for_daily as i128;
+                    }
                     let earned = if den > 0 {
                         ((lowest as i128) * (rate_m as i128) * num / (den * 1_000_000)) as i64
                     } else {

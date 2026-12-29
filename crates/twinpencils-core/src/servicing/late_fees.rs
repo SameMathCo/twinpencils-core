@@ -156,10 +156,12 @@ pub(super) fn flush_late_fee_cutoffs(
                 .all(|b| b.paid_interest_cents == 0);
         if live_principal > due_rem_sum && has_later_nz && amort_ok {
             item.unpaid_after_grace = rem_on_grace;
+            // What the bill asks for today. A later payment can leave less owed than that, and the report then shows a smaller bill.
+            let asked = bills.get(item.bill_idx).map_or(item.bill_total_due, |b| b.total_due_cents);
             item.expected_fee_cents = calc_late_fee_amount(
                 hook.rule,
                 rem_on_grace,
-                item.bill_total_due,
+                asked,
                 hook.rounding_mode,
             )?;
             item.needs_exact_probe = false;
@@ -260,6 +262,7 @@ pub(super) struct LateFeeEvalArgs<'a> {
     pub(super) modifications_records: Vec<ServicingModificationRecord>,
     pub(super) bill_gap_credits: &'a [BillGapCreditRecord],
     pub(super) amort_closing_deposits: &'a [String],
+    pub(super) post_snapshot_dep_start: Option<usize>,
 }
 
 /// The loan without any late fee, so an earlier late fee never makes a later one bigger (anti-pyramiding, #92, #293).
@@ -276,6 +279,13 @@ fn without_late_fees(input: &ServicingLoanInput) -> ServicingLoanInput {
         plain.opening = Some(*state);
     }
     plain
+}
+
+/// Whether late fees took part of what was paid on this loan, before or after a hand-over.
+fn carries_late_fees(input: &ServicingLoanInput) -> bool {
+    input.fees.iter().any(|f| f.kind == DatedFeeKind::Late)
+        || input.per_term_fees.iter().any(is_late_per_term_fee)
+        || input.opening.as_ref().is_some_and(|op| op.without_late_fees.is_some())
 }
 
 /// `closingSnapshot.withoutLateFees`: the state of the loan on the snapshot day without late fees, if they took anything from it (#293).
@@ -327,6 +337,7 @@ pub(super) fn evaluate_contract_late_fees(
         modifications_records,
         bill_gap_credits,
         amort_closing_deposits,
+        post_snapshot_dep_start,
     } = args;
     // Issue #92: Contract-driven late-fee evaluation & optional auto-application
     if let Some(ref rule) = input.late_fee_rule {
@@ -379,14 +390,21 @@ pub(super) fn evaluate_contract_late_fees(
                 Ok(total)
             };
 
-        let last_bill_due = bill_dates.last().map(|&(_, d)| d);
-        let last_asked_idx = bills.iter().rposition(|b| b.total_due_cents > 0);
-        // What a bill asked for on its own due date. The last bill takes in all later interest, and is $0.00 again after a payoff (#286).
-        let asked_on_due_date = |probe: &ServicingLoanInput, bi: usize, due: Ymd, now: i64| -> Result<i64, String> {
+        // What is dated after a bill's due date can empty the bill (RE_AGE, MODIFY, ...). Its late fee stays: it was charged for the bill as it was.
+        let changed_after = |due: Ymd| {
+            let later = |s: &str, entered: &Option<String>| {
+                event_known_on(entered, as_known_on).unwrap_or(false)
+                    && Ymd::parse(s).is_some_and(|d| d > due && d <= snapshot)
+            };
+            input.changes.iter().any(|c| later(c.effective_date(), c.entered_date()))
+                || input.balance_modifications.iter().any(|m| later(&m.effective_date, &m.entered_date))
+                || input.interest_adjustments.iter().any(|a| later(&a.effective_date, &a.entered_date))
+                || input.deposits.iter().any(|d| d.refunds.iter().any(|r| later(&r.effective_date, &r.entered_date)))
+        };
+        // What a bill asked for on its own due date. The last bill takes in all later interest, and is $0.00 again after a payoff (#286);
+        // any other bill can ask for less after a change, or after a payment that leaves less owed than the bill.
+        let asked_on_due_date = |probe: &ServicingLoanInput, due: Ymd, now: i64| -> Result<i64, String> {
             if rule.calculation.mode != LateFeeCalcMode::PercentOfInstallment {
-                return Ok(now);
-            }
-            if last_asked_idx.is_some_and(|l| bi < l) && Some(due) != last_bill_due {
                 return Ok(now);
             }
             let taken_over = probe.opening.as_ref().and_then(|o| Ymd::parse(&o.as_of));
@@ -562,7 +580,7 @@ pub(super) fn evaluate_contract_late_fees(
                         }
                     };
                     let asked = if u > 0 {
-                        asked_on_due_date(&probe, item.bill_idx, item.due_ymd, item.bill_total_due)?
+                        asked_on_due_date(&probe, item.due_ymd, item.bill_total_due)?
                     } else {
                         item.bill_total_due
                     };
@@ -627,7 +645,7 @@ pub(super) fn evaluate_contract_late_fees(
         } else {
         let handoff = input.opening.as_ref().and_then(|o| Ymd::parse(&o.as_of));
         for (bi, (b, &(_, due_ymd))) in bills.iter().zip(bill_dates.iter()).enumerate() {
-            if b.total_due_cents <= 0 && bi + 1 != bills.len() {
+            if b.total_due_cents <= 0 && bi + 1 != bills.len() && !changed_after(due_ymd) {
                 continue;
             }
             let mut last_grace = due_ymd.add_days(rule.grace_days as i64);
@@ -684,24 +702,30 @@ pub(super) fn evaluate_contract_late_fees(
                 }
                 let unpaid_on_grace = |p: &ServicingLoanInput| -> Result<i64, String> {
                     let rep = evaluate_servicing_loan_with_opts(p, true)?;
-                    let rem = rep
+                    // Match both dueDate and billNo first so two bills sharing a dueDate after MODIFY(KEEP) stay distinct (#313 Point 1).
+                    let bill_idx_r = rep
                         .bills
                         .iter()
-                        .find(|pb| pb.due_date == b.due_date)
-                        .map_or(0, |pb| pb.remaining_due_cents);
+                        .position(|pb| pb.due_date == b.due_date && pb.bill_no == b.bill_no)
+                        .or_else(|| rep.bills.iter().position(|pb| pb.due_date == b.due_date));
+                    let rem = bill_idx_r.map_or(0, |i| rep.bills[i].remaining_due_cents);
                     let raw_u = rem.min(rep.summary.payoff_quote_cents.max(0));
-                    let bill_base_r = if input.delinquency_threshold_pct_bps.is_some() {
-                        bill_pct_rule_base(b, input.opening.as_ref())
-                    } else {
-                        b.total_due_cents
+                    let base_of = |q: &ServicingBill| {
+                        if input.delinquency_threshold_pct_bps.is_some() {
+                            bill_pct_rule_base(q, input.opening.as_ref())
+                        } else {
+                            q.total_due_cents
+                        }
                     };
+                    let bill_base_r = bill_idx_r
+                        .map_or(0, |i| base_of(&rep.bills[i]))
+                        .max(base_of(b));
                     let delinq_limit = bill_delinquency_limit_cents(
                         input.delinquency_threshold_cents,
                         input.delinquency_threshold_pct_bps,
                         bill_base_r,
                     );
                     let last_nz_r = rep.bills.iter().rposition(|pb| pb.total_due_cents > 0);
-                    let bill_idx_r = rep.bills.iter().position(|pb| pb.due_date == b.due_date);
                     let b_due_ymd = Ymd::parse(&b.due_date);
                     if bill_idx_r.is_some_and(|i| {
                         Some(i) == last_nz_r && b_due_ymd.is_some_and(|bd| last_grace > bd)
@@ -729,7 +753,20 @@ pub(super) fn evaluate_contract_late_fees(
                         })
                     }
                 };
-                let mut unpaid = unpaid_on_grace(&probe)?;
+                // Without its late fees the loan can ask for another amount than the borrower was asked for (interest added
+                // to the principal, a recalculated payment): the bill must be unpaid on the loan as it is, too.
+                let late_on_grace = |plain: &ServicingLoanInput| -> Result<i64, String> {
+                    let unpaid = unpaid_on_grace(plain)?;
+                    if unpaid == 0 || !rule.anti_pyramiding || !carries_late_fees(&working) {
+                        return Ok(unpaid);
+                    }
+                    let mut as_billed = working.clone();
+                    as_billed.snapshot_date = plain.snapshot_date.clone();
+                    as_billed.include = plain.include.clone();
+                    as_billed.deposits = plain.deposits.clone();
+                    Ok(unpaid.min(unpaid_on_grace(&as_billed)?))
+                };
+                let mut unpaid = late_on_grace(&probe)?;
                 if unpaid == 0 {
                     // A payment returned after grace days leaves the bill late from the return date (#124).
                     let mut backs: Vec<(Ymd, usize)> = Vec::new();
@@ -754,7 +791,7 @@ pub(super) fn evaluate_contract_late_fees(
                             probe.deposits[backs[k].1].active = false;
                             k += 1;
                         }
-                        unpaid = unpaid_on_grace(&probe)?;
+                        unpaid = late_on_grace(&probe)?;
                         if unpaid > 0 {
                             fee_date = rd.max(fee_date);
                             if !rule.assess_while_suspended && rate_timeline.is_suspended_at(fee_date) {
@@ -765,7 +802,7 @@ pub(super) fn evaluate_contract_late_fees(
                     }
                 }
                 if unpaid > 0 {
-                    asked = asked_on_due_date(&probe, bi, due_ymd, asked)?;
+                    asked = asked_on_due_date(&probe, due_ymd, asked)?;
                 }
                 unpaid
             } else {
@@ -777,8 +814,12 @@ pub(super) fn evaluate_contract_late_fees(
             let charged_fee_cents = match_caller_late_fees(due_ymd, next_due_opt, fee_date)?;
 
             if rule.apply_to_loan && expected_fee_cents > 0 && charged_fee_cents == 0 {
+                let mut fee_id = format!("AUTO_LATE_{}", b.due_date);
+                if working.fees.iter().any(|f| f.id == fee_id) {
+                    fee_id = format!("{}_BILL_{}", fee_id, b.bill_no);
+                }
                 working.fees.push(ServicingDatedFee {
-                    id: format!("AUTO_LATE_{}", b.due_date),
+                    id: fee_id,
                     effective_date: fee_date.to_iso(),
                     entered_date: None,
                     kind: DatedFeeKind::Late,
@@ -821,7 +862,13 @@ pub(super) fn evaluate_contract_late_fees(
         }
 
         if auto_added_any {
-            let mut applied_rep = evaluate_servicing_loan_with_opts(&working, skip_projection)?;
+            let mut applied_rep = evaluate_servicing_loan_inner(
+                &working,
+                skip_projection,
+                None,
+                None,
+                post_snapshot_dep_start,
+            )?;
             applied_rep.closing_snapshot.without_late_fees = closing_state_without_late_fees(rule, &working)?;
             if wants_report_section(input, ServicingReportSection::LateFees) {
                 applied_rep.late_fees = late_fee_checks;

@@ -1357,9 +1357,64 @@ pub(super) fn verify_payoff_invariant(
                 });
                 let mut next_bi = onboarding_unpaid_count;
                 let bill_due_dates = &bill_due_dates_all;
-                while next_bi < bill_due_dates.len() && bill_due_dates[next_bi] <= last_assessed {
+                // Reconstruct due dates known on any earlier day by undoing later DUE_DATE moves (#313 Point 5).
+                let due_dates_known_on = |day: Ymd| -> Vec<Ymd> {
+                    let mut dates = bill_due_dates.clone();
+                    for &(eff_d, _, ch) in parsed_changes.iter().rev() {
+                        if eff_d <= day || eff_d > snapshot {
+                            continue;
+                        }
+                        if let ServicingChange::DueDate {
+                            due_date,
+                            new_due_date,
+                            ..
+                        } = ch
+                        {
+                            if let (Some(td), Some(nd)) = (Ymd::parse(due_date), Ymd::parse(new_due_date)) {
+                                if td >= eff_d {
+                                    if let Some(pos) = dates.iter().position(|&d| d == nd) {
+                                        let prev_anc = if pos > 0 {
+                                            dates[pos - 1].day
+                                        } else {
+                                            td.day
+                                        };
+                                        dates[pos] = td;
+                                        let sm_p = crate::servicing::PaymentFrequency::default_semi_monthly_pair(prev_anc);
+                                        for k in (pos + 1)..dates.len() {
+                                            let step = (k - pos) as u32;
+                                            let pf = input.payment_frequency;
+                                            dates[k] = if pf == crate::servicing::PaymentFrequency::Monthly {
+                                                td.add_months(step as i32, Some(prev_anc))
+                                            } else if pf == crate::servicing::PaymentFrequency::SemiMonthly {
+                                                crate::servicing::PaymentFrequency::next_semi_monthly_on_pair(
+                                                    dates[k - 1],
+                                                    sm_p,
+                                                    false,
+                                                )
+                                            } else {
+                                                pf.due_date_for_period(td, step)
+                                            };
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    dates
+                };
+                let init_known_due_dates = due_dates_known_on(schedule_start);
+                while next_bi < bill_due_dates.len() && init_known_due_dates[next_bi] <= last_assessed {
                     next_bi += 1;
                 }
+                let mut mob_re_age_dates: Vec<Ymd> = Vec::new();
+                for &(eff_d, _, ch) in &parsed_changes {
+                    if eff_d <= snapshot && matches!(ch, ServicingChange::ReAge { .. }) {
+                        mob_re_age_dates.push(eff_d);
+                    }
+                }
+                mob_re_age_dates.sort();
+                mob_re_age_dates.dedup();
+                let mut mob_re_age_idx = 0usize;
                 let mut paid_early = false;
                 let mut mob_at_end_int = input
                     .opening
@@ -1823,9 +1878,10 @@ pub(super) fn verify_payoff_invariant(
                                    aei: &mut i64,
                                    aer: &mut bool,
                                    last_a: &mut Ymd,
-                                   mh: &[(Ymd, i64, bool)]|
+                                   mh: &[(Ymd, i64, bool)],
+                                   due_override: Option<Ymd>|
                  -> Result<(), String> {
-                    let due_d = bill_due_dates[bi];
+                    let due_d = due_override.unwrap_or(bill_due_dates[bi]);
                     let period_start = *last_a;
                     let sched_period = report.bills[bi].bill_no;
                     let is_skip = skipped_set.contains(&sched_period);
@@ -1957,7 +2013,7 @@ pub(super) fn verify_payoff_invariant(
                             (None, Some(_)) => {
                                 let bi = *nbi;
                                 *nbi += 1;
-                                assess_bill(bi, *p, br_slice[bi], ui, aei, aer, last_a, mh)?;
+                                assess_bill(bi, *p, br_slice[bi], ui, aei, aer, last_a, mh, None)?;
                             }
                             (Some(md), Some(dd)) => {
                                 if md < dd {
@@ -1972,7 +2028,7 @@ pub(super) fn verify_payoff_invariant(
                                 } else {
                                     let bi = *nbi;
                                     *nbi += 1;
-                                    assess_bill(bi, *p, br_slice[bi], ui, aei, aer, last_a, mh)?;
+                                    assess_bill(bi, *p, br_slice[bi], ui, aei, aer, last_a, mh, None)?;
                                 }
                             }
                         }
@@ -2110,6 +2166,16 @@ pub(super) fn verify_payoff_invariant(
                                 }
                             } else {
                                 mob_ob_cell.set(saved_ob);
+                            }
+                        }
+                    }
+                    // Mirror RE_AGE clearing due bills on or before the re-age date (#313 Point 9).
+                    while mob_re_age_idx < mob_re_age_dates.len() && mob_re_age_dates[mob_re_age_idx] <= eff {
+                        let re_d = mob_re_age_dates[mob_re_age_idx];
+                        mob_re_age_idx += 1;
+                        for (br, &dy) in bill_rem.iter_mut().zip(bill_due_dates.iter()) {
+                            if dy <= re_d {
+                                *br = 0;
                             }
                         }
                     }
@@ -2289,11 +2355,12 @@ pub(super) fn verify_payoff_invariant(
                                 .and_then(|d| d.early_payment_window_days)
                                 .or(input.early_payment_window_days)
                                 .unwrap_or_else(|| active_freq_at_eff.default_early_payment_window_days());
+                            let known_due_dates = due_dates_known_on(eff);
                             let early_win_bi = |bi: usize| -> bool {
-                                bi < bill_due_dates.len()
+                                bi < known_due_dates.len()
                                     && dep_win > 0
                                     && {
-                                        let de = eff.days_between(bill_due_dates[bi]);
+                                        let de = eff.days_between(known_due_dates[bi]);
                                         de > 0 && de <= dep_win as i64
                                     }
                             };
@@ -2371,6 +2438,7 @@ pub(super) fn verify_payoff_invariant(
                                         &mut mob_at_end_rel,
                                         &mut last_assessed,
                                         &mod_hist,
+                                        Some(known_due_dates[bi]),
                                     ) {
                                         return (false, e);
                                     }
@@ -2397,6 +2465,7 @@ pub(super) fn verify_payoff_invariant(
                                                 &mut mob_at_end_rel,
                                                 &mut last_assessed,
                                                 &mod_hist,
+                                                Some(known_due_dates[bi]),
                                             ) {
                                                 return (false, e);
                                             }
@@ -3062,9 +3131,71 @@ pub(super) fn verify_payoff_invariant(
                         // below contractual accrual; count that trimmed interest explicitly (#298.7, issue_156).
                         let mut prev_cl = input.principal_cents;
                         let mut credit_trimmed_on_bills = 0i64;
+                        // The same on due bills that are paid in part. An early payment can also be why such a bill has less
+                        // interest, so it only counts for the part of the credit that is not found elsewhere.
+                        let mut maybe_trimmed_on_part_paid = 0i64;
+                        // The day most of the loan was paid before its last due date. All interest to that day is paid first, and from then on what
+                        // is left bears interest by the day: the credit is what the contract charges less what was paid and what
+                        // is still owed, whatever the bills show.
+                        let early = report
+                            .accrual_lines
+                            .iter()
+                            .filter(|l| {
+                                l.note.as_deref() == Some("Amortized near-payoff settlement")
+                                    // paid off in full on that day, and only a fee is owed since
+                                    || (l.note.as_deref() == Some("Amortized post-near-payoff accrual")
+                                        && l.principal_cents == 0)
+                            })
+                            .filter_map(|l| Ymd::parse(&l.from_date).map(|d| (d, l.principal_cents)))
+                            .min_by_key(|&(d, _)| d)
+                            .filter(|&(t, _)| {
+                                report
+                                    .bills
+                                    .iter()
+                                    .filter_map(|b| Ymd::parse(&b.due_date))
+                                    .any(|d| d >= t)
+                            });
+                        let paid_early_on: Option<Ymd> = early.map(|(t, _)| t);
+                        let left_then = early.map_or(0, |(_, principal)| principal);
+                        let accrue = |cents: i64, from: Ymd, to: Ymd| {
+                            accrue_across_rates_and_anchors(
+                                cents,
+                                from,
+                                to,
+                                effective_base_rate_m,
+                                &rate_overrides_m,
+                                input.convention,
+                                input.rounding_mode,
+                                effective_anchor_opt,
+                                &anchor_schedule,
+                                ppy,
+                                None,
+                                None,
+                            )
+                            .map(|(v, _)| v)
+                            .unwrap_or(0)
+                        };
+                        let mut charged_until_then = 0i64;
                         for b in &report.bills {
                             let is_due = Ymd::parse(&b.due_date).is_some_and(|d| d <= snapshot);
-                            if is_due && b.opening_balance_cents > 0 && b.total_paid_cents == 0 {
+                            let part_paid = b.total_paid_cents > 0 && b.remaining_due_cents > 0;
+                            if let (Some(t), Some(ps), Some(pd)) =
+                                (paid_early_on, Ymd::parse(&b.period_start), Ymd::parse(&b.due_date))
+                            {
+                                // (a bill that only holds what was left after that payment got it on that day)
+                                if ps < t && pd > ps && b.opening_balance_cents > left_then {
+                                    let to = pd.min(t);
+                                    charged_until_then =
+                                        charged_until_then.saturating_add(accrue(b.opening_balance_cents, ps, to));
+                                    for bm in input.balance_modifications.iter().filter(|bm| is_known(&bm.entered_date)) {
+                                        if let Some(d) = Ymd::parse(&bm.effective_date).filter(|&d| d >= ps && d < to) {
+                                            charged_until_then =
+                                                charged_until_then.saturating_add(accrue(bm.amount_cents, d, to));
+                                        }
+                                    }
+                                }
+                            }
+                            if is_due && b.opening_balance_cents > 0 && (b.total_paid_cents == 0 || part_paid) {
                                 if let (Some(ps), Some(pd)) =
                                     (Ymd::parse(&b.period_start), Ymd::parse(&b.due_date))
                                 {
@@ -3131,8 +3262,12 @@ pub(super) fn verify_payoff_invariant(
                                             .map(|(v, _)| v)
                                             .unwrap_or(0)
                                         };
-                                        credit_trimmed_on_bills = credit_trimmed_on_bills
-                                            .saturating_add((exp_bi - b.scheduled_interest_cents).max(0));
+                                        let less = (exp_bi - b.scheduled_interest_cents).max(0);
+                                        if part_paid {
+                                            maybe_trimmed_on_part_paid = maybe_trimmed_on_part_paid.saturating_add(less);
+                                        } else {
+                                            credit_trimmed_on_bills = credit_trimmed_on_bills.saturating_add(less);
+                                        }
                                     }
                                 }
                             }
@@ -3144,6 +3279,16 @@ pub(super) fn verify_payoff_invariant(
                             .saturating_add(by_day_int)
                             .saturating_sub(s.total_paid_interest_cents)
                             .max(0);
+                        let (gross_unpaid_int, credit_shifted_on_bills) = if paid_early_on.is_some() {
+                            (
+                                charged_until_then
+                                    .saturating_add(by_day_int)
+                                    .saturating_sub(s.total_paid_interest_cents),
+                                0,
+                            )
+                        } else {
+                            (gross_unpaid_int, credit_shifted_on_bills)
+                        };
                         let credit_applied_to_prin = expected_prin_raw.saturating_sub(s.remaining_principal_cents);
                         let credit_applied_to_int = gross_unpaid_int.saturating_sub(s.accrued_interest_to_snapshot_cents);
                         let total_credit_applied = credit_applied_to_prin
@@ -3155,6 +3300,69 @@ pub(super) fn verify_payoff_invariant(
                                 .saturating_add(credit_shifted_on_bills)
                                 .saturating_add(gross_unpaid_int),
                         );
+                        // What a fee took of a payment is asked for again on a later bill and shown there as interest.
+                        let maybe_asked_again = if paid_early_on.is_some() {
+                            0
+                        } else {
+                            report
+                                .bills
+                                .iter()
+                                .map(|b| b.late_fee_credit_cents.max(0))
+                                .fold(0i64, i64::saturating_add)
+                        };
+                        // Principal that a paid fee pushed off earlier bills and the last paid bill asks for on top (#277)
+                        // looks like interest turned into principal, but is none.
+                        let maybe_asked_on_top = if paid_early_on.is_some() {
+                            0
+                        } else {
+                            report
+                                .bills
+                                .iter()
+                                .rfind(|b| b.total_paid_cents > 0)
+                                .map_or(0, |b| {
+                                    let own = b
+                                        .opening_balance_cents
+                                        .saturating_add(b.balance_mod_cents)
+                                        .saturating_sub(b.closing_balance_cents);
+                                    (b.scheduled_principal_cents - own.max(0)).max(0)
+                                })
+                                .min(credit_shifted_on_bills)
+                                .min(
+                                    report
+                                        .fee_ledger
+                                        .iter()
+                                        .map(|f| f.paid_cents.max(0))
+                                        .fold(0i64, i64::saturating_add),
+                                )
+                        };
+                        // A payoff in full lowers by the credit what is paid as interest, and the report shows the same credit as unused.
+                        let shown_twice = if early.is_some() && left_then == 0 {
+                            s.unused_interest_credit_cents
+                        } else {
+                            0
+                        };
+                        if shown_twice > (-net_adj).max(0) {
+                            return (
+                                false,
+                                format!(
+                                    "AMORTIZED unusedInterestCreditCents ({}¢) exceeds total negative interest adjustments ({}¢).",
+                                    shown_twice,
+                                    (-net_adj).max(0)
+                                ),
+                            );
+                        }
+                        let total_credit_applied = total_credit_applied.saturating_sub(shown_twice);
+                        let total_credit_applied = total_credit_applied
+                            .saturating_add(
+                                expected_credit
+                                    .saturating_sub(total_credit_applied)
+                                    .clamp(0, maybe_trimmed_on_part_paid),
+                            )
+                            .saturating_sub(
+                                total_credit_applied
+                                    .saturating_sub(expected_credit)
+                                    .clamp(0, maybe_asked_again.saturating_add(maybe_asked_on_top)),
+                            );
                         if total_credit_applied != expected_credit {
                             return (
                                 false,
@@ -3224,6 +3432,7 @@ pub(super) fn verify_payoff_invariant(
             };
 
             let mut unpaid_billed_interest = 0i64;
+            let mut beyond_period = 0i64;
             let mut last_billed_due: Option<Ymd> = None;
             let mut last_billed_idx: Option<usize> = None;
             let mut deferred_at_last_billed = 0i64;
@@ -3373,6 +3582,9 @@ pub(super) fn verify_payoff_invariant(
 
                 if due <= snapshot {
                     let rem_int = (b.scheduled_interest_cents - b.paid_interest_cents).max(0);
+                    if due == snapshot && b.scheduled_principal_cents == 0 {
+                        beyond_period = (b.scheduled_interest_cents - total_available).clamp(0, rem_int);
+                    }
                     unpaid_billed_interest = match unpaid_billed_interest.checked_add(rem_int) {
                         Some(v) => v,
                         None => return (false, "Overflow summing unpaid billed interest.".into()),
@@ -3423,7 +3635,30 @@ pub(super) fn verify_payoff_invariant(
             let accrual_anchor = last_billed_due.unwrap_or(start);
             let next_bill_idx = last_billed_idx.map_or(0, |i| i + 1);
             // The balance changes since the last due date that are in the starting balance below already.
-            let next_bill = report.bills.get(next_bill_idx).filter(|b| b.opening_balance_cents > 0);
+            let due_bills = &report.bills[..next_bill_idx.min(report.bills.len())];
+            let due_unpaid_prin: i64 = due_bills
+                .iter()
+                .map(|db| (db.scheduled_principal_cents - db.paid_principal_cents).max(0))
+                .fold(0i64, i64::saturating_add);
+            // When the due bills hold all principal, a later bill only shows what a fee will push off them: it has no balance yet.
+            let fee_credit_prin: i64 = due_bills
+                .iter()
+                .map(|db| db.late_fee_credit_cents.max(0))
+                .fold(0i64, i64::saturating_add)
+                .saturating_sub(net_bill_int_gap.max(0));
+            // A later bill shows what fees pushed off earlier ones, or will once they are paid, as its interest. On its due
+            // date that is still principal.
+            let unpaid_dated_fees: i64 = report
+                .fee_ledger
+                .iter()
+                .map(|f| f.remaining_unpaid_cents.max(0))
+                .fold(0i64, i64::saturating_add);
+            unpaid_billed_interest -= beyond_period.min(fee_credit_prin.max(0).saturating_add(unpaid_dated_fees));
+            let all_on_due_bills =
+                future_prepaid_prin == 0 && due_unpaid_prin.saturating_add(fee_credit_prin) >= rem_prin_raw;
+            let next_bill = report.bills.get(next_bill_idx).filter(|b| {
+                b.opening_balance_cents > 0 && (b.scheduled_principal_cents > 0 || !all_on_due_bills)
+            });
             let prev_closing_fallback = if next_bill.is_none() {
                 last_billed_idx
                     .filter(|&li| li + 1 < report.bills.len())
@@ -3446,6 +3681,7 @@ pub(super) fn verify_payoff_invariant(
                 })
                 .collect();
             let mut inside: i64 = since.iter().map(|m| m.1).sum();
+            let mut added_since_last_bill = false;
             let stub_basis_prin = if rem_prin_raw > 0 {
                 if let Some(b) = next_bill {
                     inside = crate::servicing::split_period_mods(&since, b.balance_mod_cents).0.iter().map(|m| m.1).sum();
@@ -3457,19 +3693,23 @@ pub(super) fn verify_payoff_invariant(
                     // #245 Q1 / ADR 0016: Match `helpers.rs`: while an unpaid $0.00 tail bill remains
                     // ahead of `snapshot` and due bills already cover all remaining principal, do not
                     // accrue phantom stub interest before `maturityDate` (term's last due date).
-                    let due_unpaid_prin: i64 = report.bills[..next_bill_idx.min(report.bills.len())]
-                        .iter()
-                        .map(|db| (db.scheduled_principal_cents - db.paid_principal_cents).max(0))
-                        .sum();
-                    let all_prin_on_due_bills = report
-                        .bills
-                        .get(next_bill_idx)
-                        .is_some_and(|b| b.opening_balance_cents == 0 && b.scheduled_principal_cents == 0)
-                        && due_unpaid_prin >= rem_prin_raw;
-                    if all_prin_on_due_bills {
+                    if next_bill_idx < report.bills.len() && due_unpaid_prin.saturating_add(fee_credit_prin) > 0 {
+                        // Only what was added since the last due date bears interest, from its own day.
+                        since = bal_mods_all
+                            .iter()
+                            .copied()
+                            .filter(|&(md, _)| md >= accrual_anchor && md <= snapshot)
+                            .collect();
+                        inside = 0;
+                        added_since_last_bill = true;
                         0
                     } else {
-                        rem_prin_raw.saturating_add(future_prepaid_prin)
+                        // What interest-only bills gave back when they went down is principal paid, too.
+                        let io_moved = net_bill_int_gap.saturating_neg().max(0);
+                        rem_prin_raw
+                            .saturating_sub(io_moved)
+                            .max(0)
+                            .saturating_add(future_prepaid_prin)
                     }
                 }
             } else {
@@ -3478,7 +3718,7 @@ pub(super) fn verify_payoff_invariant(
             let in_waived_month = waived_months.iter().any(|&(a, b)| accrual_anchor >= a && snapshot <= b);
             let (stub_unpaid, excess_future_prepaid) = if !in_waived_month
                 && snapshot > accrual_anchor
-                && stub_basis_prin > 0
+                && (stub_basis_prin > 0 || (added_since_last_bill && !since.is_empty()))
             {
                 // An advance or a reduction since the last due date counts from its own day.
                 if let Some(b) = next_bill {

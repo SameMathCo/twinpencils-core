@@ -233,7 +233,6 @@ export interface Loan {
   firstDueDate?: string;
   /** Optional explicit ordered list of billing due dates (`YYYY-MM-DD`, #62). */
   dueDates?: string[];
-  /** Optional per-period due-date overrides (`{ period, dueDate, reason? }`, #62). */
   /** Optional per-period due-date overrides. `period` is 1-based; when `opening` is present, `period: 1` targets the first future bill (`nextDueDate`). Emits `UNUSED_DUE_DATE_OVERRIDE` if a period matches no bill. */
   dueDateOverrides?: ServicingDueDateOverride[];
   interestRoundingRule?: DsiInterestRoundingRule;
@@ -833,7 +832,6 @@ export interface DsiInput {
   firstDueDate?: string;
   /** Optional explicit ordered list of billing due dates (`YYYY-MM-DD`, #62). */
   dueDates?: string[];
-  /** Optional per-period due-date overrides (`{ period, dueDate, reason? }`, #62). */
   /** Optional per-period due-date overrides. `period` is 1-based; when `opening` is present, `period: 1` targets the first future bill (`nextDueDate`). Emits `UNUSED_DUE_DATE_OVERRIDE` if a period matches no bill. */
   dueDateOverrides?: ServicingDueDateOverride[];
   openingUnpaidInterestCents?: number;
@@ -1037,6 +1035,7 @@ export interface ServicingOpeningState {
   /** Cash already applied to bills from `nextDueDate` onward. With a pending `SKIP`, holds all money on bills from the skipped bill onward (#193). */
   paidAheadCents?: number;
   unpaidFeesCents?: number;
+  /** Past-due or partially paid open bills carried across the handoff boundary. */
   unpaidBills?: ServicingOpeningUnpaidBill[];
   /** Next upcoming scheduled due date (empty string `""` when `paymentsLeft === 0`, e.g. past maturity). With a pending `SKIP`, this is the skipped bill at the latest (#193). */
   nextDueDate?: string;
@@ -1050,6 +1049,7 @@ export interface ServicingOpeningState {
   currentPeriodStart?: string;
   currentPeriodAnchorDay?: number;
   currentPeriodClamp31st?: boolean;
+  /** Contractual scheduled principal balance at handoff (used to preserve the amortization curve across handoffs). */
   scheduledPrincipalCents?: number;
   accrualCarryExactNum?: string;
   accrualCarryExactDen?: string;
