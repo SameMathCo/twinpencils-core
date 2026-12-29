@@ -3760,7 +3760,8 @@ pub(super) fn verify_payoff_invariant(
                     let before = last_billed_idx
                         .and_then(|li| report.bills.get(li))
                         .map_or(input.principal_cents, |p| p.closing_balance_cents);
-                    let (earlier, ahead): (Vec<(Ymd, i64)>, Vec<(Ymd, i64)>) = report
+                    type DateDelta = (Ymd, i64);
+                    let (earlier, ahead): (Vec<DateDelta>, Vec<DateDelta>) = report
                         .deposit_traces
                         .iter()
                         .filter(|t| t.active && t.applied_as_of_snapshot)
