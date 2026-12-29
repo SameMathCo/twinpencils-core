@@ -44,6 +44,7 @@ pub(super) struct DsiClosingState {
 
 pub(super) struct MobClosingState {
     pub(super) mob_closing_last_assessed: Option<Ymd>,
+    pub(super) mob_closing_next_bill_idx: usize,
     pub(super) mob_closing_billed_unpaid_interest: i64,
     pub(super) mob_closing_open_billed_prin: i64,
     pub(super) mob_closing_stub_interest: i64,

@@ -1357,9 +1357,64 @@ pub(super) fn verify_payoff_invariant(
                 });
                 let mut next_bi = onboarding_unpaid_count;
                 let bill_due_dates = &bill_due_dates_all;
-                while next_bi < bill_due_dates.len() && bill_due_dates[next_bi] <= last_assessed {
+                // Reconstruct due dates known on any earlier day by undoing later DUE_DATE moves (#313 Point 5).
+                let due_dates_known_on = |day: Ymd| -> Vec<Ymd> {
+                    let mut dates = bill_due_dates.clone();
+                    for &(eff_d, _, ch) in parsed_changes.iter().rev() {
+                        if eff_d <= day || eff_d > snapshot {
+                            continue;
+                        }
+                        if let ServicingChange::DueDate {
+                            due_date,
+                            new_due_date,
+                            ..
+                        } = ch
+                        {
+                            if let (Some(td), Some(nd)) = (Ymd::parse(due_date), Ymd::parse(new_due_date)) {
+                                if td >= eff_d {
+                                    if let Some(pos) = dates.iter().position(|&d| d == nd) {
+                                        let prev_anc = if pos > 0 {
+                                            dates[pos - 1].day
+                                        } else {
+                                            td.day
+                                        };
+                                        dates[pos] = td;
+                                        let sm_p = crate::servicing::PaymentFrequency::default_semi_monthly_pair(prev_anc);
+                                        for k in (pos + 1)..dates.len() {
+                                            let step = (k - pos) as u32;
+                                            let pf = input.payment_frequency;
+                                            dates[k] = if pf == crate::servicing::PaymentFrequency::Monthly {
+                                                td.add_months(step as i32, Some(prev_anc))
+                                            } else if pf == crate::servicing::PaymentFrequency::SemiMonthly {
+                                                crate::servicing::PaymentFrequency::next_semi_monthly_on_pair(
+                                                    dates[k - 1],
+                                                    sm_p,
+                                                    false,
+                                                )
+                                            } else {
+                                                pf.due_date_for_period(td, step)
+                                            };
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    dates
+                };
+                let init_known_due_dates = due_dates_known_on(schedule_start);
+                while next_bi < bill_due_dates.len() && init_known_due_dates[next_bi] <= last_assessed {
                     next_bi += 1;
                 }
+                let mut mob_re_age_dates: Vec<Ymd> = Vec::new();
+                for &(eff_d, _, ch) in &parsed_changes {
+                    if eff_d <= snapshot && matches!(ch, ServicingChange::ReAge { .. }) {
+                        mob_re_age_dates.push(eff_d);
+                    }
+                }
+                mob_re_age_dates.sort();
+                mob_re_age_dates.dedup();
+                let mut mob_re_age_idx = 0usize;
                 let mut paid_early = false;
                 let mut mob_at_end_int = input
                     .opening
@@ -1823,9 +1878,10 @@ pub(super) fn verify_payoff_invariant(
                                    aei: &mut i64,
                                    aer: &mut bool,
                                    last_a: &mut Ymd,
-                                   mh: &[(Ymd, i64, bool)]|
+                                   mh: &[(Ymd, i64, bool)],
+                                   due_override: Option<Ymd>|
                  -> Result<(), String> {
-                    let due_d = bill_due_dates[bi];
+                    let due_d = due_override.unwrap_or(bill_due_dates[bi]);
                     let period_start = *last_a;
                     let sched_period = report.bills[bi].bill_no;
                     let is_skip = skipped_set.contains(&sched_period);
@@ -1957,7 +2013,7 @@ pub(super) fn verify_payoff_invariant(
                             (None, Some(_)) => {
                                 let bi = *nbi;
                                 *nbi += 1;
-                                assess_bill(bi, *p, br_slice[bi], ui, aei, aer, last_a, mh)?;
+                                assess_bill(bi, *p, br_slice[bi], ui, aei, aer, last_a, mh, None)?;
                             }
                             (Some(md), Some(dd)) => {
                                 if md < dd {
@@ -1972,7 +2028,7 @@ pub(super) fn verify_payoff_invariant(
                                 } else {
                                     let bi = *nbi;
                                     *nbi += 1;
-                                    assess_bill(bi, *p, br_slice[bi], ui, aei, aer, last_a, mh)?;
+                                    assess_bill(bi, *p, br_slice[bi], ui, aei, aer, last_a, mh, None)?;
                                 }
                             }
                         }
@@ -2110,6 +2166,16 @@ pub(super) fn verify_payoff_invariant(
                                 }
                             } else {
                                 mob_ob_cell.set(saved_ob);
+                            }
+                        }
+                    }
+                    // Mirror RE_AGE clearing due bills on or before the re-age date (#313 Point 9).
+                    while mob_re_age_idx < mob_re_age_dates.len() && mob_re_age_dates[mob_re_age_idx] <= eff {
+                        let re_d = mob_re_age_dates[mob_re_age_idx];
+                        mob_re_age_idx += 1;
+                        for (br, &dy) in bill_rem.iter_mut().zip(bill_due_dates.iter()) {
+                            if dy <= re_d {
+                                *br = 0;
                             }
                         }
                     }
@@ -2289,11 +2355,12 @@ pub(super) fn verify_payoff_invariant(
                                 .and_then(|d| d.early_payment_window_days)
                                 .or(input.early_payment_window_days)
                                 .unwrap_or_else(|| active_freq_at_eff.default_early_payment_window_days());
+                            let known_due_dates = due_dates_known_on(eff);
                             let early_win_bi = |bi: usize| -> bool {
-                                bi < bill_due_dates.len()
+                                bi < known_due_dates.len()
                                     && dep_win > 0
                                     && {
-                                        let de = eff.days_between(bill_due_dates[bi]);
+                                        let de = eff.days_between(known_due_dates[bi]);
                                         de > 0 && de <= dep_win as i64
                                     }
                             };
@@ -2371,6 +2438,7 @@ pub(super) fn verify_payoff_invariant(
                                         &mut mob_at_end_rel,
                                         &mut last_assessed,
                                         &mod_hist,
+                                        Some(known_due_dates[bi]),
                                     ) {
                                         return (false, e);
                                     }
@@ -2397,6 +2465,7 @@ pub(super) fn verify_payoff_invariant(
                                                 &mut mob_at_end_rel,
                                                 &mut last_assessed,
                                                 &mod_hist,
+                                                Some(known_due_dates[bi]),
                                             ) {
                                                 return (false, e);
                                             }

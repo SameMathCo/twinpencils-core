@@ -2288,6 +2288,17 @@ pub fn verify_servicing_report_invariants(
                             Ymd::parse(&b.due_date).is_some_and(|d| d < sd)
                         })
                 }));
+        let fee_displaced_prin: i64 = if input.billing_model == BillingModel::Amortized
+            && !input.fees_count_toward_delinquency
+        {
+            report
+                .bills
+                .iter()
+                .map(|b| b.late_fee_credit_cents.max(0))
+                .fold(0i64, i64::saturating_add)
+        } else {
+            0
+        };
         let prin_sum_ok = if opening_post_maturity
             || has_live_recalc
             || has_dsi_or_mob_timing_shift
@@ -2296,7 +2307,7 @@ pub fn verify_servicing_report_invariants(
         } else if amort_has_int_credit {
             expected_prin.is_some_and(|ep| sched_prin_sum >= ep || has_extra_or_forgive)
         } else if has_extra_or_forgive {
-            expected_prin.is_some_and(|ep| sched_prin_sum <= ep)
+            expected_prin.is_some_and(|ep| sched_prin_sum <= ep.saturating_add(fee_displaced_prin))
         } else {
             expected_prin == Some(sched_prin_sum)
         };
@@ -2457,10 +2468,10 @@ pub fn verify_servicing_report_invariants(
                             if Ymd::parse(effective_date) == Some(sd)
                     )
                 });
-                let has_past_due_open = open_bills
+                let has_due_open = open_bills
                     .iter()
-                    .any(|b| Ymd::parse(&b.due_date).is_some_and(|d| d < sd));
-                let post_snap_start = if has_modify_on_sd && has_past_due_open {
+                    .any(|b| Ymd::parse(&b.due_date).is_some_and(|d| d <= sd));
+                let post_snap_start = if has_modify_on_sd && has_due_open {
                     Some(synthetic_start)
                 } else {
                     None

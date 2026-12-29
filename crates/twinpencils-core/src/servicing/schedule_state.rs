@@ -189,6 +189,8 @@ pub(super) struct ScheduleState<'a, 'b> {
     pub(super) opening_prepaid_periods: Vec<PrepaidPeriodTuple>,
     /// First day and balance of the month paid before the hand-over that a new payment frequency cuts.
     pub(super) paid_month_cut: Option<(Ymd, i64)>,
+    /// Pre-payment recalculation balance cap on a recalc day when overdue unpaid bills exist (#313 Q D).
+    pub(super) recalc_bal_cap_before_payments: Option<(Ymd, i64)>,
 }
 
 impl<'a, 'b> ScheduleState<'a, 'b> {
@@ -321,7 +323,7 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
     }
 
     /// The bill dates as they were agreed on `day`: a `DUE_DATE` agreed later isn't known yet (#105, #111, #294).
-    fn bill_dates_known_on(&self, day: Ymd, bd_list: &[(Ymd, Ymd)]) -> Vec<(Ymd, Ymd)> {
+    pub(super) fn bill_dates_known_on(&self, day: Ymd, bd_list: &[(Ymd, Ymd)]) -> Vec<(Ymd, Ymd)> {
         let known = self
             .due_dates_before
             .iter()
@@ -334,6 +336,103 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
             }
         }
         dates
+    }
+
+    /// Snapshot the pre-payment recalculation balance on a `RATE`/`TERM` recalc day when overdue
+    /// unpaid bills exist, so catching up overdue bills cannot raise the recalculated payment while
+    /// a same-day lump sum still lowers it (ADR 0011, #313 Q D).
+    pub(super) fn snapshot_recalc_cap_before_payments(
+        &mut self,
+        day: Ymd,
+        live_recalc_idx: usize,
+        real_principal: i64,
+        b_list: &[ServicingBill],
+        bd_list: &[(Ymd, Ymd)],
+    ) -> Result<(), String> {
+        if self.recalc_bal_cap_before_payments.is_some_and(|(cd, _)| cd == day) {
+            return Ok(());
+        }
+        let Some(batch) = self.live_recalc_batches.get(live_recalc_idx) else {
+            return Ok(());
+        };
+        let is_post_payment_recalc = batch.recalc_payment
+            || batch.scra_reduction.is_some()
+            || batch.first_due_override.is_some();
+        if batch.ev_date != day || !is_post_payment_recalc {
+            return Ok(());
+        }
+        let has_overdue_unpaid = b_list
+            .iter()
+            .zip(bd_list.iter())
+            .any(|(b, &(_, d))| d < day && b.remaining_due_cents > 0);
+        if !has_overdue_unpaid {
+            return Ok(());
+        }
+        let first_fut_opt = if let Some(fd) = batch.first_due_override {
+            bd_list.iter().position(|&(_, d)| d >= fd)
+        } else {
+            bd_list.iter().position(|&(_, d)| d > day)
+        };
+        let Some(first_fut) = first_fut_opt else {
+            return Ok(());
+        };
+        let lr_buckets: Vec<&str> = if self.input.allocation_strategy == AllocationStrategy::CustomOrder
+            && !self.input.custom_waterfall.is_empty()
+        {
+            self.input.custom_waterfall.iter().map(|s| s.as_str()).collect()
+        } else {
+            vec!["FEES", "INTEREST", "PRINCIPAL"]
+        };
+        let mut unpaid_due_billed_prin = 0i64;
+        for (i, b) in b_list.iter().enumerate() {
+            if bd_list[i].1 <= day && b.remaining_due_cents > 0 {
+                let mut rem = b.remaining_due_cents;
+                let mut f_rem = (b.scheduled_fees_cents - b.paid_fees_cents).max(0);
+                let mut i_rem = (b.scheduled_interest_cents - b.paid_interest_cents).max(0);
+                let mut p_rem = (b.scheduled_principal_cents - b.paid_principal_cents).max(0);
+                let mut p_paid = 0i64;
+                for &bucket in &lr_buckets {
+                    match bucket {
+                        "FEES" => {
+                            let pay = rem.min(f_rem);
+                            rem -= pay;
+                            f_rem -= pay;
+                        }
+                        "INTEREST" => {
+                            let pay = rem.min(i_rem);
+                            rem -= pay;
+                            i_rem -= pay;
+                        }
+                        "PRINCIPAL" => {
+                            let pay = rem.min(p_rem);
+                            rem -= pay;
+                            p_rem -= pay;
+                            p_paid += pay;
+                        }
+                        _ => {}
+                    }
+                }
+                unpaid_due_billed_prin =
+                    checked_add_i64(unpaid_due_billed_prin, p_paid, "unpaidDueBilledPrinCap")?;
+            }
+        }
+        let paid_ahead_prin: i64 = b_list
+            .iter()
+            .zip(bd_list.iter())
+            .filter(|(_, &(_, d))| d > day)
+            .map(|(b, _)| b.paid_principal_cents)
+            .fold(0i64, i64::saturating_add);
+        let billed_before_first: i64 = b_list
+            .iter()
+            .zip(bd_list.iter())
+            .take(first_fut)
+            .filter(|(_, &(_, d))| d > day)
+            .map(|(b, _)| b.scheduled_principal_cents)
+            .fold(0i64, i64::saturating_add);
+        let cap = (real_principal - unpaid_due_billed_prin + paid_ahead_prin - billed_before_first)
+            .max(0);
+        self.recalc_bal_cap_before_payments = Some((day, cap));
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1206,8 +1305,8 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
             let is_post_payment_recalc = batch.recalc_payment
                 || batch.scra_reduction.is_some()
                 || batch.first_due_override.is_some();
-            let use_future_snap_extras = ledger.is_none()
-                && (ev_date > self.snapshot || (ev_date == self.snapshot && is_post_payment_recalc));
+            // Restore strict causality: only strictly future recalcs use closing snapshot extras (#313 Point 12).
+            let use_future_snap_extras = ledger.is_none() && ev_date > self.snapshot;
             let mut fee_left = if use_future_snap_extras {
                 ctx.future_unpaid_dated_fees
             } else {
@@ -1290,6 +1389,17 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                 // Below zero: some of what was set aside or forgiven was on due bills, not on the later ones.
                 self.taken_off_due_bills = self.input.billing_model == BillingModel::Amortized && left < 0;
                 left.max(0)
+            };
+            // Same-day catch-up of overdue bills must not raise a recalculated payment (#313 Q D);
+            // a same-day lump sum (recalc_bal <= cap_bal) still lowers it (ADR 0011).
+            let (ledger, recalc_bal) = if let Some((cap_day, cap_bal)) = self.recalc_bal_cap_before_payments {
+                if cap_day == ev_date && is_post_payment_recalc && recalc_bal > cap_bal {
+                    (None, cap_bal)
+                } else {
+                    (ledger, recalc_bal)
+                }
+            } else {
+                (ledger, recalc_bal)
             };
             {
                 let arm = &mut self.amort_refund_moves;

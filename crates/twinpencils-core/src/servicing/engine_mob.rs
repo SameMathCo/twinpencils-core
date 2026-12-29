@@ -117,7 +117,8 @@ pub(super) fn run_mob_engine(
             None
         }
     });
-    while mob_next_bill_idx < bill_dates.len() && bill_dates[mob_next_bill_idx].1 <= mob_last_assessed_date {
+    let init_bd_known = sched.bill_dates_known_on(schedule_start, &bill_dates);
+    while mob_next_bill_idx < bill_dates.len() && init_bd_known[mob_next_bill_idx].1 <= mob_last_assessed_date {
         mob_next_bill_idx += 1;
     }
     let mut mob_forgive_idx = 0usize;
@@ -2531,11 +2532,12 @@ pub(super) fn run_mob_engine(
                 .early_payment_window_days
                 .or(input.early_payment_window_days)
                 .unwrap_or_else(|| sched.active_freq.default_early_payment_window_days());
+            let bd_known_at_eff = sched.bill_dates_known_on(mob_eff, &bill_dates);
             let early_win_check = |idx: usize| -> bool {
                 idx < bills.len()
                     && dep_early_window > 0
                     && {
-                        let de = mob_eff.days_between(bill_dates[idx].1);
+                        let de = mob_eff.days_between(bd_known_at_eff[idx].1);
                         de > 0 && de <= dep_early_window as i64
                     }
             };
@@ -2584,7 +2586,7 @@ pub(super) fn run_mob_engine(
                             &mut mob_last_assessed_date,
                             &mob_bal_mod_history,
                             &mut bills,
-                            &bill_dates,
+                            &bd_known_at_eff,
                             &period_anchor_days,
                             &is_io_bill,
                             &mut accrual_lines,
@@ -2614,6 +2616,15 @@ pub(super) fn run_mob_engine(
             (false, None, 0u32, false)
         };
 
+        if applied_now && net_cash > 0 {
+            sched.snapshot_recalc_cap_before_payments(
+                mob_eff,
+                live_recalc_idx,
+                dsi_principal,
+                &bills,
+                &bill_dates,
+            )?;
+        }
         let loan_prin_before = dsi_principal;
         let bill_rem_before: Vec<i64> = bills.iter().map(|b| b.remaining_due_cents).collect();
         let mut remaining = if overdue_part > 0 { overdue_part } else { net_cash };
@@ -2647,11 +2658,12 @@ pub(super) fn run_mob_engine(
                 .fold(0i64, i64::saturating_add)
         };
 
+        let bd_known_at_mob_eff = sched.bill_dates_known_on(mob_eff, &bill_dates);
         let mob_early_win_check = |idx: usize| -> bool {
             idx < bill_dates.len()
                 && mob_dep_early_window > 0
                 && {
-                    let de = mob_eff.days_between(bill_dates[idx].1);
+                    let de = mob_eff.days_between(bd_known_at_mob_eff[idx].1);
                     de > 0 && de <= mob_dep_early_window as i64
                 }
         };
@@ -2732,7 +2744,7 @@ pub(super) fn run_mob_engine(
                     &mut mob_last_assessed_date,
                     &mob_bal_mod_history,
                     &mut bills,
-                    &bill_dates,
+                    &bd_known_at_mob_eff,
                     &period_anchor_days,
                     &is_io_bill,
                     &mut accrual_lines,
@@ -3657,6 +3669,7 @@ pub(super) fn run_mob_engine(
         }
     }
     mob_closing_last_assessed = Some(mob_last_assessed_date);
+    run.mob_closing_next_bill_idx = mob_next_bill_idx;
     let mut mob_cb_unpaid = dsi_unpaid_interest;
     let last_billed_mob = bill_dates
         .iter()

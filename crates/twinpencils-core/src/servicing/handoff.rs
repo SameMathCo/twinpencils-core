@@ -386,10 +386,15 @@ pub(super) fn build_closing_handoff(
                 Some(cur_anc),
             )
         } else {
-            let last_start = ctx.active_due_dates
-                .last()
-                .map(|d| d.to_iso())
-                .or_else(|| Some(ctx.schedule_start.to_iso()));
+            let last_start = if cls.is_paid_in_full {
+                None
+            } else {
+                ctx.active_due_dates
+                    .last()
+                    .filter(|&&d| d <= ctx.snapshot)
+                    .map(|d| d.to_iso())
+                    .or_else(|| Some(ctx.schedule_start.to_iso()))
+            };
             (Some(ctx.post_last_bill_anchor), last_start, Some(ctx.post_last_bill_anchor))
         };
 
@@ -790,10 +795,11 @@ pub(super) fn build_closing_handoff(
         }
     }
 
-    let closing_io_left = if cls.is_paid_in_full {
+    let closing_io_left = if cls.is_paid_in_full || closing_principal == 0 || closing_payments_left <= 1 {
         0u32
     } else if let Some(fi) = first_future_bill_idx {
-        ctx.is_io_bill.get(fi..).map(|sl| sl.iter().filter(|&&b| b).count() as u32).unwrap_or(0)
+        let raw = ctx.is_io_bill.get(fi..).map(|sl| sl.iter().filter(|&&b| b).count() as u32).unwrap_or(0);
+        raw.min(closing_payments_left.saturating_sub(1))
     } else {
         0u32
     };

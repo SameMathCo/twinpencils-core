@@ -212,6 +212,7 @@ pub(super) fn evaluate_servicing_loan_inner(
         };
         let mob_closing = MobClosingState {
             mob_closing_last_assessed: run.mob_closing_last_assessed,
+            mob_closing_next_bill_idx: run.mob_closing_next_bill_idx,
             mob_closing_billed_unpaid_interest: run.mob_closing_billed_unpaid_interest,
             mob_closing_open_billed_prin: run.mob_closing_open_billed_prin,
             mob_closing_stub_interest: run.mob_closing_stub_interest,
@@ -291,6 +292,7 @@ pub(super) fn evaluate_servicing_loan_inner(
             modifications_records: run.modifications_records,
             bill_gap_credits: &bill_gap_credits,
             amort_closing_deposits: &run.amort_closing_deposits,
+            post_snapshot_dep_start,
         });
     }
 

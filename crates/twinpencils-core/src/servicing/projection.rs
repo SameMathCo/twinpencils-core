@@ -1540,6 +1540,13 @@ pub(super) fn build_forecast_and_summary(
                     .saturating_add(pp_snap_prepaid);
                 let snap_stub_earned = amort.amort_closing_stub_earned.unwrap_or(0);
                 let proj_has_prin = proj_buckets.contains(&"PRINCIPAL");
+                let future_open_prin: i64 = state
+                    .bills
+                    .iter()
+                    .zip(ctx.bill_dates.iter())
+                    .filter(|(_, &(_, d))| d > ctx.snapshot)
+                    .map(|(b, _)| (b.scheduled_principal_cents - b.paid_principal_cents).max(0))
+                    .fold(0i64, i64::saturating_add);
                 let mut rem_due_open_prin: i64 = due_open.iter().map(|&(_, _, _, p)| p).sum();
                 for (amt, b_f_rem, b_i_rem, b_p_rem) in due_open {
                     let cur_covered_prin = rem_due_open_prin;
@@ -1585,7 +1592,8 @@ pub(super) fn build_forecast_and_summary(
                     } else if proj_has_prin
                         && eff_rem_prin_now > 0
                         && amt >= np_need_now
-                        && cur_covered_prin >= np_need_now
+                        && (cur_covered_prin >= np_need_now
+                            || (rem_due_open_prin == 0 && future_open_prin == 0))
                     {
                         let mut rem = amt;
                         let mut fees_left = all_fees_now;
@@ -1902,7 +1910,11 @@ pub(super) fn build_forecast_and_summary(
                     } else {
                         proj_prin
                     };
-                    if mob_proj_basis <= 0 || due_d <= proj_cursor {
+                    // A bill already assessed before a later DUE_DATE move must not be charged again (#313 Point 5).
+                    if mob_proj_basis <= 0
+                        || due_d <= proj_cursor
+                        || bill_idx < mob.mob_closing_next_bill_idx
+                    {
                         0
                     } else {
                         let forced_by_days = ctx.mob_forced_by_days.contains(&state.bills[bill_idx].bill_no);
@@ -2186,7 +2198,11 @@ pub(super) fn build_forecast_and_summary(
                         proj_open_billed = (proj_open_billed - p_paid).max(0).min(proj_prin);
                     }
                     proj_final = Some(eff_pmt_c);
-                    proj_cursor = due_d;
+                    if ctx.input.billing_model != BillingModel::MonthlyOnBalance
+                        || bill_idx >= mob.mob_closing_next_bill_idx
+                    {
+                        proj_cursor = due_d;
+                    }
                 }
             }
             // In `MOB`, a trailing prepaid bill (`pmt_c == 0`) must never become `proj_date` if there is
@@ -2239,8 +2255,26 @@ pub(super) fn build_forecast_and_summary(
                 matches!((f_pos, p_pos, i_pos), (Some(fi), Some(pi), Some(ii)) if fi < pi || fi < ii)
             };
             // Fees paid out of the other bills' payments leave that much more principal for the last bill `last`.
+            // Fees paid on or before the last MODIFY are already reflected in the new plan's balance (#313 Point 4).
             let principal_moved_by_fees = |last: Ymd, last_fees: i64| -> i64 {
-                let mut fees = cls.total_paid_fees + cls.unpaid_fees_now - last_fees;
+                let plan_date = ctx
+                    .modifications_records
+                    .iter()
+                    .filter_map(|m| Ymd::parse(&m.effective_date))
+                    .max();
+                let fees_in_plan: i64 = plan_date.map_or(0, |plan| {
+                    state
+                        .deposit_traces
+                        .iter()
+                        .filter(|t| {
+                            t.active
+                                && t.applied_as_of_snapshot
+                                && Ymd::parse(&t.effective_date).is_some_and(|d| d <= plan)
+                        })
+                        .map(|t| t.allocated_fees_cents)
+                        .fold(0i64, i64::saturating_add)
+                });
+                let mut fees = cls.total_paid_fees.saturating_sub(fees_in_plan) + cls.unpaid_fees_now - last_fees;
                 for (&(fee, paid), &(_, d)) in bill_fees.iter().zip(ctx.bill_dates.iter()) {
                     if d > ctx.snapshot && d <= last {
                         fees += (fee - paid).max(0);
@@ -2463,7 +2497,56 @@ pub(super) fn build_forecast_and_summary(
                         }
                     }
                     // Once the loan is past its last due date and past due, tolerated shortfalls are past due too.
-                    let all_past_due = ctx.bill_dates.last().is_some_and(|&(_, tld)| tld < ctx.snapshot)
+                    let past_maturity_now = ctx.bill_dates.last().is_some_and(|&(_, tld)| tld < ctx.snapshot);
+                    // Trimming a due bill down into the delinquency tolerance clears its PAST_DUE status (#313 Point 8, #302).
+                    let mut cleared_any_dpd = false;
+                    for bi in 0..state.bills.len() {
+                        if ctx.bill_dates[bi].1 <= ctx.snapshot
+                            && state.bills[bi].days_past_due > 0
+                            && state.bills[bi].remaining_due_cents > 0
+                        {
+                            let bill_base = if ctx.input.delinquency_threshold_pct_bps.is_some() {
+                                super::helpers::bill_pct_rule_base(&state.bills[bi], ctx.input.opening.as_ref())
+                            } else {
+                                state.bills[bi].total_due_cents
+                            };
+                            let delinq_limit = super::helpers::bill_delinquency_limit_cents(
+                                ctx.input.delinquency_threshold_cents,
+                                ctx.input.delinquency_threshold_pct_bps,
+                                bill_base,
+                            );
+                            let status_rem = if ctx.input.delinquency_threshold_pct_bps.is_some() {
+                                super::helpers::status_remaining_of(
+                                    state.bills,
+                                    bi,
+                                    ctx.input.delinquency_threshold_pct_bps,
+                                    ctx.input.opening.as_ref(),
+                                    0,
+                                    None,
+                                )
+                            } else {
+                                state.bills[bi].remaining_due_cents
+                            };
+                            if status_rem <= delinq_limit {
+                                state.bills[bi].days_past_due = 0;
+                                state.bills[bi].status = if state.bills[bi].total_paid_cents > 0 {
+                                    "PARTIAL".into()
+                                } else {
+                                    "OPEN".into()
+                                };
+                                cleared_any_dpd = true;
+                            }
+                        }
+                    }
+                    if cleared_any_dpd {
+                        cls.max_days_past_due = state
+                            .bills
+                            .iter()
+                            .map(|b| b.days_past_due)
+                            .max()
+                            .unwrap_or(0);
+                    }
+                    let all_past_due = past_maturity_now
                         && state.bills.iter().any(|b| b.days_past_due > 0);
                     let past_due_rem_sum: i64 = state
                         .bills
@@ -2780,6 +2863,12 @@ pub(super) fn build_forecast_and_summary(
                                         .0
                                     }
                                     DsiInterestRoundingRule::KeepFraction => {
+                                        // Clearing unpaid interest while waking a future bill drops stale carry just like engine_dsi (#313 Point 14).
+                                        let wake_carry = if due_rem_sum > 0 && i_left <= 0 {
+                                            None
+                                        } else {
+                                            dsi.dsi_closing_carry
+                                        };
                                         accrue_across_rates_and_anchors_with_carry(
                                             prin_for_extra,
                                             ctx.snapshot,
@@ -2791,7 +2880,7 @@ pub(super) fn build_forecast_and_summary(
                                             anc_opt,
                                             ctx.anchor_schedule,
                                             pf.periods_per_year_u32(),
-                                            dsi.dsi_closing_carry,
+                                            wake_carry,
                                             None,
                                             None,
                                         )?
