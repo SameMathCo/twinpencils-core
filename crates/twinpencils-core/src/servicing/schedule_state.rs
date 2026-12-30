@@ -10,7 +10,8 @@ use crate::calendar::{
 use crate::date::{days_in_month, Ymd};
 use crate::dsi::{
     accrue_across_rates_and_anchors, accrue_across_rates_and_anchors_with_carry,
-    accrue_across_rates_exact, DsiExactCarry, DsiInterestRoundingRule,
+    accrue_across_rates_exact, accrue_within_billing_period, DsiExactCarry,
+    DsiInterestRoundingRule, WithinBillingPeriodAccrual,
 };
 use crate::rounding::round_rational;
 use crate::{checked_add_i64, checked_sub_i64, i128_to_i64_checked, MAX_MONETARY_CENTS};
@@ -105,6 +106,7 @@ pub(super) struct ScheduleState<'a, 'b> {
     pub(super) effective_first_anchor: u8,
     pub(super) effective_anchor_opt: Option<u8>,
     pub(super) use_anchor_for_conv: bool,
+    pub(super) use_real_dates_solver: bool,
     pub(super) balloon_cents: i64,
     pub(super) mob_period_by_days_sched: bool,
     pub(super) mob_extra_by_days_sched: bool,
@@ -189,8 +191,31 @@ pub(super) struct ScheduleState<'a, 'b> {
     pub(super) opening_prepaid_periods: Vec<PrepaidPeriodTuple>,
     /// First day and balance of the month paid before the hand-over that a new payment frequency cuts.
     pub(super) paid_month_cut: Option<(Ymd, i64)>,
-    /// Pre-payment recalculation balance cap on a recalc day when overdue unpaid bills exist (#313 Q D).
-    pub(super) recalc_bal_cap_before_payments: Option<(Ymd, i64)>,
+    /// What the payments of a recalc day leave for the new payment (#313 Q D, #315).
+    pub(super) recalc_day: Option<RecalcDayPayments>,
+    /// Pre-payment state of a `MODIFY(pastDueBills: KEEP)` day so paying open bills does not change the new plan.
+    pub(super) modify_keep_day: Option<ModifyKeepDaySnapshot>,
+}
+
+/// Pre-payment principal and unpaid interest snapshot for a `MODIFY(pastDueBills: KEEP)` day.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ModifyKeepDaySnapshot {
+    pub(super) day: Ymd,
+    pub(super) mod_prin: i64,
+    pub(super) mod_open_int: i64,
+}
+
+/// A recalc day with an unpaid bill, as its first payment found it (#313 Q D, #315).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RecalcDayPayments {
+    pub(super) day: Ymd,
+    /// The balance the new payment starts from: the one before the day's payments, less the principal they pay beyond
+    /// the bills. `None`: use `from_real_pre` or real principal (#114).
+    pub(super) bal: Option<i64>,
+    /// Pre-payment `(real_principal, unpaid_interest, open_due_sum)` when `from_real` is true.
+    pub(super) from_real_pre: Option<(i64, i64, i64)>,
+    /// Principal they pay on due bills that `MONTHLY_ON_BALANCE` counts by days.
+    pub(super) by_days: i64,
 }
 
 impl<'a, 'b> ScheduleState<'a, 'b> {
@@ -338,18 +363,18 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
         dates
     }
 
-    /// Snapshot the pre-payment recalculation balance on a `RATE`/`TERM` recalc day when overdue
-    /// unpaid bills exist, so catching up overdue bills cannot raise the recalculated payment while
-    /// a same-day lump sum still lowers it (ADR 0011, #313 Q D).
-    pub(super) fn snapshot_recalc_cap_before_payments(
+    /// Keep the balance a `RATE`/`TERM`/`PAYMENT` recalculation of this day would start from before the day's payments,
+    /// when a bill is overdue: paying what is due does not change the new payment (ADR 0011, #313 Q D, #315).
+    pub(super) fn snapshot_recalc_balance_before_payments(
         &mut self,
         day: Ymd,
         live_recalc_idx: usize,
         real_principal: i64,
+        unpaid_interest: i64,
         b_list: &[ServicingBill],
         bd_list: &[(Ymd, Ymd)],
     ) -> Result<(), String> {
-        if self.recalc_bal_cap_before_payments.is_some_and(|(cd, _)| cd == day) {
+        if self.recalc_day.is_some_and(|r| r.day == day) {
             return Ok(());
         }
         let Some(batch) = self.live_recalc_batches.get(live_recalc_idx) else {
@@ -361,11 +386,16 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
         if batch.ev_date != day || !is_post_payment_recalc {
             return Ok(());
         }
-        let has_overdue_unpaid = b_list
+        let amortized = self.input.billing_model == BillingModel::Amortized;
+        let has_strictly_overdue = b_list
             .iter()
             .zip(bd_list.iter())
             .any(|(b, &(_, d))| d < day && b.remaining_due_cents > 0);
-        if !has_overdue_unpaid {
+        let has_due_today = b_list
+            .iter()
+            .zip(bd_list.iter())
+            .any(|(b, &(_, d))| d == day && b.remaining_due_cents > 0);
+        if !has_strictly_overdue && !has_due_today {
             return Ok(());
         }
         let first_fut_opt = if let Some(fd) = batch.first_due_override {
@@ -429,10 +459,182 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
             .filter(|(_, &(_, d))| d > day)
             .map(|(b, _)| b.scheduled_principal_cents)
             .fold(0i64, i64::saturating_add);
-        let cap = (real_principal - unpaid_due_billed_prin + paid_ahead_prin - billed_before_first)
-            .max(0);
-        self.recalc_bal_cap_before_payments = Some((day, cap));
+        // Interest added to principal that day, or a payment lowered by the interest saved: the new payment starts from the
+        // real principal, paid or not (#114). `AMORTIZED` always starts from the schedule.
+        let from_real = !amortized
+            && (!has_strictly_overdue
+                || !batch.recalc_payment
+                || self.add_to_principal_events.iter().any(|e| e.eff == day));
+        let bal = checked_sub_i64(
+            checked_add_i64(
+                checked_sub_i64(real_principal, unpaid_due_billed_prin, "recalcBalSnap")?,
+                paid_ahead_prin,
+                "recalcBalSnap",
+            )?,
+            billed_before_first,
+            "recalcBalSnap",
+        )?;
+        let from_real_pre = if from_real {
+            let open_due_sum: i64 = b_list
+                .iter()
+                .zip(bd_list.iter())
+                .filter(|(_, &(_, due))| due <= day)
+                .map(|(b, _)| b.remaining_due_cents)
+                .fold(0i64, i64::saturating_add);
+            Some((real_principal, unpaid_interest, open_due_sum))
+        } else {
+            None
+        };
+        self.recalc_day = Some(RecalcDayPayments {
+            day,
+            bal: (!from_real).then_some(bal),
+            from_real_pre,
+            by_days: 0,
+        });
         Ok(())
+    }
+
+    /// Snapshot pre-payment `(mod_prin, mod_open_int)` on a `MODIFY(pastDueBills: KEEP)` day
+    /// when overdue/due bills are open so same-day payments of open bills do not shift the new plan.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn snapshot_modify_keep_before_payments(
+        &mut self,
+        day: Ymd,
+        modify_idx: usize,
+        real_principal: i64,
+        unpaid_interest: i64,
+        set_aside: i64,
+        b_list: &[ServicingBill],
+        bd_list: &[(Ymd, Ymd)],
+        dc_list: &[i64],
+        nb_list: &[i64],
+        ae_list: &[i64],
+        at_end_int_opt: Option<i64>,
+    ) -> Result<(), String> {
+        if self.modify_keep_day.is_some_and(|m| m.day == day) {
+            return Ok(());
+        }
+        let Some(mv) = self.modify_events.get(modify_idx) else {
+            return Ok(());
+        };
+        if mv.eff != day || mv.past_due_bills != ModifyPastDueBillsRule::Keep {
+            return Ok(());
+        }
+        let has_open_due = b_list
+            .iter()
+            .zip(bd_list.iter())
+            .any(|(b, &(_, d))| d <= day && b.remaining_due_cents > 0);
+        if !has_open_due {
+            return Ok(());
+        }
+        let mut prin_c = real_principal;
+        let mut ui_c = unpaid_interest;
+        let mut _sa_c = set_aside;
+        if !self.modify_settled[modify_idx] {
+            let keep_len = bd_list.iter().take_while(|&&(_, d)| d <= mv.eff).count();
+            if self.input.billing_model == BillingModel::Amortized {
+                let (w_np, w_nb, w_ae) = if keep_len > 0 {
+                    (
+                        dc_list.get(keep_len - 1).copied().unwrap_or(0),
+                        nb_list.get(keep_len - 1).copied().unwrap_or(0),
+                        ae_list.get(keep_len - 1).copied().unwrap_or(0),
+                    )
+                } else {
+                    (
+                        self.opening_deferred_int,
+                        self.opening_next_bill_int,
+                        self.opening_at_end_int,
+                    )
+                };
+                let waiting_sum = checked_add_i64(
+                    checked_add_i64(w_np, w_nb, "modifyWaitingInt")?,
+                    w_ae,
+                    "modifyWaitingInt",
+                )?;
+                if waiting_sum > 0 {
+                    ui_c = checked_add_i64(ui_c, waiting_sum, "modifyWaitingInt")?;
+                }
+            } else if let Some(ae) = at_end_int_opt {
+                if ae > 0 {
+                    ui_c = checked_add_i64(ui_c, ae, "modifyWaitingAtEnd")?;
+                }
+            }
+            match mv.unpaid_interest {
+                ModifyUnpaidInterestRule::Keep => {}
+                ModifyUnpaidInterestRule::AddToPrincipal => {
+                    let cap_i = ui_c.max(0);
+                    if cap_i > 0 {
+                        prin_c = checked_add_i64(prin_c, cap_i, "modifyCapitalizedPrincipal")?;
+                        ui_c -= cap_i;
+                    }
+                }
+                ModifyUnpaidInterestRule::Forgive => {
+                    let forg_i = ui_c.max(0);
+                    if forg_i > 0 {
+                        ui_c -= forg_i;
+                    }
+                }
+            }
+            if mv.set_aside_cents > 0 {
+                let sa_p = mv.set_aside_cents.min(prin_c);
+                prin_c -= sa_p;
+                _sa_c = checked_add_i64(_sa_c, sa_p, "modifySetAside")?;
+                let rem_sa = mv.set_aside_cents - sa_p;
+                if rem_sa > 0 && ui_c > 0 {
+                    let sa_i = rem_sa.min(ui_c);
+                    ui_c -= sa_i;
+                }
+            }
+        }
+        let eff_ui = if self.modify_settled[modify_idx] {
+            self.modify_phase_a_unpaid_int[modify_idx].unwrap_or(ui_c)
+        } else {
+            ui_c
+        };
+        let (mut open_int, mut open_prin) = (0i64, 0i64);
+        for (b, &(_, d)) in b_list.iter().zip(bd_list.iter()) {
+            if d <= mv.eff && b.remaining_due_cents > 0 {
+                open_int += (b.scheduled_interest_cents - b.paid_interest_cents).max(0);
+                open_prin += (b.scheduled_principal_cents - b.paid_principal_cents).max(0);
+            }
+        }
+        if self.input.billing_model != BillingModel::Amortized {
+            let open = open_int + open_prin;
+            open_int = open.min(eff_ui.max(0));
+            open_prin = open - open_int;
+        } else {
+            open_int = 0;
+        }
+        self.modify_keep_day = Some(ModifyKeepDaySnapshot {
+            day,
+            mod_prin: (prin_c - open_prin).max(0),
+            mod_open_int: (eff_ui - open_int).max(0),
+        });
+        Ok(())
+    }
+
+    /// Principal a payment of `day` paid beyond the bills lowers the payment a recalculation of that day sets.
+    /// A refund gives it back (below zero).
+    pub(super) fn principal_beyond_bills(&mut self, day: Ymd, cents: i64) {
+        if let Some(r) = self.recalc_day.as_mut().filter(|r| r.day == day) {
+            if let Some(bal) = r.bal.as_mut() {
+                *bal = bal.saturating_sub(cents);
+            }
+            if let Some(pre) = r.from_real_pre.as_mut() {
+                pre.0 = pre.0.saturating_sub(cents);
+            }
+        }
+        if let Some(mk) = self.modify_keep_day.as_mut().filter(|m| m.day == day) {
+            mk.mod_prin = mk.mod_prin.saturating_sub(cents);
+        }
+    }
+
+    /// `MONTHLY_ON_BALANCE`: principal a payment of `day` paid on due bills, when the month counts it by days. Its
+    /// interest until `day` is late interest: it stays on the last bill too.
+    pub(super) fn catch_up_counted_by_days(&mut self, day: Ymd, cents: i64) {
+        if let Some(r) = self.recalc_day.as_mut().filter(|r| r.day == day) {
+            r.by_days = r.by_days.saturating_add(cents);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -441,6 +643,7 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                           known_len: usize,
                           recalc_bal: i64,
                           ledger: Option<(Ymd, i64, i64)>,
+                          open_override: Option<i64>,
                           initial_carry: Option<DsiExactCarry>,
                           bal_mods_applied: usize,
                           cur_set_aside: i64,
@@ -511,12 +714,14 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
         if let Some((d, _, _)) = ledger {
             sim_next = sim_next.min(sim_deferred.max(0));
             sim_deferred -= sim_next;
-            let open: i64 = b_list
-                .iter()
-                .zip(bd_list.iter())
-                .filter(|(_, &(_, due))| due <= d)
-                .map(|(b, _)| b.remaining_due_cents)
-                .sum();
+            let open: i64 = open_override.unwrap_or_else(|| {
+                b_list
+                    .iter()
+                    .zip(bd_list.iter())
+                    .filter(|(_, &(_, due))| due <= d)
+                    .map(|(b, _)| b.remaining_due_cents)
+                    .sum()
+            });
             let to_int = open.min(sim_deferred.max(0));
             sim_deferred -= to_int;
             sim_bal = (sim_bal - (open - to_int)).max(0);
@@ -792,23 +997,54 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                 } else {
                     None
                 };
+                let use_wbp_tail = self.input.billing_model == BillingModel::DailySimpleInterest
+                    && self.input.interest_rounding_rule == DsiInterestRoundingRule::WithinBillingPeriod;
+                let mut wbp_tail_state = if use_wbp_tail {
+                    sim_carry
+                        .take()
+                        .map(WithinBillingPeriodAccrual::from_carry)
+                        .unwrap_or_else(WithinBillingPeriodAccrual::new)
+                } else {
+                    WithinBillingPeriodAccrual::new()
+                };
+                let wbp_due_slice = [due];
                 if period_mods.is_empty() && moved_in_period.is_empty() && split_opt.is_none() {
-                    accrue_across_rates_and_anchors_with_carry(
-                        sim_bal,
-                        p_start,
-                        due,
-                        self.effective_base_rate_m,
-                        rates,
-                        self.input.convention,
-                        self.input.rounding_mode,
-                        anchor_d_opt,
-                        &self.anchor_schedule,
-                        period_ppy,
-                        sim_carry.take(),
-                        None,
-                        None,
-                    )?
-                    .0
+                    if use_wbp_tail {
+                        accrue_within_billing_period(
+                            sim_bal,
+                            p_start,
+                            due,
+                            self.effective_base_rate_m,
+                            rates,
+                            self.input.convention,
+                            self.input.rounding_mode,
+                            anchor_d,
+                            &self.anchor_schedule,
+                            period_ppy,
+                            &wbp_due_slice,
+                            &mut wbp_tail_state,
+                            None,
+                            None,
+                        )?
+                        .0
+                    } else {
+                        accrue_across_rates_and_anchors_with_carry(
+                            sim_bal,
+                            p_start,
+                            due,
+                            self.effective_base_rate_m,
+                            rates,
+                            self.input.convention,
+                            self.input.rounding_mode,
+                            anchor_d_opt,
+                            &self.anchor_schedule,
+                            period_ppy,
+                            sim_carry.take(),
+                            None,
+                            None,
+                        )?
+                        .0
+                    }
                 } else {
                     let moved_sum: i64 = moved_in_period.iter().map(|m| m.1).sum();
                     // What the later bills held when the period began: no more than the last due bill left over.
@@ -830,10 +1066,71 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                         };
                     for (md, amt) in all_segs {
                         if md > seg_cur && seg_bal > 0 {
-                            let (seg_i, _, _) = accrue_across_rates_and_anchors_with_carry(
+                            let seg_i = if use_wbp_tail {
+                                accrue_within_billing_period(
+                                    seg_bal,
+                                    seg_cur,
+                                    md,
+                                    self.effective_base_rate_m,
+                                    rates,
+                                    self.input.convention,
+                                    self.input.rounding_mode,
+                                    anchor_d,
+                                    &self.anchor_schedule,
+                                    period_ppy,
+                                    &wbp_due_slice,
+                                    &mut wbp_tail_state,
+                                    None,
+                                    None,
+                                )?
+                                .0
+                            } else {
+                                accrue_across_rates_and_anchors_with_carry(
+                                    seg_bal,
+                                    seg_cur,
+                                    md,
+                                    self.effective_base_rate_m,
+                                    rates,
+                                    self.input.convention,
+                                    self.input.rounding_mode,
+                                    anchor_d_opt,
+                                    &self.anchor_schedule,
+                                    period_ppy,
+                                    sim_carry.take(),
+                                    None,
+                                    None,
+                                )?
+                                .0
+                            };
+                            acc_tot = checked_add_i64(acc_tot, seg_i, "recalcModSegInt")?;
+                        }
+                        seg_cur = seg_cur.max(md);
+                        seg_bal = checked_add_i64(seg_bal, amt, "recalcModSegBal")?.max(0);
+                    }
+                    if due > seg_cur && seg_bal > 0 {
+                        let tail_i = if use_wbp_tail {
+                            accrue_within_billing_period(
                                 seg_bal,
                                 seg_cur,
-                                md,
+                                due,
+                                self.effective_base_rate_m,
+                                rates,
+                                self.input.convention,
+                                self.input.rounding_mode,
+                                anchor_d,
+                                &self.anchor_schedule,
+                                period_ppy,
+                                &wbp_due_slice,
+                                &mut wbp_tail_state,
+                                None,
+                                None,
+                            )?
+                            .0
+                        } else {
+                            accrue_across_rates_and_anchors_with_carry(
+                                seg_bal,
+                                seg_cur,
+                                due,
                                 self.effective_base_rate_m,
                                 rates,
                                 self.input.convention,
@@ -844,28 +1141,9 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                                 sim_carry.take(),
                                 None,
                                 None,
-                            )?;
-                            acc_tot = checked_add_i64(acc_tot, seg_i, "recalcModSegInt")?;
-                        }
-                        seg_cur = seg_cur.max(md);
-                        seg_bal = checked_add_i64(seg_bal, amt, "recalcModSegBal")?.max(0);
-                    }
-                    if due > seg_cur && seg_bal > 0 {
-                        let (tail_i, _, _) = accrue_across_rates_and_anchors_with_carry(
-                            seg_bal,
-                            seg_cur,
-                            due,
-                            self.effective_base_rate_m,
-                            rates,
-                            self.input.convention,
-                            self.input.rounding_mode,
-                            anchor_d_opt,
-                            &self.anchor_schedule,
-                            period_ppy,
-                            sim_carry.take(),
-                            None,
-                            None,
-                        )?;
+                            )?
+                            .0
+                        };
                         acc_tot = checked_add_i64(acc_tot, tail_i, "recalcModSegInt")?;
                     }
                     acc_tot
@@ -894,15 +1172,49 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                         let r_mod = self.rate_timeline.contract_rate_at(md).0;
                         if sim_bal > 0 && rem_after_mod > 0 {
                             let cur_freq = self.active_freq;
-                            let amort_p = (sim_bal - self.balloon_cents).max(0);
-                            let base_p = periodic_level_payment_cents_exact(amort_p, r_mod, rem_after_mod, cur_freq);
-                            let bal_i = if self.balloon_cents > 0 && r_mod > 0 {
-                                ((self.balloon_cents as f64) * (r_mod as f64) / 1_000_000.0 / cur_freq.periods_per_year())
-                                    .round() as i64
+                            let bd_md = self.bill_dates_known_on(md, bd_list);
+                            let first = (idx..known)
+                                .find(|&k| {
+                                    let no = b_list[k].bill_no;
+                                    k + 1 == known
+                                        || (b_list[k].total_paid_cents == 0
+                                            && !io_flags.get(k).copied().unwrap_or(false)
+                                            && !(self.skipped_set.contains(&no)
+                                                && self.skip_agreed_on.get(&no).is_none_or(|&d| d <= md)))
+                                })
+                                .unwrap_or(idx);
+                            let skipped = (first..known)
+                                .filter(|&k| {
+                                    let no = b_list[k].bill_no;
+                                    k + 1 < known
+                                        && self.skipped_set.contains(&no)
+                                        && self.skip_agreed_on.get(&no).is_none_or(|&d| d <= md)
+                                })
+                                .count();
+                            let rem_dates: Vec<Ymd> = bd_md[first..known].iter().map(|&(_, d)| d).collect();
+                            let first_start = if first > idx { bd_md[first - 1].1 } else { p_start };
+                            cur_pmt = if self.use_real_dates_solver && skipped == 0 && !rem_dates.is_empty() {
+                                solve_level_payment_on_dates(
+                                    sim_bal,
+                                    r_mod,
+                                    first_start,
+                                    &rem_dates,
+                                    self.input.convention,
+                                    anchor_d_opt,
+                                    period_ppy,
+                                    self.balloon_cents,
+                                )
                             } else {
-                                0
+                                let amort_p = (sim_bal - self.balloon_cents).max(0);
+                                let base_p = periodic_level_payment_cents_exact(amort_p, r_mod, rem_after_mod, cur_freq);
+                                let bal_i = if self.balloon_cents > 0 && r_mod > 0 {
+                                    ((self.balloon_cents as f64) * (r_mod as f64) / 1_000_000.0 / cur_freq.periods_per_year())
+                                        .round() as i64
+                                } else {
+                                    0
+                                };
+                                base_p.saturating_add(bal_i)
                             };
-                            cur_pmt = base_p.saturating_add(bal_i);
                             set_by_advance = true;
                             self.advance_payments.insert(md, cur_pmt);
                         }
@@ -1323,13 +1635,26 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
             } else {
                 0
             };
+            let lr_fees_first = lr_buckets.first() == Some(&"FEES");
+            let lr_fees_before_prin = lr_buckets
+                .iter()
+                .position(|&b| b == "FEES")
+                .is_some_and(|fp| {
+                    lr_buckets
+                        .iter()
+                        .position(|&b| b == "PRINCIPAL")
+                        .is_none_or(|pp| fp < pp)
+                });
+            let lr_has_fees = lr_buckets.contains(&"FEES");
             let mut unpaid_due_billed_prin = 0i64;
             for (i, b) in b_list.iter().enumerate() {
                 if bd_list[i].1 <= ev_date && b.remaining_due_cents > 0 {
                     let mut rem = b.remaining_due_cents;
-                    let pf_dated = rem.min(fee_left);
-                    rem -= pf_dated;
-                    fee_left -= pf_dated;
+                    if lr_fees_first {
+                        let pf_dated = rem.min(fee_left);
+                        rem -= pf_dated;
+                        fee_left -= pf_dated;
+                    }
                     let pi_open = rem.min(open_int_left);
                     rem -= pi_open;
                     open_int_left -= pi_open;
@@ -1346,6 +1671,11 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                     for &bucket in &lr_buckets {
                         match bucket {
                             "FEES" => {
+                                if !lr_fees_first && lr_fees_before_prin {
+                                    let pf_d = rem.min(fee_left);
+                                    rem -= pf_d;
+                                    fee_left -= pf_d;
+                                }
                                 let pay = rem.min(f_rem);
                                 rem -= pay;
                                 f_rem -= pay;
@@ -1363,6 +1693,10 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                             }
                             _ => {}
                         }
+                    }
+                    if !lr_fees_first && !lr_fees_before_prin && rem > 0 && lr_has_fees {
+                        let pf_d = rem.min(fee_left);
+                        fee_left -= pf_d;
                     }
                     unpaid_due_billed_prin =
                         checked_add_i64(unpaid_due_billed_prin, p_paid, "unpaidDueBilledPrin")?;
@@ -1390,16 +1724,29 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                 self.taken_off_due_bills = self.input.billing_model == BillingModel::Amortized && left < 0;
                 left.max(0)
             };
-            // Same-day catch-up of overdue bills must not raise a recalculated payment (#313 Q D);
-            // a same-day lump sum (recalc_bal <= cap_bal) still lowers it (ADR 0011).
-            let (ledger, recalc_bal) = if let Some((cap_day, cap_bal)) = self.recalc_bal_cap_before_payments {
-                if cap_day == ev_date && is_post_payment_recalc && recalc_bal > cap_bal {
-                    (None, cap_bal)
-                } else {
-                    (ledger, recalc_bal)
+            // A bill was overdue when the day's payments came in: the new payment is the one without them, lowered by the
+            // principal they paid beyond the bills (ADR 0011, #313 Q D, #315). Late interest, unpaid fees and open interest
+            // credits stay on the last bill, as when nothing is paid that day.
+            let (ledger, recalc_bal, open_override) = match self.recalc_day.filter(|r| r.day == ev_date && is_post_payment_recalc) {
+                Some(r) => {
+                    if r.by_days != 0 {
+                        let moves = &mut self.principal_moves;
+                        let of_day = moves
+                            .iter()
+                            .filter(|m| m.0 == r.day)
+                            .map(|m| m.1)
+                            .fold(r.by_days, i64::saturating_add);
+                        moves.retain(|m| m.0 != r.day);
+                        moves.push((r.day, of_day));
+                        moves.sort_by_key(|m| m.0);
+                    }
+                    if let Some((pre_p, pre_ui, pre_open)) = r.from_real_pre {
+                        (ledger.map(|(d, _, w)| (d, pre_ui, w)), pre_p.max(0), Some(pre_open))
+                    } else {
+                        r.bal.map_or((ledger, recalc_bal, None), |bal| (None, bal.max(0), None))
+                    }
                 }
-            } else {
-                (ledger, recalc_bal)
+                None => (ledger, recalc_bal, None),
             };
             {
                 let arm = &mut self.amort_refund_moves;
@@ -1490,6 +1837,7 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                     known_len,
                     recalc_bal,
                     ledger,
+                    open_override,
                     ctx.dsi_carry,
                     ctx.bal_mods_applied,
                     ctx.cur_set_aside,
@@ -1518,6 +1866,7 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                             known_len,
                             recalc_bal,
                             ledger,
+                            open_override,
                             ctx.dsi_carry,
                             ctx.bal_mods_applied,
                             ctx.cur_set_aside,
@@ -1567,6 +1916,7 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                 b_list.len(),
                 recalc_bal,
                 ledger,
+                open_override,
                 ctx.dsi_carry,
                 ctx.bal_mods_applied,
                 ctx.cur_set_aside,
@@ -2401,6 +2751,7 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
             prin,
             ledger,
             None,
+            None,
             mods_before,
             set_aside,
             pmt,
@@ -2727,13 +3078,16 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                 .unwrap_or_else(|| self.rate_timeline.contract_rate_at(mv.eff).0);
 
             // What stays due in bills left open is excluded from the new modified terms (#112).
-            let mod_prin = (*prin - open_prin).max(0);
-            let mod_open_int = (eff_unpaid_int - open_int).max(0);
+            let (mod_prin, mod_open_int) = match self.modify_keep_day.filter(|m| m.day == mv.eff && !clear) {
+                Some(mk) => (mk.mod_prin.max(0), mk.mod_open_int.max(0)),
+                None => ((*prin - open_prin).max(0), (eff_unpaid_int - open_int).max(0)),
+            };
             let mod_sa = *sa_cents;
             // In AMORTIZED, `mod_open_int` is now embedded into the new bills' `scheduled_interest_cents`,
             // so move it out of `amort_opening_int_remaining` onto `dc_list[keep_len - 1]` (prevents double-count!).
             if self.input.billing_model == BillingModel::Amortized && mod_open_int > 0 {
-                *unpaid_int = (*unpaid_int - mod_open_int).max(0);
+                let moved_oi = (*unpaid_int).max(0).min(mod_open_int);
+                *unpaid_int = (*unpaid_int - moved_oi).max(0);
                 if let Some(last_dc) = dc_list.last_mut() {
                     *last_dc = checked_add_i64(*last_dc, mod_open_int, "modifyKeptDeferredInt")?;
                 } else if let Some(od) = open_def_ref.as_deref_mut() {

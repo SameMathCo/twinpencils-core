@@ -50,6 +50,7 @@ pub(super) struct MobClosingState {
     pub(super) mob_closing_stub_interest: i64,
     pub(super) mob_closing_split: Option<SplitPair>,
     pub(super) mob_closing_split_wps: Option<SplitPair>,
+    pub(super) mob_closing_split_deltas: Vec<ServicingOpeningSplitDelta>,
 }
 
 pub(super) struct AmortClosingState {

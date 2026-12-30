@@ -1,0 +1,549 @@
+// Irregular-payer metamorphic fuzz suite: missed, partial, late, paid-ahead, refunded,
+// custom-waterfall, post-maturity, and hand-over loans across all three billing models.
+//
+// Run:
+//   SEED=20261229 N=40 TWINPENCILS_PKG=./dist/unpacked/npm-core/index.mjs node --test scripts/ci/fuzz-irregular-laws.test.mjs
+//   LAW=I1 SEED=20261229 N=60 ...     run only one law family (I1..I6)
+//   OLD=/path/to/prev/index.mjs ...   also compare every generated loan against the previous release
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { pathToFileURL } from 'node:url';
+
+const pkgSpec = process.env.TWINPENCILS_PKG
+  ? pathToFileURL(process.env.TWINPENCILS_PKG).href
+  : '@samemathco/twinpencils-core';
+const tp = await import(pkgSpec);
+await tp.init();
+
+const old = process.env.OLD ? await import(pathToFileURL(process.env.OLD).href) : null;
+await old?.init();
+
+const SEED = Number(process.env.SEED ?? new Date().toISOString().slice(0, 10).replaceAll('-', ''));
+const N = Number(process.env.N ?? 40);
+const ONLY_LAW = process.env.LAW ? process.env.LAW.toUpperCase() : null;
+const MODELS = ['DAILY_SIMPLE_INTEREST', 'MONTHLY_ON_BALANCE', 'AMORTIZED'];
+const CONVENTIONS = ['THIRTY_360', 'THIRTY_360_US', 'ACTUAL_365', 'ACTUAL_360', 'ACTUAL_ACTUAL_ICMA'];
+const ROUNDING_RULES = ['PER_PAYMENT', 'WITHIN_BILLING_PERIOD', 'KEEP_FRACTION'];
+const PARTIAL_MODES = ['WHOLE', 'BY_DAYS'];
+const DATED = ['deposits', 'changes', 'fees', 'balanceModifications', 'interestAdjustments'];
+
+// Deterministic PRNG (FNV-1a seed + mulberry32).
+let rngState = 1;
+const reseed = (label) => {
+  rngState = 2166136261;
+  for (const ch of `${SEED} ${label}`) rngState = Math.imul(rngState ^ ch.charCodeAt(0), 16777619) >>> 0;
+};
+const rnd = (n) => {
+  rngState = (rngState + 0x6d2b79f5) >>> 0;
+  let t = rngState;
+  t = Math.imul(t ^ (t >>> 15), t | 1);
+  t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+  return ((t ^ (t >>> 14)) >>> 0) % n;
+};
+const between = (a, b) => a + rnd(b - a + 1);
+const pick = (arr) => arr[rnd(arr.length)];
+const plusDays = (day, n) => new Date(Date.parse(day) + n * 864e5).toISOString().slice(0, 10);
+const plusMonths = (day, months, days = 0) => {
+  const [y, m, d] = day.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1 + months, d + days)).toISOString().slice(0, 10);
+};
+const usd = (c) => (c < 0 ? '-$' : '$') + (Math.abs(c) / 100).toFixed(2);
+
+const oldDiffs = [];
+function compareOld(law, label, loan) {
+  if (!old) return;
+  try {
+    const a = tp.evaluateServicingLoan(loan);
+    const b = old.evaluateServicingLoan(loan);
+    const fields = [
+      ['payoff', a.summary.payoffQuoteCents, b.summary.payoffQuoteCents],
+      ['pastDue', a.summary.totalPastDueCents, b.summary.totalPastDueCents],
+      ['dpd', a.highlights.daysPastDue, b.highlights.daysPastDue],
+      ['unpaidFees', a.closingSnapshot.unpaidFeesCents, b.closingSnapshot.unpaidFeesCents],
+      ['laterBills', a.bills.filter((x) => x.dueDate > loan.snapshotDate).map((x) => x.totalDueCents).join(','),
+        b.bills.filter((x) => x.dueDate > loan.snapshotDate).map((x) => x.totalDueCents).join(',')],
+    ];
+    const diffs = fields.filter(([, x, y]) => x !== y);
+    if (diffs.length) {
+      oldDiffs.push(`${law} ${label}: ${diffs.map(([k, x, y]) => `${k} ${y}->${x}`).join(' | ')}`);
+    }
+  } catch (e) {
+    oldDiffs.push(`${law} ${label}: ERROR ${e.message}`);
+  }
+}
+
+function asKnownRun(loan, day) {
+  const input = { ...loan, snapshotDate: day };
+  for (const k of DATED) if (loan[k]) input[k] = loan[k].filter((e) => e.effectiveDate <= day);
+  input.deposits = (input.deposits ?? []).map(({ refunds = [], ...d }) => {
+    const known = refunds.filter((r) => r.effectiveDate <= day);
+    return known.length ? { ...d, refunds: known } : d;
+  });
+  return input;
+}
+
+function handedOver(loan, handoffDay) {
+  const opening = JSON.parse(JSON.stringify(tp.evaluateServicingLoan(asKnownRun(loan, handoffDay)).closingSnapshot));
+  const next = {
+    ...loan,
+    startDate: handoffDay,
+    opening,
+    principalCents: opening.principalCents,
+    termMonths: opening.paymentsLeft,
+  };
+  for (const k of DATED) if (loan[k]) next[k] = loan[k].filter((e) => e.effectiveDate > handoffDay);
+  return next;
+}
+
+function certOk(input, label) {
+  const c = tp.certifyServicingLoan(input);
+  if (c.status !== 'CERTIFIED') {
+    const why = c.invariants.filter((x) => !x.passed).map((x) => `${x.id}: ${x.detail}`).join(' | ');
+    return `${label}: ${c.status} (${why})`;
+  }
+  return null;
+}
+
+function baseLoan(model, more = {}) {
+  return {
+    id: 'FUZZ',
+    name: 'FUZZ',
+    startDate: '2026-01-01',
+    principalCents: between(3, 25) * 100_000,
+    annualRatePct: pick([0, 6, 9.99, 12, 18, 24]),
+    termMonths: pick([12, 15, 18, 24]),
+    billingModel: model,
+    convention: pick(CONVENTIONS),
+    allocationStrategy: 'FIFO',
+    roundingMode: pick(['ROUND_HALF_UP', 'ROUND_HALF_EVEN']),
+    deposits: [],
+    ...more,
+  };
+}
+
+function scheduledDates(loan) {
+  const rep = tp.evaluateServicingLoan({ ...loan, snapshotDate: loan.startDate });
+  return {
+    dueDates: rep.bills.map((b) => b.dueDate),
+    pmt: rep.bills[0]?.totalDueCents ?? 0,
+  };
+}
+
+const skipLaw = (id) => ONLY_LAW && ONLY_LAW !== id;
+
+test(`I1. Same-day recalc payment sweep ($0, $0.01, half, due, >due, extra principal) [SEED=${SEED}, N=${N}]`, () => {
+  if (skipLaw('I1')) return;
+  reseed('I1');
+  const failures = [];
+  const changeKinds = [
+    (day, d) => ({ changes: [{ id: 'C', type: 'RATE', effectiveDate: day, annualRatePct: pick([6, 18, 24]), payment: 'RECALCULATE' }] }),
+    (day) => ({ changes: [{ id: 'C', type: 'RATE', effectiveDate: day, annualRatePct: pick([6, 18]), payment: 'REDUCE_BY_INTEREST_SAVED' }] }),
+    (day) => ({ changes: [{ id: 'C', type: 'TERM', effectiveDate: day, addPayments: between(2, 4), payment: 'RECALCULATE' }] }),
+    (day, d) => ({
+      changes: [
+        { id: 'A', type: 'ADD_TO_PRINCIPAL', effectiveDate: day, interestCents: 'ALL' },
+        { id: 'C', type: 'TERM', effectiveDate: day, addPayments: 3, payment: 'RECALCULATE' },
+      ],
+    }),
+    (day, d) => {
+      const nextDue = d.find((x) => x > day);
+      return nextDue
+        ? { changes: [{ id: 'C', type: 'MODIFY', effectiveDate: day, firstDueDate: nextDue, payments: 12, annualRatePct: 9, pastDueBills: 'KEEP', unpaidInterest: 'KEEP' }] }
+        : { changes: [{ id: 'C', type: 'RATE', effectiveDate: day, annualRatePct: 18, payment: 'RECALCULATE' }] };
+    },
+    (day) => ({ changes: [{ id: 'C', type: 'RE_AGE', effectiveDate: day, moveMissedToEnd: false }] }),
+  ];
+
+  for (let i = 0; i < N; i += 1) {
+    const model = MODELS[i % MODELS.length];
+    const order = pick([
+      { allocationStrategy: 'FIFO' },
+      { allocationStrategy: 'LIFO' },
+      { allocationStrategy: 'CUSTOM_ORDER', customWaterfall: ['INTEREST', 'FEES', 'PRINCIPAL'] },
+      { allocationStrategy: 'CUSTOM_ORDER', customWaterfall: ['PRINCIPAL', 'INTEREST', 'FEES'] },
+    ]);
+    const extraOpts = model === 'MONTHLY_ON_BALANCE' ? { partialMonths: pick(PARTIAL_MODES) } : {};
+    const seedLoan = baseLoan(model, {
+      annualRatePct: pick([6, 12, 18, 24]),
+      ...order,
+      ...extraOpts,
+    });
+    const { dueDates, pmt } = scheduledDates(seedLoan);
+    if (dueDates.length < 10) continue;
+    const paidCount = between(2, 5);
+    const missCount = between(1, 2);
+    const changeBillIdx = Math.min(paidCount + missCount - 1, dueDates.length - 4);
+    const onDueDay = rnd(4) === 0;
+    const day = onDueDay ? dueDates[changeBillIdx] : plusDays(dueDates[changeBillIdx], between(5, 18));
+    const deposits = dueDates.slice(0, paidCount).map((effectiveDate, k) => ({ id: `P${k + 1}`, effectiveDate, amountCents: pmt }));
+    const openExtras = pick([
+      {},
+      { interestAdjustments: [{ id: 'I', effectiveDate: plusDays(day, -5), amountCents: 300 }] },
+      { interestAdjustments: [{ id: 'I', effectiveDate: plusDays(day, -5), amountCents: -1_000 }] },
+      { fees: [{ id: 'F', effectiveDate: plusDays(day, -5), amountCents: 2_500, kind: 'OTHER' }] },
+    ]);
+    const changeObj = pick(changeKinds)(day, dueDates);
+    const loan = { ...seedLoan, deposits, ...openExtras, ...changeObj, snapshotDate: day };
+    const baseEval = tp.evaluateServicingLoan(loan);
+    const dueNow = baseEval.bills.filter((b) => b.dueDate <= day).reduce((s, b) => s + b.remainingDueCents, 0);
+    if (dueNow <= 2) continue;
+    const kind = changeObj.changes.map((c) => c.type).join('+');
+    const isPrincipalFirst = order.allocationStrategy === 'CUSTOM_ORDER' && order.customWaterfall[0] === 'PRINCIPAL';
+    const hasOpenFee = Boolean(openExtras.fees);
+    const label = `I1#${i}(${model},${order.allocationStrategy},${kind},${extraOpts.partialMonths ?? '-'},day=${day},due=${usd(dueNow)})`;
+
+    const variants = [
+      ['0', []],
+      ['1c', [{ id: 'Q', effectiveDate: day, amountCents: 1 }]],
+      ['half', [{ id: 'Q', effectiveDate: day, amountCents: Math.round(dueNow / 2) }]],
+      ['all', [{ id: 'Q', effectiveDate: day, amountCents: dueNow }]],
+      ['over', [{ id: 'Q', effectiveDate: day, amountCents: dueNow + 10_000 }]],
+      ['extra', [
+        { id: 'Q', effectiveDate: day, amountCents: dueNow },
+        { id: 'X', effectiveDate: day, amountCents: 10_000, applyTo: ['PRINCIPAL'] },
+      ]],
+    ];
+
+    const laterOf = [];
+    for (const [vName, extraDeps] of variants) {
+      const input = { ...loan, deposits: [...deposits, ...extraDeps] };
+      const r = tp.evaluateServicingLoan(input);
+      const cerr = certOk(input, `${label}[${vName}]`);
+      if (cerr) failures.push(cerr);
+      laterOf.push([vName, r.bills.filter((b) => b.dueDate > day).map((b) => b.totalDueCents).join(',')]);
+      if (vName === '0' || vName === 'all') compareOld('I1', `${label}[${vName}]`, input);
+    }
+
+    // First 4 variants (0, 1c, half, all) must produce identical later bills for RATE/TERM/ADD_TO_PRINCIPAL/MODIFY(KEEP)
+    // Skip principal-first + REDUCE_BY_INTEREST_SAVED and open-dated-fee cases only if documented; track strictly first!
+    const checksInvariance = kind !== 'RE_AGE'
+      && !(isPrincipalFirst && changeObj.changes.some((c) => c.payment === 'REDUCE_BY_INTEREST_SAVED'))
+      && !(hasOpenFee && order.allocationStrategy === 'CUSTOM_ORDER' && order.customWaterfall[0] === 'INTEREST')
+      && !(model === 'AMORTIZED' && kind === 'MODIFY' && (hasOpenFee || Boolean(openExtras.interestAdjustments)));
+    if (checksInvariance) {
+      const ref = laterOf[0][1];
+      for (const [vName, got] of laterOf.slice(1, 4)) {
+        if (got !== ref) {
+          failures.push(`${label}[${vName}] moved later bills: ${got} != ${ref}`);
+          break;
+        }
+      }
+    }
+  }
+  assert.equal(failures.length, 0, `${failures.length} failure(s):\n${failures.slice(0, 12).join('\n')}`);
+});
+
+test(`I2. Rule L-1 (90%) non-interference with refunds, LIFO, CUSTOM_ORDER, EQUAL_DISTRIBUTION [SEED=${SEED}, N=${N}]`, () => {
+  if (skipLaw('I2')) return;
+  reseed('I2');
+  const failures = [];
+  const eqDiffs = [];
+  const totalLoans = Math.max(N, 60);
+  for (let i = 0; i < totalLoans; i += 1) {
+    const startDate = `2026-0${between(1, 6)}-${String(between(1, 28)).padStart(2, '0')}`;
+    const strategy = pick(['FIFO', 'LIFO', 'CUSTOM_ORDER', 'EQUAL_DISTRIBUTION']);
+    const more = strategy === 'CUSTOM_ORDER'
+      ? { allocationStrategy: 'CUSTOM_ORDER', customWaterfall: pick([['FEES', 'INTEREST', 'PRINCIPAL'], ['INTEREST', 'FEES', 'PRINCIPAL'], ['INTEREST', 'PRINCIPAL', 'FEES']]) }
+      : { allocationStrategy: strategy };
+    const base = baseLoan(pick(MODELS), { startDate, convention: pick(['THIRTY_360', 'ACTUAL_365', 'ACTUAL_ACTUAL_ICMA']), ...more });
+    const { pmt } = scheduledDates(base);
+    if (pmt <= 0) continue;
+    const months = between(4, 7);
+    const deposits = [];
+    for (let k = 1; k <= months; k += 1) {
+      const q = rnd(100);
+      if (q < 22) continue;
+      const day = plusMonths(startDate, k, rnd(4) === 0 ? between(1, 20) : 0);
+      const amountCents = q < 35 ? Math.round(pmt / 2) : q < 43 ? 2 * pmt : pmt;
+      deposits.push({ id: `P${k}`, effectiveDate: day, amountCents });
+    }
+    const snapshotDate = plusMonths(startDate, months, 26);
+    if (deposits.length > 0 && rnd(2) === 0) {
+      const target = pick(deposits);
+      const rDay = plusDays(target.effectiveDate, between(1, 18));
+      if (rDay <= snapshotDate) {
+        const rAmt = rnd(10) < 6 ? target.amountCents : Math.round(target.amountCents / 2);
+        target.refunds = [{ id: 'R', effectiveDate: rDay, amountCents: rAmt }];
+      }
+    }
+    const loan = { ...base, deposits: deposits.filter((d) => d.effectiveDate <= snapshotDate), snapshotDate };
+    const label = `I2#${i}(${base.billingModel},${strategy})`;
+    const withRule = { ...loan, delinquencyThresholdPctBps: 9000 };
+    const a = tp.evaluateServicingLoan(withRule);
+    const b = tp.evaluateServicingLoan(loan);
+    const cerr = certOk(withRule, label);
+    if (cerr) failures.push(cerr);
+    compareOld('I2', label, withRule);
+    const fmt = (r) => `${r.summary.totalPastDueCents}/${r.highlights.daysPastDue}/${r.bills.filter((x) => x.daysPastDue > 0).map((x) => `${x.dueDate}:${x.daysPastDue}`).join(',')}`;
+    if (fmt(a) !== fmt(b)) {
+      if (strategy === 'EQUAL_DISTRIBUTION') {
+        eqDiffs.push(`${label}: rule=${fmt(a)} vs plain=${fmt(b)}`);
+        for (const rb of a.bills) {
+          if (rb.totalDueCents > 0 && rb.daysPastDue === 0) {
+            const pb = b.bills.find((x) => x.billNo === rb.billNo);
+            if (pb && pb.daysPastDue > 0 && BigInt(rb.totalPaidCents) * 10000n < BigInt(rb.totalDueCents) * 9000n) {
+              failures.push(`${label}: EQUAL_DISTRIBUTION 90% rule cleared ${rb.dueDate} with paid=${rb.totalPaidCents} < 90% of ${rb.totalDueCents}`);
+            }
+          }
+        }
+      } else {
+        failures.push(`${label}: rule=${fmt(a)} vs plain=${fmt(b)}`);
+      }
+    }
+  }
+  if (eqDiffs.length > 0) {
+    console.log(`[I2 EQUAL_DISTRIBUTION info] ${eqDiffs.length} diff(s), first: ${eqDiffs[0]}`);
+  }
+  assert.equal(failures.length, 0, `${failures.length} failure(s):\n${failures.slice(0, 12).join('\n')}`);
+});
+
+test(`I3. Fee-free waterfall invariance & cross-model fee order parity [SEED=${SEED}, N=${N}]`, () => {
+  if (skipLaw('I3')) return;
+  reseed('I3');
+  const failures = [];
+  const orders = [
+    { allocationStrategy: 'FIFO' },
+    { allocationStrategy: 'CUSTOM_ORDER', customWaterfall: ['FEES', 'INTEREST', 'PRINCIPAL'] },
+    { allocationStrategy: 'CUSTOM_ORDER', customWaterfall: ['INTEREST', 'FEES', 'PRINCIPAL'] },
+    { allocationStrategy: 'CUSTOM_ORDER', customWaterfall: ['INTEREST', 'PRINCIPAL', 'FEES'] },
+  ];
+  for (let i = 0; i < N; i += 1) {
+    const model = MODELS[i % MODELS.length];
+    const base = baseLoan(model, {
+      annualRatePct: pick([6, 9.99, 12, 18, 24]),
+      ...(model === 'MONTHLY_ON_BALANCE' ? { partialMonths: pick(PARTIAL_MODES) } : {}),
+    });
+    const { dueDates, pmt } = scheduledDates(base);
+    if (dueDates.length < 6) continue;
+    const payDay = plusDays(dueDates[between(0, 2)], between(1, 20));
+    const amountCents = Math.max(100, Math.round(pmt * (0.5 + rnd(200) / 100)));
+    const deposits = [{ id: 'P1', effectiveDate: payDay, amountCents }];
+    const payoffs = [];
+    for (const ord of orders) {
+      const input = { ...base, ...ord, deposits, snapshotDate: payDay };
+      const r = tp.evaluateServicingLoan(input);
+      const cerr = certOk(input, `I3#${i}(${model},${ord.customWaterfall?.join(',') ?? 'FIFO'})`);
+      if (cerr) failures.push(cerr);
+      payoffs.push(r.summary.payoffQuoteCents);
+      if (ord.customWaterfall?.[1] === 'FEES') compareOld('I3', `I3#${i}(${model},IFP)`, input);
+    }
+    if (new Set(payoffs).size !== 1) {
+      failures.push(`I3#${i}(${model},${base.convention},${payDay},${usd(amountCents)}): payoffs=${payoffs.join('/')}`);
+    }
+  }
+  // Cross-model fee parity for IFP (pays dated fee) and IPF (leaves dated fee until principal is paid).
+  for (let i = 0; i < Math.min(N, 20); i += 1) {
+    const fee = [{ id: 'F', effectiveDate: '2026-01-20', amountCents: 2_500, kind: 'OTHER' }];
+    const common = {
+      startDate: '2026-01-01',
+      principalCents: 1_000_000,
+      annualRatePct: 12,
+      termMonths: 12,
+      convention: 'THIRTY_360',
+      roundingMode: 'ROUND_HALF_UP',
+      fees: fee,
+      deposits: [{ id: 'P1', effectiveDate: '2026-02-01', amountCents: 88_849 + 2_500 }],
+      snapshotDate: '2026-02-01',
+    };
+    const ifpFees = MODELS.map((m) => tp.evaluateServicingLoan({ ...common, id: m, name: m, billingModel: m, allocationStrategy: 'CUSTOM_ORDER', customWaterfall: ['INTEREST', 'FEES', 'PRINCIPAL'] }).closingSnapshot.unpaidFeesCents);
+    const ipfFees = MODELS.map((m) => tp.evaluateServicingLoan({ ...common, id: m, name: m, billingModel: m, allocationStrategy: 'CUSTOM_ORDER', customWaterfall: ['INTEREST', 'PRINCIPAL', 'FEES'] }).closingSnapshot.unpaidFeesCents);
+    if (ifpFees.some((f) => f !== 0)) failures.push(`I3 fee parity IFP: ${ifpFees.join('/')}`);
+    if (ipfFees.some((f) => f !== 2_500)) failures.push(`I3 fee parity IPF: ${ipfFees.join('/')}`);
+  }
+  assert.equal(failures.length, 0, `${failures.length} failure(s):\n${failures.slice(0, 12).join('\n')}`);
+});
+
+test(`I4. Same-day split-payment equivalence across models and waterfalls [SEED=${SEED}, N=${N}]`, () => {
+  if (skipLaw('I4')) return;
+  reseed('I4');
+  const failures = [];
+  for (let i = 0; i < N; i += 1) {
+    const model = MODELS[i % MODELS.length];
+    const ord = pick([
+      { allocationStrategy: 'FIFO' },
+      { allocationStrategy: 'CUSTOM_ORDER', customWaterfall: ['FEES', 'INTEREST', 'PRINCIPAL'] },
+      { allocationStrategy: 'CUSTOM_ORDER', customWaterfall: ['INTEREST', 'FEES', 'PRINCIPAL'] },
+      { allocationStrategy: 'CUSTOM_ORDER', customWaterfall: ['INTEREST', 'PRINCIPAL', 'FEES'] },
+    ]);
+    const base = baseLoan(model, {
+      annualRatePct: pick([6, 12, 18]),
+      ...ord,
+      ...(model === 'MONTHLY_ON_BALANCE' ? { partialMonths: pick(PARTIAL_MODES) } : {}),
+    });
+    const { dueDates, pmt } = scheduledDates(base);
+    if (dueDates.length < 6) continue;
+    const payDay = plusDays(dueDates[between(0, 2)], between(1, 22));
+    const aAmt = pmt;
+    const bAmt = between(100, pmt);
+    const one = { ...base, deposits: [{ id: 'P1', effectiveDate: payDay, amountCents: aAmt + bAmt }], snapshotDate: payDay };
+    const two = { ...base, deposits: [{ id: 'P1', effectiveDate: payDay, amountCents: aAmt }, { id: 'P2', effectiveDate: payDay, amountCents: bAmt }], snapshotDate: payDay };
+    const r1 = tp.evaluateServicingLoan(one);
+    const r2 = tp.evaluateServicingLoan(two);
+    const cerr = certOk(one, `I4#${i}(${model},one)`);
+    if (cerr) failures.push(cerr);
+    compareOld('I4', `I4#${i}(${model})`, one);
+    if (r1.summary.payoffQuoteCents !== r2.summary.payoffQuoteCents) {
+      failures.push(`I4#${i}(${model},${ord.customWaterfall?.join(',') ?? 'FIFO'},${payDay}): one=${usd(r1.summary.payoffQuoteCents)} vs two=${usd(r2.summary.payoffQuoteCents)}`);
+    }
+  }
+  assert.equal(failures.length, 0, `${failures.length} failure(s):\n${failures.slice(0, 12).join('\n')}`);
+});
+
+test(`I5. Bill interest line cap, WITHIN_BILLING_PERIOD mid-month rate, TERM(KEEP) [SEED=${SEED}, N=${N}]`, () => {
+  if (skipLaw('I5')) return;
+  reseed('I5');
+  const failures = [];
+  for (let i = 0; i < N; i += 1) {
+    const model = MODELS[i % MODELS.length];
+    const base = baseLoan(model, {
+      annualRatePct: pick([6, 9.99, 12, 18]),
+      ...(model === 'DAILY_SIMPLE_INTEREST' ? { interestRoundingRule: pick(ROUNDING_RULES) } : {}),
+      ...(model === 'MONTHLY_ON_BALANCE' ? { partialMonths: pick(PARTIAL_MODES) } : {}),
+    });
+    const { dueDates, pmt } = scheduledDates(base);
+    if (dueDates.length < 10) continue;
+    const paid = dueDates.slice(0, between(1, 5)).map((effectiveDate, k) => ({ id: `P${k + 1}`, effectiveDate, amountCents: pmt }));
+    const lateDay = plusDays(dueDates[paid.length] ?? dueDates[0], between(5, 20));
+    const dep = [...paid, { id: 'L', effectiveDate: lateDay, amountCents: pmt + between(100, Math.max(200, pmt)) }];
+    const changes = [];
+    if (rnd(2) === 0) {
+      changes.push({ id: 'RC', type: 'RATE', effectiveDate: plusDays(dueDates[paid.length] ?? dueDates[0], between(2, 24)), annualRatePct: pick([5, 8, 15, 20]), payment: pick(['KEEP', 'RECALCULATE']) });
+    }
+    const input = { ...base, deposits: dep.filter((d) => d.effectiveDate <= lateDay), changes: changes.filter((c) => c.effectiveDate <= lateDay), snapshotDate: lateDay };
+    const r = tp.evaluateServicingLoan(input);
+    const cerr = certOk(input, `I5#${i}(${model},${base.interestRoundingRule ?? '-'})`);
+    if (cerr) failures.push(cerr);
+    compareOld('I5', `I5#${i}(${model})`, input);
+    if (model === 'AMORTIZED') {
+      const lastIdx = r.bills.length - 1;
+      for (let k = 0; k < lastIdx; k += 1) {
+        const b = r.bills[k];
+        if (b.paidInterestCents > b.scheduledInterestCents) {
+          failures.push(`I5#${i}(${model}) ${b.dueDate}: paidInt=${usd(b.paidInterestCents)} > schedInt=${usd(b.scheduledInterestCents)}`);
+          break;
+        }
+      }
+    } else if (model === 'MONTHLY_ON_BALANCE') {
+      const byNo = new Map(r.bills.map((b) => [b.billNo, b]));
+      for (const t of r.depositTraces) {
+        if (!t.active || !t.appliedAsOfSnapshot || t.billAllocations.length === 0) continue;
+        const touched = t.billAllocations.map((a) => byNo.get(a.billNo)).filter(Boolean);
+        const schedSum = touched.reduce((s, b) => s + b.scheduledInterestCents, 0);
+        if (t.allocatedInterestCents <= schedSum) {
+          const bad = touched.find((b) => b.paidInterestCents > b.scheduledInterestCents);
+          if (bad) {
+            failures.push(`I5#${i}(${model}) ${bad.dueDate}: paidInt=${usd(bad.paidInterestCents)} > schedInt=${usd(bad.scheduledInterestCents)}`);
+            break;
+          }
+        } else {
+          const bad = touched.slice(0, -1).find((b) => b.paidInterestCents > b.scheduledInterestCents);
+          if (bad) {
+            failures.push(`I5#${i}(${model}) earlier ${bad.dueDate}: paidInt=${usd(bad.paidInterestCents)} > schedInt=${usd(bad.scheduledInterestCents)}`);
+            break;
+          }
+        }
+      }
+    }
+  }
+  assert.equal(failures.length, 0, `${failures.length} failure(s):\n${failures.slice(0, 12).join('\n')}`);
+});
+
+test(`I6. Irregular-payer handoff continuity (refund, late fee, ADD_TO_PRINCIPAL, MODIFY+advance, SET_ASIDE+RATE+TERM, post-maturity) [SEED=${SEED}, N=${N}]`, () => {
+  if (skipLaw('I6')) return;
+  reseed('I6');
+  const failures = [];
+  const scenarios = ['refund-ahead', 'manual-late-fee', 'add-to-prin', 'modify-advance', 'set-aside-rate-term', 'post-maturity-advance', 'term-keep-behind'];
+  for (let i = 0; i < Math.max(N, 50); i += 1) {
+    const model = MODELS[i % MODELS.length];
+    const scen = scenarios[i % scenarios.length];
+    const base = {
+      id: `I6_${i}`,
+      name: `I6_${i}`,
+      startDate: '2026-01-01',
+      principalCents: 1_000_000,
+      annualRatePct: 12,
+      termMonths: 12,
+      billingModel: model,
+      convention: pick(['THIRTY_360', 'ACTUAL_365']),
+      allocationStrategy: 'FIFO',
+      roundingMode: 'ROUND_HALF_UP',
+      deposits: [],
+    };
+    const { dueDates, pmt } = scheduledDates(base);
+    const paid = (n, amt = pmt) => dueDates.slice(0, n).map((effectiveDate, k) => ({ id: `P${k + 1}`, effectiveDate, amountCents: amt }));
+    let loan = base;
+    let handoffDay = '2026-05-15';
+    let checkDays = ['2026-05-15', '2026-07-01'];
+
+    if (scen === 'refund-ahead') {
+      loan = { ...base, deposits: [{ id: 'A', effectiveDate: dueDates[0], amountCents: pmt * 3 + Math.round(pmt / 2), refunds: [{ id: 'R', effectiveDate: plusDays(dueDates[1], 4), amountCents: pmt }] }, { id: 'B', effectiveDate: dueDates[1], amountCents: pmt }] };
+      handoffDay = plusDays(dueDates[1], 7);
+      checkDays = [handoffDay, dueDates[3], dueDates[5]];
+    } else if (scen === 'manual-late-fee') {
+      loan = { ...base, deposits: paid(2), lateFeeRule: { graceDays: 10, applyToLoan: true, calculation: { mode: 'FLAT_CENTS', flatCents: 2_500 } }, fees: [{ id: 'F', effectiveDate: plusDays(dueDates[2], 4), amountCents: 2_500, kind: 'LATE' }] };
+      handoffDay = plusDays(dueDates[2], 5);
+      checkDays = [plusDays(dueDates[2], 29)];
+    } else if (scen === 'add-to-prin') {
+      loan = { ...base, deposits: [...paid(4), { id: 'Z', effectiveDate: plusDays(dueDates[5], 19), amountCents: pmt }], changes: [{ id: 'C', type: 'ADD_TO_PRINCIPAL', effectiveDate: plusDays(dueDates[5], 9), interestCents: 'ALL' }] };
+      handoffDay = plusDays(dueDates[5], 14);
+      checkDays = [plusDays(dueDates[5], 19), dueDates[6]];
+    } else if (scen === 'modify-advance') {
+      const mDay = plusDays(dueDates[3], 10);
+      loan = { ...base, deposits: paid(2), balanceModifications: [{ id: 'ADV', effectiveDate: plusDays(dueDates[4], 5), amountCents: between(100, 400) * 100 }], changes: [{ id: 'M', type: 'MODIFY', effectiveDate: mDay, firstDueDate: dueDates[4], payments: 10, annualRatePct: 9, pastDueBills: 'KEEP', unpaidInterest: 'KEEP' }] };
+      handoffDay = plusDays(mDay, 3);
+      checkDays = [plusDays(dueDates[4], 15), dueDates[6]];
+    } else if (scen === 'set-aside-rate-term') {
+      const sDay = plusDays(dueDates[3], 8);
+      loan = {
+        ...base,
+        deposits: paid(3),
+        changes: [
+          { id: 'SA', type: 'SET_ASIDE', effectiveDate: sDay, principalCents: 100_000 },
+          { id: 'R', type: 'RATE', effectiveDate: plusDays(sDay, 12), annualRatePct: 15, payment: 'RECALCULATE' },
+          { id: 'T', type: 'TERM', effectiveDate: plusDays(sDay, 20), addPayments: 3, payment: 'RECALCULATE' },
+        ],
+      };
+      handoffDay = plusDays(sDay, 5);
+      checkDays = [plusDays(sDay, 25), dueDates[6]];
+    } else if (scen === 'post-maturity-advance') {
+      const lastDue = dueDates[dueDates.length - 1];
+      loan = { ...base, deposits: paid(dueDates.length - 2), balanceModifications: [{ id: 'ADV', effectiveDate: plusDays(lastDue, 9), amountCents: 10_000 }] };
+      handoffDay = plusDays(lastDue, 14);
+      checkDays = [plusDays(lastDue, 45)];
+    } else {
+      loan = { ...base, deposits: paid(4), changes: [{ id: 'T', type: 'TERM', effectiveDate: '2026-10-15', addPayments: 3, payment: 'KEEP' }] };
+      handoffDay = '2026-10-10';
+      checkDays = ['2026-10-15', '2027-02-02'];
+    }
+
+    const next = handedOver(loan, handoffDay);
+    for (const day of checkDays) {
+      const oneIn = asKnownRun(loan, day);
+      const nextIn = asKnownRun(next, day);
+      const a = tp.evaluateServicingLoan(oneIn);
+      const b = tp.evaluateServicingLoan(nextIn);
+      const label = `I6#${i}(${model},${scen},h=${handoffDay},d=${day})`;
+      const cerrA = certOk(oneIn, `${label}[one]`);
+      const cerrB = certOk(nextIn, `${label}[next]`);
+      if (cerrA) failures.push(cerrA);
+      if (cerrB) failures.push(cerrB);
+      compareOld('I6', label, oneIn);
+      if (a.summary.payoffQuoteCents !== b.summary.payoffQuoteCents
+        || a.summary.totalPastDueCents !== b.summary.totalPastDueCents
+        || a.highlights.daysPastDue !== b.highlights.daysPastDue) {
+        failures.push(
+          `${label}: one=(payoff=${usd(a.summary.payoffQuoteCents)},pd=${usd(a.summary.totalPastDueCents)},dpd=${a.highlights.daysPastDue}) ` +
+          `next=(payoff=${usd(b.summary.payoffQuoteCents)},pd=${usd(b.summary.totalPastDueCents)},dpd=${b.highlights.daysPastDue})`,
+        );
+      }
+    }
+  }
+  assert.equal(failures.length, 0, `${failures.length} failure(s):\n${failures.slice(0, 12).join('\n')}`);
+});
+
+test.after(() => {
+  if (old) {
+    console.log(`[OLD diff summary] ${oldDiffs.length} differing case(s)`);
+    for (const line of oldDiffs.slice(0, 40)) console.log(`  OLD-DIFF: ${line}`);
+  }
+});

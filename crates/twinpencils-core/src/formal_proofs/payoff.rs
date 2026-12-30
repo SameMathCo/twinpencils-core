@@ -1345,16 +1345,44 @@ pub(super) fn verify_payoff_invariant(
                     .and_then(|s| Ymd::parse(s))
                     .unwrap_or(schedule_start);
                 let opening_mob_anchor = last_assessed;
-                let opening_mob_split: Option<(Ymd, i64, Option<i64>)> = input.opening.as_ref().and_then(|op| {
-                    let sd_str = op.current_period_split_date.as_deref()?;
-                    let sd = Ymd::parse(sd_str)?;
-                    let pre = op.current_period_pre_split_interest_cents?;
-                    if sd >= opening_mob_anchor && sd <= schedule_start {
-                        Some((sd, pre, op.current_period_pre_split_whole_share_interest_cents))
-                    } else {
-                        None
-                    }
-                });
+                let opening_mob_deltas: Vec<(Ymd, i64)> = input
+                    .opening
+                    .as_ref()
+                    .and_then(|op| {
+                        if op.current_period_split_deltas.is_empty() {
+                            return None;
+                        }
+                        if rate_timeline.has_suspension_in(opening_mob_anchor, schedule_start)
+                            || rate_overrides_m
+                                .iter()
+                                .any(|&(rd, _)| rd > opening_mob_anchor && rd <= schedule_start)
+                        {
+                            return None;
+                        }
+                        let mut out = Vec::with_capacity(op.current_period_split_deltas.len());
+                        for item in &op.current_period_split_deltas {
+                            let d = Ymd::parse(&item.date)?;
+                            if d > opening_mob_anchor && d <= schedule_start && item.delta_cents != 0 {
+                                out.push((d, item.delta_cents));
+                            }
+                        }
+                        (!out.is_empty()).then_some(out)
+                    })
+                    .unwrap_or_default();
+                let opening_mob_split: Option<(Ymd, i64, Option<i64>)> = if !opening_mob_deltas.is_empty() {
+                    None
+                } else {
+                    input.opening.as_ref().and_then(|op| {
+                        let sd_str = op.current_period_split_date.as_deref()?;
+                        let sd = Ymd::parse(sd_str)?;
+                        let pre = op.current_period_pre_split_interest_cents?;
+                        if sd >= opening_mob_anchor && sd <= schedule_start {
+                            Some((sd, pre, op.current_period_pre_split_whole_share_interest_cents))
+                        } else {
+                            None
+                        }
+                    })
+                };
                 let mut next_bi = onboarding_unpaid_count;
                 let bill_due_dates = &bill_due_dates_all;
                 // Reconstruct due dates known on any earlier day by undoing later DUE_DATE moves (#313 Point 5).
@@ -1443,7 +1471,10 @@ pub(super) fn verify_payoff_invariant(
                 }
                 bal_mods.sort_by_key(|(d, _)| *d);
                 let mut mod_idx = 0usize;
-                let mut mod_hist: Vec<(Ymd, i64, bool)> = Vec::new();
+                let mut mod_hist: Vec<(Ymd, i64, bool)> = opening_mob_deltas
+                    .iter()
+                    .map(|&(d, a)| (d, a, true))
+                    .collect();
                 let mob_period_by_days = input.partial_months.period_length_is_by_days();
                 let mob_extra_by_days_default = input.partial_months.extra_principal_is_by_days();
                 let mob_due_date_mode =
@@ -2075,7 +2106,7 @@ pub(super) fn verify_payoff_invariant(
                 };
                 // Legacy fallback (#158): when handed off mid-month without `currentPeriodSplitDate`,
                 // honor the snapshot's own `accruedSinceDueDateCents` relative to today's principal.
-                if opening_mob_split.is_none() {
+                if opening_mob_split.is_none() && opening_mob_deltas.is_empty() {
                     if let Some(op) = input.opening.as_ref() {
                         let next_is_io = next_bi >= onboarding_unpaid_count
                             && next_bi - onboarding_unpaid_count < input.interest_only_periods as usize;
@@ -3722,16 +3753,20 @@ pub(super) fn verify_payoff_invariant(
             {
                 // An advance or a reduction since the last due date counts from its own day.
                 if let Some(b) = next_bill {
-                    // So does principal paid ahead, when the bills were rebuilt after it.
+                    // So does principal paid ahead, when the bills were rebuilt after it (#318).
+                    // Walk bills[0..=last_billed_idx] to track EXACT unshown earlier extra principal
+                    // (consuming any drop already absorbed by an earlier rebuild so already-absorbed
+                    // payments cannot match a later rebuild — tamper-tight).
                     let before = last_billed_idx
                         .and_then(|li| report.bills.get(li))
                         .map_or(input.principal_cents, |p| p.closing_balance_cents);
-                    let ahead: Vec<(Ymd, i64)> = report
+                    type DateDelta = (Ymd, i64);
+                    let (earlier, ahead): (Vec<DateDelta>, Vec<DateDelta>) = report
                         .deposit_traces
                         .iter()
                         .filter(|t| t.active && t.applied_as_of_snapshot)
                         .filter_map(|t| {
-                            let d = Ymd::parse(&t.effective_date).filter(|&d| d > accrual_anchor)?;
+                            let d = Ymd::parse(&t.effective_date)?;
                             let cents = if t.bill_allocations.is_empty() {
                                 t.allocated_principal_cents
                             } else {
@@ -3739,7 +3774,55 @@ pub(super) fn verify_payoff_invariant(
                             };
                             (cents > 0).then_some((d, -cents))
                         })
-                        .collect();
+                        .partition(|&(d, _)| d <= accrual_anchor);
+                    let mut unshown_earlier = 0i64;
+                    if let Some(op) = input.opening.as_ref() {
+                        if let Some(sched_p) = op.scheduled_principal_cents {
+                            let open_diff = op.principal_cents.saturating_sub(sched_p);
+                            if open_diff < 0 {
+                                unshown_earlier = unshown_earlier.saturating_add(open_diff);
+                            }
+                        }
+                    }
+                    if !earlier.is_empty() || unshown_earlier < 0 {
+                        if let Some(li) = last_billed_idx {
+                            let walk_start = if li >= onboarding_unpaid_count {
+                                onboarding_unpaid_count
+                            } else {
+                                0
+                            };
+                            let mut prev_close = input
+                                .opening
+                                .as_ref()
+                                .and_then(|op| op.scheduled_principal_cents)
+                                .unwrap_or(input.principal_cents);
+                            let mut prev_due: Option<Ymd> = None;
+                            for kb in &report.bills[walk_start..=li] {
+                                let k_due = Ymd::parse(&kb.due_date);
+                                let expected_open = prev_close.saturating_add(kb.balance_mod_cents);
+                                let drop_here = (kb.opening_balance_cents - expected_open).min(0);
+                                if drop_here < 0 && unshown_earlier < 0 {
+                                    let consumed = drop_here.max(unshown_earlier);
+                                    unshown_earlier -= consumed;
+                                }
+                                if let Some(kd) = k_due {
+                                    for &(ed, ec) in &earlier {
+                                        let after_prev = prev_due.is_none_or(|pd| ed > pd);
+                                        if after_prev && ed <= kd {
+                                            unshown_earlier = unshown_earlier.saturating_add(ec);
+                                        }
+                                    }
+                                    prev_due = Some(kd);
+                                }
+                                prev_close = kb.closing_balance_cents;
+                            }
+                        } else {
+                            unshown_earlier = earlier
+                                .iter()
+                                .map(|m| m.1)
+                                .fold(unshown_earlier, i64::saturating_add);
+                        }
+                    }
                     let mut absorbed = b.opening_balance_cents - before - inside;
                     if b.balance_mod_cents != 0
                         && inside == 0
@@ -3752,12 +3835,14 @@ pub(super) fn verify_payoff_invariant(
                         absorbed = 0;
                     }
                     let mut absorbed_n = 0usize;
-                    if let Some(n) =
-                        (1..=ahead.len()).rev().find(|&n| ahead[..n].iter().map(|m| m.1).sum::<i64>() == absorbed)
-                    {
+                    let paid = |n: usize| ahead[..n].iter().map(|m| m.1).sum::<i64>();
+                    if let Some(n) = (1..=ahead.len()).rev().find(|&n| {
+                        let pn = paid(n);
+                        pn == absorbed || (unshown_earlier < 0 && pn.saturating_add(unshown_earlier) == absorbed)
+                    }) {
                         since.extend_from_slice(&ahead[..n]);
                         since.sort_by_key(|&(d, _)| d);
-                        inside += absorbed;
+                        inside += paid(n);
                         absorbed_n = n;
                     }
                     let next_bill_is_io = next_bill_idx >= onboarding_unpaid_count

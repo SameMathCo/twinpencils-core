@@ -1016,6 +1016,13 @@ export interface ServicingOpeningUnpaidBill {
   delinquencySatisfied?: boolean;
   /** Original scheduled `totalDueCents` before partial payment (or Rule `L-1` tolerance base for a woken `$0.00` maturity bill), preserved across handoffs (#259). */
   originalTotalDueCents?: number;
+  /** Manual or auto `LATE` fee cents already charged for this bill before handoff (#319 Point 2). */
+  chargedLateFeeCents?: number;
+}
+
+export interface ServicingOpeningSplitDelta {
+  date: string;
+  deltaCents: number;
 }
 
 export interface ServicingOpeningPrepaidPeriod {
@@ -1069,6 +1076,8 @@ export interface ServicingOpeningState {
   currentPeriodPreSplitWholeShareInterestCents?: number;
   /** Principal earning interest from `currentPeriodSplitDate` forward on `AMORTIZED` mid-period handoffs (#158). */
   currentPeriodStubPrincipalCents?: number;
+  /** `MONTHLY_ON_BALANCE` (#319 Point 3): exact dated mid-period balance split deltas inside the open billing period prior to `asOf`. */
+  currentPeriodSplitDeltas?: ServicingOpeningSplitDelta[];
   /** Active regular payment as of `asOf` carried across `closingSnapshot -> opening` handoffs (#158). */
   regularPaymentCents?: number;
   /** Pure single-period scheduled interest of the first future bill when a mid-period balance/rate/modification change rebuilt it before handoff (all 3 billing models; #158, #193). */

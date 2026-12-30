@@ -26,12 +26,14 @@ pub(super) fn build_closing_unpaid_bills(
     post_maturity_interest_cents: i64,
     last_bill_orig_total_due: Option<i64>,
     unpaid_fees_packed_in_bill: i64,
+    dated_fees: &[DatedFeeState],
 ) -> Vec<ServicingOpeningUnpaidBill> {
     let last_nz = bills.iter().rposition(|b| b.total_due_cents > 0);
     let pmi = post_maturity_interest_cents.max(0);
     let pct_status = delinquency_threshold_pct_bps.map(|p| {
         pct_rule_status_remaining(bills, p, opening, pmi, last_bill_orig_total_due)
     });
+    let mut matched_late_fee_indices: HashSet<usize> = HashSet::new();
     let mut prin_budget = principal_and_set_aside.max(0);
     let mut fee_strip_budget = unpaid_fees_packed_in_bill.max(0);
     bills
@@ -98,6 +100,35 @@ pub(super) fn build_closing_unpaid_bills(
             } else {
                 None
             };
+            // #319 Point 2: record unwaived LATE fees already charged for this bill (plus any
+            // carried from `opening`) so a handoff never assesses a duplicate auto late fee.
+            let next_due_opt = bill_dates.get(i + 1).map(|&(_, nd)| nd);
+            let mut charged_late = opening
+                .and_then(|op| {
+                    op.unpaid_bills
+                        .iter()
+                        .find(|ub| ub.due_date == b.due_date)
+                        .and_then(|ub| ub.charged_late_fee_cents)
+                })
+                .unwrap_or(0);
+            for (fi, df) in dated_fees.iter().enumerate() {
+                if matched_late_fee_indices.contains(&fi)
+                    || df.kind != DatedFeeKind::Late
+                    || df.effective_date > snapshot
+                    || df.waived_date.is_some_and(|w| snapshot >= w)
+                    || df.amount_cents <= 0
+                {
+                    continue;
+                }
+                let matches = match df.bill_due_date {
+                    Some(bdd) => bdd == due,
+                    None => df.effective_date >= due && next_due_opt.is_none_or(|nd| df.effective_date < nd),
+                };
+                if matches {
+                    charged_late = charged_late.saturating_add(df.amount_cents);
+                    matched_late_fee_indices.insert(fi);
+                }
+            }
             Some(ServicingOpeningUnpaidBill {
                 due_date: b.due_date.clone(),
                 remaining_cents: rem_cents,
@@ -110,6 +141,7 @@ pub(super) fn build_closing_unpaid_bills(
                     .map(|day| day.to_iso()),
                 delinquency_satisfied,
                 original_total_due_cents: (orig_base > rem_cents).then_some(orig_base),
+                charged_late_fee_cents: (charged_late > 0).then_some(charged_late),
             })
         })
         .collect()
@@ -189,6 +221,7 @@ pub(super) fn refresh_closing_handoff_after_forecast(
         ctx.post_maturity_interest_cents,
         cls.last_bill_orig_total_due,
         cls.unpaid_fees_now,
+        ctx.dated_fees,
     );
     // What the forecast adds to a bill of today is asked on the next bill from tomorrow, unless there is none (#292).
     let today = ctx.snapshot.to_iso();
@@ -248,6 +281,7 @@ pub(super) fn build_closing_handoff(
             ctx.post_maturity_interest_cents,
             cls.last_bill_orig_total_due,
             0,
+            ctx.dated_fees,
         )
     };
 
@@ -924,7 +958,7 @@ pub(super) fn build_closing_handoff(
         temporary_rate_until: closing_temp_until,
         accrual_suspended: closing_accrual_suspended,
         due_day: closing_due_day,
-        current_period_start: closing_current_period_start,
+        current_period_start: closing_current_period_start.clone(),
         current_period_anchor_day: closing_current_period_anchor_day,
         current_period_clamp_31st: closing_current_period_clamp_31st,
         scheduled_principal_cents: closing_scheduled_principal_cents,
@@ -996,6 +1030,43 @@ pub(super) fn build_closing_handoff(
                 }
                 _ => None,
             }
+        },
+        current_period_split_deltas: if cls.is_paid_in_full {
+            Vec::new()
+        } else if ctx.input.billing_model == BillingModel::MonthlyOnBalance
+            && mob_suspended_split.is_none()
+        {
+            mob.mob_closing_split_deltas.clone()
+        } else if ctx.input.billing_model == BillingModel::DailySimpleInterest {
+            if let Some(ps) = closing_current_period_start.as_deref().and_then(Ymd::parse) {
+                let mut agg: Vec<(Ymd, i64)> = ctx
+                    .principal_moves
+                    .iter()
+                    .copied()
+                    .filter(|&(d, a)| a != 0 && d > ps && d <= ctx.snapshot)
+                    .collect();
+                agg.sort_by_key(|&(d, _)| d);
+                let mut merged: Vec<(Ymd, i64)> = Vec::with_capacity(agg.len());
+                for (d, a) in agg {
+                    if let Some(last) = merged.last_mut().filter(|(ld, _)| *ld == d) {
+                        last.1 = last.1.saturating_add(a);
+                    } else {
+                        merged.push((d, a));
+                    }
+                }
+                merged
+                    .into_iter()
+                    .filter(|&(_, a)| a != 0)
+                    .map(|(d, delta_cents)| ServicingOpeningSplitDelta {
+                        date: d.to_iso(),
+                        delta_cents,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
         },
         regular_payment_cents: if cls.is_paid_in_full || ctx.closing_regular_pmt <= 0 {
             None

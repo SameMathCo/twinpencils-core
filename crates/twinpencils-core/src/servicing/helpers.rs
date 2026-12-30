@@ -208,6 +208,20 @@ pub(crate) fn pct_rule_status_remaining(
             }
         }
     }
+    // #316: The walk above fills bills oldest first. The bills themselves can be paid in another
+    // order: a refund reopens an earlier bill, and `LIFO` pays the newest one first. Then the walk
+    // moves the open amount to a bill that is paid, and it would count on neither. Only what the
+    // rule forgives comes off the open bills (oldest first).
+    let owed: Vec<i64> = bills.iter().map(|b| b.remaining_due_cents.max(0)).collect();
+    let sum = |v: &[i64]| v.iter().copied().fold(0i64, i64::saturating_add);
+    if rem.iter().zip(&owed).any(|(r, o)| r > o) {
+        let mut forgiven = sum(&owed).saturating_sub(sum(&rem)).max(0);
+        for (r, o) in rem.iter_mut().zip(&owed) {
+            let off = forgiven.min(*o);
+            *r = o - off;
+            forgiven -= off;
+        }
+    }
     // #240 & #241.1: A payment of at least `pct_bps` counts as full for an installment, but the
     // last non-zero bill has no later bill to pass shortfalls on to: it counts as satisfied only
     // while what the loan owed at maturity (excluding post-maturity interest growth) is within
@@ -546,7 +560,8 @@ pub(crate) fn cash_to_clear_principal<S: AsRef<str>>(
 /// `MONTHLY_ON_BALANCE`, a payment shortly before the next due date while something is overdue (#149):
 /// the cash that settles what was due until today. The rest is a payment for the next bill, as if it
 /// came in on its own later that day. `None` when the payment doesn't pay interest before principal,
-/// or leaves out the bills' own fees.
+/// or leaves the bills' own fees open. Fees before principal are part of that cash, before or after the
+/// interest; fees after principal are not (#317).
 pub(crate) fn cash_to_catch_up<S: AsRef<str>>(
     order: &[S],
     fees: i64,
@@ -557,10 +572,11 @@ pub(crate) fn cash_to_catch_up<S: AsRef<str>>(
 ) -> Option<i64> {
     let at = |part: &str| order.iter().position(|b| b.as_ref() == part);
     let (int_at, prin_at) = (at("INTEREST")?, at("PRINCIPAL")?);
-    let fees_ok = at("FEES").map_or(loan.per_term_fees.is_empty(), |f| f < int_at);
-    if int_at > prin_at || !fees_ok {
+    let pays_fees = at("FEES").is_some_and(|f| f < prin_at);
+    if int_at > prin_at || !(pays_fees || loan.per_term_fees.is_empty()) {
         return None;
     }
+    let (fees, fees_of_bills) = if pays_fees { (fees, fees_of_bills) } else { (0, 0) };
     let (interest, due) = (interest.max(0), due_without_fees.max(0));
     if loan.fees_count_toward_delinquency {
         fees.checked_add(interest.max(due))
@@ -568,6 +584,15 @@ pub(crate) fn cash_to_catch_up<S: AsRef<str>>(
         // A late fee taken out of a payment does not leave the bill open (#48, #66).
         Some(fees.checked_add(interest)?.max(fees_of_bills.checked_add(due)?))
     }
+}
+
+/// `MONTHLY_ON_BALANCE`: how the balance moved on `day`, counted by days (below zero: principal paid).
+pub(super) fn moved_by_days_on(history: &[(Ymd, i64, bool)], day: Ymd) -> i64 {
+    history
+        .iter()
+        .filter(|m| m.2 && m.0 == day)
+        .map(|m| m.1)
+        .fold(0i64, i64::saturating_add)
 }
 
 /// Bills one payment may cover, oldest first. When extra money goes to principal, that is settled on the
@@ -642,6 +667,7 @@ pub(super) struct DatedFeeState {
     pub(super) amount_cents: i64,
     pub(super) kind: DatedFeeKind,
     pub(super) waived_date: Option<Ymd>,
+    pub(super) bill_due_date: Option<Ymd>,
     pub(super) paid_cents: i64,
     pub(super) paid_by: Vec<String>,
 }

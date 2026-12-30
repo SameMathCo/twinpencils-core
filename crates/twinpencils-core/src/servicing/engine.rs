@@ -218,6 +218,7 @@ pub(super) fn evaluate_servicing_loan_inner(
             mob_closing_stub_interest: run.mob_closing_stub_interest,
             mob_closing_split: run.mob_closing_split,
             mob_closing_split_wps: run.mob_closing_split_wps,
+            mob_closing_split_deltas: std::mem::take(&mut run.mob_closing_split_deltas),
         };
         let mut amort_closing = AmortClosingState {
             amort_paid_off: run.amort_paid_off,

@@ -190,6 +190,7 @@ pub(super) fn flush_late_fee_cutoffs(
                             amount_cents: item.expected_fee_cents,
                             kind: DatedFeeKind::Late,
                             waived_date: None,
+                            bill_due_date: Some(item.due_ymd),
                             paid_cents: 0,
                             paid_by: Vec::new(),
                         },
@@ -385,6 +386,17 @@ pub(super) fn evaluate_contract_late_fees(
                     if matches {
                         total = checked_add_i64(total, famt, "chargedLateFee")?;
                         matched_fee_indices.insert(fi);
+                    }
+                }
+                // #319 Point 2: also recognize manual/auto LATE fees already charged for this bill
+                // before a handoff (`opening.unpaidBills[].chargedLateFeeCents`).
+                if let Some(op) = input.opening.as_ref() {
+                    for ub in &op.unpaid_bills {
+                        if Ymd::parse(&ub.due_date) == Some(due_ymd) {
+                            if let Some(cl) = ub.charged_late_fee_cents.filter(|&c| c > 0) {
+                                total = checked_add_i64(total, cl, "openingChargedLateFee")?;
+                            }
+                        }
                     }
                 }
                 Ok(total)

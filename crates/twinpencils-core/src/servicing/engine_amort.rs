@@ -2268,6 +2268,7 @@ pub(super) fn run_amort_engine(
                     &mut dated_fees,
                     &mut sched.bill_gap_credits,
                 )?;
+                sched.principal_beyond_bills(ref_d, -rf_out.rev_prin_on_top);
                 let (rev_prin, rev_int) = (rf_out.rev_prin, rf_out.rev_int);
                 let unbilled_rev_int = (rev_int - rf_out.rev_cash_bill_int - rf_out.rev_io_reclass_int).max(0);
                 if rf_out.rev_io_reclass_int > 0 {
@@ -2319,8 +2320,34 @@ pub(super) fn run_amort_engine(
                     };
                     running_loan_principal = checked_add_i64(running_loan_principal, rev_prin, "amortRefundPrin")?;
                     total_paid_prin_running = (total_paid_prin_running - rev_prin).max(0);
-                    if rev_prin > 0 {
+                    let mut resplit_dp = 0i64;
+                    if !was_paid_off && goes_on.is_none() {
+                        resplit_dp = resplit_amortized_future_bills_after_refund(
+                            input,
+                            ref_d,
+                            &mut bills,
+                            &bill_dates,
+                            &mut deposit_traces,
+                        )?;
+                        if resplit_dp != 0 {
+                            running_loan_principal = checked_sub_i64(
+                                running_loan_principal,
+                                resplit_dp,
+                                "amortResplitPrin",
+                            )?
+                            .max(0);
+                            total_paid_prin_running = checked_add_i64(
+                                total_paid_prin_running,
+                                resplit_dp,
+                                "amortResplitPaidPrin",
+                            )?
+                            .max(0);
+                        }
+                    }
+                    if rev_prin > 0 || resplit_dp != 0 {
                         amort_prin_timeline.push((ref_d, running_loan_principal));
+                    }
+                    if rev_prin > 0 {
                         if refund_chain.is_some() {
                             sched.principal_moves.push((ref_d, rev_prin));
                         } else {
@@ -2712,10 +2739,11 @@ pub(super) fn run_amort_engine(
         )?;
 
         if applied_now && net_cash > 0 {
-            sched.snapshot_recalc_cap_before_payments(
+            sched.snapshot_recalc_balance_before_payments(
                 *eff,
                 live_recalc_idx,
                 running_loan_principal,
+                amort_opening_int_remaining.max(0),
                 &bills,
                 &bill_dates,
             )?;
@@ -3153,6 +3181,12 @@ pub(super) fn run_amort_engine(
             if dep_prin > 0 {
                 amort_prin_timeline.push((*eff, running_loan_principal));
             }
+            let prin_on_due_bills: i64 = bill_allocs
+                .iter()
+                .filter(|a| Ymd::parse(&a.due_date).is_some_and(|d| d <= *eff))
+                .map(|a| a.allocated_principal_cents)
+                .sum();
+            sched.principal_beyond_bills(*eff, (dep_prin - prin_on_due_bills).max(0));
             total_overpayment_cents =
                 checked_add_i64(total_overpayment_cents, remaining, "unallocatedOverpaymentCents")?;
             let fees_left = sum_unpaid_fees_at(*eff, &bills, &bill_dates, &dated_fees)?;
@@ -3362,6 +3396,7 @@ pub(super) fn run_amort_engine(
             running_loan_principal = 0;
             let settled_total = payoff_on_eff.payoff_total - amort_reb_eff;
             let remaining = net_cash - settled_total;
+            sched.principal_beyond_bills(*eff, dep_prin);
             total_overpayment_cents =
                 checked_add_i64(total_overpayment_cents, remaining, "unallocatedOverpaymentCents")?;
             amort_paid_off = true;
@@ -3788,6 +3823,12 @@ pub(super) fn run_amort_engine(
             });
 
             // #141: Money that `applyTo` keeps from what is still owed is left over, as in every other branch.
+            let prin_on_due_bills: i64 = bill_allocs
+                .iter()
+                .filter(|a| Ymd::parse(&a.due_date).is_some_and(|d| d <= *eff))
+                .map(|a| a.allocated_principal_cents)
+                .sum();
+            sched.principal_beyond_bills(*eff, (dep_prin - prin_on_due_bills).max(0));
             total_overpayment_cents =
                 checked_add_i64(total_overpayment_cents, remaining, "unallocatedOverpaymentCents")?;
             deposit_traces.push(DepositAllocationTrace {
@@ -3907,6 +3948,7 @@ pub(super) fn run_amort_engine(
                     });
                 }
             }
+            sched.principal_beyond_bills(*eff, dep_prin);
             total_overpayment_cents =
                 checked_add_i64(total_overpayment_cents, remaining, "unallocatedOverpaymentCents")?;
             deposit_traces.push(DepositAllocationTrace {
@@ -3934,8 +3976,17 @@ pub(super) fn run_amort_engine(
             continue;
         }
 
-        // Pay dated fees owed on or before `eff` first when FEES precedes other buckets (#33)
+        // Pay dated fees owed on or before `eff` when FEES precedes PRINCIPAL (exact waterfall order, #33, #319 Point 7).
         let fees_first = active_buckets.first().is_some_and(|b| b == "FEES");
+        let fees_before_prin = active_buckets
+            .iter()
+            .position(|b| b == "FEES")
+            .is_some_and(|fp| {
+                active_buckets
+                    .iter()
+                    .position(|b| b == "PRINCIPAL")
+                    .is_none_or(|pp| fp < pp)
+            });
         let mut dated_fees_paid_before_bills = 0i64;
         if fees_first {
             for df in &mut dated_fees {
@@ -4019,12 +4070,33 @@ pub(super) fn run_amort_engine(
                 groups.extend(later);
             }
             due_indices = groups.concat();
+            let mut dated_fees_paid_in_bucket = false;
             for (group, bucket) in groups
                 .iter()
                 .flat_map(|g| active_buckets.iter().map(move |b| (g, b)))
             {
                 if remaining <= 0 {
                     break;
+                }
+                if bucket == "FEES" && !fees_first && fees_before_prin && !dated_fees_paid_in_bucket {
+                    dated_fees_paid_in_bucket = true;
+                    for df in &mut dated_fees {
+                        if remaining <= 0 {
+                            break;
+                        }
+                        if df.effective_date <= *eff && df.waived_date.is_none_or(|w| *eff < w) {
+                            let fee_due = (df.amount_cents - df.paid_cents).max(0);
+                            let pf = remaining.min(fee_due);
+                            if pf > 0 {
+                                remaining -= pf;
+                                df.paid_cents = checked_add_i64(df.paid_cents, pf, "datedFeePaidCents")?;
+                                df.paid_by.push(dep.id.clone());
+                                dep_fees = checked_add_i64(dep_fees, pf, "depositFeesCents")?;
+                                dated_fees_paid_before_bills =
+                                    checked_add_i64(dated_fees_paid_before_bills, pf, "datedFeePaidCents")?;
+                            }
+                        }
+                    }
                 }
                 for &bi in group {
                     if remaining <= 0 {
@@ -4272,6 +4344,27 @@ pub(super) fn run_amort_engine(
                 for bucket in &active_buckets {
                     match bucket.as_str() {
                         "FEES" => {
+                            // #319 Point 7: when FEES sits between INTEREST and PRINCIPAL (e.g. IFP),
+                            // pay owed dated fees in this bucket before advancing to PRINCIPAL.
+                            if !fees_first && fees_before_prin {
+                                for df in &mut dated_fees {
+                                    if remaining <= 0 {
+                                        break;
+                                    }
+                                    if df.effective_date <= *eff && df.waived_date.is_none_or(|w| *eff < w) {
+                                        let fee_due = (df.amount_cents - df.paid_cents).max(0);
+                                        let pf_d = remaining.min(fee_due);
+                                        if pf_d > 0 {
+                                            remaining -= pf_d;
+                                            df.paid_cents = checked_add_i64(df.paid_cents, pf_d, "datedFeePaidCents")?;
+                                            df.paid_by.push(dep.id.clone());
+                                            dep_fees = checked_add_i64(dep_fees, pf_d, "depositFeesCents")?;
+                                            dated_fees_paid_before_bills =
+                                                checked_add_i64(dated_fees_paid_before_bills, pf_d, "datedFeePaidCents")?;
+                                        }
+                                    }
+                                }
+                            }
                             // #145 Small #23: Never raid unopened future bills' per-term fees on FEES-only
                             // payments or while earlier bills remain unpaid.
                             if block_unopened_fee {
@@ -4469,6 +4562,7 @@ pub(super) fn run_amort_engine(
 
         total_paid_prin_running =
             checked_add_i64(total_paid_prin_running, dep_prin, "totalPaidPrincipalCents")?;
+        sched.principal_beyond_bills(*eff, dep_excess_prin);
         set_aside_cents -= (dep_prin - running_loan_principal).clamp(0, set_aside_cents);
         running_loan_principal = (running_loan_principal - dep_prin).max(0);
         if dep_prin > 0 {
@@ -4674,6 +4768,7 @@ pub(super) fn run_amort_engine(
                 &mut dated_fees,
                 &mut sched.bill_gap_credits,
             )?;
+            sched.principal_beyond_bills(ref_d, -rf_out.rev_prin_on_top);
             let (rev_prin, rev_int) = (rf_out.rev_prin, rf_out.rev_int);
             let unbilled_rev_int = (rev_int - rf_out.rev_cash_bill_int - rf_out.rev_io_reclass_int).max(0);
             if rf_out.rev_io_reclass_int > 0 {
@@ -4725,8 +4820,34 @@ pub(super) fn run_amort_engine(
                 };
                 running_loan_principal = checked_add_i64(running_loan_principal, rev_prin, "amortRefundPrin")?;
                 total_paid_prin_running = (total_paid_prin_running - rev_prin).max(0);
-                if rev_prin > 0 {
+                let mut resplit_dp = 0i64;
+                if !was_paid_off && goes_on.is_none() {
+                    resplit_dp = resplit_amortized_future_bills_after_refund(
+                        input,
+                        ref_d,
+                        &mut bills,
+                        &bill_dates,
+                        &mut deposit_traces,
+                    )?;
+                    if resplit_dp != 0 {
+                        running_loan_principal = checked_sub_i64(
+                            running_loan_principal,
+                            resplit_dp,
+                            "amortResplitPrin",
+                        )?
+                        .max(0);
+                        total_paid_prin_running = checked_add_i64(
+                            total_paid_prin_running,
+                            resplit_dp,
+                            "amortResplitPaidPrin",
+                        )?
+                        .max(0);
+                    }
+                }
+                if rev_prin > 0 || resplit_dp != 0 {
                     amort_prin_timeline.push((ref_d, running_loan_principal));
+                }
+                if rev_prin > 0 {
                     if refund_chain.is_some() {
                         sched.principal_moves.push((ref_d, rev_prin));
                     } else {
@@ -4947,7 +5068,18 @@ pub(super) fn run_amort_engine(
         )?;
     }
     // Apply any remaining future live_recalc batches already agreed (e.g. temporary rate `until > snapshot`, #105/#106).
-    let amort_unpaid_dated_fees_snap: i64 = if default_waterfall.first().is_some_and(|b| b == "FEES")
+    let default_fees_before_prin = input.allocation_strategy != AllocationStrategy::CustomOrder
+        || default_waterfall.is_empty()
+        || default_waterfall
+            .iter()
+            .position(|b| b == "FEES")
+            .is_some_and(|fp| {
+                default_waterfall
+                    .iter()
+                    .position(|b| b == "PRINCIPAL")
+                    .is_none_or(|pp| fp < pp)
+            });
+    let amort_unpaid_dated_fees_snap: i64 = if default_fees_before_prin
         && !input.fees_count_toward_delinquency
     {
         dated_fees

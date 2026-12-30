@@ -1,6 +1,6 @@
 # `twinpencils-ffi`
 
-Hardened C ABI (`cdylib` / `staticlib` / `rlib`) exposing all 43 `twinpencils-core` `v0.25.0` APIs (plus 3 metadata/lifecycle functions and 2 pointer-ABI helpers = 48 exported `extern "C"` symbols) via `include/twinpencils_ffi.h`.
+Hardened C ABI (`cdylib` / `staticlib` / `rlib`) exposing all 43 `twinpencils-core` `v0.26.0` APIs (plus 3 metadata/lifecycle functions and 2 pointer-ABI helpers = 48 exported `extern "C"` symbols) via `include/twinpencils_ffi.h`.
 
 This single native library powers downstream SDK bindings for Python, Go, Java (FFM), .NET (P/Invoke), Ruby (`Fiddle`), PHP (`FFI`), and Perl (`FFI::Platypus`) with bit-exact parity against Rust and WebAssembly.
 

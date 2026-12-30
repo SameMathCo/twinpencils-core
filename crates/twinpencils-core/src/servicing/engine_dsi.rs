@@ -910,7 +910,22 @@ pub(super) fn run_dsi_engine(
                 }
                 let mut ia_tmp = int_adj_idx;
                 apply_int_adjs_up_to(d, &mut ia_tmp, &mut p_tmp, &mut ui_tmp)?;
-                let use_pre = bm_tmp == dsi_bal_mod_idx && ia_tmp == int_adj_idx;
+                // A payment lowered by the interest saved or a non-recalc rebuild (e.g. TERM KEEP) starts from the
+                // real balance when a bill is overdue: the interest until this day is part of what is due (#313 Q D, #315, #319 P4).
+                let batch = &live_recalc_batches[live_recalc_idx];
+                let late_non_recalc = !batch.recalc_payment
+                    && bills
+                        .iter()
+                        .zip(bill_dates.iter())
+                        .any(|(b, &(_, due))| due < d && b.remaining_due_cents > 0);
+                let use_pre = bm_tmp == dsi_bal_mod_idx && ia_tmp == int_adj_idx && !late_non_recalc;
+                let lr_carry = if input.interest_rounding_rule == DsiInterestRoundingRule::WithinBillingPeriod {
+                    if use_pre { dsi_wbp_state.to_carry() } else { wbp_tmp.to_carry() }
+                } else if use_pre {
+                    dsi_stretch_carry
+                } else {
+                    carry_tmp
+                };
                 if use_pre {
                     LiveRecalcContext {
                         real_principal: dsi_principal,
@@ -920,7 +935,7 @@ pub(super) fn run_dsi_engine(
                         future_unpaid_dated_fees: 0,
                         future_opening_int: 0,
                         future_int_credit: 0,
-                        dsi_carry: dsi_stretch_carry,
+                        dsi_carry: lr_carry,
                     }
                 } else {
                     LiveRecalcContext {
@@ -931,7 +946,7 @@ pub(super) fn run_dsi_engine(
                         future_unpaid_dated_fees: 0,
                         future_opening_int: 0,
                         future_int_credit: 0,
-                        dsi_carry: carry_tmp,
+                        dsi_carry: lr_carry,
                     }
                 }
             } else {
@@ -943,7 +958,11 @@ pub(super) fn run_dsi_engine(
                     future_unpaid_dated_fees: 0,
                     future_opening_int: 0,
                     future_int_credit: 0,
-                    dsi_carry: dsi_stretch_carry,
+                    dsi_carry: if input.interest_rounding_rule == DsiInterestRoundingRule::WithinBillingPeriod {
+                        dsi_wbp_state.to_carry()
+                    } else {
+                        dsi_stretch_carry
+                    },
                 }
             };
             sched.apply_live_recalc_up_to(
@@ -1366,6 +1385,7 @@ pub(super) fn run_dsi_engine(
                 &mut dated_fees,
                 &mut sched.bill_gap_credits,
             )?;
+            sched.principal_beyond_bills(ref_d, -rf_out.rev_prin_on_top);
             let (rev_prin, rev_int) = (rf_out.rev_prin, rf_out.rev_int);
             if rev_prin > 0 || rev_int > 0 {
                 let po_prev = paid_off_date;
@@ -1614,12 +1634,26 @@ pub(super) fn run_dsi_engine(
         // Snapshot bill remaining balances BEFORE this deposit for #48 fee-gap check
         let bill_rem_before: Vec<i64> = bills.iter().map(|b| b.remaining_due_cents).collect();
         if applied_now && net_cash > 0 {
-            sched.snapshot_recalc_cap_before_payments(
+            sched.snapshot_recalc_balance_before_payments(
                 *eff,
                 live_recalc_idx,
                 dsi_principal,
+                dsi_unpaid_interest,
                 &bills,
                 &bill_dates,
+            )?;
+            sched.snapshot_modify_keep_before_payments(
+                *eff,
+                modify_idx,
+                dsi_principal,
+                dsi_unpaid_interest,
+                set_aside_cents,
+                &bills,
+                &bill_dates,
+                &deferred_carried_after,
+                &next_bill_carried_after,
+                &at_end_carried_after,
+                Some(dsi_at_end_deferred_int),
             )?;
         }
 
@@ -1983,6 +2017,7 @@ pub(super) fn run_dsi_engine(
         } else {
             0
         };
+        sched.principal_beyond_bills(*eff, excess_prin_reported);
         total_overpayment_cents =
             checked_add_i64(total_overpayment_cents, remaining, "unallocatedOverpaymentCents")?;
 
@@ -2254,6 +2289,7 @@ pub(super) fn run_dsi_engine(
             &mut dated_fees,
             &mut sched.bill_gap_credits,
         )?;
+        sched.principal_beyond_bills(ref_d, -rf_out.rev_prin_on_top);
         let (rev_prin, rev_int) = (rf_out.rev_prin, rf_out.rev_int);
         if rev_prin > 0 || rev_int > 0 {
             let po_prev = paid_off_date;
@@ -2496,7 +2532,11 @@ pub(super) fn run_dsi_engine(
             future_unpaid_dated_fees: 0,
             future_opening_int: 0,
             future_int_credit: 0,
-            dsi_carry: dsi_stretch_carry,
+            dsi_carry: if input.interest_rounding_rule == DsiInterestRoundingRule::WithinBillingPeriod {
+                dsi_wbp_state.to_carry()
+            } else {
+                dsi_stretch_carry
+            },
         }
     };
     sched.take_advance_payment(snapshot, &mut active_regular_pmt);
@@ -2553,13 +2593,18 @@ pub(super) fn run_dsi_engine(
         .map(|&(_, _, a)| -a.amount_cents)
         .fold(0i64, i64::saturating_add);
     dsi_closing_unpaid_interest = dsi_cb_unpaid;
-    // Issue #76: emit exact rational carry at snapshot (unless a rate transition occurs exactly on snapshot)
+    // Issue #76 & #319 6b: emit exact rational carry at snapshot (preserving WithinBillingPeriod
+    // and KeepFraction state even when a rate transition occurs on snapshot).
     let has_rate_change_on_snapshot = rate_overrides_m.iter().any(|&(d, _)| d == snapshot);
-    dsi_closing_carry = if dsi_principal <= 0 || has_rate_change_on_snapshot {
+    dsi_closing_carry = if dsi_principal <= 0 {
         None
     } else if input.interest_rounding_rule == DsiInterestRoundingRule::WithinBillingPeriod {
         dsi_wbp_closing_state = Some(dsi_wbp_state.clone());
         dsi_wbp_state.to_carry()
+    } else if has_rate_change_on_snapshot
+        && input.interest_rounding_rule != DsiInterestRoundingRule::KeepFraction
+    {
+        None
     } else {
         dsi_stretch_carry
     };

@@ -985,6 +985,18 @@ pub struct ServicingOpeningUnpaidBill {
     /// base for a woken `$0.00` maturity bill), preserved across handoffs (#259).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub original_total_due_cents: Option<i64>,
+    /// Manual or auto `LATE` fee cents already charged for this bill before handoff (#319 Point 2),
+    /// preventing duplicate auto late-fee assessment after handoff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charged_late_fee_cents: Option<i64>,
+}
+
+/// Dated mid-period principal split delta carried across `MONTHLY_ON_BALANCE` handoffs (#319 Point 3).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ServicingOpeningSplitDelta {
+    pub date: String,
+    pub delta_cents: i64,
 }
 
 /// Mid-life onboarding state (and closing handoff snapshot emitted on every report, #35, #52, #57, #69).
@@ -1081,6 +1093,11 @@ pub struct ServicingOpeningState {
     /// Principal earning interest from `currentPeriodSplitDate` forward on `AMORTIZED` mid-period handoffs (#158).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_period_stub_principal_cents: Option<i64>,
+    /// `MONTHLY_ON_BALANCE`: exact dated mid-period balance split deltas inside the open billing
+    /// period prior to `asOf`, enabling bit-for-bit replay of `WHOLE`-mode mid-month splits (e.g.
+    /// `ADD_TO_PRINCIPAL` followed by same-month payment) across handoffs (#319 Point 3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub current_period_split_deltas: Vec<ServicingOpeningSplitDelta>,
     /// Active regular payment as of `asOf` carried across `closingSnapshot -> opening` handoffs (#158).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub regular_payment_cents: Option<i64>,

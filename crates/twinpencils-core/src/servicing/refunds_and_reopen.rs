@@ -1000,6 +1000,127 @@ pub(super) fn apply_cash_refund_event(
     Ok(out)
 }
 
+/// #319 Point 1: After a partial refund on an `AMORTIZED` loan leaves cash on an unopened/future
+/// bill (`due > ref_date`, `total_paid_cents > 0`, `remaining_due_cents > 0`), re-split that
+/// bill's remaining interest+principal cash in the loan's configured waterfall order so the
+/// bill matches what a handoff (`setup.rs` `paidAheadCents`) re-allocates. Returns the net change
+/// in `paid_principal_cents` (negative when cash moved from principal back to interest).
+pub(super) fn resplit_amortized_future_bills_after_refund(
+    loan: &ServicingLoanInput,
+    ref_date: Ymd,
+    bills: &mut [ServicingBill],
+    bill_dates: &[(Ymd, Ymd)],
+    traces: &mut [DepositAllocationTrace],
+) -> Result<i64, String> {
+    let wf: Vec<&str> = if loan.allocation_strategy == AllocationStrategy::CustomOrder
+        && !loan.custom_waterfall.is_empty()
+    {
+        loan.custom_waterfall.iter().map(String::as_str).collect()
+    } else {
+        vec!["FEES", "INTEREST", "PRINCIPAL"]
+    };
+    let prin_before_int = wf
+        .iter()
+        .position(|&s| s == "PRINCIPAL")
+        .is_some_and(|pp| wf.iter().position(|&s| s == "INTEREST").is_none_or(|ip| pp < ip));
+    let mut net_prin_delta = 0i64;
+    for (bi, b) in bills.iter_mut().enumerate() {
+        let Some(&(_, due)) = bill_dates.get(bi) else {
+            continue;
+        };
+        if due <= ref_date || b.total_paid_cents <= 0 || b.remaining_due_cents <= 0 {
+            continue;
+        }
+        let cash = b.paid_interest_cents.saturating_add(b.paid_principal_cents);
+        if cash <= 0 {
+            continue;
+        }
+        let old_p = b.paid_principal_cents;
+        let (target_i, target_p) = if prin_before_int {
+            let tp = cash.min(b.scheduled_principal_cents.max(0));
+            let ti = (cash - tp).min(b.scheduled_interest_cents.max(0));
+            (ti, tp)
+        } else {
+            let ti = cash.min(b.scheduled_interest_cents.max(0));
+            let tp = (cash - ti).min(b.scheduled_principal_cents.max(0));
+            (ti, tp)
+        };
+        if target_i == b.paid_interest_cents && target_p == old_p {
+            continue;
+        }
+        if target_i.saturating_add(target_p) != cash {
+            continue;
+        }
+        // Only re-split when every cent of interest+principal on the bill is accounted for by
+        // its payment slices (so unnamed opening credits are never distorted).
+        let slice_ip: i64 = b
+            .payments
+            .iter()
+            .map(|s| s.allocated_interest_cents.saturating_add(s.allocated_principal_cents))
+            .fold(0i64, i64::saturating_add);
+        if slice_ip != cash {
+            continue;
+        }
+        let mut i_left = target_i;
+        let mut p_left = target_p;
+        for s in b.payments.iter_mut() {
+            let s_cash = s.allocated_interest_cents.saturating_add(s.allocated_principal_cents);
+            let old_si = s.allocated_interest_cents;
+            let old_sp = s.allocated_principal_cents;
+            let (new_si, new_sp) = if prin_before_int {
+                let np = s_cash.min(p_left);
+                (s_cash - np, np)
+            } else {
+                let ni = s_cash.min(i_left);
+                (ni, s_cash - ni)
+            };
+            i_left -= new_si;
+            p_left -= new_sp;
+            if new_si == old_si && new_sp == old_sp {
+                continue;
+            }
+            let di = new_si - old_si;
+            let dp = new_sp - old_sp;
+            s.allocated_interest_cents = new_si;
+            s.allocated_principal_cents = new_sp;
+            if let Some(t) = traces.iter_mut().find(|t| t.deposit_id == s.deposit_id) {
+                t.allocated_interest_cents = checked_add_i64(
+                    t.allocated_interest_cents,
+                    di,
+                    "resplitTraceInt",
+                )?;
+                t.allocated_principal_cents = checked_add_i64(
+                    t.allocated_principal_cents,
+                    dp,
+                    "resplitTracePrin",
+                )?;
+                t.loan_principal_after_cents = checked_sub_i64(
+                    t.loan_principal_after_cents,
+                    dp,
+                    "resplitTracePrinAfter",
+                )?
+                .max(0);
+                if let Some(a) = t.bill_allocations.iter_mut().find(|a| a.bill_no == b.bill_no) {
+                    a.allocated_interest_cents = checked_add_i64(
+                        a.allocated_interest_cents,
+                        di,
+                        "resplitAllocInt",
+                    )?;
+                    a.allocated_principal_cents = checked_add_i64(
+                        a.allocated_principal_cents,
+                        dp,
+                        "resplitAllocPrin",
+                    )?;
+                }
+            }
+        }
+        b.paid_interest_cents = target_i;
+        b.paid_principal_cents = target_p;
+        net_prin_delta = checked_add_i64(net_prin_delta, target_p - old_p, "resplitNetPrinDelta")?;
+    }
+    Ok(net_prin_delta)
+}
+
 /// #185: A new agreement (`MODIFY`, `FREQUENCY`) replaces every bill due after it starts.
 /// What a payment had already put on those bills stays paid: the payment no longer names the
 /// replaced bill and shows that money as extra. Fees of a replaced bill go to principal.
@@ -1416,7 +1537,10 @@ pub(super) fn split_bill_lines_like_payments(bills: &mut [ServicingBill], traces
     let index: HashMap<u32, usize> = bills.iter().enumerate().map(|(i, b)| (b.bill_no, i)).collect();
     for t in traces.iter_mut() {
         let mut int_left = t.allocated_interest_cents.max(0);
-        for a in &mut t.bill_allocations {
+        // Pass 1 (#319 Point 8): fill each bill's interest up to its scheduled interest first so an
+        // earlier bill never absorbs interest earned on a later bill touched by the same deposit.
+        let mut rem_after_pass1: Vec<(usize, i64)> = Vec::new();
+        for (ai, a) in t.bill_allocations.iter_mut().enumerate() {
             let cash = a.allocated_interest_cents + a.allocated_principal_cents;
             let Some(b) = index.get(&a.bill_no).map(|&i| &mut bills[i]) else {
                 continue;
@@ -1425,7 +1549,12 @@ pub(super) fn split_bill_lines_like_payments(bills: &mut [ServicingBill], traces
                 continue;
             };
             // Part of an interest-only bill's money may have moved to a later bill (#119): never move more than is there.
-            let moved = (int_left.min(cash) - a.allocated_interest_cents)
+            let max_for_bill = cash.min(
+                a.allocated_interest_cents
+                    .saturating_add((b.scheduled_interest_cents - b.paid_interest_cents).max(0)),
+            );
+            let target_int = int_left.min(max_for_bill);
+            let moved = (target_int - a.allocated_interest_cents)
                 .clamp(-b.paid_interest_cents.max(0), b.paid_principal_cents.max(0));
             a.allocated_interest_cents += moved;
             a.allocated_principal_cents -= moved;
@@ -1434,6 +1563,37 @@ pub(super) fn split_bill_lines_like_payments(bills: &mut [ServicingBill], traces
             line.allocated_principal_cents -= moved;
             b.paid_interest_cents += moved;
             b.paid_principal_cents -= moved;
+            if a.allocated_interest_cents < cash {
+                rem_after_pass1.push((ai, cash));
+            }
+        }
+        // Pass 2: if actual deposit interest still exceeds the sum of scheduled interest across all
+        // touched bills (e.g., DSI or MOB BY_DAYS late payment), place the remaining interest onto the
+        // LATEST touched bill (where the late period accrued) rather than inflating an earlier bill.
+        if int_left > 0 {
+            for (ai, cash) in rem_after_pass1.into_iter().rev() {
+                if int_left <= 0 {
+                    break;
+                }
+                let a = &mut t.bill_allocations[ai];
+                let Some(b) = index.get(&a.bill_no).map(|&i| &mut bills[i]) else {
+                    continue;
+                };
+                let Some(line) = b.payments.iter_mut().find(|p| p.deposit_id == t.deposit_id) else {
+                    continue;
+                };
+                let room = (cash - a.allocated_interest_cents).max(0);
+                let add = int_left.min(room).min(b.paid_principal_cents.max(0));
+                if add > 0 {
+                    a.allocated_interest_cents += add;
+                    a.allocated_principal_cents -= add;
+                    int_left -= add;
+                    line.allocated_interest_cents += add;
+                    line.allocated_principal_cents -= add;
+                    b.paid_interest_cents += add;
+                    b.paid_principal_cents -= add;
+                }
+            }
         }
     }
 }
