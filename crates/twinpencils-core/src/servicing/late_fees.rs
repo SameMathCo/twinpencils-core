@@ -873,7 +873,7 @@ pub(super) fn evaluate_contract_late_fees(
         }
         }
 
-        if auto_added_any {
+        if auto_added_any || input.small_balance_cents > 0 {
             let mut applied_rep = evaluate_servicing_loan_inner(
                 &working,
                 skip_projection,

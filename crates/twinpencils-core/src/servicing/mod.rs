@@ -21,6 +21,11 @@ mod schedule_state;
 mod setup;
 mod types;
 
+pub(crate) use self::engine::{
+    build_small_balance_probe_base, evaluate_servicing_loan_with_opts,
+    small_balance_candidate_dates,
+};
+
 pub use self::analytics::{
     compare_interest_methods, compare_interest_methods_from_json, evaluate_servicing_portfolio,
     evaluate_servicing_portfolio_values, evaluate_servicing_portfolio_with_options,

@@ -54,6 +54,7 @@ mod issues_301_to_312_suite;
 mod issue_313_suite;
 mod issues_315_to_319_suite;
 mod issues_322_to_335_suite;
+mod issues_337_to_343_suite;
 mod issues_23_to_40_suite;
 mod issues_47_to_60_suite;
 mod issues_65_to_78_suite;

@@ -49,7 +49,7 @@ Drop this snippet into `AGENTS.md`, `CLAUDE.md`, `.cursor/rules/`, or an agent s
    - **Daily payoff letters & batch servicing:** `generatePayoffSchedule(input, fromDate, throughDate)` for exact day-by-day payoff quotes; `evaluateServicingPortfolio(inputs, { include? })` for per-loan error-isolated batch runs with aggregate `totals`.
    - **Runtime 7-invariant self-consistency check (`proof-certificate.v1`, `consistencyScope: 'SELF_CONSISTENT_RUNTIME_INVARIANTS'`, `warningCount`):** `certifyServicingLoan`.
 6. **Do not invent unpublished registry packages:**
-   - **Wave 1 (published & live at `v0.27.0`):** Rust (`twinpencils-core`), JS/TS WASM (`@samemathco/twinpencils-core`), Specs/Conformance (`@samemathco/specs` `0.1.0`), Native CLI (`twinpencils-cli`).
+   - **Wave 1 (published & live at `v0.28.0`):** Rust (`twinpencils-core`), JS/TS WASM (`@samemathco/twinpencils-core`), Specs/Conformance (`@samemathco/specs` `0.1.0`), Native CLI (`twinpencils-cli`).
    - **Waves 2–3 (in-repo, CI-verified in `G8`, `publish = false` / not published to registries):** C ABI (`crates/twinpencils-ffi/`, 48 `extern "C"` symbols), Python (`bindings/python/`), Go (`bindings/go/`), Java 22+ (`bindings/java/`), .NET 8 (`bindings/dotnet/`), Ruby (`bindings/ruby/`), PHP 8.1+ (`bindings/php/`), Perl (`bindings/perl/`). All wrap the same Rust core and pass all 30 golden installment fixtures, 21 fixed-monthly vectors, and all 43 APIs.
    - **Not yet built:** WASI Component (WIT), MCP server. Do not instruct users to `pip install`, `go get`, `dotnet add package`, `gem install`, `composer require`, or add a Maven coordinate until those packages are published.
 7. **Keep the core engine boundary clean:**

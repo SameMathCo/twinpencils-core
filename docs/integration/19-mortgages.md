@@ -34,6 +34,8 @@ const low = escrow(100_000);
 low.recommendedMonthlyPaymentCents; // => 66_667
 const high = escrow(200_000);
 [high.surplusCents, high.surplusRefundRequired]; // => [20_000, true]
+const pos = analyzeRespaEscrow({ startingBalanceCents: 5_000, disbursements: Array.from({ length: 12 }, (_, i) => ({ month: i + 1, amountCents: 10_000 })) });
+[pos.lowestProjectedBalanceCents, pos.deficiencyCents]; // => [5_000, 0]
 ```
 
 $7,200 a year is $600 a month. In November the account would be $600 below zero, and two months of deposits ($1,200) should always stay in it. So it must start with $1,800. With $1,000 it is $800 short; spread over 12 months that is $66.67 more a month.
@@ -68,7 +70,7 @@ $7,200 a year is $600 a month. In November the account would be $600 below zero,
 | `shortageCents`, `surplusCents` | The difference as a positive number, in the field it belongs to. |
 | `surplusRefundRequired` | `true` from a surplus of $50.00 on. The federal rule then asks for a refund within 30 days. |
 | `deficiencyCents` | How negative the account balance is on the day of the check (`Math.max(0, -startingBalanceCents)`, per 12 CFR 1024.17). |
-| `lowestProjectedBalanceCents` | The lowest projected balance in the next 12 months if nothing changes (`Math.min(0, ...)`). |
+| `lowestProjectedBalanceCents` | The lowest projected balance in the next 12 months if nothing changes (`Math.min(...months.map(m => m.endingBalanceCents))`). |
 | `shortageMonthlyRecoveryCents` | The part of the shortage to pay each month. |
 | `recommendedMonthlyPaymentCents` | The new monthly escrow payment: deposit plus that part. |
 | `months` | The 12 months. |

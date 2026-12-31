@@ -173,7 +173,7 @@ test(`I1. Same-day recalc payment sweep ($0, $0.01, half, due, >due, extra princ
     const paidCount = between(2, 5);
     const missCount = between(1, 2);
     const changeBillIdx = Math.min(paidCount + missCount - 1, dueDates.length - 4);
-    const onDueDay = rnd(4) === 0;
+    const onDueDay = (model === 'DAILY_SIMPLE_INTEREST' && i % 3 === 0) || rnd(4) === 0;
     const day = onDueDay ? dueDates[changeBillIdx] : plusDays(dueDates[changeBillIdx], between(5, 18));
     const deposits = dueDates.slice(0, paidCount).map((effectiveDate, k) => ({ id: `P${k + 1}`, effectiveDate, amountCents: pmt }));
     const openExtras = pick([
@@ -609,6 +609,33 @@ test(`I7. #327 laws: DUE_DATE==RECEIVED on-time, payoff-1c, split last bill, bil
       if (split.summary.payoffQuoteCents - split.summary.unallocatedOverpaymentCents !== 0) {
         failures.push(`I7c-split#${i}: split payoff left ${split.summary.payoffQuoteCents - split.summary.unallocatedOverpaymentCents}c`);
       }
+      // #339: forward cash refund after split same-day payoff quotes exact refund principal.
+      if (i % 4 === 0 && q - half > 500) {
+        const rfAmt = Math.min(50_000, q - half - 100);
+        const rfDate = plusDays(snap, 5);
+        if (dueDates[k] && rfDate < dueDates[k]) {
+          const rfIn = {
+            ...sameDayBase,
+            snapshotDate: rfDate,
+            deposits: [
+              ...onTime,
+              { id: 'H1', effectiveDate: snap, amountCents: half },
+              {
+                id: 'H2',
+                effectiveDate: snap,
+                amountCents: q - half,
+                refunds: [{ id: 'R1', effectiveDate: rfDate, amountCents: rfAmt }],
+              },
+            ],
+          };
+          const rfRep = tp.evaluateServicingLoan(rfIn);
+          if (rfRep.summary.payoffQuoteCents !== rfAmt) {
+            failures.push(`I7c-refund#${i}: expected ${rfAmt}c after split payoff+refund, got ${rfRep.summary.payoffQuoteCents}c`);
+          }
+          const crf = certOk(rfIn, `I7c-refund#${i}`);
+          if (crf) failures.push(crf);
+        }
+      }
     }
 
     // (d) Pre-due payoff <= on-due payoff for BI_WEEKLY THIRTY_360 BY_DAYS.
@@ -645,18 +672,34 @@ test(`I7. #327 laws: DUE_DATE==RECEIVED on-time, payoff-1c, split last bill, bil
     const ce = certOk(twoIn, `I7e#${i}`);
     if (ce) failures.push(ce);
 
-    // (f) Small-balance write-off stays closed a month later.
+    // (f) Small-balance write-off stays closed a month later, even after an extra $0.01 receipt (#338).
     if (i % 4 === 0) {
-      const sb = { ...base, smallBalanceCents: 100 };
-      const allShort = rcv.bills.map((b, j) => ({
+      const sbModel = MODELS[Math.floor(i / 4) % MODELS.length];
+      const sbBase = { ...base, billingModel: sbModel, smallBalanceCents: 100 };
+      const sbRcv = tp.evaluateServicingLoan({ ...sbBase, snapshotDate: dueDates[k - 1], deposits: onTime });
+      const sbLast = sbRcv.bills.at(-1);
+      const allShort = sbRcv.bills.map((b, j) => ({
         id: `S${j}`,
         effectiveDate: b.dueDate,
-        amountCents: j + 1 === rcv.bills.length ? Math.max(0, b.totalDueCents - 50) : b.totalDueCents,
+        amountCents: j + 1 === sbRcv.bills.length ? Math.max(0, b.totalDueCents - 50) : b.totalDueCents,
       }));
-      const atMat = tp.evaluateServicingLoan({ ...sb, snapshotDate: lastBill.dueDate, deposits: allShort });
-      const later = tp.evaluateServicingLoan({ ...sb, snapshotDate: plusDays(lastBill.dueDate, 30), deposits: allShort });
+      const atMat = tp.evaluateServicingLoan({ ...sbBase, snapshotDate: sbLast.dueDate, deposits: allShort });
+      const later = tp.evaluateServicingLoan({ ...sbBase, snapshotDate: plusDays(sbLast.dueDate, 30), deposits: allShort });
+      const extraIn = {
+        ...sbBase,
+        snapshotDate: plusDays(sbLast.dueDate, 30),
+        deposits: [...allShort, { id: 'EXTRA1C', effectiveDate: plusDays(sbLast.dueDate, 30), amountCents: 1 }],
+      };
+      const withExtra = tp.evaluateServicingLoan(extraIn);
       if (atMat.highlights.isPaidInFull && (!later.highlights.isPaidInFull || later.summary.payoffQuoteCents !== 0)) {
-        failures.push(`I7f#${i}: closed small-balance loan reopened (${later.summary.payoffQuoteCents}c)`);
+        failures.push(`I7f#${i}(${sbModel}): closed small-balance loan reopened (${later.summary.payoffQuoteCents}c)`);
+      }
+      if (atMat.highlights.isPaidInFull && (!withExtra.highlights.isPaidInFull || withExtra.summary.payoffQuoteCents !== 0 || withExtra.highlights.daysPastDue !== 0)) {
+        failures.push(`I7f-extra#${i}(${sbModel}): extra $0.01 reopened closed small-balance loan (po=${withExtra.summary.payoffQuoteCents}c, dpd=${withExtra.highlights.daysPastDue})`);
+      }
+      if (atMat.highlights.isPaidInFull) {
+        const csb = certOk(extraIn, `I7f-extra#${i}(${sbModel})`);
+        if (csb) failures.push(csb);
       }
     }
 

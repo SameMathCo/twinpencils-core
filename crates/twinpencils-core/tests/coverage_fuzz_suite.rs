@@ -208,6 +208,37 @@ fn fuzz_mortgage_servicing_and_certifications() {
         assert_eq!(cert.status, "CERTIFIED");
         assert!(cert.all_invariants_proved);
     }
+
+    // #342: exact 80%/90% LTV boundaries (cross-product check, no rounding leak).
+    for (pmi_type, prop, loan_amt, check_idx, expect_active) in [
+        (PmiType::BorrowerPaidConventional, 30_000_000i64, 24_000_000i64, 0usize, false),
+        (PmiType::BorrowerPaidConventional, 30_000_000i64, 24_000_100i64, 0usize, true),
+        (PmiType::FhaMip, 30_000_000i64, 27_000_000i64, 132usize, false),
+        (PmiType::FhaMip, 30_000_000i64, 27_000_100i64, 132usize, true),
+    ] {
+        let pmi_in = PmiScheduleInput {
+            start_date: "2026-01-01".into(),
+            original_property_value_cents: prop,
+            original_loan_amount_cents: loan_amt,
+            annual_rate_bps: 0,
+            annual_rate_pct: Some(0.0),
+            term_months: 144,
+            pmi_annual_rate_bps: 100,
+            pmi_type,
+            fha_upfront_mip_bps: None,
+            rounding_mode: RoundingMode::RoundHalfUp,
+        };
+        let pmi = evaluate_pmi_schedule(&pmi_in).unwrap();
+        assert_eq!(pmi.periods[check_idx].pmi_active, expect_active);
+        let cert = certify_mortgage_servicing(&MortgageCertificationInput {
+            escrow: None,
+            pmi: Some(pmi_in),
+            arm: None,
+            buydown: None,
+        })
+        .unwrap();
+        assert_eq!(cert.status, "CERTIFIED", "{:?}", cert.invariants);
+    }
 }
 
 #[test]
@@ -309,6 +340,135 @@ fn fuzz_revolving_credit_and_heloc_certifications() {
         assert_eq!(cert.status, "CERTIFIED");
         assert!(cert.all_invariants_proved);
     }
+
+    // #340: ADJUSTED_BALANCE credit spillover across buckets must leave zero interest and certify.
+    let spill_in = RevolvingCycleInput {
+        cycle_start_date: "2026-04-01".into(),
+        cycle_end_date: "2026-04-30".into(),
+        balance_method: RevolvingBalanceMethod::AdjustedBalance,
+        year_basis_days: Some(360),
+        credit_limit_cents: None,
+        prior_statement_balance_cents: 0,
+        opening_credit_balance_cents: 0,
+        prior_min_payment_due_cents: 0,
+        prior_statement_paid_in_full: false,
+        min_payment_floor_cents: None,
+        min_payment_pct_bps: None,
+        rounding_mode: RoundingMode::RoundHalfUp,
+        buckets: vec![
+            RevolvingBucketInput {
+                id: "low".into(),
+                kind: RevolvingBucketKind::Purchase,
+                opening_balance_cents: 10_000,
+                annual_rate_bps: 0,
+                annual_rate_pct: Some(0.0),
+                grace_eligible: None,
+            },
+            RevolvingBucketInput {
+                id: "high".into(),
+                kind: RevolvingBucketKind::Purchase,
+                opening_balance_cents: 90_000,
+                annual_rate_bps: 2_400,
+                annual_rate_pct: None,
+                grace_eligible: None,
+            },
+        ],
+        transactions: vec![RevolvingTransaction {
+            date: "2026-04-01".into(),
+            kind: RevolvingTxKind::Credit,
+            amount_cents: 100_000,
+            bucket_id: Some("low".into()),
+        }],
+    };
+    let spill = evaluate_revolving_cycle(&spill_in).unwrap();
+    assert_eq!(spill.total_interest_cents, 0);
+    assert_eq!(
+        certify_revolving_account(&RevolvingCertificationInput {
+            cycle: Some(spill_in),
+            heloc: None,
+        })
+        .unwrap()
+        .status,
+        "CERTIFIED"
+    );
+
+    // #341: payment held as credit satisfies minimum for both lateFeeTriggered and CARD Act excess.
+    let held_min_in = RevolvingCycleInput {
+        cycle_start_date: "2026-04-01".into(),
+        cycle_end_date: "2026-04-30".into(),
+        balance_method: RevolvingBalanceMethod::AverageDailyBalance,
+        year_basis_days: Some(360),
+        credit_limit_cents: None,
+        prior_statement_balance_cents: 0,
+        opening_credit_balance_cents: 0,
+        prior_min_payment_due_cents: 2_500,
+        prior_statement_paid_in_full: false,
+        min_payment_floor_cents: None,
+        min_payment_pct_bps: None,
+        rounding_mode: RoundingMode::RoundHalfUp,
+        buckets: vec![
+            RevolvingBucketInput {
+                id: "high".into(),
+                kind: RevolvingBucketKind::Purchase,
+                opening_balance_cents: 100_000,
+                annual_rate_bps: 2_400,
+                annual_rate_pct: None,
+                grace_eligible: None,
+            },
+            RevolvingBucketInput {
+                id: "low".into(),
+                kind: RevolvingBucketKind::Purchase,
+                opening_balance_cents: 0,
+                annual_rate_bps: 0,
+                annual_rate_pct: Some(0.0),
+                grace_eligible: None,
+            },
+        ],
+        transactions: vec![
+            RevolvingTransaction {
+                date: "2026-04-01".into(),
+                kind: RevolvingTxKind::Credit,
+                amount_cents: 100_000,
+                bucket_id: Some("high".into()),
+            },
+            RevolvingTransaction {
+                date: "2026-04-02".into(),
+                kind: RevolvingTxKind::Payment,
+                amount_cents: 2_500,
+                bucket_id: None,
+            },
+            RevolvingTransaction {
+                date: "2026-04-03".into(),
+                kind: RevolvingTxKind::Charge,
+                amount_cents: 100_000,
+                bucket_id: Some("high".into()),
+            },
+            RevolvingTransaction {
+                date: "2026-04-03".into(),
+                kind: RevolvingTxKind::Charge,
+                amount_cents: 100_000,
+                bucket_id: Some("low".into()),
+            },
+            RevolvingTransaction {
+                date: "2026-04-04".into(),
+                kind: RevolvingTxKind::Payment,
+                amount_cents: 20_000,
+                bucket_id: None,
+            },
+        ],
+    };
+    let held_min = evaluate_revolving_cycle(&held_min_in).unwrap();
+    assert_eq!(held_min.buckets[1].total_payments_cents, 0);
+    assert!(!held_min.late_fee_triggered);
+    assert_eq!(
+        certify_revolving_account(&RevolvingCertificationInput {
+            cycle: Some(held_min_in),
+            heloc: None,
+        })
+        .unwrap()
+        .status,
+        "CERTIFIED"
+    );
 }
 
 #[test]

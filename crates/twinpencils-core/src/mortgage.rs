@@ -334,9 +334,12 @@ pub fn evaluate_pmi_schedule(input: &PmiScheduleInput) -> Result<PmiScheduleRepo
     )?;
 
     let prop_val = input.original_property_value_cents as i128;
+    let orig_loan = input.original_loan_amount_cents as i128;
+    let orig_gt_90 = orig_loan * 100 > prop_val * 90;
+    let orig_gt_80 = orig_loan * 100 > prop_val * 80;
     let orig_ltv_bps = i128_to_i64_checked(
         round_rational(
-            (input.original_loan_amount_cents as i128) * 10_000,
+            orig_loan * 10_000,
             prop_val,
             input.rounding_mode,
         ),
@@ -362,7 +365,7 @@ pub fn evaluate_pmi_schedule(input: &PmiScheduleInput) -> Result<PmiScheduleRepo
     };
 
     let midpoint_period = input.term_months.div_ceil(2);
-    let life_of_loan_mip = input.pmi_type == PmiType::FhaMip && orig_ltv_bps > 9_000;
+    let life_of_loan_mip = input.pmi_type == PmiType::FhaMip && orig_gt_90;
     let fha_11yr_cap = input.term_months.min(132);
 
     // Precompute conventional monthly PMI amount (level on original principal per HPA norm).
@@ -433,7 +436,7 @@ pub fn evaluate_pmi_schedule(input: &PmiScheduleInput) -> Result<PmiScheduleRepo
             PmiType::BorrowerPaidConventional => {
                 // Remains active until the period after reaching 78% or midpoint (whichever first).
                 let stop_at = auto_78.as_ref().map(|(x, _)| *x);
-                let active = orig_ltv_bps > 8_000
+                let active = orig_gt_80
                     && p <= midpoint_period
                     && stop_at.is_none_or(|sp| p <= sp);
                 (active, if active { conv_monthly_pmi } else { 0 })
@@ -458,7 +461,7 @@ pub fn evaluate_pmi_schedule(input: &PmiScheduleInput) -> Result<PmiScheduleRepo
 
     let eff_auto = match input.pmi_type {
         PmiType::BorrowerPaidConventional => {
-            if orig_ltv_bps <= 8_000 {
+            if !orig_gt_80 {
                 None
             } else {
                 let p_num = auto_78.as_ref().map(|(x, _)| *x).unwrap_or(input.term_months).min(midpoint_period);
@@ -979,11 +982,18 @@ pub fn certify_mortgage_servicing(
             .last()
             .is_some_and(|l| rep.actual_starting_balance_cents + total_dep - total_disp == l.ending_balance_cents);
         let cushion_ok = rep.cushion_months <= 2;
-        let passed = rows_ok && end_ok && cushion_ok;
+        let low_ok = rep
+            .months
+            .iter()
+            .map(|m| m.ending_balance_cents)
+            .min()
+            .is_some_and(|m| m == rep.lowest_projected_balance_cents);
+        let def_ok = rep.deficiency_cents == (-rep.actual_starting_balance_cents).max(0);
+        let passed = rows_ok && end_ok && cushion_ok && low_ok && def_ok;
         invariants.push(MortgageInvariantCheck {
             id: "INV_RESPA_ESCROW_CONSERVATION".into(),
             passed,
-            detail: format!("rows_ok={rows_ok}, end_ok={end_ok}, cushion_months={}", rep.cushion_months),
+            detail: format!("rows_ok={rows_ok}, end_ok={end_ok}, cushion_months={}, low_ok={low_ok}, def_ok={def_ok}", rep.cushion_months),
         });
     }
 
@@ -998,11 +1008,39 @@ pub fn certify_mortgage_servicing(
             _ => true,
         };
         let end_zero = rep.periods.last().is_some_and(|r| r.closing_balance_cents == 0);
-        let passed = mono && order_ok && end_zero;
+        let prop_v = pmi.original_property_value_cents as i128;
+        let loan_v = pmi.original_loan_amount_cents as i128;
+        let orig_gt_90 = loan_v * 100 > prop_v * 90;
+        let orig_gt_80 = loan_v * 100 > prop_v * 80;
+        let total_ok = rep
+            .periods
+            .iter()
+            .map(|r| r.monthly_pmi_cents as i128)
+            .sum::<i128>()
+            == rep.total_pmi_paid_cents as i128;
+        let thresh_ok = match pmi.pmi_type {
+            PmiType::FhaMip => {
+                rep.life_of_loan_mip == orig_gt_90
+                    && rep.periods.iter().all(|r| {
+                        let exp_active = orig_gt_90 || r.period <= pmi.term_months.min(132);
+                        r.pmi_active == exp_active
+                    })
+            }
+            PmiType::BorrowerPaidConventional => {
+                if !orig_gt_80 {
+                    rep.effective_auto_termination_period.is_none()
+                        && rep.periods.iter().all(|r| !r.pmi_active && r.monthly_pmi_cents == 0)
+                } else {
+                    rep.periods.first().is_some_and(|r| r.pmi_active)
+                        && rep.effective_auto_termination_period.is_some()
+                }
+            }
+        };
+        let passed = mono && order_ok && end_zero && total_ok && thresh_ok;
         invariants.push(MortgageInvariantCheck {
             id: "INV_HPA_PMI_THRESHOLDS".into(),
             passed,
-            detail: format!("mono={mono}, order_80_le_78={order_ok}, end_zero={end_zero}"),
+            detail: format!("mono={mono}, order_80_le_78={order_ok}, end_zero={end_zero}, total_ok={total_ok}, thresh_ok={thresh_ok}"),
         });
     }
 

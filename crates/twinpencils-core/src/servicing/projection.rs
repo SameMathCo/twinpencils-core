@@ -9,73 +9,6 @@ use crate::dsi::{accrue_across_rates_and_anchors, accrue_across_rates_and_anchor
 use crate::rounding::{round_rational, RoundingMode};
 use crate::{checked_add_i64, i128_to_i64_checked};
 
-/// The last day up to `through` on which something was entered for the loan: a payment, a return or a refund, a fee or its
-/// waiver, a correction, or a change. After that day only interest is added.
-/// Respects `enteredDate <= asKnownOnDate` so retroactive views remain strictly causal.
-fn last_entry_through(input: &ServicingLoanInput, through: Ymd) -> Option<Ymd> {
-    let as_known_on = input.as_known_on_date.as_deref().and_then(Ymd::parse);
-    let known = |entered: &Option<String>| -> bool {
-        match (as_known_on, entered.as_deref()) {
-            (Some(k), Some(e)) => Ymd::parse(e).is_some_and(|ed| ed <= k),
-            _ => true,
-        }
-    };
-    let payments = input
-        .deposits
-        .iter()
-        .filter(|d| d.active && known(&d.entered_date))
-        .flat_map(|d| {
-            let ret = if known(&d.return_entered_date) {
-                d.returned_date.as_deref()
-            } else {
-                None
-            };
-            std::iter::once(d.effective_date.as_str())
-                .chain(ret)
-                .chain(
-                    d.refunds
-                        .iter()
-                        .filter(|r| known(&r.entered_date))
-                        .map(|r| r.effective_date.as_str()),
-                )
-        });
-    let fees = input
-        .fees
-        .iter()
-        .filter(|f| known(&f.entered_date))
-        .flat_map(|f| {
-            let waived = if known(&f.waive_entered_date) {
-                f.waived_date.as_deref()
-            } else {
-                None
-            };
-            std::iter::once(f.effective_date.as_str()).chain(waived)
-        });
-    let adjs = input
-        .interest_adjustments
-        .iter()
-        .filter(|a| known(&a.entered_date))
-        .map(|a| a.effective_date.as_str());
-    let mods = input
-        .balance_modifications
-        .iter()
-        .filter(|m| known(&m.entered_date))
-        .map(|m| m.effective_date.as_str());
-    let changes = input
-        .changes
-        .iter()
-        .filter(|c| known(c.entered_date()))
-        .map(|c| c.effective_date());
-    payments
-        .chain(fees)
-        .chain(adjs)
-        .chain(mods)
-        .chain(changes)
-        .filter_map(Ymd::parse)
-        .filter(|&d| d <= through)
-        .max()
-}
-
 pub(super) fn classify_bills_and_payoff(
     ctx: &PostLoopContext<'_>,
     state: &mut PostLoopMut<'_>,
@@ -379,10 +312,10 @@ pub(super) fn classify_bills_and_payoff(
     };
 
     let (
-        mut remaining_principal,
-        mut accrued_interest_to_snapshot_cents,
+        remaining_principal,
+        accrued_interest_to_snapshot_cents,
         mut payoff_quote_cents,
-        mut per_diem_micro_cents,
+        per_diem_micro_cents,
         prepaid_overpayment_refund,
         amort_ledger_principal_for_handoff,
         unearned_interest_paid_cents,
@@ -733,34 +666,9 @@ pub(super) fn classify_bills_and_payoff(
         reb
     };
 
-    // Issue #36 (item 4): a rest of `smallBalanceCents` or less is written off once, on the last due date or on the day of the
-    // last entry after it. Nothing accrues from then on: every later snapshot has the same amount and the same `paidOffDate`.
-    let mut written_off_small_balance_cents = 0i64;
-    if ctx.input.small_balance_cents > 0 && payoff_quote_cents > 0 {
-        if let Some(last_due) = ctx.bill_dates.last().map(|&(_, d)| d).filter(|&d| d <= ctx.snapshot) {
-            let day = last_entry_through(ctx.input, ctx.snapshot).map_or(last_due, |d| d.max(last_due));
-            let owed = if day < ctx.snapshot {
-                let mut then = ctx.input.clone();
-                then.snapshot_date = day.to_iso();
-                then.small_balance_cents = 0;
-                super::engine::evaluate_servicing_loan_with_opts(&then, true)?.summary.payoff_quote_cents
-            } else {
-                payoff_quote_cents
-            };
-            if owed > 0 && owed <= ctx.input.small_balance_cents {
-                written_off_small_balance_cents = owed;
-                remaining_principal = 0;
-                accrued_interest_to_snapshot_cents = 0;
-                unpaid_fees_now = 0;
-                payoff_quote_cents = 0;
-                per_diem_micro_cents = 0;
-                payoff_accrual_principal_cents = 0;
-                if state.paid_off_date.is_none() {
-                    *state.paid_off_date = Some(day);
-                }
-            }
-        }
-    }
+    // Issue #36 (item 4) & #338: chronological small-balance write-off is resolved in `engine.rs`
+    // via `resolve_small_balance_writeoff` so later positive receipts never reopen a written-off loan.
+    let written_off_small_balance_cents = 0i64;
 
     let is_paid_in_full = if ctx.cancel_date_as_of.is_some() || amort.amort_paid_off || written_off_small_balance_cents > 0 {
         true

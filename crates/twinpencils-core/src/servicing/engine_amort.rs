@@ -1029,7 +1029,7 @@ pub(super) fn run_amort_engine(
             if by_the_day {
                 return forgive_events
                     .iter()
-                    .filter(|f| f.5 && f.0 >= paid_on && f.0 < rf.eff)
+                    .filter(|f| f.5 && setup.small_balance_wo_change_idx != Some(f.1) && f.0 >= paid_on && f.0 < rf.eff)
                     .map(|f| f.0)
                     .min()
                     .unwrap_or(rf.eff);
@@ -1457,6 +1457,7 @@ pub(super) fn run_amort_engine(
                         if let Some(sd) = po_prev {
                             settled_on_any = settled_on_any.or(Some(sd));
                             reopened_on_any = Some(reopened_on_any.map_or(md, |e| e.max(md)));
+                            unused_interest_credit_cents = 0;
                             sched.advance_payments.remove(&md);
                             rebuild_reopened_bills_after_payoff(
                                 sd, md, amt, 0, true, false, active_regular_pmt,
@@ -1829,6 +1830,15 @@ pub(super) fn run_amort_engine(
                     checked_add_i64(total_paid_prin_running, to_principal, "totalPaidPrincipalCents")?;
                 if to_principal > 0 {
                     amort_prin_timeline.push((agreed, running_loan_principal));
+                    if amort_post_near_payoff.is_some() {
+                        apply_bal_mod_to_amort_np(
+                            sched,
+                            agreed,
+                            -to_principal,
+                            &mut amort_post_near_payoff,
+                            accrual_lines,
+                        )?;
+                    }
                 }
             }
             let moved_before = (
@@ -1900,6 +1910,16 @@ pub(super) fn run_amort_engine(
                     if let Some((_, _, np_int)) = amort_post_near_payoff.as_mut() {
                         *np_int = checked_sub_i64(*np_int, off_int, "amortModifyNpInt")?;
                     }
+                }
+                if amort_post_near_payoff.is_some_and(|(_, p, i)| p == 0 && i <= 0)
+                    && running_loan_principal == 0
+                    && set_aside_cents == 0
+                    && sum_unpaid_fees_at(d, bills, bill_dates, dated_fees)? == 0
+                {
+                    amort_paid_off = true;
+                    paid_off_date = paid_off_date.or(Some(d));
+                    amort_settled_on = amort_settled_on.or(Some(d));
+                    drop_bill_fees_after_payoff(bills, bill_dates, d, input.fees_count_toward_delinquency);
                 }
             }
             sched.opening_deferred_int = opening_deferred_int;
@@ -1991,6 +2011,32 @@ pub(super) fn run_amort_engine(
                     checked_add_i64(total_paid_prin_running, to_principal, "totalPaidPrincipalCents")?;
                 if to_principal > 0 {
                     amort_prin_timeline.push((agreed, running_loan_principal));
+                }
+                if amort_post_near_payoff.is_some() {
+                    if to_principal > 0 {
+                        apply_bal_mod_to_amort_np(
+                            sched,
+                            agreed,
+                            -to_principal,
+                            &mut amort_post_near_payoff,
+                            accrual_lines,
+                        )?;
+                    }
+                    if to_interest > 0 {
+                        if let Some((_, _, np_i)) = amort_post_near_payoff.as_mut() {
+                            *np_i = checked_sub_i64(*np_i, to_interest, "amortFreqNpInt")?;
+                        }
+                    }
+                    if amort_post_near_payoff.is_some_and(|(_, p, i)| p == 0 && i <= 0)
+                        && running_loan_principal == 0
+                        && set_aside_cents == 0
+                        && sum_unpaid_fees_at(agreed, bills, bill_dates, dated_fees)? == 0
+                    {
+                        amort_paid_off = true;
+                        paid_off_date = paid_off_date.or(Some(agreed));
+                        amort_settled_on = amort_settled_on.or(Some(agreed));
+                        drop_bill_fees_after_payoff(bills, bill_dates, agreed, input.fees_count_toward_delinquency);
+                    }
                 }
                 if any_replaced_paid && q_pre_stub > 0 {
                     let first_ps = bill_dates
@@ -2295,6 +2341,7 @@ pub(super) fn run_amort_engine(
                         reopened_on_any = Some(reopened_on_any.map_or(ref_d, |e| e.max(ref_d)));
                         amort_paid_off = false;
                         paid_off_date = None;
+                        unused_interest_credit_cents = 0;
                     }
                     refund_chain = if was_paid_off {
                         Some(RefundChain {
@@ -2576,6 +2623,7 @@ pub(super) fn run_amort_engine(
                         if let Some(sd) = po_prev {
                             settled_on_any = settled_on_any.or(Some(sd));
                             reopened_on_any = Some(reopened_on_any.map_or(md, |e| e.max(md)));
+                            unused_interest_credit_cents = 0;
                             sched.advance_payments.remove(&md);
                             rebuild_reopened_bills_after_payoff(
                                 sd, md, amt, 0, true, false, active_regular_pmt,
@@ -4787,6 +4835,7 @@ pub(super) fn run_amort_engine(
                     reopened_on_any = Some(reopened_on_any.map_or(ref_d, |e| e.max(ref_d)));
                     amort_paid_off = false;
                     paid_off_date = None;
+                    unused_interest_credit_cents = 0;
                 }
                 refund_chain = if was_paid_off {
                     Some(RefundChain {
@@ -5025,6 +5074,7 @@ pub(super) fn run_amort_engine(
                 if let Some(sd) = po_prev {
                     settled_on_any = settled_on_any.or(Some(sd));
                     reopened_on_any = Some(reopened_on_any.map_or(md, |e| e.max(md)));
+                    unused_interest_credit_cents = 0;
                     sched.advance_payments.remove(&md);
                     rebuild_reopened_bills_after_payoff(
                         sd, md, amt, 0, true, false, active_regular_pmt,

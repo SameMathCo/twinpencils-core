@@ -1178,6 +1178,7 @@ pub(super) fn run_dsi_engine(
                         sched.reopened_by_advance = true;
                         sched.advance_payments.remove(&md);
                         paid_off_date = None;
+                        unused_interest_credit_cents = 0;
                         rebuild_reopened_bills_after_payoff(
                             po_d, md, amt, 0, true, false, active_regular_pmt,
                             input.billing_model, input.convention, input.rounding_mode,
@@ -1284,6 +1285,19 @@ pub(super) fn run_dsi_engine(
                         &mut accrual_lines,
                     )?;
                 }
+                while forgive_idx < forgive_events.len()
+                    && forgive_events[forgive_idx].0 <= d
+                    && setup.small_balance_wo_change_idx == Some(forgive_events[forgive_idx].1)
+                {
+                    let fd = forgive_events[forgive_idx].0;
+                    apply_forgiveness_up_to(&mut bal_mod_reopens_dsi, sched, 
+                        fd, false, &mut forgive_idx, &mut int_adj_idx, &mut dsi_principal, &mut dsi_unpaid_interest,
+                        &mut dsi_at_end_deferred_int, &mut dsi_at_end_released, &mut dsi_cursor, &mut dsi_bal_mod_idx,
+                        &mut dsi_wbp_state, &mut dsi_stretch_carry, &bill_dates, &mut total_forgiven_cents,
+                        &mut paid_off_date, &mut dated_fees, &mut bills, &mut dsi_prin_timeline, &mut set_aside_cents,
+                        &mut accrual_lines,
+                    )?;
+                }
                 apply_dsi_cap_and_set_aside_up_to(&mut bal_mod_reopens_dsi, sched, 
                     d, false, &mut cap_idx, &mut sa_idx, &mut int_adj_idx, &mut dsi_principal, &mut dsi_unpaid_interest,
                     &mut dsi_at_end_deferred_int, &mut dsi_at_end_released, &mut set_aside_cents,
@@ -1344,6 +1358,7 @@ pub(super) fn run_dsi_engine(
                     sched.reopened_by_advance = true;
                     sched.advance_payments.remove(&md);
                     paid_off_date = None;
+                    unused_interest_credit_cents = 0;
                     rebuild_reopened_bills_after_payoff(
                         po_d, md, amt, 0, true, false, active_regular_pmt,
                         input.billing_model, input.convention, input.rounding_mode,
@@ -1395,6 +1410,7 @@ pub(super) fn run_dsi_engine(
                 if was_paid_off {
                     reopened_on_any = Some(reopened_on_any.map_or(ref_d, |e| e.max(ref_d)));
                     paid_off_date = None;
+                    unused_interest_credit_cents = 0;
                 }
                 dsi_principal = checked_add_i64(dsi_principal, rev_prin, "dsiRefundPrin")?;
                 dsi_unpaid_interest = checked_add_i64(dsi_unpaid_interest, rev_int, "dsiRefundInt")?;
@@ -1619,6 +1635,7 @@ pub(super) fn run_dsi_engine(
                 sched.reopened_by_advance = true;
                 sched.advance_payments.remove(&md);
                 paid_off_date = None;
+                unused_interest_credit_cents = 0;
                 rebuild_reopened_bills_after_payoff(
                     po_d, md, amt, 0, true, false, active_regular_pmt,
                     input.billing_model, input.convention, input.rounding_mode,
@@ -2185,6 +2202,19 @@ pub(super) fn run_dsi_engine(
                     &mut accrual_lines,
                 )?;
             }
+            while forgive_idx < forgive_events.len()
+                && forgive_events[forgive_idx].0 <= d
+                && setup.small_balance_wo_change_idx == Some(forgive_events[forgive_idx].1)
+            {
+                let fd = forgive_events[forgive_idx].0;
+                apply_forgiveness_up_to(&mut bal_mod_reopens_dsi, sched, 
+                    fd, false, &mut forgive_idx, &mut int_adj_idx, &mut dsi_principal, &mut dsi_unpaid_interest,
+                    &mut dsi_at_end_deferred_int, &mut dsi_at_end_released, &mut dsi_cursor, &mut dsi_bal_mod_idx,
+                    &mut dsi_wbp_state, &mut dsi_stretch_carry, &bill_dates, &mut total_forgiven_cents,
+                    &mut paid_off_date, &mut dated_fees, &mut bills, &mut dsi_prin_timeline, &mut set_aside_cents,
+                    &mut accrual_lines,
+                )?;
+            }
             apply_dsi_cap_and_set_aside_up_to(&mut bal_mod_reopens_dsi, sched, 
                 d, false, &mut cap_idx, &mut sa_idx, &mut int_adj_idx, &mut dsi_principal, &mut dsi_unpaid_interest,
                 &mut dsi_at_end_deferred_int, &mut dsi_at_end_released, &mut set_aside_cents,
@@ -2246,6 +2276,7 @@ pub(super) fn run_dsi_engine(
                 sched.reopened_by_advance = true;
                 sched.advance_payments.remove(&md);
                 paid_off_date = None;
+                unused_interest_credit_cents = 0;
                 rebuild_reopened_bills_after_payoff(
                     po_d, md, amt, 0, true, false, active_regular_pmt,
                     input.billing_model, input.convention, input.rounding_mode,
@@ -2297,6 +2328,7 @@ pub(super) fn run_dsi_engine(
             if was_paid_off {
                 reopened_on_any = Some(reopened_on_any.map_or(ref_d, |e| e.max(ref_d)));
                 paid_off_date = None;
+                unused_interest_credit_cents = 0;
             }
             dsi_principal = checked_add_i64(dsi_principal, rev_prin, "dsiRefundPrin")?;
             dsi_unpaid_interest = checked_add_i64(dsi_unpaid_interest, rev_int, "dsiRefundInt")?;
@@ -2485,6 +2517,7 @@ pub(super) fn run_dsi_engine(
             sched.reopened_by_advance = true;
             sched.advance_payments.remove(&md);
             paid_off_date = None;
+            unused_interest_credit_cents = 0;
             rebuild_reopened_bills_after_payoff(
                 po_d, md, amt, 0, true, false, active_regular_pmt,
                 input.billing_model, input.convention, input.rounding_mode,
