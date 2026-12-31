@@ -891,3 +891,73 @@ fn issue_371_amortized_future_rate_leaves_todays_payoff_unchanged() {
     });
     assert_eq!(eval_cert(causal, "#371 causal").summary.payoff_quote_cents, 546_563);
 }
+
+#[test]
+fn issue_373_skip_and_due_date_on_bill_paid_before_handoff_and_semimonthly_1_31() {
+    // DSI: April 1 paid ahead Mar 5, handed over Mar 10, SKIP(WAIVED) or DUE_DATE Mar 25 -> exact $7,650.94.
+    let dsi_skip = json!({
+        "id": "L373S", "name": "L373S", "startDate": "2026-01-01", "snapshotDate": "2026-04-20",
+        "principalCents": 1_000_000, "annualRatePct": 12.0, "termMonths": 12,
+        "billingModel": "DAILY_SIMPLE_INTEREST", "convention": "THIRTY_360",
+        "allocationStrategy": "FIFO", "roundingMode": "ROUND_HALF_UP",
+        "deposits": [
+            {"id": "P1", "effectiveDate": "2026-02-01", "amountCents": 88_849},
+            {"id": "P2", "effectiveDate": "2026-03-01", "amountCents": 88_849},
+            {"id": "P3", "effectiveDate": "2026-03-05", "amountCents": 88_849}
+        ],
+        "changes": [{"id": "C", "type": "SKIP", "effectiveDate": "2026-03-25", "dueDate": "2026-04-01", "interest": "WAIVED"}]
+    });
+    let r_skip = eval_cert(hand_over(&dsi_skip, &["2026-03-10"], "2026-04-20"), "#373 DSI SKIP");
+    assert_eq!(r_skip.summary.payoff_quote_cents, 765_094);
+    assert!(r_skip.warnings.iter().any(|w| w.code == "SKIP_ALREADY_PAID"));
+
+    // MOB BY_DAYS: April 1 paid ahead Mar 20, handed over Mar 22, DUE_DATE Apr 1 -> Apr 15.
+    let mob_move = json!({
+        "id": "L373M", "name": "L373M", "startDate": "2026-01-01", "snapshotDate": "2026-05-20",
+        "principalCents": 1_000_000, "annualRatePct": 12.0, "termMonths": 12,
+        "billingModel": "MONTHLY_ON_BALANCE", "partialMonths": "BY_DAYS", "convention": "THIRTY_360",
+        "allocationStrategy": "FIFO", "roundingMode": "ROUND_HALF_UP",
+        "deposits": [
+            {"id": "P1", "effectiveDate": "2026-02-01", "amountCents": 88_849},
+            {"id": "P2", "effectiveDate": "2026-03-01", "amountCents": 88_849},
+            {"id": "P3", "effectiveDate": "2026-03-20", "amountCents": 88_849}
+        ],
+        "changes": [{"id": "C", "type": "DUE_DATE", "effectiveDate": "2026-03-25", "dueDate": "2026-04-01", "newDueDate": "2026-04-15"}]
+    });
+    assert_eq!(eval_cert(hand_over(&mob_move, &["2026-03-22"], "2026-04-10"), "#373 MOB Apr 10").summary.payoff_quote_cents, 763_363);
+    assert_eq!(eval_cert(hand_over(&mob_move, &["2026-03-22"], "2026-05-20"), "#373 MOB May 20").summary.payoff_quote_cents, 773_511);
+
+    // AMORTIZED: double hand-over preserves moved prepaid due date and interest.
+    let amort_move = json!({
+        "id": "L373A", "name": "L373A", "startDate": "2026-01-01", "snapshotDate": "2026-04-10",
+        "principalCents": 1_000_000, "annualRatePct": 12.0, "termMonths": 12,
+        "billingModel": "AMORTIZED", "convention": "THIRTY_360",
+        "allocationStrategy": "FIFO", "roundingMode": "ROUND_HALF_UP",
+        "deposits": [
+            {"id": "P1", "effectiveDate": "2026-02-01", "amountCents": 88_849},
+            {"id": "P2", "effectiveDate": "2026-03-01", "amountCents": 88_849},
+            {"id": "P3", "effectiveDate": "2026-03-05", "amountCents": 88_849}
+        ],
+        "changes": [{"id": "C", "type": "DUE_DATE", "effectiveDate": "2026-03-15", "dueDate": "2026-04-01", "newDueDate": "2026-04-15"}]
+    });
+    let ho_amort = eval_cert(hand_over(&amort_move, &["2026-03-10", "2026-03-20"], "2026-03-25"), "#373 AMORT 2x");
+    assert_eq!(ho_amort.summary.payoff_quote_cents, 759_397);
+    assert_eq!(eval_cert(hand_over(&amort_move, &["2026-03-10", "2026-03-20"], "2026-04-10"), "#373 AMORT Apr 10").summary.payoff_quote_cents, 763_605);
+
+    // SemiMonthly [1, 31] hardening: backward walk across 30-day gap works cleanly.
+    let sm = json!({
+        "id": "L373SM", "name": "L373SM", "startDate": "2026-01-01", "snapshotDate": "2026-04-10",
+        "principalCents": 1_000_000, "annualRatePct": 12.0, "termMonths": 12,
+        "paymentFrequency": "SEMI_MONTHLY", "dueDays": [1, 31],
+        "billingModel": "DAILY_SIMPLE_INTEREST", "convention": "ACTUAL_365",
+        "allocationStrategy": "FIFO", "roundingMode": "ROUND_HALF_UP",
+        "deposits": [
+            {"id": "P1", "effectiveDate": "2026-01-31", "amountCents": 100_000},
+            {"id": "P2", "effectiveDate": "2026-02-05", "amountCents": 100_000}
+        ],
+        "changes": [{"id": "C", "type": "DUE_DATE", "effectiveDate": "2026-02-20", "dueDate": "2026-02-28", "newDueDate": "2026-03-05"}]
+    });
+    let sm_one = eval_cert(sm.clone(), "#373 SM one");
+    let sm_ho = eval_cert(hand_over(&sm, &["2026-02-10"], "2026-04-10"), "#373 SM ho");
+    assert_eq!(sm_ho.summary.payoff_quote_cents, sm_one.summary.payoff_quote_cents);
+}

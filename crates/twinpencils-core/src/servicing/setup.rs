@@ -2371,6 +2371,21 @@ pub(super) fn prepare_loan<'a>(
                 .collect()
         })
         .unwrap_or_default();
+    // #373: A running period starting after `opening.asOf` means bills due up to then were paid before hand-over.
+    // Without `prepaidFuturePeriods`, walk due dates back from `currentPeriodStart` so `SKIP`/`DUE_DATE` can still name them.
+    if let Some((po, start)) = opening_parsed.as_ref().and_then(|po| Some((po, po.current_period_start?))) {
+        if opening_prepaid_periods.is_empty() {
+            let anchor = po.op.current_period_anchor_day.unwrap_or(first_due_anchor_day);
+            let mut due = start;
+            while due > po.as_of && opening_prepaid_periods.len() < 1200 {
+                let Some(before) = due_date_before(due, input.payment_frequency, anchor, active_sm_pair) else {
+                    break;
+                };
+                opening_prepaid_periods.insert(0, (before, due, 0, 0));
+                due = before;
+            }
+        }
+    }
     let opening_prepaid_periods_before: Vec<(Ymd, Ymd)> = opening_prepaid_periods
         .iter()
         .map(|&(ps, dd, _, _)| (ps, dd))
@@ -2413,9 +2428,11 @@ pub(super) fn prepare_loan<'a>(
             } => {
                 let target_due = Ymd::parse(due_date)
                     .ok_or_else(|| format!("Invalid SKIP dueDate: {}", due_date))?;
+                // #373: A bill paid before the hand-over has nothing left to skip, matching a single-run evaluation.
+                let paid_before = opening_prepaid_periods.iter().any(|pp| pp.1 == target_due);
                 let pos = match active_due_dates.iter().position(|&d| d == target_due) {
                     Some(p) => p,
-                    None if is_later => 0,
+                    None if is_later || paid_before => 0,
                     None => return Err(not_a_due_date("SKIP", id, target_due, &active_due_dates)),
                 };
                 if target_due < pc.eff {
@@ -2461,7 +2478,7 @@ pub(super) fn prepare_loan<'a>(
                         }
                     }
                 }
-                let already_paid = if has_prior_payment {
+                let already_paid = paid_before || if has_prior_payment {
                     let probe_snap = if pc.eff > schedule_start {
                         pc.eff.add_days(-1)
                     } else {
@@ -2642,7 +2659,8 @@ pub(super) fn prepare_loan<'a>(
                                 pp.1 = shifted;
                                 prev_shifted = shifted;
                             }
-                            if opening_charged_through == old_last_pp_due {
+                            // #373: `MONTHLY_ON_BALANCE` charged that month only up to its old due date.
+                            if input.billing_model == BillingModel::Amortized && opening_charged_through == old_last_pp_due {
                                 opening_charged_through = Some(prev_shifted);
                             }
                             for k in onboarding_unpaid_count..active_due_dates.len() {
@@ -3056,18 +3074,19 @@ pub(super) fn prepare_loan<'a>(
             .iter_mut()
             .zip(opening_prepaid_periods_before.iter())
         {
-            let interest = |principal: i64, from_d: Ymd, to_d: Ymd, moved: Vec<DatedCents>, base: i64, rates: &[(Ymd, i64)], anc_sched: &[(Ymd, u8)]| {
+            let interest = |principal: i64, from_d: Ymd, to_d: Ymd, moved: Vec<DatedCents>, base: i64, rates: &[(Ymd, i64)], anc: Option<u8>, anc_sched: &[(Ymd, u8)]| {
                 CutMonth { from: from_d, so_far: 0, balance: principal, moved }.interest(to_d, |cents, from, to| {
                     crate::dsi::accrue_across_rates_and_anchors(
                         cents, from, to, base, rates, input.convention, input.rounding_mode,
-                        effective_anchor_opt, anc_sched, ppy_u32, None, None,
+                        anc, anc_sched, ppy_u32, None, None,
                     )
                     .map(|(interest, _)| interest)
                 })
             };
-            let before = interest(*balance, ps_before, dd_before, Vec::new(), rates_then.base_rate_m, &rates_then.effective_schedule, &[])?;
+            // #373: What was paid was counted with the due day of that time.
+            let before = interest(*balance, ps_before, dd_before, Vec::new(), rates_then.base_rate_m, &rates_then.effective_schedule, orig_anchor_opt, &[])?;
             *balance = checked_sub_i64(*balance, shift, "openingPrepaidBalance")?.max(0);
-            let now = interest(*balance, *ps, *dd, moves.clone(), effective_base_rate_m, &rate_overrides_m, &anchor_schedule)?;
+            let now = interest(*balance, *ps, *dd, moves.clone(), effective_base_rate_m, &rate_overrides_m, effective_anchor_opt, &anchor_schedule)?;
             if *paid_interest == before && now != before {
                 *paid_interest = now;
                 shift = checked_add_i64(
@@ -3105,7 +3124,12 @@ pub(super) fn prepare_loan<'a>(
                 .or(po.current_period_start)
                 .unwrap_or(schedule_start)
         } else {
-            po.current_period_start.unwrap_or(schedule_start)
+            // #373: A `DUE_DATE` may have moved the due date of the last bill paid before hand-over.
+            opening_prepaid_periods
+                .last()
+                .map(|pp| pp.1)
+                .or(po.current_period_start)
+                .unwrap_or(schedule_start)
         }
     } else {
         schedule_start

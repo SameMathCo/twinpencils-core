@@ -23,6 +23,39 @@ pub(crate) fn next_due_date_after(
     }
 }
 
+/// The due date before `due`: `next_due_date_after` in reverse (#373).
+/// Returns `None` if stepping back leaves the supported 4-digit ISO year range `0000..=9999`.
+pub(super) fn due_date_before(
+    due: Ymd,
+    freq: PaymentFrequency,
+    monthly_anchor: u8,
+    sm_pair: [u8; 2],
+) -> Option<Ymd> {
+    let sub_days = |k: i64| -> Option<Ymd> {
+        Ymd::try_from_epoch_days(due.to_epoch_days().checked_sub(k)?)
+            .filter(|&d| d < due && d.year >= 0)
+    };
+    match freq {
+        PaymentFrequency::Monthly => due
+            .try_add_months(-1, Some(monthly_anchor))
+            .filter(|&d| d < due && d.year >= 0),
+        PaymentFrequency::SemiMonthly => (1..=31)
+            .filter_map(sub_days)
+            .find(|&d| {
+                PaymentFrequency::next_semi_monthly_on_pair(d, sm_pair, false) == due
+                    && next_is_on_pair(d, sm_pair)
+            })
+            .or_else(|| sub_days(15)),
+        PaymentFrequency::BiWeekly => sub_days(14),
+        PaymentFrequency::Weekly => sub_days(7),
+    }
+}
+
+fn next_is_on_pair(d: Ymd, sm_pair: [u8; 2]) -> bool {
+    let last = crate::date::days_in_month(d.year, d.month);
+    sm_pair.iter().any(|&day| d.day == day.min(last))
+}
+
 /// Format the two nearest scheduled due dates to `target` for actionable error messages (#102).
 pub(super) fn nearest_due_dates_hint(target: Ymd, due_dates: &[Ymd]) -> String {
     if due_dates.is_empty() {

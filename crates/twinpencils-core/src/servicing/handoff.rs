@@ -907,13 +907,17 @@ pub(super) fn build_closing_handoff(
                     charged_on: None,
                 })
                 .collect();
-            if let Some(op) = ctx.input.opening.as_ref() {
-                for prev in &op.prepaid_future_periods {
-                    if Ymd::parse(&prev.due_date).is_some_and(|d| d > ctx.snapshot)
-                        && !list.iter().any(|x| x.due_date == prev.due_date)
-                    {
-                        list.push(prev.clone());
-                    }
+            // #373: Carry prepaid periods from an earlier hand-over on their current due dates and interest.
+            for &(period_start, due, opening_balance_cents, paid_interest_cents) in ctx.opening_prepaid_periods {
+                let due_iso = due.to_iso();
+                if due > ctx.snapshot && paid_interest_cents > 0 && !list.iter().any(|x| x.due_date == due_iso) {
+                    list.push(ServicingOpeningPrepaidPeriod {
+                        period_start: period_start.to_iso(),
+                        due_date: due_iso,
+                        opening_balance_cents,
+                        paid_interest_cents,
+                        charged_on: None,
+                    });
                 }
             }
             list.sort_by(|a, b| a.due_date.cmp(&b.due_date));
