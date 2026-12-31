@@ -1201,13 +1201,14 @@ pub struct ServicingOpeningState {
     /// `MONTHLY_ON_BALANCE`: the rate the open month counts at, when the contract rate changed inside that month (#168).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_period_annual_rate_pct: Option<f64>,
-    /// `DAILY_SIMPLE_INTEREST`: the part of `unpaidInterestCents` earned since the last due date. A skip of the open
-    /// month that is agreed after the handoff moves (`AT_END`) or waives (`WAIVED`) this part too (#168).
+    /// `DAILY_SIMPLE_INTEREST`: the part of `unpaidInterestCents` earned since the last due date. `MONTHLY_ON_BALANCE`: the part a
+    /// payment ahead of the due date was charged for the open month and didn't pay. A skip of the open month that is agreed after
+    /// the handoff moves (`AT_END`) or waives (`WAIVED`) this part too (#168, #378).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_period_unpaid_interest_cents: Option<i64>,
-    /// `DAILY_SIMPLE_INTEREST`: the interest earned since the last due date that payments have already paid. If the open month is
-    /// skipped by an agreement after the handoff (`WAIVED`, `AT_END`), this part goes on principal, as on a loan that was never
-    /// handed over (#365).
+    /// `DAILY_SIMPLE_INTEREST`: the interest earned since the last due date that payments have already paid. `MONTHLY_ON_BALANCE`:
+    /// the interest of the open month that a payment ahead of the due date paid. If the open month is skipped by an agreement
+    /// after the handoff (`WAIVED`, `AT_END`), this part goes on principal, as on a loan that was never handed over (#365, #378).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_period_paid_interest_cents: Option<i64>,
     /// `AMORTIZED`: future bills fully paid ahead of their due date before handoff, so unearned interest counts down day-by-day (#168 Case 8).
@@ -1504,6 +1505,11 @@ pub struct ServicingLoanInput {
     /// Optional list of report sections to compute/return for memory-lean portfolio runs (#90).
     #[serde(default)]
     pub include: Option<Vec<ServicingReportSection>>,
+    /// When `true`, `evaluateServicingLoan` runs `certifyServicingLoan` invariants over the full
+    /// unfiltered report and attaches the resulting `ProofCertificateV1` as `report.certificate`
+    /// (zero extra recursion for internal sub-evaluations).
+    #[serde(default)]
+    pub certify: bool,
     /// `MONTHLY_ON_BALANCE` only: when regular payments leave the interest-bearing balance (`'RECEIVED'` default, or `'DUE_DATE'`, #178).
     #[serde(default)]
     pub regular_payments_count_from: RegularPaymentCountRule,
@@ -1567,6 +1573,7 @@ impl Default for ServicingLoanInput {
             late_fee_rule: None,
             amounts_asked: Vec::new(),
             include: None,
+            certify: false,
             regular_payments_count_from: RegularPaymentCountRule::Received,
         }
     }
@@ -1620,7 +1627,7 @@ pub struct ServicingBill {
     pub late_fee_credit_cents: i64,
     /// Only for the closing snapshot: this bill was written again when a refund or an advance reopened a paid-off loan (#291).
     #[serde(skip)]
-    pub(super) reopened: Option<ReopenedBill>,
+    pub(crate) reopened: Option<ReopenedBill>,
     /// Only for the certificate: taken off this due bill later, at the end because less is owed than the open bills asked for, or
     /// by a `RE_AGE` (#361). On its due date the bill asked for `totalDueCents` plus this.
     #[serde(skip)]
@@ -1629,7 +1636,7 @@ pub struct ServicingBill {
 
 /// Internal snapshot metadata for a bill rewritten when a payoff was reopened (#291).
 #[derive(Clone, Copy, Debug)]
-pub(super) struct ReopenedBill {
+pub(crate) struct ReopenedBill {
     /// Money on the bill from before that day, less the part covered by kept money (#153).
     pub(super) settled_cents: i64,
     /// New bill's opening balance and interest; the payoff's own bill still shows `shown_opening_cents`.
@@ -1843,6 +1850,9 @@ pub struct ServicingEvaluationReport {
     /// Checked `amountsAsked` rows (#154).
     #[serde(default)]
     pub amounts_asked: Vec<ServicingAmountAskedCheck>,
+    /// Runtime invariant certificate attached when `input.certify` is `true` (or batch `options.certify` is `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate: Option<crate::formal_proofs::ProofCertificateV1>,
     /// Optional section filter from `input.include`; when `Some`, unrequested sections are omitted
     /// from serialized JSON instead of emitting zero-filled stubs (#145 Small #11).
     #[serde(skip)]
@@ -1941,6 +1951,9 @@ impl Serialize for ServicingEvaluationReport {
         {
             map.serialize_entry("amountsAsked", &self.amounts_asked)?;
         }
+        if let Some(ref cert) = self.certificate {
+            map.serialize_entry("certificate", cert)?;
+        }
         map.end()
     }
 }
@@ -2002,6 +2015,9 @@ pub struct ServicingPortfolioTotals {
 pub struct ServicingPortfolioOptions {
     #[serde(default)]
     pub include: Option<Vec<ServicingReportSection>>,
+    /// When `true`, certifies every succeeded loan in the portfolio and attaches `report.certificate`.
+    #[serde(default)]
+    pub certify: bool,
 }
 
 /// Batch servicing result containing all loans plus error counts and roll-up totals without aborting on bad records (#40, #90).
@@ -2088,50 +2104,152 @@ pub(crate) fn with_pending_changes(input: &ServicingLoanInput) -> std::borrow::C
     }
 }
 
-/// Daily interest, taken over in the middle of a month that a later agreement skips (`WAIVED`, `AT_END`): that month asks for
-/// no interest now, so what payments before the handoff paid of it was a payment of principal (#365).
+/// Daily interest or `MONTHLY_ON_BALANCE`, taken over in the middle of a month that a later agreement skips: a month that is
+/// `WAIVED` or `AT_END` asks for no interest now, so what payments before the handoff paid of it was a payment of principal (#365, #378).
+/// With `regularPaymentsCountFrom: 'DUE_DATE'` the open rest of the skipped bill is no billed principal any more.
 fn with_skipped_month_paid_back(input: &ServicingLoanInput) -> Option<ServicingLoanInput> {
-    if input.billing_model != BillingModel::DailySimpleInterest {
-        return None;
-    }
+    let monthly = match input.billing_model {
+        BillingModel::DailySimpleInterest => false,
+        BillingModel::MonthlyOnBalance => true,
+        BillingModel::Amortized => return None,
+    };
     let op = input.opening.as_ref()?;
-    let raw_paid = op.current_period_paid_interest_cents?;
-    if !(1..=crate::MAX_MONETARY_CENTS).contains(&raw_paid) {
+    // Leave out-of-range values intact so `setup.rs` validation rejects them fail-closed.
+    if op
+        .current_period_paid_interest_cents
+        .is_some_and(|v| !(0..=crate::MAX_MONETARY_CENTS).contains(&v))
+        || op
+            .current_period_unpaid_interest_cents
+            .is_some_and(|v| !(0..=crate::MAX_MONETARY_CENTS).contains(&v))
+    {
         return None;
     }
-    let paid = raw_paid.min(op.principal_cents.max(0));
-    if paid <= 0 {
-        return None;
-    }
+    let paid = op
+        .current_period_paid_interest_cents
+        .unwrap_or(0)
+        .min(op.principal_cents.max(0));
+    // Monthly: the rest of the interest that this month was charged ahead. Daily interest finds it by itself.
+    let unpaid = op
+        .current_period_unpaid_interest_cents
+        .filter(|_| monthly)
+        .unwrap_or(0)
+        .min(op.unpaid_interest_cents.max(0));
     let (as_of, snapshot) = (Ymd::parse(&op.as_of)?, Ymd::parse(&input.snapshot_date)?);
+    // Only a month that was charged ahead of its due date has billed its principal already.
+    let billed = op
+        .open_billed_principal_cents
+        .filter(|_| {
+            monthly
+                && op
+                    .interest_charged_through
+                    .as_deref()
+                    .and_then(Ymd::parse)
+                    .is_some_and(|d| d > as_of)
+        })
+        .map(|open| open.min(op.unpaid_bills_principal()));
+    if paid == 0 && unpaid == 0 && (billed.is_none() || billed == op.open_billed_principal_cents) {
+        return None;
+    }
     let known_on = input.as_known_on_date.as_deref().and_then(Ymd::parse);
-    let at_end = input.changes.iter().find_map(|c| match c {
-        ServicingChange::Skip { effective_date, entered_date, due_date, interest, .. }
-            if *due_date == op.next_due_date
-                && Ymd::parse(effective_date).is_some_and(|d| as_of < d && d <= snapshot)
-                && super::helpers::event_known_on(entered_date, known_on).unwrap_or(false) =>
-        {
-            match interest {
-                SkipInterestRule::Waived => Some(false),
-                SkipInterestRule::AtEnd => Some(true),
-                _ => None,
+    let (_, _, skip_id, interest) = input
+        .changes
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, c)| match c {
+            ServicingChange::Skip {
+                id,
+                effective_date,
+                entered_date,
+                due_date,
+                interest,
+                ..
+            } if *due_date == op.next_due_date => {
+                let eff = Ymd::parse(effective_date)?;
+                if as_of < eff
+                    && eff <= snapshot
+                    && super::helpers::event_known_on(entered_date, known_on).unwrap_or(false)
+                {
+                    Some((eff, idx, id, *interest))
+                } else {
+                    None
+                }
             }
-        }
-        _ => None,
-    })?;
+            _ => None,
+        })
+        .max_by_key(|&(eff, idx, ..)| (eff, idx))?;
+    let at_end = interest == SkipInterestRule::AtEnd;
+    let goes_back = at_end || interest == SkipInterestRule::Waived;
+    if !goes_back && !monthly {
+        return None;
+    }
+    // A bill that was paid in full before the skip was agreed is not skipped, so its month keeps its interest.
+    let mut as_given = input.clone();
+    let given = as_given.opening.as_mut()?;
+    given.current_period_paid_interest_cents = None;
+    given.current_period_unpaid_interest_cents =
+        given.current_period_unpaid_interest_cents.filter(|_| !monthly);
+    given.open_billed_principal_cents = billed.or(given.open_billed_principal_cents);
+    as_given.include = Some(vec![
+        ServicingReportSection::Bills,
+        ServicingReportSection::Warnings,
+    ]);
+    as_given.certify = false;
+    as_given.amounts_asked.clear();
+    if super::engine::evaluate_servicing_loan_no_skip_paid_back(&as_given).is_ok_and(|r| {
+        r.warnings
+            .iter()
+            .any(|w| w.code == "SKIP_ALREADY_PAID" && w.id.as_deref() == Some(skip_id.as_str()))
+    }) {
+        return None;
+    }
     let mut out = input.clone();
     let o = out.opening.as_mut()?;
-    o.principal_cents = o.principal_cents.saturating_sub(paid);
     o.current_period_paid_interest_cents = None;
-    if at_end {
+    o.current_period_unpaid_interest_cents =
+        o.current_period_unpaid_interest_cents.filter(|_| !monthly);
+    o.open_billed_principal_cents = billed.or(o.open_billed_principal_cents);
+    if goes_back {
+        o.principal_cents = o.principal_cents.saturating_sub(paid);
+        o.unpaid_interest_cents = o.unpaid_interest_cents.saturating_sub(unpaid);
+    }
+    if at_end && monthly {
+        o.at_end_deferred_interest_cents = o
+            .at_end_deferred_interest_cents
+            .saturating_add(paid)
+            .saturating_add(unpaid);
+    } else if at_end {
         o.unpaid_interest_cents = o.unpaid_interest_cents.saturating_add(paid);
         o.current_period_unpaid_interest_cents =
             Some(o.current_period_unpaid_interest_cents.unwrap_or(0).saturating_add(paid));
+    } else if goes_back {
+        for month in o
+            .prepaid_future_periods
+            .iter_mut()
+            .filter(|month| month.due_date == o.next_due_date)
+        {
+            month.paid_interest_cents = 0;
+        }
     }
     Some(out)
 }
 
-fn merge_opening(input: &ServicingLoanInput) -> std::borrow::Cow<'_, ServicingLoanInput> {
+impl ServicingOpeningState {
+    /// The principal that the bills due before the handoff still ask for.
+    pub(super) fn unpaid_bills_principal(&self) -> i64 {
+        self.unpaid_bills
+            .iter()
+            .map(|ub| {
+                ub.remaining_principal_cents.unwrap_or_else(|| {
+                    ub.remaining_cents
+                        .saturating_sub(ub.remaining_interest_cents.unwrap_or(0))
+                        .max(0)
+                })
+            })
+            .fold(0i64, i64::saturating_add)
+    }
+}
+
+pub(crate) fn merge_opening(input: &ServicingLoanInput) -> std::borrow::Cow<'_, ServicingLoanInput> {
     let rate_from_opening = |op: &ServicingOpeningState| {
         crate::calendar::is_rate_not_given(&input.annual_rate_bps)
             && input.annual_rate_pct.is_none()

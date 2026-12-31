@@ -536,3 +536,165 @@ test('audit: Batch 2 cross-construct laws (#358-#371)', () => {
     assert.equal(withLater.summary.payoffQuoteCents, without.summary.payoffQuoteCents, billingModel);
   }
 });
+
+test('audit: single-call evaluateServicingLoan/Portfolio certify: true (with and without include)', () => {
+  const loan = {
+    id: 'AUD-CERT-FLAG',
+    name: 'Audit Cert Flag',
+    startDate: '2026-01-01',
+    snapshotDate: '2026-03-15',
+    principalCents: 1_000_000,
+    annualRatePct: 12,
+    termMonths: 12,
+    billingModel: 'DAILY_SIMPLE_INTEREST',
+    convention: 'ACTUAL_365',
+    allocationStrategy: 'FIFO',
+    roundingMode: 'ROUND_HALF_UP',
+    deposits: [{ id: 'P1', effectiveDate: '2026-02-01', amountCents: 88_849 }],
+  };
+  const plain = tp.evaluateServicingLoan(loan);
+  assert.equal('certificate' in plain, false);
+
+  const certified = tp.evaluateServicingLoan({ ...loan, certify: true });
+  assert.equal(certified.certificate.status, 'CERTIFIED');
+  assert.equal(certified.certificate.invariants.length, 7);
+  assert.equal(certified.certificate.engines.length, 1);
+
+  const filtered = tp.evaluateServicingLoan({ ...loan, include: ['SUMMARY'], certify: true });
+  assert.ok(filtered.summary);
+  assert.equal(filtered.bills, undefined);
+  assert.equal(filtered.certificate.status, 'CERTIFIED');
+  assert.equal(filtered.certificate.invariants.length, 7);
+
+  const port = tp.evaluateServicingPortfolio([loan], { include: ['SUMMARY'], certify: true });
+  assert.equal(port.succeeded, 1);
+  assert.equal(port.items[0].report.certificate.status, 'CERTIFIED');
+  assert.equal(port.items[0].report.certificate.invariants.length, 7);
+});
+
+test('audit: v0.30.0 cross-construct laws (#374, #375, #376, #377)', () => {
+  // #374: AMORTIZED paid-ahead perTermFees causes zero late fees and closes at $0.00.
+  const l374 = {
+    id: 'AUD-374', name: 'AUD-374', startDate: '2026-01-01', snapshotDate: '2026-05-15',
+    principalCents: 1_000_000, annualRatePct: 12, termMonths: 12, contractPaymentCents: 88_849,
+    billingModel: 'AMORTIZED', convention: 'THIRTY_360', allocationStrategy: 'FIFO', roundingMode: 'ROUND_HALF_UP',
+    perTermFees: [{ period: 3, feeCents: 500, label: 'Fee' }],
+    lateFeeRule: { graceDays: 10, calculation: { mode: 'FLAT_CENTS', flatCents: 1_500 }, applyToLoan: true },
+    deposits: [
+      { id: 'P1', effectiveDate: '2026-02-01', amountCents: 88_849 },
+      { id: 'P2', effectiveDate: '2026-02-15', amountCents: 177_698 },
+      { id: 'P3', effectiveDate: '2026-05-01', amountCents: 88_849 },
+    ],
+    certify: true,
+  };
+  const r374 = tp.evaluateServicingLoan(l374);
+  assert.equal(r374.summary.totalPastDueCents, 0);
+  assert.equal(r374.lateFees.length, 0);
+  assert.equal(r374.certificate.status, 'CERTIFIED');
+
+  // #375: Late MOB DUE_DATE + TERM(RECALCULATE) certifies cleanly via single-call certify: true.
+  const r375 = tp.evaluateServicingLoan({
+    id: 'AUD-375', name: 'AUD-375', startDate: '2026-01-01', snapshotDate: '2026-03-18',
+    principalCents: 1_000_000, annualRatePct: 12, termMonths: 12,
+    billingModel: 'MONTHLY_ON_BALANCE', regularPaymentsCountFrom: 'DUE_DATE',
+    convention: 'THIRTY_360', allocationStrategy: 'FIFO', roundingMode: 'ROUND_HALF_UP',
+    deposits: [{ id: 'P1', effectiveDate: '2026-02-01', amountCents: 88_849 }],
+    changes: [{ id: 'C', type: 'TERM', effectiveDate: '2026-03-15', addPayments: 2, payment: 'RECALCULATE' }],
+    certify: true,
+  });
+  assert.equal(r375.summary.payoffQuoteCents, 935_132);
+  assert.equal(r375.certificate.status, 'CERTIFIED');
+
+  // #376: No-past-due RE_AGE on MOB DUE_DATE changes no payoff.
+  const base376 = {
+    id: 'AUD-376', name: 'AUD-376', startDate: '2026-01-01', snapshotDate: '2026-05-06',
+    principalCents: 1_000_000, annualRatePct: 12, termMonths: 12,
+    billingModel: 'MONTHLY_ON_BALANCE', regularPaymentsCountFrom: 'DUE_DATE',
+    convention: 'THIRTY_360', allocationStrategy: 'FIFO', roundingMode: 'ROUND_HALF_UP',
+    deposits: [
+      { id: 'P1', effectiveDate: '2026-02-01', amountCents: 88_849 },
+      { id: 'P2', effectiveDate: '2026-03-01', amountCents: 88_849 },
+      { id: 'P3', effectiveDate: '2026-04-01', amountCents: 88_849 },
+      { id: 'P4', effectiveDate: '2026-04-19', amountCents: 60_000 },
+    ],
+  };
+  const withRa = tp.evaluateServicingLoan({
+    ...base376,
+    changes: [{ id: 'RA', type: 'RE_AGE', effectiveDate: '2026-04-21', moveMissedToEnd: false }],
+    certify: true,
+  });
+  assert.equal(withRa.summary.payoffQuoteCents, 709_824);
+  assert.equal(withRa.summary.payoffQuoteCents, tp.evaluateServicingLoan(base376).summary.payoffQuoteCents);
+  assert.equal(withRa.certificate.status, 'CERTIFIED');
+
+  // #377: Partial refund of late payment reaching next bill matches smaller payment split exactly.
+  const base377 = {
+    id: 'AUD-377', name: 'AUD-377', startDate: '2026-01-01', snapshotDate: '2026-03-25',
+    principalCents: 1_000_000, annualRatePct: 12, termMonths: 12,
+    billingModel: 'MONTHLY_ON_BALANCE', convention: 'THIRTY_360', allocationStrategy: 'FIFO', roundingMode: 'ROUND_HALF_UP',
+  };
+  const small377 = tp.evaluateServicingLoan({
+    ...base377,
+    deposits: [
+      { id: 'P1', effectiveDate: '2026-02-01', amountCents: 88_849 },
+      { id: 'P2', effectiveDate: '2026-03-18', amountCents: 50_000 },
+    ],
+  });
+  const back377 = tp.evaluateServicingLoan({
+    ...base377,
+    deposits: [
+      { id: 'P1', effectiveDate: '2026-02-01', amountCents: 88_849 },
+      { id: 'P2', effectiveDate: '2026-03-18', amountCents: 120_000, refunds: [{ id: 'R', effectiveDate: '2026-03-25', amountCents: 70_000 }] },
+    ],
+    certify: true,
+  });
+  assert.equal(back377.depositTraces[1].allocatedInterestCents, small377.depositTraces[1].allocatedInterestCents);
+  assert.equal(back377.depositTraces[1].allocatedPrincipalCents, small377.depositTraces[1].allocatedPrincipalCents);
+  assert.equal(back377.certificate.status, 'CERTIFIED');
+
+  // #378: SKIP after hand-over with money already paid on the skipped bill matches single-run evaluation.
+  const make378 = (billingModel, interest, deposits, extra = {}) => ({
+    id: 'AUD-378', name: 'AUD-378', startDate: '2026-01-01', principalCents: 1_000_000,
+    annualRatePct: 12, termMonths: 12, billingModel, convention: 'THIRTY_360',
+    allocationStrategy: 'FIFO', roundingMode: 'ROUND_HALF_UP', deposits,
+    changes: [{ id: 'S', type: 'SKIP', effectiveDate: '2026-04-26', dueDate: '2026-05-01', interest }],
+    ...extra,
+  });
+  const hand378 = (loan, handDay, snapDay) => {
+    const first = tp.evaluateServicingLoan({
+      ...loan, snapshotDate: handDay,
+      deposits: loan.deposits.filter((d) => d.effectiveDate <= handDay),
+      changes: loan.changes.filter((c) => c.effectiveDate <= handDay),
+    });
+    return tp.evaluateServicingLoan({
+      ...loan, snapshotDate: snapDay, opening: first.closingSnapshot,
+      deposits: loan.deposits.filter((d) => d.effectiveDate > handDay && d.effectiveDate <= snapDay),
+      changes: loan.changes.filter((c) => c.effectiveDate > handDay && c.effectiveDate <= snapDay),
+      certify: true,
+    });
+  };
+  const dsi378 = hand378(
+    make378('DAILY_SIMPLE_INTEREST', 'WAIVED', [
+      { id: 'P1', effectiveDate: '2026-02-01', amountCents: 88_849 },
+      { id: 'P2', effectiveDate: '2026-03-01', amountCents: 88_849 },
+      { id: 'P3', effectiveDate: '2026-04-04', amountCents: 88_849 },
+      { id: 'P4', effectiveDate: '2026-04-19', amountCents: 88_849 },
+    ]),
+    '2026-04-10', '2026-05-15',
+  );
+  assert.equal(dsi378.summary.payoffQuoteCents, 682_749);
+  assert.ok(dsi378.warnings.some((w) => w.code === 'SKIP_ALREADY_PAID'));
+  assert.equal(dsi378.certificate.status, 'CERTIFIED');
+  const mob378 = hand378(
+    make378('MONTHLY_ON_BALANCE', 'WAIVED', [
+      { id: 'P1', effectiveDate: '2026-02-01', amountCents: 88_849 },
+      { id: 'P2', effectiveDate: '2026-03-01', amountCents: 88_849 },
+      { id: 'P3', effectiveDate: '2026-04-01', amountCents: 88_849 },
+      { id: 'P4', effectiveDate: '2026-04-19', amountCents: 50_000 },
+    ], { partialMonths: 'BY_DAYS' }),
+    '2026-04-24', '2026-05-10',
+  );
+  assert.equal(mob378.summary.payoffQuoteCents, 713_213);
+  assert.equal(mob378.summary.totalPastDueCents, 0);
+  assert.equal(mob378.certificate.status, 'CERTIFIED');
+});

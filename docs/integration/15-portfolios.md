@@ -56,6 +56,7 @@ A loan with a mistake does not stop the others, and it is in no total. **Always 
 | Option | What it does | Use it when | If you leave it out |
 |---|---|---|---|
 | `include` | The sections every report gets (page 13). A loan with its own `include` keeps that. | Nearly always with many loans: a short report is much smaller and faster to pass on. | All sections |
+| `certify` | Certifies every succeeded loan over its full unfiltered report and attaches `report.certificate` (page 14). | You want batch certification in a single portfolio pass. | `false` (`certificate` is omitted) |
 
 <!-- report: ServicingPortfolioReport, ServicingPortfolioTotals, ServicingPortfolioItem/*, ServicingPortfolioItem/OK, ServicingPortfolioItem/ERROR -->
 | Field | What it is and when to use it |

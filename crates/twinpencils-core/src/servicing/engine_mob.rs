@@ -200,17 +200,7 @@ pub(super) fn run_mob_engine(
             .as_ref()
             .filter(|po| po.op.payments_left > 0)
             .map(|po| {
-                po.op.open_billed_principal_cents.unwrap_or_else(|| {
-                    po.op
-                        .unpaid_bills
-                        .iter()
-                        .map(|ub| {
-                            ub.remaining_principal_cents.unwrap_or_else(|| {
-                                (ub.remaining_cents - ub.remaining_interest_cents.unwrap_or(0)).max(0)
-                            })
-                        })
-                        .fold(0i64, i64::saturating_add)
-                })
+                po.op.open_billed_principal_cents.unwrap_or_else(|| po.op.unpaid_bills_principal())
             })
             .unwrap_or(0)
             .min(dsi_principal)
@@ -259,10 +249,27 @@ pub(super) fn run_mob_engine(
         }
     };
 
-    // #361: The bills that are open on `d` are withdrawn by an agreement (`RE_AGE`): their principal earns interest again from `d` on.
-    let release_mob_open_billed = |d: Ymd, open_billed: &mut i64, prin: i64, mod_hist: &mut Vec<(Ymd, i64, bool)>| {
-        let before = std::mem::take(open_billed);
-        push_mob_basis_delta(mod_hist, d, prin, prin, before, 0, true, None, 0);
+    // #361, #376: The bills that are open on `d` are withdrawn by an agreement (`RE_AGE`): their principal earns interest again from `d` on.
+    // A bill due after `d` that was paid in part already stays, and the open rest of it is still billed.
+    let release_mob_open_billed = |d: Ymd,
+                                   open_billed: &mut i64,
+                                   prin: i64,
+                                   next_bi: usize,
+                                   b_list: &[ServicingBill],
+                                   bd_list: &[(Ymd, Ymd)],
+                                   mod_hist: &mut Vec<(Ymd, i64, bool)>| {
+        let later = b_list
+            .iter()
+            .zip(bd_list)
+            .take(next_bi)
+            .filter(|(_, &(_, due))| due > d)
+            .map(|(b, _)| {
+                (b.remaining_due_cents - (b.scheduled_fees_cents - b.paid_fees_cents).max(0)).max(0)
+            })
+            .fold(0i64, i64::saturating_add);
+        let before = *open_billed;
+        *open_billed = before.min(later);
+        push_mob_basis_delta(mod_hist, d, prin, prin, before, *open_billed, true, None, 0);
     };
 
     let apply_mob_int_adjs_up_to = |mob_open_billed_prin: &mut i64, up_to: Ymd,
@@ -755,7 +762,7 @@ pub(super) fn run_mob_engine(
     // adjust unpaid interest by the difference once that rate change is effective (<= snapshot).
     if mob_period_by_days {
         for c in &mut opening_charged_ahead {
-            if rate_overrides_snap.iter().any(|&(rd, _)| rd > c.from && rd < c.due) {
+            if c.interest > 0 && rate_overrides_snap.iter().any(|&(rd, _)| rd > c.from && rd < c.due) {
                 let new_int = compute_mob_partial_stub(
                     mob_sm_pair,
                     sched,
@@ -1703,7 +1710,7 @@ pub(super) fn run_mob_engine(
                     next_bill_carried_after, at_end_carried_after,
                     period_anchor_days, is_io_bill, warnings, post_last_bill_anchor, active_sm_pair,
                 )?;
-                release_mob_open_billed(re_eff, &mut mob_open_billed_prin, dsi_principal, mob_bal_mod_history);
+                release_mob_open_billed(re_eff, &mut mob_open_billed_prin, dsi_principal, mob_next_bill_idx, bills, bill_dates, mob_bal_mod_history);
             }
             sched.apply_re_age_up_to(
                 d, &mut re_age_idx, bills, bill_dates, deferred_carried_after,
@@ -2194,7 +2201,9 @@ pub(super) fn run_mob_engine(
             });
             let nsc_rf = sched.non_slice_credits_for(&bills);
             sync_bill_payment_slices_to_totals(&mut bills, &mut deposit_traces, &nsc_rf);
-            split_bill_lines_like_payments(&mut bills, &mut deposit_traces, Some(input));
+            let charged_early: Vec<(usize, Ymd, i64)> =
+                mob_early_assessed.iter().map(|e| (e.0, e.10.paid_on, e.10.interest)).collect();
+            split_bill_lines_like_payments(&mut bills, &mut deposit_traces, Some(input), &charged_early);
             let due_rem_before_rf: i64 = bills
                 .iter()
                 .zip(bill_dates.iter())
@@ -2478,7 +2487,7 @@ pub(super) fn run_mob_engine(
                 &mut next_bill_carried_after, &mut at_end_carried_after,
                 &mut period_anchor_days, &mut is_io_bill, &mut warnings, post_last_bill_anchor, active_sm_pair,
             )?;
-            release_mob_open_billed(re_eff, &mut mob_open_billed_prin, dsi_principal, &mut mob_bal_mod_history);
+            release_mob_open_billed(re_eff, &mut mob_open_billed_prin, dsi_principal, mob_next_bill_idx, &bills, &bill_dates, &mut mob_bal_mod_history);
         }
         sched.apply_re_age_up_to(
             *eff, &mut re_age_idx, &mut bills, &mut bill_dates, &mut deferred_carried_after,
@@ -3627,7 +3636,9 @@ pub(super) fn run_mob_engine(
         });
         let nsc_rf = sched.non_slice_credits_for(&bills);
         sync_bill_payment_slices_to_totals(&mut bills, &mut deposit_traces, &nsc_rf);
-        split_bill_lines_like_payments(&mut bills, &mut deposit_traces, Some(input));
+        let charged_early: Vec<(usize, Ymd, i64)> =
+            mob_early_assessed.iter().map(|e| (e.0, e.10.paid_on, e.10.interest)).collect();
+        split_bill_lines_like_payments(&mut bills, &mut deposit_traces, Some(input), &charged_early);
         let due_rem_before_rf: i64 = bills
             .iter()
             .zip(bill_dates.iter())
@@ -4252,6 +4263,7 @@ pub(super) fn run_mob_engine(
     run.mob_closing_split_wps = mob_closing_split_wps;
     run.mob_closing_split_deltas = mob_closing_split_deltas;
     run.mob_closing_charged_ahead = mob_closing_charged_ahead;
+    run.mob_closing_charged_early = mob_early_assessed.iter().map(|e| (e.0, e.10.interest)).collect();
     run.dsi_closing_unpaid_interest = dsi_closing_unpaid_interest;
     run.dsi_neg_int_adj_credits = dsi_neg_int_adj_credits;
     run.dsi_closing_carry = dsi_closing_carry;

@@ -154,8 +154,8 @@ They are in `closingSnapshot` so that not a cent changes when a loan is handed o
 | Field | What it holds |
 |---|---|
 | `accrualCarryExactNum`, `accrualCarryExactDen`, `accrualCarryBookedCents` | Daily interest before rounding, as a fraction, and the cents already booked for it. |
-| `currentPeriodUnpaidInterestCents` | Daily interest: the part of `unpaidInterestCents` since the last due date. |
-| `currentPeriodPaidInterestCents` | Daily interest: the interest since the last due date that payments have already paid. If the open month is skipped later (`SKIP` with `WAIVED` or `AT_END`, page 9), it goes on principal. |
+| `currentPeriodUnpaidInterestCents` | Daily interest: the part of `unpaidInterestCents` since the last due date. `MONTHLY_ON_BALANCE`: the part of it that a payment ahead of the due date was charged for the open month and didn't pay. |
+| `currentPeriodPaidInterestCents` | Daily interest: the interest since the last due date that payments have already paid. `MONTHLY_ON_BALANCE`: the interest of the open month that a payment ahead of the due date paid. If the open month is skipped later (`SKIP` with `WAIVED` or `AT_END`, page 9), it goes on principal. |
 | `currentPeriodStart`, `currentPeriodAnchorDay`, `currentPeriodClamp31st` | Where the open billing period began, its due day, and how a 31st counts in it. |
 | `currentPeriodSplitDate`, `currentPeriodPreSplitInterestCents`, `currentPeriodPreSplitWholeShareInterestCents`, `currentPeriodStubPrincipalCents`, `currentPeriodSplitDeltas` | A change of the balance inside the open period: its day, the interest before it, the balance after it. `currentPeriodSplitDeltas` is new in 0.26.0. |
 | `currentPeriodScheduledInterestCents`, `currentPeriodAnnualRatePct`, `currentPeriodPaymentFrequency`, `currentPeriodForcedByDays` | What a rate change or a new agreement inside the open period made of its interest, rate and length. |

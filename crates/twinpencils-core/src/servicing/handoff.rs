@@ -541,7 +541,7 @@ pub(super) fn build_closing_handoff(
         .any(|&(a, b)| a <= ctx.snapshot && ctx.snapshot < b);
     let taken_over_in = |ps: Ymd| ctx.opening_parsed.as_ref().filter(|po| ps < po.as_of && !open_month_waived);
     let mut closing_current_period_paid_interest_cents = None;
-    let closing_current_period_unpaid_interest_cents = first_future_bill_idx
+    let mut closing_current_period_unpaid_interest_cents = first_future_bill_idx
         .filter(|_| ctx.input.billing_model == BillingModel::DailySimpleInterest && !cls.is_paid_in_full)
         .and_then(|fi| Ymd::parse(&state.bills[fi].period_start))
         .filter(|&ps| ps < ctx.snapshot)
@@ -613,6 +613,37 @@ pub(super) fn build_closing_handoff(
             }
         })
         .filter(|&own| own > 0);
+    // `MONTHLY_ON_BALANCE` (#378): a payment ahead of the due date was charged the interest of the whole month.
+    // It pays the oldest interest first, so what is unpaid belongs to this month. Exclude `open_month_waits`
+    // so already-deferred AT_END interest is not mislabeled as paid interest across double hand-overs.
+    if ctx.input.billing_model == BillingModel::MonthlyOnBalance
+        && !cls.is_paid_in_full
+        && !open_month_waived
+        && !open_month_waits
+    {
+        if let Some((fi, ps)) =
+            first_future_bill_idx.and_then(|fi| Some((fi, Ymd::parse(&state.bills[fi].period_start)?)))
+        {
+            let charged_then = taken_over_in(ps).map_or(0, |po| {
+                po.op
+                    .current_period_paid_interest_cents
+                    .unwrap_or(0)
+                    .max(0)
+                    .saturating_add(po.op.current_period_unpaid_interest_cents.unwrap_or(0).max(0))
+            });
+            let charged = mob
+                .mob_closing_charged_early
+                .iter()
+                .filter(|early| early.0 == fi)
+                .map(|early| early.1.max(0))
+                .fold(charged_then, i64::saturating_add);
+            let unpaid = charged.min(mob.mob_closing_billed_unpaid_interest.max(0));
+            closing_current_period_paid_interest_cents =
+                Some(charged.saturating_sub(unpaid)).filter(|&paid| paid > 0);
+            closing_current_period_unpaid_interest_cents =
+                Some(unpaid).filter(|&unpaid| unpaid > 0);
+        }
+    }
     let closing_current_period_scheduled_interest_cents =
         if ctx.input.billing_model == BillingModel::Amortized && !cls.is_paid_in_full {
             first_future_bill_idx.and_then(|fi| {

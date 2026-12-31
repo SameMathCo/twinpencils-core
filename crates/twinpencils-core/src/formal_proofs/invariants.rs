@@ -729,11 +729,58 @@ pub fn verify_servicing_report_invariants(
     // opening unpaid interest, post-near-payoff residual settlement, unused-day/unearned interest credits,
     // dated-fee bill-gap credits (#48), or AMORTIZED added-interest bill-gap credits (#167).
     if bill_conservation_ok && total_slice_gap > 0 {
-        // A bill the regular amount paid in full before it opened gets its own fee later, on top of what it asked.
+        // A bill that asks nothing any more gets its own fee on top: the regular amount paid it before it opened,
+        // or a known re-age / MODIFY(pastDueBills: CLEAR) dropped it (#374, #375).
+        let as_known_drop = input
+            .as_known_on_date
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .and_then(Ymd::parse);
+        let dropped_on = |due: &str| {
+            input
+                .changes
+                .iter()
+                .filter(|c| {
+                    let known = match (
+                        as_known_drop,
+                        c.entered_date().as_deref().filter(|s| !s.trim().is_empty()),
+                    ) {
+                        (Some(ak), Some(s)) => Ymd::parse(s).is_none_or(|d| d <= ak),
+                        _ => true,
+                    };
+                    known
+                        && matches!(
+                            c,
+                            ServicingChange::ReAge { .. }
+                                | ServicingChange::Modify {
+                                    past_due_bills: crate::servicing::ModifyPastDueBillsRule::Clear,
+                                    ..
+                                }
+                        )
+                        && c.effective_date() >= due
+                        && c.effective_date() <= input.snapshot_date.as_str()
+                })
+                .map(|c| c.effective_date())
+                .min()
+        };
         let early_bill_fees: i64 = report
             .bills
             .iter()
-            .map(|b| b.total_paid_cents.saturating_sub(b.total_due_cents).clamp(0, b.paid_fees_cents.max(0)))
+            .map(|b| {
+                let own_fees = b.paid_fees_cents.max(0);
+                let on_top = b
+                    .total_paid_cents
+                    .saturating_sub(b.total_due_cents)
+                    .clamp(0, own_fees);
+                let after_drop: i64 = dropped_on(&b.due_date).map_or(0, |day| {
+                    b.payments
+                        .iter()
+                        .filter(|p| p.effective_date.as_str() >= day)
+                        .map(|p| p.allocated_fees_cents)
+                        .fold(0i64, i64::saturating_add)
+                });
+                on_top.max(after_drop.clamp(0, own_fees))
+            })
             .fold(0i64, i64::saturating_add);
         let dated_fee_gap_cap = if input.fees_count_toward_delinquency {
             0
@@ -2149,6 +2196,20 @@ pub fn verify_servicing_report_invariants(
             }
         }
     }
+    if cash_ok {
+        let (rf_ok, rf_detail) = verify_partial_refund_split_conservation(input, report);
+        if !rf_ok {
+            cash_ok = false;
+            cash_detail = rf_detail;
+        }
+    }
+    if cash_ok {
+        let (me_ok, me_detail) = verify_month_end_rollforward_conservation(input, report);
+        if !me_ok {
+            cash_ok = false;
+            cash_detail = me_detail;
+        }
+    }
     invariants.push(FormalInvariantCheck {
         id: "INV_CASH_CONSERVATION".into(),
         law: "allocated_fees + allocated_interest + allocated_principal + unallocated_excess == net_cash".into(),
@@ -2814,6 +2875,21 @@ pub fn verify_servicing_report_invariants(
             && input.billing_model == BillingModel::Amortized
             && input.allocation_strategy != crate::servicing::AllocationStrategy::CustomOrder
             && !prin_sum_ok;
+        if sched_ok && open_bills_close_ok {
+            let (rc_ok, rc_detail) = verify_recalc_day_payment_monotonicity(input, report);
+            if !rc_ok {
+                open_bills_close_ok = false;
+                open_bills_detail = rc_detail;
+            }
+        }
+        if sched_ok && open_bills_close_ok {
+            let (ho_ok, ho_detail) =
+                verify_handoff_snapshot_equivalence(input, report, opening_post_maturity);
+            if !ho_ok {
+                open_bills_close_ok = false;
+                open_bills_detail = ho_detail;
+            }
+        }
         if over_prin_on_clean
             || exact_amort_clean_fail
             || !(prin_sum_ok || open_bills_replay_ran)

@@ -344,7 +344,13 @@ const servIn = {
   deposits: [{ id: 'D1', effectiveDate: '2025-02-01', amountCents: 88_849 }],
 };
 const servOut = core.evaluateServicingLoan(servIn);
+assert.equal('certificate' in servOut, false, 'evaluateServicingLoan omits certificate when certify is false');
 assertObjectMatchesFields(servOut, ifaces.ServicingEvaluationReport.fields, 'evaluateServicingLoan');
+const servCertified = core.evaluateServicingLoan({ ...servIn, certify: true });
+assertObjectMatchesFields(servCertified, ifaces.ServicingEvaluationReport.fields, 'evaluateServicingLoan(certify:true)');
+assertObjectMatchesFields(servCertified.certificate, ifaces.ProofCertificateV1.fields, 'evaluateServicingLoan.certificate');
+assert.equal(servCertified.certificate.status, 'CERTIFIED');
+assert.equal(servCertified.certificate.invariants.length, 7);
 assertObjectMatchesFields(servOut.highlights, ifaces.ServicingHighlights.fields, 'evaluateServicingLoan.highlights');
 assertObjectMatchesFields(servOut.summary, ifaces.ServicingSummary.fields, 'evaluateServicingLoan.summary');
 assertObjectMatchesFields(servOut.tila, ifaces.TilaDisclosure.fields, 'evaluateServicingLoan.tila');

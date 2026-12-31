@@ -1,4 +1,7 @@
-use super::engine::{evaluate_servicing_loan, evaluate_servicing_loan_inner, evaluate_servicing_loan_with_opts};
+use super::engine::{
+    evaluate_servicing_loan, evaluate_servicing_loan_inner, evaluate_servicing_loan_uncertified,
+    evaluate_servicing_loan_with_opts,
+};
 use super::helpers::*;
 use super::types::*;
 use crate::calendar::{days_between_convention, DayCountConvention};
@@ -87,6 +90,7 @@ pub fn evaluate_servicing_portfolio_with_options(
     let mut failed = 0usize;
     let mut totals = ServicingPortfolioTotals::default();
     let batch_include = options.and_then(|o| o.include.as_ref());
+    let batch_certify = options.is_some_and(|o| o.certify);
     let mut seen_ids = std::collections::HashSet::with_capacity(inputs.len());
     for inp in inputs {
         if !inp.id.is_empty() && !seen_ids.insert(inp.id.clone()) {
@@ -98,14 +102,19 @@ pub fn evaluate_servicing_portfolio_with_options(
             continue;
         }
         let mut owned;
-        let target: &ServicingLoanInput = if let Some(inc) = batch_include {
-            if inp.include.is_none() {
-                owned = inp.clone();
-                owned.include = Some(inc.clone());
-                &owned
-            } else {
-                inp
+        let need_inc = batch_include.is_some() && inp.include.is_none();
+        let need_cert = batch_certify && !inp.certify;
+        let target: &ServicingLoanInput = if need_inc || need_cert {
+            owned = inp.clone();
+            if need_inc {
+                if let Some(inc) = batch_include {
+                    owned.include = Some(inc.clone());
+                }
             }
+            if need_cert {
+                owned.certify = true;
+            }
+            &owned
         } else {
             inp
         };
@@ -165,6 +174,7 @@ pub fn evaluate_servicing_portfolio_values(
     let mut failed = 0usize;
     let mut totals = ServicingPortfolioTotals::default();
     let batch_include = options.and_then(|o| o.include.as_ref());
+    let batch_certify = options.is_some_and(|o| o.certify);
 
     let mut seen_ids = std::collections::HashSet::with_capacity(values.len());
     for (idx, val) in values.iter().enumerate() {
@@ -188,6 +198,9 @@ pub fn evaluate_servicing_portfolio_values(
                     if let Some(inc) = batch_include {
                         inp.include = Some(inc.clone());
                     }
+                }
+                if batch_certify {
+                    inp.certify = true;
                 }
                 match evaluate_servicing_loan(&inp) {
                     Ok(rep) => {
@@ -454,8 +467,8 @@ pub fn compare_interest_methods(
         .clone()
         .unwrap_or_else(|| format!("{:?}/{:?}", loan_b.billing_model, loan_b.convention));
 
-    let rep_a_pre = evaluate_servicing_loan(&loan_a)?;
-    let rep_b_pre = evaluate_servicing_loan(&loan_b)?;
+    let rep_a_pre = evaluate_servicing_loan_uncertified(&loan_a)?;
+    let rep_b_pre = evaluate_servicing_loan_uncertified(&loan_b)?;
 
     let (rep_a, rep_b, payoff_summary) = if let Some(ref close_on) = input.close_on {
         let quote_a = rep_a_pre.summary.payoff_quote_cents;
@@ -476,8 +489,8 @@ pub fn compare_interest_methods(
                 ..Default::default()
             });
         }
-        let closed_a = evaluate_servicing_loan(&loan_a)?;
-        let closed_b = evaluate_servicing_loan(&loan_b)?;
+        let closed_a = evaluate_servicing_loan_uncertified(&loan_a)?;
+        let closed_b = evaluate_servicing_loan_uncertified(&loan_b)?;
         let a_po_int = closed_a
             .deposit_traces
             .iter()
@@ -852,12 +865,76 @@ pub(super) fn eval_month_end_snapshot_state(
             continue;
         }
         if gives_up_rest {
+            let mut exec_day = ed;
+            if matches!(ch, ServicingChange::Forgive { forgive_remaining: true, .. }) {
+                // ADR 0001 / #171: `forgiveRemaining: true` is deferred past forward refunds of
+                // deposits dated on or before `ed`.
+                for dep in &loan.deposits {
+                    if !dep.active || !event_known_on(&dep.entered_date, Some(known_on))? {
+                        continue;
+                    }
+                    let Some(dep_d) = Ymd::parse(&dep.effective_date) else {
+                        continue;
+                    };
+                    if dep_d > ed {
+                        continue;
+                    }
+                    let returned_by_ed = dep.returned_date.as_deref().is_some_and(|rs| {
+                        event_known_on(&dep.return_entered_date, Some(known_on)).unwrap_or(false)
+                            && Ymd::parse(rs).is_some_and(|rd| rd <= ed)
+                    });
+                    if returned_by_ed {
+                        continue;
+                    }
+                    for rf in &dep.refunds {
+                        if rf.mode == RefundMode::BackdatedReversal
+                            || !event_known_on(&rf.entered_date, Some(known_on))?
+                        {
+                            continue;
+                        }
+                        if let Some(rd) = Ymd::parse(&rf.effective_date) {
+                            if rd > ed && rd <= snap && rd > exec_day {
+                                exec_day = rd;
+                            }
+                        }
+                    }
+                }
+            }
             let mut without = loan.clone();
-            without.changes.remove(idx);
-            let (owed_p, owed_i) = eval_month_end_balances(&without, ed, known_on, effective_start)?;
+            let mut keep = Vec::with_capacity(without.changes.len());
+            for (i, c) in without.changes.into_iter().enumerate() {
+                let c_ed = Ymd::parse(c.effective_date());
+                // Remove this change, any later same-day change (so a later same-day MODIFY(ADD_TO_PRINCIPAL)
+                // doesn't swallow unpaid interest before MODIFY(FORGIVE) runs), and any deferred
+                // forgiveRemaining in ed..=exec_day.
+                let drop_same_day_later = i > idx && c_ed == Some(ed);
+                let drop_deferred_forgive = matches!(
+                    c,
+                    ServicingChange::Forgive { forgive_remaining: true, .. }
+                ) && c_ed.is_some_and(|d| d >= ed && d <= exec_day);
+                if i == idx || drop_same_day_later || drop_deferred_forgive {
+                    continue;
+                }
+                keep.push(c);
+            }
+            without.changes = keep;
+            let (owed_p, owed_i) = eval_month_end_balances(&without, exec_day, known_on, effective_start)?;
             if matches!(ch, ServicingChange::Forgive { .. }) {
+                let adj_i = if exec_day > ed {
+                    let budget = s
+                        .total_forgiven_cents
+                        .saturating_sub(rest_p)
+                        .saturating_sub(rest_i)
+                        .saturating_sub(forg_p)
+                        .saturating_sub(forg_i)
+                        .saturating_sub(owed_p)
+                        .max(0);
+                    owed_i.min(budget)
+                } else {
+                    owed_i
+                };
                 rest_p = checked_add_i64(rest_p, owed_p, "monthEndForgivePrin")?;
-                rest_i = checked_add_i64(rest_i, owed_i, "monthEndForgiveInt")?;
+                rest_i = checked_add_i64(rest_i, adj_i, "monthEndForgiveInt")?;
             } else {
                 rest_i = checked_add_i64(rest_i, owed_i.max(0), "monthEndForgiveInt")?;
             }
@@ -865,6 +942,34 @@ pub(super) fn eval_month_end_snapshot_state(
             forg_p = checked_add_i64(forg_p, *principal_cents, "monthEndForgivePrin")?;
             forg_i = checked_add_i64(forg_i, *interest_cents, "monthEndForgiveInt")?;
         }
+    }
+    let sole_modify_forgive = loan
+        .changes
+        .iter()
+        .filter(|c| {
+            let known = Ymd::parse(c.effective_date()).is_some_and(|d| d <= snap)
+                && event_known_on(c.entered_date(), Some(known_on)).unwrap_or(false);
+            known
+                && matches!(
+                    c,
+                    ServicingChange::Forgive { .. }
+                        | ServicingChange::Modify {
+                            unpaid_interest: ModifyUnpaidInterestRule::Forgive,
+                            ..
+                        }
+                )
+        })
+        .count()
+        == 1;
+    if sole_modify_forgive
+        && forg_p == 0
+        && forg_i == 0
+        && rest_p == 0
+        && rest_i < s.total_forgiven_cents
+    {
+        // AMORTIZED: a mid-month payment sitting in `unearnedInterestPaidCents` can make `without`
+        // show `owed_i <= 0` even though the lone `MODIFY(FORGIVE)` forgave `total_forgiven_cents`.
+        rest_i = s.total_forgiven_cents;
     }
     let named = s.total_forgiven_cents.saturating_sub(rest_p).saturating_sub(rest_i).max(0);
     let total_forg_input = forg_p.saturating_add(forg_i);

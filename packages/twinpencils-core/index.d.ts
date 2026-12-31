@@ -3753,6 +3753,8 @@ export interface ServicingLoanInput {
   amountsAsked?: ServicingAmountAsked[];
   /** Optional subset of report sections to compute & return (#90). */
   include?: ServicingReportSection[];
+  /** When true, runs runtime invariant certification over the full unfiltered report and attaches `report.certificate`. */
+  certify?: boolean;
 }
 
 export interface TilaPaymentRow {
@@ -4135,6 +4137,8 @@ export interface ServicingEvaluationReport {
   modifications: ServicingModificationRecord[];
   /** Checked `amountsAsked` rows when supplied or explicitly requested via `include: ['AMOUNTS_ASKED']` (#154). */
   amountsAsked?: ServicingAmountAskedCheck[];
+  /** Runtime invariant certificate attached when `input.certify` (or batch `options.certify`) is `true`. */
+  certificate?: ProofCertificateV1;
 }
 
 export interface PayoffScheduleDay {
@@ -4206,6 +4210,8 @@ export interface ServicingPortfolioOptions {
    * Guide: 15-portfolios
    */
   include?: ServicingReportSection[];
+  /** When true, certifies every succeeded loan and attaches `report.certificate`. */
+  certify?: boolean;
 }
 
 export interface ServicingPortfolioReport {
@@ -4237,15 +4243,15 @@ export interface FormalInvariantCheck {
 }
 
 export interface ProofEngineCapability {
-  /** One kind of proof: its name, its kind, on what it runs, and what it covers. Guide: 14-verify */
+  /** Name, tier, platform target, and scope of the verifier. Guide: 14-verify */
   engine: string;
-  /** One kind of proof: its name, its kind, on what it runs, and what it covers. Guide: 14-verify */
+  /** Name, tier, platform target, and scope of the verifier. Guide: 14-verify */
   tier: string;
-  /** `'ACTIVE'` for the check that runs in this call. The others are run by hand and say so here. Guide: 14-verify */
+  /** `'ACTIVE'` for the pure-Rust runtime invariant verifier executed inside this call. Guide: 14-verify */
   status: string;
-  /** One kind of proof: its name, its kind, on what it runs, and what it covers. Guide: 14-verify */
+  /** Name, tier, platform target, and scope of the verifier. Guide: 14-verify */
   target: string;
-  /** One kind of proof: its name, its kind, on what it runs, and what it covers. Guide: 14-verify */
+  /** Name, tier, platform target, and scope of the verifier. Guide: 14-verify */
   notes: string;
 }
 
@@ -4272,7 +4278,7 @@ export interface ProofCertificateV1 {
   coreVersion: string;
   /** The seven checks. Guide: 14-verify */
   invariants: FormalInvariantCheck[];
-  /** Which kinds of proof exist for the library: this check on every call, and proofs that people run by hand. Guide: 14-verify */
+  /** The active runtime invariant verifier that checks the report on every certification call. Guide: 14-verify */
   engines: ProofEngineCapability[];
 }
 

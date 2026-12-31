@@ -1,4 +1,4 @@
-"""Public Python API wrapping all 43 TwinPencils Core v0.29.0 functions."""
+"""Public Python API wrapping all 43 TwinPencils Core v0.30.0 functions."""
 
 from __future__ import annotations
 

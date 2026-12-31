@@ -589,6 +589,7 @@ fn issue_145_small_items_and_documented_contracts() {
         &[l11],
         Some(&ServicingPortfolioOptions {
             include: Some(vec![ServicingReportSection::Summary]),
+            certify: false,
         }),
     );
     let port_json = serde_json::to_value(&port).unwrap();

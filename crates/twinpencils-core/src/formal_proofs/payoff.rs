@@ -49,7 +49,20 @@ fn open_bill_without_later_rates(
     if !cut && today.rate_overrides.len() == input.rate_overrides.len() && today.changes.len() == input.changes.len() {
         return None;
     }
-    crate::servicing::evaluate_servicing_loan(&today).ok()?.bills.into_iter().nth(idx)
+    today.certify = false;
+    crate::servicing::evaluate_servicing_loan_uncertified(&today).ok()?.bills.into_iter().nth(idx)
+}
+
+/// Was bill `idx` the last one on its due date? `later` are the agreements made after that day that the next bill carries:
+/// they added it, or they only changed what it asks (#375).
+fn was_last_bill(input: &ServicingLoanInput, due: Ymd, idx: usize, later: &[String]) -> bool {
+    let mut then = input.clone();
+    then.snapshot_date = due.to_iso();
+    then.include = None;
+    then.certify = false;
+    then.amounts_asked.clear();
+    then.changes.retain(|c| !later.iter().any(|id| id == c.id()));
+    crate::servicing::evaluate_servicing_loan_uncertified(&then).is_ok_and(|r| r.bills.len() <= idx + 1)
 }
 
 pub(super) fn verify_payoff_invariant(
@@ -2018,14 +2031,14 @@ pub(super) fn verify_payoff_invariant(
                             Some(nb) => {
                                 !nb.change_ids.is_empty()
                                     && nb.change_ids.iter().all(|cid| {
-                                        parsed_changes.iter().any(|&(eff_d, _, ch)| match ch {
-                                            ServicingChange::ReAge { id, .. } => id == cid && eff_d >= due_d,
-                                            ServicingChange::Term { id, .. }
-                                            | ServicingChange::Modify { id, .. }
-                                            | ServicingChange::Frequency { id, .. } => id == cid && eff_d > due_d,
-                                            _ => false,
+                                        parsed_changes.iter().any(|&(eff_d, _, ch)| {
+                                            ch.id() == cid
+                                                && (eff_d > due_d
+                                                    || (eff_d == due_d
+                                                        && matches!(ch, ServicingChange::ReAge { .. })))
                                         })
                                     })
+                                    && was_last_bill(input, due_d, bi, &nb.change_ids)
                             }
                         };
                         if !is_skip && !is_io_bi && !next_added_later {
@@ -2267,8 +2280,16 @@ pub(super) fn verify_payoff_invariant(
                                 ) {
                                     return (false, e);
                                 }
-                                let open_then = mob_ob_cell.replace(0);
-                                push_ob_delta(&mut mod_hist, re_d, prin, prin, open_then, 0, true);
+                                // A bill due after that day that was paid in part already stays (#376).
+                                let later = without_fees(&bill_rem, &fee_rem)
+                                    .iter()
+                                    .zip(bill_due_dates.iter())
+                                    .take(next_bi)
+                                    .filter(|(_, &dy)| dy > re_d)
+                                    .fold(0i64, |a, (&left, _)| a.saturating_add(left.max(0)));
+                                let open_then = mob_ob_cell.get();
+                                mob_ob_cell.set(open_then.min(later));
+                                push_ob_delta(&mut mod_hist, re_d, prin, prin, open_then, mob_ob_cell.get(), true);
                             }
                             for (br, &dy) in bill_rem.iter_mut().zip(bill_due_dates.iter()) {
                                 if dy <= re_d {
@@ -2278,6 +2299,8 @@ pub(super) fn verify_payoff_invariant(
                         }
                     };
                 }
+                // The payments of one day: what was open on the bills before them, the fees that left a gap no bill has got yet, and their cash.
+                let mut mob_gap_day: Option<(Ymd, Vec<i64>, i64, i64)> = None;
                 for t in &report.deposit_traces {
                     if !t.active || !t.applied_as_of_snapshot || t.held_until_due_date.is_some() || t.net_applied_cents == 0 {
                         continue;
@@ -2798,7 +2821,8 @@ pub(super) fn verify_payoff_invariant(
                             fee_rem[pos] = (fee_rem[pos] - ba.allocated_fees_cents).max(0);
                         }
                     }
-                    // A late fee taken out of a payment does not leave the bill open (#66, #122, #123).
+                    // A late fee taken out of a payment does not leave the bill open (#66, #122, #123). The own fee of a bill that was
+                    // paid before it opened counts the same, and payments of one day count as one (#366, #375).
                     let dep_is_fees_only = input
                         .deposits
                         .iter()
@@ -2809,18 +2833,41 @@ pub(super) fn verify_payoff_invariant(
                         .iter()
                         .map(|ba| ba.allocated_fees_cents)
                         .sum();
-                    let mut fee_gap = if input.fees_count_toward_delinquency || dep_is_fees_only {
+                    let early_bill_fees: i64 = t
+                        .bill_allocations
+                        .iter()
+                        .filter_map(|ba| {
+                            let pos = report.bills.iter().position(|b| b.bill_no == ba.bill_no)?;
+                            Some(
+                                ba.total_cents
+                                    .saturating_sub(rem_before[pos].max(0))
+                                    .clamp(0, ba.allocated_fees_cents.max(0)),
+                            )
+                        })
+                        .fold(0i64, i64::saturating_add);
+                    let own_gap = if input.fees_count_toward_delinquency || dep_is_fees_only {
                         0
                     } else {
-                        (t.allocated_fees_cents - per_term_fees).max(0)
+                        (t.allocated_fees_cents - per_term_fees)
+                            .max(0)
+                            .saturating_add(early_bill_fees)
                     };
-                    let past_before: i64 = rem_before
+                    let own_cash = t.net_applied_cents.saturating_add(t.unallocated_excess_cents);
+                    let (day_open, mut fee_gap, day_cash) = match mob_gap_day.take() {
+                        Some((d, open, left, cash)) if d == eff => (
+                            open,
+                            own_gap.saturating_add(left),
+                            own_cash.saturating_add(cash),
+                        ),
+                        _ => (rem_before, own_gap, own_cash),
+                    };
+                    let past_before: i64 = day_open
                         .iter()
                         .zip(bill_due_dates.iter())
                         .filter(|&(_, &d)| d <= eff)
                         .map(|(&r, _)| r.max(0))
                         .sum();
-                    let cash_after_due = t.net_applied_cents + t.unallocated_excess_cents - past_before;
+                    let cash_after_due = day_cash - past_before;
                     for (i, &due) in bill_due_dates.iter().enumerate().take(bill_rem.len()) {
                         if fee_gap <= 0 {
                             break;
@@ -2829,13 +2876,15 @@ pub(super) fn verify_payoff_invariant(
                         if due <= eff {
                             bill_rem[i] -= take;
                             fee_gap -= take;
-                        } else if rem_before[i] > 0 {
-                            if cash_after_due >= rem_before[i] {
+                        } else if day_open[i] > 0 {
+                            if cash_after_due >= day_open[i] {
                                 bill_rem[i] -= take;
+                                fee_gap -= take;
                             }
                             break;
                         }
                     }
+                    mob_gap_day = Some((eff, day_open, fee_gap, day_cash));
                     if mob_reb_eff > 0 {
                         let off_p = mob_reb_eff.min(prin);
                         prin -= off_p;

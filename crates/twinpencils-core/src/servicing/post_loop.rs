@@ -53,6 +53,8 @@ pub(super) struct MobClosingState {
     pub(super) mob_closing_split_wps: Option<SplitPair>,
     pub(super) mob_closing_split_deltas: Vec<ServicingOpeningSplitDelta>,
     pub(super) mob_closing_charged_ahead: Vec<ServicingOpeningPrepaidPeriod>,
+    /// Interest of a month that a payment ahead of its due date was charged: the bill index and the amount (#378).
+    pub(super) mob_closing_charged_early: Vec<(usize, i64)>,
 }
 
 pub(super) struct AmortClosingState {

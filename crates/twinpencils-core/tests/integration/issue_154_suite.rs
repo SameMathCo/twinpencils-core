@@ -318,6 +318,7 @@ fn amounts_asked_include_filter_validation_auto_late_fees_and_portfolio() {
         &[x_rule],
         Some(&ServicingPortfolioOptions {
             include: Some(vec![ServicingReportSection::AmountsAsked]),
+            certify: false,
         }),
     );
     let port_json = serde_json::to_value(port).unwrap();

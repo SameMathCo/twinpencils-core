@@ -63,6 +63,20 @@ test('missed bills moved to the end: the certificate still knows what the emptie
   for (const day of ['2026-02-16', '2026-03-01', '2026-04-02']) assert.deepEqual(refused(loan, day), []);
 });
 
+test('nothing is open, and $600.00 of the May bill are paid ahead on April 19: the agreement of April 21 changes nothing', () => {
+  // April costs 76.11 and is charged with that payment: 7,610.80 + 76.11 - 600.00 = $7,086.91. The rest of the May bill, $288.49,
+  // costs nothing extra when it is late, so on May 6: 7,086.91 + (7,086.91 - 288.49) x 12% x 5 / 360 = $7,098.24
+  const deposits = [['2026-02-01', 88_849], ['2026-03-01', 88_849], ['2026-04-01', 88_849], ['2026-04-19', 60_000]].map(([effectiveDate, amountCents], i) => ({ id: `P${i}`, effectiveDate, amountCents }));
+  for (const [name, more] of Object.entries(PARTIAL)) {
+    const loan = LOAN({ deposits, changes: [RE_AGE('2026-04-21')], ...more });
+    assert.equal(usd(payoff(loan, '2026-05-06')), '7098.24', `partialMonths ${name}`);
+    for (const day of ['2026-04-21', '2026-05-01', '2026-05-31']) {
+      assert.equal(usd(payoff(loan, day)), usd(payoff({ ...loan, changes: [] }, day)), `partialMonths ${name}, ${day}`);
+      assert.deepEqual(refused(loan, day), []);
+    }
+  }
+});
+
 test("control: up to the day before, the agreement changes nothing", () => {
   for (const day of ['2026-04-01', '2026-04-09']) assert.equal(payoff(LOAN(), day), payoff(LOAN({ changes: [] }), day), day);
 });
