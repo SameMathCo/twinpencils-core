@@ -7,13 +7,13 @@ Deterministic Rust financial calculation engine compiling from a single core cra
 - **[Plain-Text Calculation Specification](./docs/CALCULATION_SPEC.md)** — Exact mathematical rules behind every formula (7 day-count conventions, level-payment solvers, split-period rounding, same-day event ordering, DSI rounding, all 3 servicing billing models, `compareInterestMethods`, Reg Z Appendix J APR, verification, and forensics).
 - **[Standards & Published Sources (`docs/STANDARDS.md`)](./docs/STANDARDS.md)** — Source, decision record, published code names (FIX, ISO 15022, ISDA, IEEE 754, ACTUS), and conformance test mapping for every calculation rule (`check-standards.mjs` + `conformance/standards/`).
 - **[Integration Guide (`docs/integration/`)](./docs/integration/README.md):** What every option, change, report field and warning means, when to use it and what happens without it: an index, 23 pages with tested examples and an A to Z list.
-- **[Installing in Each Language](./docs/INTEGRATION_GUIDE.md)** — Copy-pasteable recipes for Rust, JS/TS (Node 20/22/24, Browser, Web Workers), `@samemathco/specs`, and `twinpencils-cli` covering all `v0.28.0` features.
+- **[Installing in Each Language](./docs/INTEGRATION_GUIDE.md)** — Copy-pasteable recipes for Rust, JS/TS (Node 20/22/24, Browser, Web Workers), `@samemathco/specs`, and `twinpencils-cli` covering all `v0.29.0` features.
 - **[AI / LLM Index (`docs/llms.txt`)](./docs/llms.txt)** & **[Full Single-File LLM Reference (`docs/llms-full.txt`)](./docs/llms-full.txt)** — Complete API map, wire contracts, exact enum literals, verified runnable examples, and agent guardrails.
 - **[Architecture (`docs/ARCHITECTURE.md`)](./docs/ARCHITECTURE.md)**, **[QA (`docs/QA.md`)](./docs/QA.md)**, **[Releasing (`docs/RELEASING.md`)](./docs/RELEASING.md)** & **[ADRs (`docs/decisions/`)](./docs/decisions/0000-template.md)** — Engine pipeline map, verification gates, release checklist, and architectural decision records.
 - **[Drop-In Agent Instructions (`docs/LLM_INSTRUCTIONS.md`)](./docs/LLM_INSTRUCTIONS.md)** — Ready for `AGENTS.md`, `CLAUDE.md`, or `.cursor/rules/`.
 - **[Changelog](./CHANGELOG.md)** & **[Roadmap](./ROADMAP.md)** — Release history with before/after numeric tables and scope boundaries.
 
-## Key Capabilities (`v0.28.0`)
+## Key Capabilities (`v0.29.0`)
 
 - **3 Servicing Billing Models (`evaluateServicingLoan`) + Side-by-Side Comparison (`compareInterestMethods`):**
   - `AMORTIZED` (scheduled-interest with payment-date early payoff & near-payoff settlement, real `remainingPrincipalCents` + separate `summary.unearnedInterestPaidCents` on early prepayments, and non-compounding excess-interest carry)
@@ -55,7 +55,6 @@ Use `include` to omit unneeded heavy arrays (`bills`, `accrualLines`, `depositTr
 - `packages/specs/` — zero-dependency npm specifications & conformance package manifest (`package.json`, `README.md`, `llms.txt`) staged from root `contracts/`, `products/`, `reference-data/`, and `conformance/` via `scripts/stage-npm-packages.mjs`
 - `scripts/ci/`, `scripts/release/` & `ci/` — zero-dependency Node 20+ verification scripts, unified single-command release orchestrator (`scripts/release/release-all.mjs`), and isolated CI-only schema/TypeScript check manifests (excluded from published `.crate` and `.tgz` archives)
 - `contracts/`, `products/fixed-installment/v1/`, `reference-data/installments/v1/`, `conformance/` — versioned JSON contracts (`v1` + non-breaking `v2` schemas under `contracts/v2/`), 51 contract conformance vectors, 43 golden servicing loans (`contracts/golden-servicing-17/v1/loans.json` + `contracts/golden-servicing-25/v1/loans.json`), and zero-dependency Node.js conformance comparator
-- `proofs/verus/` — Standalone Verus Z3 reference specification (`loan_invariants.rs`, manual/offline, not compiled against `crates/twinpencils-core` and not run in CI)
 - `docs/` — Plain-text mathematical specification (`CALCULATION_SPEC.md`), published standards & source mapping (`STANDARDS.md`), and AI-readable guidance (`llms.txt`, `llms-full.txt`, `LLM_INSTRUCTIONS.md`, `INTEGRATION_GUIDE.md`)
 
 ## Build & Verify

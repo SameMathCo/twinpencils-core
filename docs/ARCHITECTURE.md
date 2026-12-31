@@ -9,7 +9,7 @@ For people and agents who change the engine. Users of the library need [`INTEGRA
 | File in `crates/twinpencils-core/src` | What it holds |
 |---|---|
 | `servicing/` | A loan over its whole life: `mod.rs` (re-exports), `types.rs`, `helpers.rs`, `rate_timeline.rs`, `late_fees.rs` (cutoffs + contract late-fee eval), `schedule_state.rs` (typed `ScheduleState` & tail/modification methods, 0 `RefCell`/`Cell`), `setup.rs` (`LoanSetup`, `ScheduleStateInit`, `RunState`, `prepare_loan`, deposit queue helpers), `engine.rs` (concise orchestrator & `cancel_loan`), `engine_dsi.rs`, `engine_mob.rs`, `engine_amort.rs` (the 3 model engines, 0 `RefCell`/`Cell`, real `run_*_lifecycle_day` closures), `post_loop.rs` (boundary structs & markdown), `handoff.rs`, `projection.rs` (classify/payoff & forecast/summary), `refunds_and_reopen.rs`, `analytics.rs` |
-| `formal_proofs/` | The certificate (`certifyServicingLoan`) and the Kani harnesses: `mod.rs` (exports, `ProofCertificateV1`, shared helpers), `invariants.rs`, `payoff.rs`, `conservation.rs`, `tila_and_accrual.rs`, `kani_proofs.rs` |
+| `formal_proofs/` | The certificate (`certifyServicingLoan`): `mod.rs` (exports, `ProofCertificateV1`, shared helpers), `invariants.rs`, `payoff.rs`, `conservation.rs`, `tila_and_accrual.rs` |
 | `dsi.rs` | A second, separate daily-interest calculator (`replayDsiLoan`) |
 | `calendar.rs`, `date.rs` | Day counts and dates |
 | `tila.rs` | APR and disclosure |

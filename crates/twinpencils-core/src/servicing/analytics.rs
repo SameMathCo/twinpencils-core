@@ -36,6 +36,7 @@ pub fn generate_payoff_schedule(
             Some((through, &mut fast_days)),
             None,
             None,
+            &[],
         )?;
         if let Some(days) = fast_days {
             return Ok(PayoffScheduleReport {
@@ -777,6 +778,41 @@ pub(super) struct MonthEndSnapshotState {
     fee_waived: i64,
 }
 
+/// Non-recursive O(1) helper returning `(prin_bal, int_bal)` for a single snapshot (#370).
+fn eval_month_end_balances(
+    loan: &ServicingLoanInput,
+    snap: Ymd,
+    known_on: Ymd,
+    effective_start: Ymd,
+) -> Result<(i64, i64), String> {
+    if snap < effective_start {
+        return Ok((0, 0));
+    }
+    let mut cloned = loan.clone();
+    cloned.snapshot_date = snap.to_iso();
+    cloned.as_known_on_date = Some(known_on.to_iso());
+    cloned.include = Some(vec![ServicingReportSection::Summary]);
+    let rep = evaluate_servicing_loan_with_opts(&cloned, true)?;
+    let s = &rep.summary;
+    let prin_bal = checked_add_i64(s.remaining_principal_cents, s.set_aside_cents, "monthEndPrinBal")?;
+    let int_bal = checked_sub_i64(
+        checked_sub_i64(
+            s.accrued_interest_to_snapshot_cents,
+            s.unearned_interest_paid_cents,
+            "monthEndIntBal",
+        )?,
+        if rep.highlights.is_paid_in_full
+            || loan.credit_unused_days_on_payoff == UnusedDaysCredit::SameDay
+        {
+            0
+        } else {
+            s.unused_interest_credit_cents
+        },
+        "monthEndIntBal",
+    )?;
+    Ok((prin_bal, int_bal))
+}
+
 pub(super) fn eval_month_end_snapshot_state(
     loan: &ServicingLoanInput,
     snap: Ymd,
@@ -796,33 +832,50 @@ pub(super) fn eval_month_end_snapshot_state(
     let rep = evaluate_servicing_loan_with_opts(&cloned, true)?;
     let s = &rep.summary;
 
-    // Extract cumulative forgiven principal/interest (bounded by total_forgiven_cents)
+    // Extract cumulative forgiven principal/interest (bounded by total_forgiven_cents).
+    // Given up without an amount in the input (`forgiveRemaining`, `MODIFY` with `unpaidInterest: 'FORGIVE'`):
+    // evaluate O(k) non-recursively on that day without the change (#370).
     let mut forg_p = 0i64;
     let mut forg_i = 0i64;
-    for ch in &loan.changes {
-        if let ServicingChange::Forgive {
-            effective_date,
-            entered_date,
-            principal_cents,
-            interest_cents,
-            ..
-        } = ch
-        {
-            if let Some(ed) = Ymd::parse(effective_date) {
-                if ed <= snap && event_known_on(entered_date, Some(known_on))? {
-                    forg_p = checked_add_i64(forg_p, *principal_cents, "monthEndForgivePrin")?;
-                    forg_i = checked_add_i64(forg_i, *interest_cents, "monthEndForgiveInt")?;
-                }
+    let mut rest_p = 0i64;
+    let mut rest_i = 0i64;
+    for (idx, ch) in loan.changes.iter().enumerate() {
+        let gives_up_rest = match ch {
+            ServicingChange::Forgive { forgive_remaining, .. } => *forgive_remaining,
+            ServicingChange::Modify { unpaid_interest, .. } => *unpaid_interest == ModifyUnpaidInterestRule::Forgive,
+            _ => continue,
+        };
+        let Some(ed) = Ymd::parse(ch.effective_date()) else {
+            continue;
+        };
+        if ed > snap || !event_known_on(ch.entered_date(), Some(known_on))? {
+            continue;
+        }
+        if gives_up_rest {
+            let mut without = loan.clone();
+            without.changes.remove(idx);
+            let (owed_p, owed_i) = eval_month_end_balances(&without, ed, known_on, effective_start)?;
+            if matches!(ch, ServicingChange::Forgive { .. }) {
+                rest_p = checked_add_i64(rest_p, owed_p, "monthEndForgivePrin")?;
+                rest_i = checked_add_i64(rest_i, owed_i, "monthEndForgiveInt")?;
+            } else {
+                rest_i = checked_add_i64(rest_i, owed_i.max(0), "monthEndForgiveInt")?;
             }
+        } else if let ServicingChange::Forgive { principal_cents, interest_cents, .. } = ch {
+            forg_p = checked_add_i64(forg_p, *principal_cents, "monthEndForgivePrin")?;
+            forg_i = checked_add_i64(forg_i, *interest_cents, "monthEndForgiveInt")?;
         }
     }
+    let named = s.total_forgiven_cents.saturating_sub(rest_p).saturating_sub(rest_i).max(0);
     let total_forg_input = forg_p.saturating_add(forg_i);
-    if total_forg_input > s.total_forgiven_cents && total_forg_input > 0 {
-        let cap_p = forg_p.min(s.total_forgiven_cents);
-        let cap_i = (s.total_forgiven_cents - cap_p).max(0);
+    if total_forg_input > named && total_forg_input > 0 {
+        let cap_p = forg_p.min(named);
+        let cap_i = (named - cap_p).max(0);
         forg_p = cap_p;
         forg_i = cap_i;
     }
+    forg_p = checked_add_i64(forg_p, rest_p, "monthEndForgivePrin")?;
+    forg_i = checked_add_i64(forg_i, rest_i, "monthEndForgiveInt")?;
 
     let mut waived_fees = 0i64;
     for f in &rep.fee_ledger {

@@ -23,6 +23,39 @@ pub(crate) fn next_due_date_after(
     }
 }
 
+/// The due date before `due`: `next_due_date_after` in reverse (#373).
+/// Returns `None` if stepping back leaves the supported 4-digit ISO year range `0000..=9999`.
+pub(super) fn due_date_before(
+    due: Ymd,
+    freq: PaymentFrequency,
+    monthly_anchor: u8,
+    sm_pair: [u8; 2],
+) -> Option<Ymd> {
+    let sub_days = |k: i64| -> Option<Ymd> {
+        Ymd::try_from_epoch_days(due.to_epoch_days().checked_sub(k)?)
+            .filter(|&d| d < due && d.year >= 0)
+    };
+    match freq {
+        PaymentFrequency::Monthly => due
+            .try_add_months(-1, Some(monthly_anchor))
+            .filter(|&d| d < due && d.year >= 0),
+        PaymentFrequency::SemiMonthly => (1..=31)
+            .filter_map(sub_days)
+            .find(|&d| {
+                PaymentFrequency::next_semi_monthly_on_pair(d, sm_pair, false) == due
+                    && next_is_on_pair(d, sm_pair)
+            })
+            .or_else(|| sub_days(15)),
+        PaymentFrequency::BiWeekly => sub_days(14),
+        PaymentFrequency::Weekly => sub_days(7),
+    }
+}
+
+fn next_is_on_pair(d: Ymd, sm_pair: [u8; 2]) -> bool {
+    let last = crate::date::days_in_month(d.year, d.month);
+    sm_pair.iter().any(|&day| d.day == day.min(last))
+}
+
 /// Format the two nearest scheduled due dates to `target` for actionable error messages (#102).
 pub(super) fn nearest_due_dates_hint(target: Ymd, due_dates: &[Ymd]) -> String {
     if due_dates.is_empty() {
@@ -156,6 +189,10 @@ pub(crate) fn pct_rule_status_remaining(
             }) {
                 return 0;
             }
+            // #367: What the bill still needed for this rule when the loan was handed over (its cash can be more).
+            let needed = opening
+                .and_then(|op| op.unpaid_bills.iter().find(|ub| ub.due_date == b.due_date))
+                .and_then(|ub| ub.delinquency_remaining_cents);
             let full = b.total_due_cents.max(0);
             let tol_base = bill_pct_rule_base(b, opening);
             let slice_sum = b
@@ -167,7 +204,7 @@ pub(crate) fn pct_rule_status_remaining(
                 .saturating_sub(b.remaining_due_cents.max(0))
                 .saturating_sub(slice_sum)
                 .max(0);
-            let init = full.saturating_sub(non_slice).max(0);
+            let init = needed.unwrap_or(full).min(full).saturating_sub(non_slice).max(0);
             let tol = bill_delinquency_limit_cents(0, Some(pct_bps), tol_base);
             if non_slice > 0 && init <= tol {
                 0
@@ -647,6 +684,24 @@ pub(super) fn validate_bucket_list(buckets: &[String], field_name: &str) -> Resu
         }
     }
     Ok(())
+}
+
+/// #366: What a payment of `fee` on the bill's own fee asks beyond the bill, because the bill was paid before it opened.
+/// A fee larger than its bill (interest-only months) is left out: the bill never asked for that part.
+pub(super) fn fee_beyond_bill(bill: &ServicingBill, fee: i64) -> i64 {
+    let never_asked = bill.scheduled_fees_cents.saturating_sub(bill.total_due_cents).max(0);
+    fee.saturating_sub(bill.remaining_due_cents).saturating_sub(never_asked).max(0)
+}
+
+/// #359: Interest and principal paid so far on the bills due by `day`.
+pub(super) fn paid_on_due_bills(bills: &[ServicingBill], bill_dates: &[(Ymd, Ymd)], day: Ymd) -> (i64, i64) {
+    bills
+        .iter()
+        .zip(bill_dates.iter())
+        .filter(|(_, &(_, due))| due <= day)
+        .fold((0i64, 0i64), |(i, p), (b, _)| {
+            (i.saturating_add(b.paid_interest_cents), p.saturating_add(b.paid_principal_cents))
+        })
 }
 
 pub(super) fn event_known_on(entered_date: &Option<String>, as_known_on: Option<Ymd>) -> Result<bool, String> {
@@ -2159,7 +2214,7 @@ pub(super) fn check_amounts_asked(input: &ServicingLoanInput) -> Result<Vec<Serv
         day.snapshot_date = a.date.clone();
         day.deposits
             .retain(|p| Ymd::parse(&p.effective_date).is_some_and(|e| e < d));
-        let r = evaluate_servicing_loan_inner(&day, true, None, None, None)?;
+        let r = evaluate_servicing_loan_inner(&day, true, None, None, None, &[])?;
         let expected = if r.highlights.is_paid_in_full {
             0
         } else {

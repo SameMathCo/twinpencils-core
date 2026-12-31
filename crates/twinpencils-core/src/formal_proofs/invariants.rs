@@ -71,11 +71,18 @@ pub fn verify_servicing_report_invariants(
         } else if cs.principal_cents < 0
             || cs.unpaid_fees_cents != s.unpaid_fees_cents
             || cs.set_aside_cents != s.set_aside_cents
+            || cs.unallocated_overpayment_cents != s.unallocated_overpayment_cents
         {
             bill_conservation_ok = false;
             bill_fail_detail = format!(
-                "closingSnapshot mismatch: principal={}¢, unpaidFees={}¢ (summary {}¢), setAside={}¢ (summary {}¢).",
-                cs.principal_cents, cs.unpaid_fees_cents, s.unpaid_fees_cents, cs.set_aside_cents, s.set_aside_cents
+                "closingSnapshot mismatch: principal={}¢, unpaidFees={}¢ (summary {}¢), setAside={}¢ (summary {}¢), unallocatedOverpayment={}¢ (summary {}¢).",
+                cs.principal_cents,
+                cs.unpaid_fees_cents,
+                s.unpaid_fees_cents,
+                cs.set_aside_cents,
+                s.set_aside_cents,
+                cs.unallocated_overpayment_cents,
+                s.unallocated_overpayment_cents
             );
         } else if report.highlights.is_paid_in_full {
             if cs.principal_cents != 0 || cs.payments_left != 0 || !cs.unpaid_bills.is_empty() {
@@ -259,6 +266,7 @@ pub fn verify_servicing_report_invariants(
         || s.per_diem_micro_cents < 0
         || s.total_forgiven_cents < 0
         || s.written_off_small_balance_cents < 0
+        || s.written_off_small_balance_cents > input.small_balance_cents
         || s.unused_interest_credit_cents < 0
         || s.held_early_payments_cents < 0
         || s.current_payment_cents < 0
@@ -448,6 +456,7 @@ pub fn verify_servicing_report_invariants(
             input.deposits.iter().any(|d| {
                 d.returned_date.as_deref().and_then(Ymd::parse) == Some(snap_d)
                     || d.refunds.iter().any(|r| Ymd::parse(&r.effective_date) == Some(snap_d))
+                    || (d.active && d.is_adhoc_refund && Ymd::parse(&d.effective_date) == Some(snap_d))
             }) || input.balance_modifications.iter().any(|bm| {
                 bm.amount_cents > 0 && Ymd::parse(&bm.effective_date) == Some(snap_d)
             }) || input.opening.as_ref().is_some_and(|op| {
@@ -720,10 +729,19 @@ pub fn verify_servicing_report_invariants(
     // opening unpaid interest, post-near-payoff residual settlement, unused-day/unearned interest credits,
     // dated-fee bill-gap credits (#48), or AMORTIZED added-interest bill-gap credits (#167).
     if bill_conservation_ok && total_slice_gap > 0 {
+        // A bill the regular amount paid in full before it opened gets its own fee later, on top of what it asked.
+        let early_bill_fees: i64 = report
+            .bills
+            .iter()
+            .map(|b| b.total_paid_cents.saturating_sub(b.total_due_cents).clamp(0, b.paid_fees_cents.max(0)))
+            .fold(0i64, i64::saturating_add);
         let dated_fee_gap_cap = if input.fees_count_toward_delinquency {
             0
         } else {
-            s.total_paid_fees_cents.saturating_sub(sum_bill_paid_fees).max(0)
+            s.total_paid_fees_cents
+                .saturating_sub(sum_bill_paid_fees)
+                .max(0)
+                .saturating_add(early_bill_fees)
         };
         let opening_paid_ahead_cap = input
             .opening
@@ -1987,18 +2005,24 @@ pub fn verify_servicing_report_invariants(
                 sum_trace_held, s.held_early_payments_cents
             );
         } else {
-            // #148: Loan-level unallocated overpayment conservation (exact whenever no standalone ad-hoc overflow occurred).
+            // #148 & #350: Loan-level unallocated overpayment conservation (exact whenever no standalone ad-hoc overflow occurred).
+            let opening_overpay = input
+                .opening
+                .as_ref()
+                .map_or(0, |o| o.unallocated_overpayment_cents.max(0));
             let prepaid_overpay_credit = s
                 .unearned_interest_paid_cents
                 .saturating_sub(s.remaining_principal_cents)
                 .saturating_sub(s.set_aside_cents)
                 .max(0);
-            let exp_overpay = sum_trace_excess.checked_add(prepaid_overpay_credit);
+            let exp_overpay = sum_trace_excess
+                .checked_add(prepaid_overpay_credit)
+                .and_then(|v| v.checked_add(opening_overpay));
             if !has_adhoc_refund_in_traces && exp_overpay != Some(s.unallocated_overpayment_cents) {
                 cash_ok = false;
                 cash_detail = format!(
-                    "Unallocated overpayment mismatch: traces excess ({}¢) + prepaid credit ({}¢) = {:?} != summary.unallocatedOverpaymentCents ({}¢).",
-                    sum_trace_excess, prepaid_overpay_credit, exp_overpay, s.unallocated_overpayment_cents
+                    "Unallocated overpayment mismatch: traces excess ({}¢) + prepaid credit ({}¢) + opening overpay ({}¢) = {:?} != summary.unallocatedOverpaymentCents ({}¢).",
+                    sum_trace_excess, prepaid_overpay_credit, opening_overpay, exp_overpay, s.unallocated_overpayment_cents
                 );
             } else if !report.highlights.is_canceled {
                 // #160: Independent input-vs-totals penny conservation law:
@@ -2073,11 +2097,11 @@ pub fn verify_servicing_report_invariants(
                     if input_sum_ok {
                         let mut adhoc_covered = true;
                         if has_any_adhoc {
-                            if input.opening.is_some() {
+                            if input.opening.is_some() && opening_overpay == 0 {
                                 adhoc_covered = false;
                             } else {
                                 events.sort_by_key(|&(d, amt)| (d, if amt >= 0 { 0 } else { 1 }));
-                                let mut cum = 0i64;
+                                let mut cum = opening_overpay;
                                 for &(_, delta) in &events {
                                     cum = cum.saturating_add(delta);
                                     if cum < 0 {
@@ -2088,7 +2112,9 @@ pub fn verify_servicing_report_invariants(
                             }
                         }
                         if !has_adhoc_refund_in_traces || adhoc_covered {
-                            let expected_net = input_received.checked_sub(input_refunded);
+                            let expected_net = input_received
+                                .checked_add(opening_overpay)
+                                .and_then(|v| v.checked_sub(input_refunded));
                             let reported_net = s
                                 .total_paid_cents
                                 .checked_add(s.held_early_payments_cents)
@@ -2320,7 +2346,10 @@ pub fn verify_servicing_report_invariants(
         }) || input.convert_excess_to_principal
             || input.changes.iter().any(|c| matches!(c, ServicingChange::Forgive { .. }))
             || report.summary.written_off_small_balance_cents > 0
-            || !input.interest_adjustments.is_empty();
+            || !input.interest_adjustments.is_empty()
+            || (input.origination_fee_rebate_method
+                != crate::servicing::OriginationFeeRebateMethod::None
+                && input.origination_fee_cents > 0);
         let snap_ymd_sched = Ymd::parse(&input.snapshot_date);
         let has_dsi_or_mob_timing_shift = input.billing_model != BillingModel::Amortized
             && (!input.deposits.is_empty()
@@ -2406,75 +2435,10 @@ pub fn verify_servicing_report_invariants(
             }
         } else if let (Some(sd), Some(lod)) = (snap_ymd, last_open_due) {
             if closure_replay_eligible {
-                let mut replay = input.clone();
+                let mut replay = crate::servicing::as_known_on_day(input, sd);
                 let end_d = lod.max(sd);
                 replay.snapshot_date = end_d.to_iso();
-                replay.as_known_on_date = None;
                 replay.small_balance_cents = 0;
-                replay.amounts_asked.clear();
-                replay.deposits.retain(|dep| {
-                    dep.active
-                        && is_known_for_close(&dep.entered_date)
-                        && Ymd::parse(&dep.effective_date).is_some_and(|d| d <= sd)
-                });
-                for dep in &mut replay.deposits {
-                    if dep.returned_date.as_deref().is_some_and(|rs| {
-                        Ymd::parse(rs).is_some_and(|rd| rd > sd)
-                            || !is_known_for_close(&dep.return_entered_date)
-                    }) {
-                        dep.returned_date = None;
-                    }
-                    dep.refunds.retain(|rf| {
-                        is_known_for_close(&rf.entered_date)
-                            && Ymd::parse(&rf.effective_date).is_some_and(|d| d <= sd)
-                    });
-                }
-                replay.fees.retain(|f| {
-                    is_known_for_close(&f.entered_date)
-                        && Ymd::parse(&f.effective_date).is_some_and(|d| d <= sd)
-                });
-                for f in &mut replay.fees {
-                    if f.waived_date.as_deref().is_some_and(|ws| {
-                        Ymd::parse(ws).is_some_and(|wd| wd > sd)
-                            || !is_known_for_close(&f.waive_entered_date)
-                    }) {
-                        f.waived_date = None;
-                    }
-                }
-                replay.interest_adjustments.retain(|a| {
-                    is_known_for_close(&a.entered_date)
-                        && Ymd::parse(&a.effective_date).is_some_and(|d| d <= sd)
-                });
-                replay.balance_modifications.retain(|bm| {
-                    is_known_for_close(&bm.entered_date)
-                        && Ymd::parse(&bm.effective_date).is_some_and(|d| d <= sd)
-                });
-                replay.rate_overrides.retain(|ro| {
-                    is_known_for_close(&ro.entered_date)
-                });
-                replay.changes.retain(|c| {
-                    match c {
-                        ServicingChange::Rate { entered_date, .. }
-                        | ServicingChange::AccrualSuspend { entered_date, .. }
-                        | ServicingChange::AccrualResume { entered_date, .. } => {
-                            is_known_for_close(entered_date)
-                        }
-                        ServicingChange::Skip { effective_date, entered_date, .. }
-                        | ServicingChange::DueDate { effective_date, entered_date, .. }
-                        | ServicingChange::Term { effective_date, entered_date, .. }
-                        | ServicingChange::Payment { effective_date, entered_date, .. }
-                        | ServicingChange::Forgive { effective_date, entered_date, .. }
-                        | ServicingChange::Cancel { effective_date, entered_date, .. }
-                        | ServicingChange::ReAge { effective_date, entered_date, .. }
-                        | ServicingChange::AddToPrincipal { effective_date, entered_date, .. }
-                        | ServicingChange::SetAside { effective_date, entered_date, .. }
-                        | ServicingChange::Modify { effective_date, entered_date, .. }
-                        | ServicingChange::Frequency { effective_date, entered_date, .. } => {
-                            is_known_for_close(entered_date)
-                                && Ymd::parse(effective_date).is_some_and(|d| d <= sd)
-                        }
-                    }
-                });
                 open_bills_replay_ran = true;
                 let synthetic_start = replay.deposits.len();
                 // Group all past-due/due-today open bills (`due_date <= sd`) into one combined
@@ -2506,17 +2470,18 @@ pub fn verify_servicing_report_invariants(
                         ..Default::default()
                     });
                 }
-                let has_modify_on_sd = replay.changes.iter().any(|c| {
+                let has_agreement_on_sd = replay.changes.iter().any(|c| {
                     matches!(
                         c,
                         crate::servicing::ServicingChange::Modify { effective_date, .. }
+                            | crate::servicing::ServicingChange::Frequency { effective_date, .. }
                             if Ymd::parse(effective_date) == Some(sd)
                     )
                 });
                 let has_due_open = open_bills
                     .iter()
                     .any(|b| Ymd::parse(&b.due_date).is_some_and(|d| d <= sd));
-                let post_snap_start = if has_modify_on_sd && has_due_open {
+                let post_snap_start = if has_agreement_on_sd && has_due_open {
                     Some(synthetic_start)
                 } else {
                     None
@@ -2688,70 +2653,9 @@ pub fn verify_servicing_report_invariants(
             && !report.late_fees.iter().any(|lf| Ymd::parse(&lf.fee_date) == snap_ymd)
         {
             if let Some(sd) = snap_ymd {
-                let mut pay_replay = input.clone();
+                let mut pay_replay = crate::servicing::as_known_on_day(input, sd);
                 pay_replay.snapshot_date = sd.to_iso();
-                pay_replay.as_known_on_date = None;
                 pay_replay.small_balance_cents = 0;
-                pay_replay.amounts_asked.clear();
-                pay_replay.deposits.retain(|dep| {
-                    dep.active
-                        && is_known_for_close(&dep.entered_date)
-                        && Ymd::parse(&dep.effective_date).is_some_and(|d| d <= sd)
-                });
-                for dep in &mut pay_replay.deposits {
-                    if dep.returned_date.as_deref().is_some_and(|rs| {
-                        Ymd::parse(rs).is_some_and(|rd| rd > sd)
-                            || !is_known_for_close(&dep.return_entered_date)
-                    }) {
-                        dep.returned_date = None;
-                    }
-                    dep.refunds.retain(|rf| {
-                        is_known_for_close(&rf.entered_date)
-                            && Ymd::parse(&rf.effective_date).is_some_and(|d| d <= sd)
-                    });
-                }
-                pay_replay.fees.retain(|f| {
-                    is_known_for_close(&f.entered_date)
-                        && Ymd::parse(&f.effective_date).is_some_and(|d| d <= sd)
-                });
-                for f in &mut pay_replay.fees {
-                    if f.waived_date.as_deref().is_some_and(|ws| {
-                        Ymd::parse(ws).is_some_and(|wd| wd > sd)
-                            || !is_known_for_close(&f.waive_entered_date)
-                    }) {
-                        f.waived_date = None;
-                    }
-                }
-                pay_replay.interest_adjustments.retain(|a| {
-                    is_known_for_close(&a.entered_date)
-                        && Ymd::parse(&a.effective_date).is_some_and(|d| d <= sd)
-                });
-                pay_replay.balance_modifications.retain(|bm| {
-                    is_known_for_close(&bm.entered_date)
-                        && Ymd::parse(&bm.effective_date).is_some_and(|d| d <= sd)
-                });
-                pay_replay.rate_overrides.retain(|ro| is_known_for_close(&ro.entered_date));
-                pay_replay.changes.retain(|c| match c {
-                    ServicingChange::Rate { entered_date, .. }
-                    | ServicingChange::AccrualSuspend { entered_date, .. }
-                    | ServicingChange::AccrualResume { entered_date, .. } => {
-                        is_known_for_close(entered_date)
-                    }
-                    ServicingChange::Skip { effective_date, entered_date, .. }
-                    | ServicingChange::DueDate { effective_date, entered_date, .. }
-                    | ServicingChange::Term { effective_date, entered_date, .. }
-                    | ServicingChange::Payment { effective_date, entered_date, .. }
-                    | ServicingChange::Forgive { effective_date, entered_date, .. }
-                    | ServicingChange::Cancel { effective_date, entered_date, .. }
-                    | ServicingChange::ReAge { effective_date, entered_date, .. }
-                    | ServicingChange::AddToPrincipal { effective_date, entered_date, .. }
-                    | ServicingChange::SetAside { effective_date, entered_date, .. }
-                    | ServicingChange::Modify { effective_date, entered_date, .. }
-                    | ServicingChange::Frequency { effective_date, entered_date, .. } => {
-                        is_known_for_close(entered_date)
-                            && Ymd::parse(effective_date).is_some_and(|d| d <= sd)
-                    }
-                });
                 let synthetic_start = pay_replay.deposits.len();
                 pay_replay.deposits.push(crate::servicing::ServicingDeposit {
                     id: "__CERT_PAYOFF_QUOTE_CHECK__".into(),
@@ -2760,7 +2664,39 @@ pub fn verify_servicing_report_invariants(
                     active: true,
                     ..Default::default()
                 });
-                let post_snap_start = Some(synthetic_start);
+                let has_same_day_forgive_modify = pay_replay.changes.iter().any(|c| {
+                    matches!(
+                        c,
+                        ServicingChange::Modify {
+                            effective_date,
+                            unpaid_interest: crate::servicing::ModifyUnpaidInterestRule::Forgive,
+                            ..
+                        } if Ymd::parse(effective_date) == Some(sd)
+                    )
+                });
+                let has_same_day_dep_and_term_keep = pay_replay.deposits[..synthetic_start]
+                    .iter()
+                    .any(|d| {
+                        d.active
+                            && !d.is_adhoc_refund
+                            && Ymd::parse(&d.effective_date) == Some(sd)
+                    })
+                    && pay_replay.changes.iter().any(|c| {
+                        matches!(
+                            c,
+                            ServicingChange::Term {
+                                effective_date,
+                                payment: crate::servicing::TermChangePaymentRule::Keep,
+                                ..
+                            } if Ymd::parse(effective_date) == Some(sd)
+                        )
+                    });
+                let post_snap_start =
+                    if has_same_day_forgive_modify || has_same_day_dep_and_term_keep {
+                        Some(synthetic_start)
+                    } else {
+                        None
+                    };
                 match crate::servicing::evaluate_servicing_loan_post_snapshot_replay(
                     &pay_replay,
                     post_snap_start,
@@ -3329,21 +3265,7 @@ pub fn verify_servicing_report_invariants(
                 tier: "TIER_1_RUNTIME_CHECKS".into(),
                 status: "ACTIVE".into(),
                 target: "WASM + Native ARM64/x86_64".into(),
-                notes: "Executes 7 runtime self-consistency checks (accounting conservation, independent payoff/accrual reconciliation, schedule conservation, rounding bounds, and calendar laws) directly on crates/twinpencils-core outputs. Does not certify external contract compliance and does not run Kani/Verus SMT solvers at runtime.".into(),
-            },
-            ProofEngineCapability {
-                engine: "Kani Bounded Model-Checking Harnesses".into(),
-                tier: "OFFLINE_FORMAL_HARNESS".into(),
-                status: "OFFLINE_MANUAL_NOT_IN_CI".into(),
-                target: "crates/twinpencils-core (#[cfg(kani)])".into(),
-                notes: "Bounded harnesses for rounding bounds, 30E/360 additivity, and fixed-monthly conservation; run manually via `cargo kani -p twinpencils-core` (not run in GitHub Actions CI).".into(),
-            },
-            ProofEngineCapability {
-                engine: "Verus Deductive Reference Specs".into(),
-                tier: "STANDALONE_REFERENCE_SPEC".into(),
-                status: "STANDALONE_REFERENCE_NOT_IN_CI".into(),
-                target: "proofs/verus/loan_invariants.rs".into(),
-                notes: "Standalone Z3-backed reference specs modeling isolated waterfall and rounding formulas (not compiled against crates/twinpencils-core and not run in CI).".into(),
+                notes: "Executes 7 runtime self-consistency checks (accounting conservation, independent payoff/accrual reconciliation, schedule conservation, rounding bounds, and calendar laws) directly on crates/twinpencils-core outputs. Does not certify external contract compliance.".into(),
             },
         ],
     })

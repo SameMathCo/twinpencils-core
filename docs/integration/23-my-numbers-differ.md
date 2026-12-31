@@ -22,7 +22,7 @@ The same loan and the same three payments, each on its due date, under different
 | `THIRTY_360`, or `MONTHLY_ON_BALANCE` | $100.00 | $92.12 | $84.15 | Every month is the same length. |
 | `ROUND_DOWN` | $101.91 | $84.81 | $85.71 | A cent less now and then, never a cent more. |
 | Rate in the wrong unit | $1.02 | $0.84 | $0.84 | A hundredth. `0.12` is not 12% but 0.12%, and so are `12` basis points. |
-| No rate | Error thrown | A missing rate is refused. |
+| No rate | Error thrown | — | — | A missing rate is refused. |
 
 ```js
 import { init, evaluateServicingLoan } from '@samemathco/twinpencils-core';

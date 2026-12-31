@@ -1121,12 +1121,107 @@ pub(super) fn resplit_amortized_future_bills_after_refund(
     Ok(net_prin_delta)
 }
 
+/// #351: When refunding a prior receipt after a closing payoff credit (`creditUnusedDaysOnPayoff`
+/// or `#150` negative interest credit) leaves net `allocated_interest_cents` negative across all
+/// applied traces, shift the negative interest against that closing trace's principal repayment
+/// (and matching bill allocations/slices) and reclassify the same amount of the refund from
+/// `rev_int` to `rev_prin` so total paid interest never goes negative.
+pub(super) fn reconcile_refund_against_interest_credit_traces(
+    traces: &mut [DepositAllocationTrace],
+    bills: &mut [ServicingBill],
+    rev_prin: &mut i64,
+    rev_int: &mut i64,
+) -> Result<(), String> {
+    if *rev_int <= 0 {
+        return Ok(());
+    }
+    let mut net_paid_int: i64 = traces
+        .iter()
+        .filter(|t| t.active && t.applied_as_of_snapshot)
+        .map(|t| t.allocated_interest_cents)
+        .fold(0i64, i64::saturating_add);
+    while net_paid_int < 0 && *rev_int > 0 {
+        let Some(ci) = traces.iter().rposition(|t| {
+            t.active
+                && t.applied_as_of_snapshot
+                && t.allocated_interest_cents < 0
+                && t.allocated_principal_cents > 0
+        }) else {
+            break;
+        };
+        let shift = (-net_paid_int)
+            .min(*rev_int)
+            .min(-traces[ci].allocated_interest_cents)
+            .min(traces[ci].allocated_principal_cents);
+        if shift <= 0 {
+            break;
+        }
+        traces[ci].allocated_interest_cents = checked_add_i64(
+            traces[ci].allocated_interest_cents,
+            shift,
+            "refundCreditShiftInt",
+        )?;
+        traces[ci].allocated_principal_cents = checked_sub_i64(
+            traces[ci].allocated_principal_cents,
+            shift,
+            "refundCreditShiftPrin",
+        )?;
+        let dep_id = traces[ci].deposit_id.clone();
+        let mut left_bill = shift;
+        for alloc in traces[ci].bill_allocations.iter_mut() {
+            if left_bill <= 0 {
+                break;
+            }
+            let take = left_bill.min(alloc.allocated_principal_cents.max(0));
+            if take <= 0 {
+                continue;
+            }
+            alloc.allocated_principal_cents -= take;
+            alloc.allocated_interest_cents = checked_add_i64(
+                alloc.allocated_interest_cents,
+                take,
+                "refundCreditShiftAllocInt",
+            )?;
+            if let Some(b) = bills.iter_mut().find(|b| b.bill_no == alloc.bill_no) {
+                let b_take = take.min(b.paid_principal_cents.max(0));
+                b.paid_principal_cents -= b_take;
+                b.paid_interest_cents = checked_add_i64(
+                    b.paid_interest_cents,
+                    b_take,
+                    "refundCreditShiftBillInt",
+                )?;
+                let mut sl_left = b_take;
+                for sl in b.payments.iter_mut().filter(|s| s.deposit_id == dep_id) {
+                    if sl_left <= 0 {
+                        break;
+                    }
+                    let st = sl_left.min(sl.allocated_principal_cents.max(0));
+                    sl.allocated_principal_cents -= st;
+                    sl.allocated_interest_cents = checked_add_i64(
+                        sl.allocated_interest_cents,
+                        st,
+                        "refundCreditShiftSliceInt",
+                    )?;
+                    sl_left -= st;
+                }
+            }
+            left_bill -= take;
+        }
+        *rev_int -= shift;
+        *rev_prin = checked_add_i64(*rev_prin, shift, "refundCreditShiftRevPrin")?;
+        net_paid_int = net_paid_int.saturating_add(shift);
+    }
+    Ok(())
+}
+
 /// #185: A new agreement (`MODIFY`, `FREQUENCY`) replaces every bill due after it starts.
 /// What a payment had already put on those bills stays paid: the payment no longer names the
 /// replaced bill and shows that money as extra. Fees of a replaced bill go to principal.
 /// With `open_interest` (`AMORTIZED`), its interest pays open interest first, then principal.
+/// Any excess replaced fees or interest above open interest + principal is returned to
+/// `unallocated_excess_cents` and `*total_overpayment_cents` (#346).
 /// Stale bill-gap credit records on replaced bills are pruned so reused `bill_no` values are
-/// never corrupted by a later refund. Returns `(to_interest, to_principal)`.
+/// never corrupted by a later refund. Returns `(to_interest, to_principal, unnamed_to_prin)`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn release_payments_on_replaced_bills(
     agreed: Ymd,
@@ -1137,6 +1232,7 @@ pub(super) fn release_payments_on_replaced_bills(
     bill_dates: &[(Ymd, Ymd)],
     traces: &mut [DepositAllocationTrace],
     bill_gap_credits: &mut Vec<BillGapCreditRecord>,
+    total_overpayment_cents: &mut i64,
 ) -> Result<(i64, i64, i64), String> {
     let mut extra_prepaid_int = 0i64;
     if let Some(pp_list) = opening_prepaid_periods {
@@ -1198,6 +1294,11 @@ pub(super) fn release_payments_on_replaced_bills(
         let unnamed_extra = checked_add_i64(unnamed_fees, unnamed_int - to_interest, "releaseUnnamedExtra")?;
         unnamed_to_prin = unnamed_extra.min(principal.max(0));
         to_principal = checked_add_i64(to_principal, unnamed_to_prin, "releaseUnnamedToPrin")?;
+        let unnamed_excess = (unnamed_extra - unnamed_to_prin).max(0);
+        if unnamed_excess > 0 {
+            *total_overpayment_cents =
+                checked_add_i64(*total_overpayment_cents, unnamed_excess, "releaseUnnamedExcess")?;
+        }
     }
     bill_gap_credits.retain(|r| !replaced.contains(&r.bill_no));
     for t in traces.iter_mut() {
@@ -1213,14 +1314,21 @@ pub(super) fn release_payments_on_replaced_bills(
         });
         t.bills_touched.retain(|no| !replaced.contains(no));
         let room = (principal - to_principal).max(0);
-        let fees_moved = fees.min(room).min(t.allocated_fees_cents.max(0));
-        let int_moved = open_interest.map_or(0, |open| {
-            let pays_open = int.min((open - to_interest).max(0));
-            to_interest = to_interest.saturating_add(pays_open);
-            (int - pays_open)
-                .min(room - fees_moved)
-                .min(t.allocated_interest_cents.max(0))
-        });
+        let fees_avail = fees.min(t.allocated_fees_cents.max(0));
+        let fees_moved = fees_avail.min(room);
+        let mut excess_fees = fees_avail - fees_moved;
+        let mut excess_int = 0i64;
+        let int_moved = match open_interest {
+            Some(open) => {
+                let pays_open = int.min((open - to_interest).max(0));
+                to_interest = to_interest.saturating_add(pays_open);
+                let int_avail = (int - pays_open).min(t.allocated_interest_cents.max(0));
+                let mv = int_avail.min(room - fees_moved);
+                excess_int = int_avail - mv;
+                mv
+            }
+            None => 0,
+        };
         let extra = if open_interest.is_some() {
             prin
         } else {
@@ -1229,8 +1337,12 @@ pub(super) fn release_payments_on_replaced_bills(
                 .min((t.allocated_principal_cents - t.excess_to_principal_cents).max(0))
         };
         let moved_to_prin = checked_add_i64(fees_moved, int_moved, "releaseMovedToPrin")?;
-        t.allocated_fees_cents -= fees_moved;
-        t.allocated_interest_cents -= int_moved;
+        let excess_total = checked_add_i64(excess_fees, excess_int, "releaseExcessTotal")?;
+        if excess_fees > t.allocated_fees_cents.max(0) - fees_moved {
+            excess_fees = (t.allocated_fees_cents.max(0) - fees_moved).max(0);
+        }
+        t.allocated_fees_cents -= fees_moved + excess_fees;
+        t.allocated_interest_cents -= int_moved + excess_int;
         t.allocated_principal_cents =
             checked_add_i64(t.allocated_principal_cents, moved_to_prin, "releaseAllocPrin")?;
         t.excess_to_principal_cents = checked_add_i64(
@@ -1238,6 +1350,14 @@ pub(super) fn release_payments_on_replaced_bills(
             checked_add_i64(extra, moved_to_prin, "releaseExcessPrin")?,
             "releaseExcessPrin",
         )?;
+        if excess_total > 0 {
+            let returned = checked_add_i64(excess_fees, excess_int, "releaseReturnedExcess")?;
+            t.net_applied_cents = (t.net_applied_cents - returned).max(0);
+            t.unallocated_excess_cents =
+                checked_add_i64(t.unallocated_excess_cents, returned, "releaseTraceExcess")?;
+            *total_overpayment_cents =
+                checked_add_i64(*total_overpayment_cents, returned, "releaseTotalOverpay")?;
+        }
         to_principal = checked_add_i64(to_principal, moved_to_prin, "releaseToPrin")?;
     }
     Ok((to_interest, to_principal, unnamed_to_prin))
@@ -1533,15 +1653,37 @@ pub(super) fn reconcile_amort_paid_ahead_after_prin_move(
     Ok((net_prin_delta, unnamed_prin_delta))
 }
 
-pub(super) fn split_bill_lines_like_payments(bills: &mut [ServicingBill], traces: &mut [DepositAllocationTrace]) {
+/// Splits every payment's lines on the bills into interest and principal like the payment itself was split.
+/// `before_refund`: a refund takes back the last bill first. A payment that pays interest first gives its principal
+/// back first (decision 0001: "as if only the money that was kept had been paid"), so all of its interest goes on its
+/// first bills, and the other way round for a payment that pays principal first. `None` is for the report: up to each
+/// bill's own interest, the rest on the last bill (#319 Point 8, #358).
+pub(super) fn split_bill_lines_like_payments(
+    bills: &mut [ServicingBill],
+    traces: &mut [DepositAllocationTrace],
+    before_refund: Option<&ServicingLoanInput>,
+) {
     let index: HashMap<u32, usize> = bills.iter().enumerate().map(|(i, b)| (b.bill_no, i)).collect();
     for t in traces.iter_mut() {
+        let mut order: Vec<usize> = (0..t.bill_allocations.len()).collect();
+        if let Some(loan) = before_refund {
+            order.sort_by_key(|&ai| t.bill_allocations[ai].bill_no);
+            let principal_first = loan.deposits.iter().find(|d| d.id == t.deposit_id).is_some_and(|d| {
+                let parts = payment_order(loan, d);
+                let at = |part: &str| parts.iter().position(|p| p == part).unwrap_or(parts.len());
+                at("PRINCIPAL") < at("INTEREST")
+            });
+            if principal_first {
+                order.reverse();
+            }
+        }
         let mut int_left = t.allocated_interest_cents.max(0);
         // Pass 1 (#319 Point 8): fill each bill's interest up to its scheduled interest first so an
         // earlier bill never absorbs interest earned on a later bill touched by the same deposit.
         let mut rem_after_pass1: Vec<(usize, i64)> = Vec::new();
-        for (ai, a) in t.bill_allocations.iter_mut().enumerate() {
-            let cash = a.allocated_interest_cents + a.allocated_principal_cents;
+        for ai in order {
+            let a = &mut t.bill_allocations[ai];
+            let cash = a.allocated_interest_cents.saturating_add(a.allocated_principal_cents);
             let Some(b) = index.get(&a.bill_no).map(|&i| &mut bills[i]) else {
                 continue;
             };
@@ -1549,20 +1691,25 @@ pub(super) fn split_bill_lines_like_payments(bills: &mut [ServicingBill], traces
                 continue;
             };
             // Part of an interest-only bill's money may have moved to a later bill (#119): never move more than is there.
-            let max_for_bill = cash.min(
-                a.allocated_interest_cents
-                    .saturating_add((b.scheduled_interest_cents - b.paid_interest_cents).max(0)),
-            );
+            let max_for_bill = if before_refund.is_some() {
+                cash
+            } else {
+                cash.min(
+                    a.allocated_interest_cents
+                        .saturating_add(b.scheduled_interest_cents.saturating_sub(b.paid_interest_cents).max(0)),
+                )
+            };
             let target_int = int_left.min(max_for_bill);
-            let moved = (target_int - a.allocated_interest_cents)
+            let moved = target_int
+                .saturating_sub(a.allocated_interest_cents)
                 .clamp(-b.paid_interest_cents.max(0), b.paid_principal_cents.max(0));
-            a.allocated_interest_cents += moved;
-            a.allocated_principal_cents -= moved;
-            int_left = (int_left - a.allocated_interest_cents).max(0);
-            line.allocated_interest_cents += moved;
-            line.allocated_principal_cents -= moved;
-            b.paid_interest_cents += moved;
-            b.paid_principal_cents -= moved;
+            a.allocated_interest_cents = a.allocated_interest_cents.saturating_add(moved);
+            a.allocated_principal_cents = a.allocated_principal_cents.saturating_sub(moved);
+            int_left = int_left.saturating_sub(a.allocated_interest_cents).max(0);
+            line.allocated_interest_cents = line.allocated_interest_cents.saturating_add(moved);
+            line.allocated_principal_cents = line.allocated_principal_cents.saturating_sub(moved);
+            b.paid_interest_cents = b.paid_interest_cents.saturating_add(moved);
+            b.paid_principal_cents = b.paid_principal_cents.saturating_sub(moved);
             if a.allocated_interest_cents < cash {
                 rem_after_pass1.push((ai, cash));
             }

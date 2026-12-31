@@ -15,6 +15,43 @@ use crate::servicing::{
 };
 use crate::{checked_add_i64, MAX_MONETARY_CENTS};
 
+/// The open bill of the loan as if the rate stayed as it is. `None` if no rate changes before that bill is due (#371).
+fn open_bill_without_later_rates(
+    input: &ServicingLoanInput,
+    snapshot: Ymd,
+    due: Ymd,
+    idx: usize,
+) -> Option<crate::servicing::ServicingBill> {
+    let later = |d: &str| Ymd::parse(d).is_some_and(|d| d > snapshot && d < due);
+    let known_on = input.as_known_on_date.as_deref().and_then(Ymd::parse);
+    let is_known = |ed: &Option<String>| match (known_on, ed.as_deref().filter(|s| !s.trim().is_empty())) {
+        (Some(c), Some(s)) => Ymd::parse(s).is_none_or(|d| d <= c),
+        _ => true,
+    };
+    let mut today = input.clone();
+    let mut cut = false;
+    today.rate_overrides.retain(|r| !(is_known(&r.entered_date) && later(&r.effective_date)));
+    today.changes.retain(|c| {
+        !matches!(
+            c,
+            ServicingChange::Rate { effective_date, entered_date, .. }
+                if is_known(entered_date) && later(effective_date)
+        )
+    });
+    for c in &mut today.changes {
+        if let ServicingChange::Rate { until, entered_date, .. } = c {
+            if is_known(entered_date) && until.as_deref().is_some_and(later) {
+                *until = None;
+                cut = true;
+            }
+        }
+    }
+    if !cut && today.rate_overrides.len() == input.rate_overrides.len() && today.changes.len() == input.changes.len() {
+        return None;
+    }
+    crate::servicing::evaluate_servicing_loan(&today).ok()?.bills.into_iter().nth(idx)
+}
+
 pub(super) fn verify_payoff_invariant(
     input: &ServicingLoanInput,
     report: &ServicingEvaluationReport,
@@ -36,7 +73,8 @@ pub(super) fn verify_payoff_invariant(
             false
         }
     });
-    if !is_canceled && s.written_off_small_balance_cents == 0 {
+    // #369: Also verify unpaid fees after small-balance write-off (only canceled loans skip fee check).
+    if !is_canceled {
         for b in &report.bills {
             if let Some(due) = Ymd::parse(&b.due_date) {
                 if due <= snapshot {
@@ -1227,22 +1265,27 @@ pub(super) fn verify_payoff_invariant(
                     Ok(v) => v,
                     Err(e) => return (false, e),
                 };
+                let opening_overpay = input
+                    .opening
+                    .as_ref()
+                    .map_or(0, |o| o.unallocated_overpayment_cents.max(0));
+                let expected_overpay = trace_overpayment.checked_add(opening_overpay);
                 if prin != s.remaining_principal_cents
                     || eff_unpaid_int != s.accrued_interest_to_snapshot_cents
                     || dsi_unused_credit_total != s.unused_interest_credit_cents
                     || expected_payoff != Some(s.payoff_quote_cents)
-                    || trace_overpayment != s.unallocated_overpayment_cents
+                    || expected_overpay != Some(s.unallocated_overpayment_cents)
                     || report.highlights.overpayment_cents != s.unallocated_overpayment_cents
                 {
                     return (
                         false,
                         format!(
-                            "DSI ledger mismatch: expected(prin={}, unpaidInt={}, credit={}, payoff={:?}, overpay={}) != summary(prin={}, unpaidInt={}, credit={}, payoff={}, overpay={}).",
+                            "DSI ledger mismatch: expected(prin={}, unpaidInt={}, credit={}, payoff={:?}, overpay={:?}) != summary(prin={}, unpaidInt={}, credit={}, payoff={}, overpay={}).",
                             prin,
                             eff_unpaid_int,
                             dsi_unused_credit_total,
                             expected_payoff,
-                            trace_overpayment,
+                            expected_overpay,
                             s.remaining_principal_cents,
                             s.accrued_interest_to_snapshot_cents,
                             s.unused_interest_credit_cents,
@@ -1969,12 +2012,31 @@ pub(super) fn verify_payoff_invariant(
                     }
                     let is_io_bi = bi >= onboarding_unpaid_count
                         && (bi - onboarding_unpaid_count) < input.interest_only_periods as usize;
-                    if mob_due_date_mode && !is_skip && !is_io_bi && bi + 1 < report.bills.len() {
-                        // Open bills pay all unpaid interest first; the rest of what they ask for is billed principal.
-                        let asked = rem[..=bi].iter().fold(-paid_now, |a, &left| a.saturating_add(left.max(0)));
-                        let waiting: i64 = int_adjs[adj_from..].iter().take_while(|a| a.0 <= due_d).map(|a| a.2).sum();
-                        let unpaid = ui.saturating_add(waiting).max(0);
-                        mob_ob_cell.set(mob_ob_cell.get().max(asked.saturating_sub(unpaid)).min(p));
+                    if mob_due_date_mode {
+                        let next_added_later = match report.bills.get(bi + 1) {
+                            None => true,
+                            Some(nb) => {
+                                !nb.change_ids.is_empty()
+                                    && nb.change_ids.iter().all(|cid| {
+                                        parsed_changes.iter().any(|&(eff_d, _, ch)| match ch {
+                                            ServicingChange::ReAge { id, .. } => id == cid && eff_d >= due_d,
+                                            ServicingChange::Term { id, .. }
+                                            | ServicingChange::Modify { id, .. }
+                                            | ServicingChange::Frequency { id, .. } => id == cid && eff_d > due_d,
+                                            _ => false,
+                                        })
+                                    })
+                            }
+                        };
+                        if !is_skip && !is_io_bi && !next_added_later {
+                            // Open bills pay all unpaid interest first; the rest of what they ask for is billed principal.
+                            let asked = rem[..=bi].iter().fold(-paid_now, |a, &left| a.saturating_add(left.max(0)));
+                            let waiting: i64 = int_adjs[adj_from..].iter().take_while(|a| a.0 <= due_d).map(|a| a.2).sum();
+                            let unpaid = ui.saturating_add(waiting).max(0);
+                            mob_ob_cell.set(mob_ob_cell.get().max(asked.saturating_sub(unpaid)).min(p));
+                        } else if next_added_later {
+                            mob_ob_cell.set(0);
+                        }
                     }
                     *last_a = due_d;
                     if !*aer && final_due_mob.is_some_and(|fd| due_d >= fd) && *aei > 0 {
@@ -2190,6 +2252,32 @@ pub(super) fn verify_payoff_invariant(
                 } else {
                     None
                 };
+                // #361: Mirror RE_AGE clearing due bills on or before the re-age date (#313 Point 9).
+                // With `DUE_DATE` their principal is no late bill any more, so it bears interest again from the day of the agreement on.
+                macro_rules! pass_re_ages {
+                    ($until:expr) => {
+                        while mob_re_age_idx < mob_re_age_dates.len() && mob_re_age_dates[mob_re_age_idx] <= $until {
+                            let re_d = mob_re_age_dates[mob_re_age_idx];
+                            mob_re_age_idx += 1;
+                            if mob_due_date_mode {
+                                if let Err(e) = advance_mob(
+                                    re_d, &mut prin, &mut unpaid_int, &mut mob_at_end_int, &mut mob_at_end_rel, &mut next_bi,
+                                    &mut last_assessed, &mut mod_idx, &mut mod_hist, &mut paid_early,
+                                    &without_fees(&bill_rem, &fee_rem), adj_idx,
+                                ) {
+                                    return (false, e);
+                                }
+                                let open_then = mob_ob_cell.replace(0);
+                                push_ob_delta(&mut mod_hist, re_d, prin, prin, open_then, 0, true);
+                            }
+                            for (br, &dy) in bill_rem.iter_mut().zip(bill_due_dates.iter()) {
+                                if dy <= re_d {
+                                    *br = 0;
+                                }
+                            }
+                        }
+                    };
+                }
                 for t in &report.deposit_traces {
                     if !t.active || !t.applied_as_of_snapshot || t.held_until_due_date.is_some() || t.net_applied_cents == 0 {
                         continue;
@@ -2253,16 +2341,7 @@ pub(super) fn verify_payoff_invariant(
                             }
                         }
                     }
-                    // Mirror RE_AGE clearing due bills on or before the re-age date (#313 Point 9).
-                    while mob_re_age_idx < mob_re_age_dates.len() && mob_re_age_dates[mob_re_age_idx] <= eff {
-                        let re_d = mob_re_age_dates[mob_re_age_idx];
-                        mob_re_age_idx += 1;
-                        for (br, &dy) in bill_rem.iter_mut().zip(bill_due_dates.iter()) {
-                            if dy <= re_d {
-                                *br = 0;
-                            }
-                        }
-                    }
+                    pass_re_ages!(eff);
                     if let Err(e) = advance_mob(
                         eff,
                         &mut prin,
@@ -2317,14 +2396,15 @@ pub(super) fn verify_payoff_invariant(
                         }
                     }
                     mob_fees_paid_so_far = mob_fees_paid_so_far.saturating_add(t.allocated_fees_cents);
-                    if last_mob_applied_dep_id == Some(t.deposit_id.as_str()) && s.origination_fee_rebate_cents > 0 {
-                        let off_p = s.origination_fee_rebate_cents.min(prin);
-                        prin -= off_p;
-                        let r_left = s.origination_fee_rebate_cents - off_p;
-                        if r_left > 0 && unpaid_int > 0 {
-                            unpaid_int -= r_left.min(unpaid_int);
-                        }
-                    }
+                    // #353: Defer origination fee rebate deduction until AFTER computing stub_preview on full `prin`,
+                    // matching `engine_mob.rs` so the payoff check compares `net_cash >= need - mob_reb_eff`.
+                    let mut mob_reb_eff = if last_mob_applied_dep_id == Some(t.deposit_id.as_str())
+                        && s.origination_fee_rebate_cents > 0
+                    {
+                        s.origination_fee_rebate_cents
+                    } else {
+                        0
+                    };
 
                     let dep_ref = dep_meta.get(t.deposit_id.as_str()).copied();
                     let is_po = dep_ref.is_some_and(|d| d.apply_to.len() == 1 && d.apply_to[0] == "PRINCIPAL");
@@ -2365,7 +2445,9 @@ pub(super) fn verify_payoff_invariant(
                         } else {
                             prin
                         };
-                        let need = t.allocated_fees_cents + quote_int.max(0) + eff_prin;
+                        let need_pre_reb = t.allocated_fees_cents + quote_int.max(0) + eff_prin;
+                        let reb_for_need = mob_reb_eff.min(need_pre_reb.max(0));
+                        let need = (need_pre_reb - reb_for_need).max(0);
                         let pays = |part: &str| dep_order.iter().any(|b| b == part);
                         let pays_all = pays("PRINCIPAL")
                             && (pays("INTEREST") || quote_int <= 0)
@@ -2378,6 +2460,15 @@ pub(super) fn verify_payoff_invariant(
                         );
                         let mut settled_or_near = false;
                         if pays_all && net_cash >= need {
+                            if mob_reb_eff > 0 {
+                                let off_p = mob_reb_eff.min(prin);
+                                prin -= off_p;
+                                let r_left = mob_reb_eff - off_p;
+                                if r_left > 0 && unpaid_int > 0 {
+                                    unpaid_int -= r_left.min(unpaid_int);
+                                }
+                                mob_reb_eff = 0;
+                            }
                             if stub_preview > 0 {
                                 unpaid_int += stub_preview;
                             } else if stub_preview < 0 {
@@ -2745,6 +2836,14 @@ pub(super) fn verify_payoff_invariant(
                             break;
                         }
                     }
+                    if mob_reb_eff > 0 {
+                        let off_p = mob_reb_eff.min(prin);
+                        prin -= off_p;
+                        let r_left = mob_reb_eff - off_p;
+                        if r_left > 0 && unpaid_int > 0 {
+                            unpaid_int -= r_left.min(unpaid_int);
+                        }
+                    }
                     if prin == 0 && unpaid_int <= 0 && mob_at_end_int == 0 {
                         paid_early = true;
                     }
@@ -2806,6 +2905,7 @@ pub(super) fn verify_payoff_invariant(
                         }
                     }
                 }
+                pass_re_ages!(snapshot);
                 if let Err(e) = advance_mob(
                     snapshot,
                     &mut prin,
@@ -2883,22 +2983,27 @@ pub(super) fn verify_payoff_invariant(
                     Ok(v) => v,
                     Err(e) => return (false, e),
                 };
+                let opening_overpay = input
+                    .opening
+                    .as_ref()
+                    .map_or(0, |o| o.unallocated_overpayment_cents.max(0));
+                let expected_overpay = trace_overpayment.checked_add(opening_overpay);
                 if prin != s.remaining_principal_cents
                     || eff_unpaid_int != s.accrued_interest_to_snapshot_cents
                     || mob_unused_credit_total != s.unused_interest_credit_cents
                     || expected_payoff != Some(s.payoff_quote_cents)
-                    || trace_overpayment != s.unallocated_overpayment_cents
+                    || expected_overpay != Some(s.unallocated_overpayment_cents)
                     || report.highlights.overpayment_cents != s.unallocated_overpayment_cents
                 {
                     return (
                         false,
                         format!(
-                            "MONTHLY_ON_BALANCE ledger mismatch: expected(prin={}, unpaidInt={}, credit={}, payoff={:?}, overpay={}) != summary(prin={}, unpaidInt={}, credit={}, payoff={}, overpay={}).",
+                            "MONTHLY_ON_BALANCE ledger mismatch: expected(prin={}, unpaidInt={}, credit={}, payoff={:?}, overpay={:?}) != summary(prin={}, unpaidInt={}, credit={}, payoff={}, overpay={}).",
                             prin,
                             eff_unpaid_int,
                             mob_unused_credit_total,
                             expected_payoff,
-                            trace_overpayment,
+                            expected_overpay,
                             s.remaining_principal_cents,
                             s.accrued_interest_to_snapshot_cents,
                             s.unused_interest_credit_cents,
@@ -3780,6 +3885,10 @@ pub(super) fn verify_payoff_invariant(
             let next_bill = report.bills.get(next_bill_idx).filter(|b| {
                 b.opening_balance_cents > 0 && (b.scheduled_principal_cents > 0 || !all_on_due_bills)
             });
+            // #371: A rate that changes after the snapshot plans the open bill again. What is owed today counts on the bill without it.
+            let without_later = next_bill
+                .and_then(|b| open_bill_without_later_rates(input, snapshot, Ymd::parse(&b.due_date)?, next_bill_idx));
+            let next_bill = next_bill.map(|b| without_later.as_ref().unwrap_or(b));
             let prev_closing_fallback = if next_bill.is_none() {
                 last_billed_idx
                     .filter(|&li| li + 1 < report.bills.len())
@@ -4010,7 +4119,13 @@ pub(super) fn verify_payoff_invariant(
                 Ok(v) => v,
                 Err(e) => return (false, e),
             };
-            let expected_overpayment = trace_overpayment.checked_add(expected_prepaid_overpayment);
+            let opening_overpay = input
+                .opening
+                .as_ref()
+                .map_or(0, |o| o.unallocated_overpayment_cents.max(0));
+            let expected_overpayment = trace_overpayment
+                .checked_add(expected_prepaid_overpayment)
+                .and_then(|v| v.checked_add(opening_overpay));
             if expected_prin != s.remaining_principal_cents || expected_unearned != s.unearned_interest_paid_cents {
                 return (
                     false,

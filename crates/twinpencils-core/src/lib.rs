@@ -33,15 +33,7 @@ pub const MAX_MONETARY_CENTS: i64 = 100_000_000_000_000;
 
 #[inline]
 fn overflow_err(label: &str) -> String {
-    #[cfg(kani)]
-    {
-        let _ = label;
-        String::new()
-    }
-    #[cfg(not(kani))]
-    {
-        format!("{label} overflows signed 64-bit integer bounds")
-    }
+    format!("{label} overflows signed 64-bit integer bounds")
 }
 
 pub(crate) fn i128_to_i64_checked(value: i128, label: &str) -> Result<i64, String> {

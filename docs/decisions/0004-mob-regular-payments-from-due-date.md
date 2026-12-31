@@ -1,7 +1,7 @@
 # 0004: `MONTHLY_ON_BALANCE` `regularPaymentsCountFrom: 'DUE_DATE'`
 
 - **Status:** accepted
-- **Issues:** #178
+- **Issues:** #178, #361
 - **Models:** `MONTHLY_ON_BALANCE` only (rejected fail-closed on `DAILY_SIMPLE_INTEREST` and `AMORTIZED`)
 
 ## The rule
@@ -22,6 +22,7 @@ $10,000.00 at 12%, 12 months from 2026-01-01, 30/360, $888.49 on the 1st. Februa
 - Under `'DUE_DATE'`: on February 1, `mob_interest_basis_prin` steps down to `$9,211.51` and `open_billed_principal` becomes `$788.49`. March's interest is charged on `$9,211.51` (`$92.12`). On March 1, the regular payment clears `open_billed_principal` (`$788.49`) first and leaves `mob_interest_basis_prin` at `$9,211.51`.
 - Extra principal payments (`applyTo: ['PRINCIPAL']`), principal forgiveness, set-aside, and advances adjust `mob_interest_basis_prin` directly (clamped `0..=remaining_principal`).
 - After the final due date (December 1), any unpaid balance accrues on full `remaining_principal`.
+- When a `RE_AGE` clears past-due bills on `effectiveDate` (`#361`), those bills' cleared principal leaves `open_billed_principal` (`open_billed_principal` resets to `0`) and resumes bearing interest from `effectiveDate` onward so the payoff progresses smoothly with no jump on the next due date.
 
 ## Readings we rejected
 

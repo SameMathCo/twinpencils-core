@@ -61,7 +61,7 @@ pub use self::types::{
 pub(crate) use self::types::ChargedAhead;
 
 pub(crate) use self::engine::{
-    evaluate_servicing_loan_post_snapshot_replay,
+    as_known_on_day, evaluate_servicing_loan_post_snapshot_replay,
 };
 pub(crate) use self::helpers::{
     bill_delinquency_limit_cents, bill_pct_rule_base, calc_origination_fee_rebate, cash_to_catch_up,

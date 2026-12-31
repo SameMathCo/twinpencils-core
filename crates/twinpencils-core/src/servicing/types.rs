@@ -1067,6 +1067,10 @@ pub struct ServicingOpeningUnpaidBill {
     /// Preserves mid-life handoff continuity without forgiving `remainingCents`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delinquency_satisfied: Option<bool>,
+    /// With `delinquencyThresholdPctBps`: what the bill still needs to count as paid, when that is less than `remainingCents`.
+    /// A payment that counted for all of an earlier bill was partly free for this one (#367).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delinquency_remaining_cents: Option<i64>,
     /// Original scheduled `totalDueCents` of this bill before partial payment (or Rule L-1 tolerance
     /// base for a woken `$0.00` maturity bill), preserved across handoffs (#259).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1103,6 +1107,9 @@ pub struct ServicingOpeningState {
     /// Optional cash already paid ahead toward `nextDueDate` when partially paid before handoff (#52).
     #[serde(default)]
     pub paid_ahead_cents: i64,
+    /// Unallocated borrower overpayment credit held on the account as of `asOf` (#350).
+    #[serde(default)]
+    pub unallocated_overpayment_cents: i64,
     #[serde(default)]
     pub unpaid_fees_cents: i64,
     #[serde(default)]
@@ -1198,6 +1205,11 @@ pub struct ServicingOpeningState {
     /// month that is agreed after the handoff moves (`AT_END`) or waives (`WAIVED`) this part too (#168).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_period_unpaid_interest_cents: Option<i64>,
+    /// `DAILY_SIMPLE_INTEREST`: the interest earned since the last due date that payments have already paid. If the open month is
+    /// skipped by an agreement after the handoff (`WAIVED`, `AT_END`), this part goes on principal, as on a loan that was never
+    /// handed over (#365).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_period_paid_interest_cents: Option<i64>,
     /// `AMORTIZED`: future bills fully paid ahead of their due date before handoff, so unearned interest counts down day-by-day (#168 Case 8).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prepaid_future_periods: Vec<ServicingOpeningPrepaidPeriod>,
@@ -1609,8 +1621,8 @@ pub struct ServicingBill {
     /// Only for the closing snapshot: this bill was written again when a refund or an advance reopened a paid-off loan (#291).
     #[serde(skip)]
     pub(super) reopened: Option<ReopenedBill>,
-    /// Only for the certificate: taken off this due bill at the end because less is owed than the open bills asked for.
-    /// On its due date the bill asked for `totalDueCents` plus this.
+    /// Only for the certificate: taken off this due bill later, at the end because less is owed than the open bills asked for, or
+    /// by a `RE_AGE` (#361). On its due date the bill asked for `totalDueCents` plus this.
     #[serde(skip)]
     pub(crate) cut_cents: i64,
 }
@@ -1835,6 +1847,9 @@ pub struct ServicingEvaluationReport {
     /// from serialized JSON instead of emitting zero-filled stubs (#145 Small #11).
     #[serde(skip)]
     pub(crate) included_sections: Option<Vec<ServicingReportSection>>,
+    /// Day and amount of each new payment that was worked out, those after `snapshotDate` included (#363).
+    #[serde(skip)]
+    pub(crate) new_payments: Vec<(Ymd, i64)>,
 }
 
 impl Default for ServicingHighlights {
@@ -2066,6 +2081,57 @@ impl ServicingChange {
 /// Deduplicates pending entries against caller-supplied `input.changes` IDs (caller wins),
 /// while preserving any duplicate IDs within `pendingChanges` or within `changes` for `validate_unique_ids`.
 pub(crate) fn with_pending_changes(input: &ServicingLoanInput) -> std::borrow::Cow<'_, ServicingLoanInput> {
+    let merged = merge_opening(input);
+    match with_skipped_month_paid_back(&merged) {
+        Some(paid_back) => std::borrow::Cow::Owned(paid_back),
+        None => merged,
+    }
+}
+
+/// Daily interest, taken over in the middle of a month that a later agreement skips (`WAIVED`, `AT_END`): that month asks for
+/// no interest now, so what payments before the handoff paid of it was a payment of principal (#365).
+fn with_skipped_month_paid_back(input: &ServicingLoanInput) -> Option<ServicingLoanInput> {
+    if input.billing_model != BillingModel::DailySimpleInterest {
+        return None;
+    }
+    let op = input.opening.as_ref()?;
+    let raw_paid = op.current_period_paid_interest_cents?;
+    if !(1..=crate::MAX_MONETARY_CENTS).contains(&raw_paid) {
+        return None;
+    }
+    let paid = raw_paid.min(op.principal_cents.max(0));
+    if paid <= 0 {
+        return None;
+    }
+    let (as_of, snapshot) = (Ymd::parse(&op.as_of)?, Ymd::parse(&input.snapshot_date)?);
+    let known_on = input.as_known_on_date.as_deref().and_then(Ymd::parse);
+    let at_end = input.changes.iter().find_map(|c| match c {
+        ServicingChange::Skip { effective_date, entered_date, due_date, interest, .. }
+            if *due_date == op.next_due_date
+                && Ymd::parse(effective_date).is_some_and(|d| as_of < d && d <= snapshot)
+                && super::helpers::event_known_on(entered_date, known_on).unwrap_or(false) =>
+        {
+            match interest {
+                SkipInterestRule::Waived => Some(false),
+                SkipInterestRule::AtEnd => Some(true),
+                _ => None,
+            }
+        }
+        _ => None,
+    })?;
+    let mut out = input.clone();
+    let o = out.opening.as_mut()?;
+    o.principal_cents = o.principal_cents.saturating_sub(paid);
+    o.current_period_paid_interest_cents = None;
+    if at_end {
+        o.unpaid_interest_cents = o.unpaid_interest_cents.saturating_add(paid);
+        o.current_period_unpaid_interest_cents =
+            Some(o.current_period_unpaid_interest_cents.unwrap_or(0).saturating_add(paid));
+    }
+    Some(out)
+}
+
+fn merge_opening(input: &ServicingLoanInput) -> std::borrow::Cow<'_, ServicingLoanInput> {
     let rate_from_opening = |op: &ServicingOpeningState| {
         crate::calendar::is_rate_not_given(&input.annual_rate_bps)
             && input.annual_rate_pct.is_none()
