@@ -278,7 +278,7 @@ pub enum ResiduePolicy {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RoundingSimulationInput {
     pub principal_cents: i64,
-    #[serde(default)]
+    #[serde(default = "crate::calendar::rate_not_given", skip_serializing_if = "crate::calendar::is_rate_not_given")]
     pub annual_rate_bps: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub annual_rate_pct: Option<f64>,

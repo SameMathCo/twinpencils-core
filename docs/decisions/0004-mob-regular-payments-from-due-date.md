@@ -16,10 +16,10 @@ Feature request #178, matching the method described in [official Kansas comment 
 
 ## Example, worked by hand
 
-$10,000.00 at 12%, 12 months from 2026-01-01, 30/360, $888.49 on the 1st. February's bill ($100.00 interest + $788.49 principal) is missed and paid 15 days late on February 16:
+$10,000.00 at 12%, 12 months from 2026-01-01, 30/360, $888.49 on the 1st. February's bill ($100.00 interest + $788.49 principal) is missed and paid one month late on March 1:
 
 - Under `'RECEIVED'` (default): March's interest is charged on $10,000.00 (`$100.00`) because principal wasn't received on February 1.
-- Under `'DUE_DATE'`: on February 1, `mob_interest_basis_prin` steps down to `$9,211.51` and `open_billed_principal` becomes `$788.49`. March's interest is charged on `$9,211.51` (`$92.12`). On February 16, the regular payment clears `open_billed_principal` (`$788.49`) first and leaves `mob_interest_basis_prin` at `$9,211.51`.
+- Under `'DUE_DATE'`: on February 1, `mob_interest_basis_prin` steps down to `$9,211.51` and `open_billed_principal` becomes `$788.49`. March's interest is charged on `$9,211.51` (`$92.12`). On March 1, the regular payment clears `open_billed_principal` (`$788.49`) first and leaves `mob_interest_basis_prin` at `$9,211.51`.
 - Extra principal payments (`applyTo: ['PRINCIPAL']`), principal forgiveness, set-aside, and advances adjust `mob_interest_basis_prin` directly (clamped `0..=remaining_principal`).
 - After the final due date (December 1), any unpaid balance accrues on full `remaining_principal`.
 

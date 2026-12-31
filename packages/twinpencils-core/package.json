@@ -1,6 +1,6 @@
 {
   "name": "@samemathco/twinpencils-core",
-  "version": "0.26.0",
+  "version": "0.27.0",
   "publishConfig": {
     "access": "public"
   },
@@ -36,6 +36,7 @@
     "./CALCULATION_SPEC.md": "./CALCULATION_SPEC.md",
     "./STANDARDS.md": "./STANDARDS.md",
     "./CHANGELOG.md": "./CHANGELOG.md",
+    "./integration/*.md": "./integration/*.md",
     "./package.json": "./package.json"
   },
   "main": "./index.mjs",
@@ -51,6 +52,7 @@
     "llms.txt",
     "CALCULATION_SPEC.md",
     "STANDARDS.md",
+    "integration/",
     "CHANGELOG.md",
     "LICENSE",
     "NOTICE",

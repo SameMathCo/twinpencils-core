@@ -51,8 +51,10 @@ pub struct FacilityTranche {
     /// Lower value = higher seniority (e.g., `1` = Senior, `2` = Mezzanine).
     pub priority: u32,
     pub principal_minor_units: i64,
+    /// Validated informational rate in basis points (facility interest uses facility-level `annualRateBps`/`annualRatePct`).
     #[serde(default)]
     pub annual_rate_bps: i64,
+    /// Validated informational rate in percent (facility interest uses facility-level `annualRateBps`/`annualRatePct`).
     #[serde(default)]
     pub annual_rate_pct: Option<f64>,
 }
@@ -66,7 +68,7 @@ pub struct CreditFacilityInput {
     #[serde(default)]
     pub currency_minor_units: Option<u8>,
     pub term_months: u32,
-    #[serde(default)]
+    #[serde(default = "crate::calendar::rate_not_given", skip_serializing_if = "crate::calendar::is_rate_not_given")]
     pub annual_rate_bps: i64,
     #[serde(default)]
     pub annual_rate_pct: Option<f64>,
@@ -324,7 +326,7 @@ pub struct McaFactorLoanInput {
     pub payment_frequency_days: u32,
     #[serde(default)]
     pub origination_fee_minor_units: i64,
-    /// Optional holdback percentage of card/revenue receipts in bps (e.g., `1500` = 15%).
+    /// Optional validated informational holdback percentage of card/revenue receipts in bps (e.g., `1500` = 15%); does not alter the fixed payment schedule.
     #[serde(default)]
     pub holdback_bps: Option<i64>,
     #[serde(default)]
@@ -519,7 +521,7 @@ pub struct LeaseScheduleInput {
     pub start_date: String,
     pub term_months: u32,
     pub monthly_lease_payment_minor_units: i64,
-    #[serde(default)]
+    #[serde(default = "crate::calendar::rate_not_given", skip_serializing_if = "crate::calendar::is_rate_not_given")]
     pub discount_rate_bps: i64,
     #[serde(default)]
     pub discount_rate_pct: Option<f64>,

@@ -697,7 +697,6 @@ export function runRegressionsV05ToV10(ctx) {
       ...base131,
       billingModel: 'AMORTIZED',
       snapshotDate: '2026-04-30',
-      partialMonths: 'BY_DAYS',
       deposits: paid3x,
       balanceModifications: [{ id: 'B', effectiveDate: '2026-04-11', amountCents: 500_000 }],
     };
@@ -710,7 +709,6 @@ export function runRegressionsV05ToV10(ctx) {
       ...base131,
       billingModel: 'AMORTIZED',
       snapshotDate: '2026-05-01',
-      partialMonths: 'BY_DAYS',
       deposits: paid3x,
       balanceModifications: [{ id: 'B', effectiveDate: '2026-04-16', amountCents: 500_000 }],
       rateOverrides: [{ effectiveDate: '2026-04-16', annualRatePct: 6 }],
@@ -720,7 +718,7 @@ export function runRegressionsV05ToV10(ctx) {
     assert.equal(r136Reb.summary.payoffQuoteCents, 1_268_038, '#136 AMORTIZED rebuild payoff 05-01');
     assert.equal(core.certifyServicingLoan(l136Reb).status, 'CERTIFIED', '#136 AMORTIZED rebuild cert');
 
-    const l136Mob = { ...l136Adv, billingModel: 'MONTHLY_ON_BALANCE' };
+    const l136Mob = { ...l136Adv, billingModel: 'MONTHLY_ON_BALANCE', partialMonths: 'BY_DAYS' };
     const r136Mob = core.evaluateServicingLoan(l136Mob);
     assert.equal(r136Mob.bills[3].scheduledInterestCents, 10_944, '#136 MOB BY_DAYS May int');
     assert.equal(r136Mob.summary.payoffQuoteCents, 1_271_604, '#136 MOB BY_DAYS payoff 04-30');

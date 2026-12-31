@@ -215,7 +215,7 @@ pub(super) fn can_use_single_pass_late_fee(input: &ServicingLoanInput) -> bool {
         && input.small_balance_cents == 0
         && input.early_installments != EarlyInstallmentRule::OnDueDate
         && input.waterfall_scope != Some(WaterfallScope::AllDueBills)
-        && !input.credit_unused_days_on_payoff
+        && !input.credit_unused_days_on_payoff.is_on()
         && input
             .deposits
             .iter()

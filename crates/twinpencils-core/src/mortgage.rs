@@ -87,7 +87,10 @@ pub struct RespaEscrowReport {
     pub variance_cents: i64,
     pub shortage_cents: i64,
     pub surplus_cents: i64,
+    /// What the account is below zero on the day of the analysis: money the servicer has advanced (12 CFR 1024.17(b)).
     pub deficiency_cents: i64,
+    /// The lowest balance of the next 12 months with `monthlyDepositCents`. Below zero: the servicer will have to advance money.
+    pub lowest_projected_balance_cents: i64,
     /// True when `surplusCents >= 5000` ($50.00 threshold under 12 CFR § 1024.17(f)(2)(i)).
     pub surplus_refund_required: bool,
     pub shortage_monthly_recovery_cents: i64,
@@ -174,7 +177,7 @@ pub fn analyze_respa_escrow(input: &RespaEscrowInput) -> Result<RespaEscrowRepor
 
     // Step 2: Project actual balance and aggregate target balance across the 12 months.
     let mut actual_bal = input.starting_balance_cents;
-    let mut deficiency = 0i64;
+    let mut lowest_projected = i64::MAX;
     let mut months = Vec::with_capacity(12);
     for step in 0..12u32 {
         let m = ((start_month - 1 + step) % 12) + 1;
@@ -187,9 +190,7 @@ pub fn analyze_respa_escrow(input: &RespaEscrowInput) -> Result<RespaEscrowRepor
         )?;
         let target_bal =
             checked_add_i64(trial_bals[step as usize], required_start, "targetBalance")?;
-        if actual_bal < 0 && (-actual_bal) > deficiency {
-            deficiency = -actual_bal;
-        }
+        lowest_projected = lowest_projected.min(actual_bal);
         months.push(RespaEscrowMonthRow {
             step: step + 1,
             month: m,
@@ -231,7 +232,8 @@ pub fn analyze_respa_escrow(input: &RespaEscrowInput) -> Result<RespaEscrowRepor
         variance_cents: variance,
         shortage_cents: shortage,
         surplus_cents: surplus,
-        deficiency_cents: deficiency,
+        deficiency_cents: (-input.starting_balance_cents).max(0),
+        lowest_projected_balance_cents: lowest_projected,
         surplus_refund_required: surplus >= 5_000,
         shortage_monthly_recovery_cents: shortage_recovery,
         recommended_monthly_payment_cents: recommended,
@@ -261,7 +263,7 @@ pub struct PmiScheduleInput {
     pub start_date: String,
     pub original_property_value_cents: i64,
     pub original_loan_amount_cents: i64,
-    #[serde(default)]
+    #[serde(default = "crate::calendar::rate_not_given", skip_serializing_if = "crate::calendar::is_rate_not_given")]
     pub annual_rate_bps: i64,
     #[serde(default)]
     pub annual_rate_pct: Option<f64>,
@@ -378,14 +380,8 @@ pub fn evaluate_pmi_schedule(input: &PmiScheduleInput) -> Result<PmiScheduleRepo
     let mut auto_78: Option<(u32, String)> = None;
     let mut total_pmi = 0i64;
     let mut periods = Vec::with_capacity(input.term_months as usize);
-    let mut yearly_avg_bal = input.original_loan_amount_cents;
-
-    for p in 1..=input.term_months {
-        let due_date = start.add_months(p as i32, Some(start.day)).to_iso();
-        if input.pmi_type == PmiType::FhaMip && (p - 1) % 12 == 0 {
-            yearly_avg_bal = bal;
-        }
-        let opening = bal;
+    let mut fha_monthly_mip = 0i64;
+    let principal_in = |p: u32, opening: i64| -> Result<i64, String> {
         let interest = i128_to_i64_checked(
             round_rational(
                 (opening as i128) * (rate_m as i128),
@@ -394,11 +390,30 @@ pub fn evaluate_pmi_schedule(input: &PmiScheduleInput) -> Result<PmiScheduleRepo
             ),
             "pmiInterest",
         )?;
-        let prin = if p == input.term_months {
-            opening
-        } else {
-            (pmt - interest).clamp(0, opening)
-        };
+        Ok(if p == input.term_months { opening } else { (pmt - interest).clamp(0, opening) })
+    };
+
+    for p in 1..=input.term_months {
+        let due_date = start.add_months(p as i32, Some(start.day)).to_iso();
+        if input.pmi_type == PmiType::FhaMip && (p - 1) % 12 == 0 {
+            // 24 CFR 203.284(g) and HUD's "Monthly (Periodic) Mortgage Insurance Premium Calculation": the average of the balances
+            // the months of this loan year start with, times the annual rate, rounded to a cent; a twelfth of it every month.
+            let last = (p + 11).min(input.term_months);
+            let (mut b, mut sum) = (bal, 0i128);
+            for q in p..=last {
+                sum += b as i128;
+                b -= principal_in(q, b)?;
+            }
+            let annual = round_rational(
+                sum * (input.pmi_annual_rate_bps as i128),
+                10_000 * ((last - p + 1) as i128),
+                input.rounding_mode,
+            );
+            fha_monthly_mip =
+                i128_to_i64_checked(round_rational(annual, 12, input.rounding_mode), "fhaMonthlyMip")?;
+        }
+        let opening = bal;
+        let prin = principal_in(p, opening)?;
         let closing = (opening - prin).max(0);
         bal = closing;
 
@@ -425,19 +440,7 @@ pub fn evaluate_pmi_schedule(input: &PmiScheduleInput) -> Result<PmiScheduleRepo
             }
             PmiType::FhaMip => {
                 let active = life_of_loan_mip || p <= fha_11yr_cap;
-                let amt = if active {
-                    i128_to_i64_checked(
-                        round_rational(
-                            (yearly_avg_bal as i128) * (input.pmi_annual_rate_bps as i128),
-                            10_000 * 12,
-                            input.rounding_mode,
-                        ),
-                        "fhaMonthlyMip",
-                    )?
-                } else {
-                    0
-                };
-                (active, amt)
+                (active, if active { fha_monthly_mip } else { 0 })
             }
         };
         total_pmi = checked_add_i64(total_pmi, monthly_pmi, "totalPmiPaidCents")?;
@@ -510,7 +513,7 @@ pub struct ArmScheduleInput {
     pub start_date: String,
     pub principal_cents: i64,
     pub term_months: u32,
-    #[serde(default)]
+    #[serde(default = "crate::calendar::rate_not_given", skip_serializing_if = "crate::calendar::is_rate_not_given")]
     pub initial_annual_rate_bps: i64,
     #[serde(default)]
     pub initial_annual_rate_pct: Option<f64>,
@@ -798,7 +801,7 @@ pub struct BuydownScheduleInput {
     pub start_date: String,
     pub principal_cents: i64,
     pub term_months: u32,
-    #[serde(default)]
+    #[serde(default = "crate::calendar::rate_not_given", skip_serializing_if = "crate::calendar::is_rate_not_given")]
     pub note_annual_rate_bps: i64,
     #[serde(default)]
     pub note_annual_rate_pct: Option<f64>,

@@ -74,8 +74,8 @@ test('the certificate, AMORTIZED: a late fee took $25.00, so $25.00 is left afte
   assert.equal(usd(owed(loan, '2026-05-20')), '$23.16'); assert.equal(failed(loan, '2026-05-20'), '');
 });
 test('the certificate, AMORTIZED: a due bill that is paid in part, no fees, and $2.00 credited after it', () => {
-  // $17,600.00 at 6% for 6 months from April 1, 2026, ACTUAL_360, early payment window of 15 days. The payments are up to $10.00 more or less than the bills.
-  const loan = LOAN({ startDate: '2026-04-01', principalCents: 1_760_000, annualRatePct: 6, termMonths: 6, convention: 'ACTUAL_360', contractPaymentCents: 343_356, earlyPaymentWindowDays: 15,
+  // $17,600.00 at 6% for 6 months from April 1, 2026, ACTUAL_360. The payments are up to $10.00 more or less than the bills.
+  const loan = LOAN({ startDate: '2026-04-01', principalCents: 1_760_000, annualRatePct: 6, termMonths: 6, convention: 'ACTUAL_360', contractPaymentCents: 343_356,
     deposits: [pay('2026-05-13', 343_356), pay('2026-06-01', 344_356), pay('2026-07-01', 343_356), pay('2026-08-01', 342_356), pay('2026-08-14', 343_456)], interestAdjustments: [credit('2026-08-23', 200)] });
   assert.equal(usd(owed(loan, '2026-10-01')), '$708.98'); assert.equal(usd(owed(loan, '2026-10-02')), '$709.10');
   for (const day of ['2026-09-10', '2026-10-01', '2026-10-02']) assert.equal(failed(loan, day), '', day);

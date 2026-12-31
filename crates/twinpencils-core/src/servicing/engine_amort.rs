@@ -2744,6 +2744,7 @@ pub(super) fn run_amort_engine(
                 live_recalc_idx,
                 running_loan_principal,
                 amort_opening_int_remaining.max(0),
+                None,
                 &bills,
                 &bill_dates,
             )?;
@@ -3289,17 +3290,8 @@ pub(super) fn run_amort_engine(
             && input.origination_fee_rebate_method != OriginationFeeRebateMethod::None
             && input.origination_fee_cents > 0
         {
-            let all_due_y: Vec<Ymd> = bill_dates.iter().map(|&(_, d)| d).collect();
-            calc_origination_fee_rebate(
-                input.origination_fee_rebate_method,
-                input.origination_fee_cents,
-                start,
-                all_due_y.last().copied(),
-                &all_due_y,
-                *eff,
-                input.rounding_mode,
-            )?
-            .min(payoff_on_eff.payoff_total)
+            calc_origination_fee_rebate(input, start, bill_dates.iter().map(|&(_, d)| d), *eff)?
+                .min(payoff_on_eff.payoff_total)
         } else {
             0
         };

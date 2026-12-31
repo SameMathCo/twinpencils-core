@@ -230,7 +230,7 @@ pub struct TimingEvaluationInput {
     pub payment_captured_at: String,
     pub principal_cents: i64,
     pub payment_amount_cents: i64,
-    #[serde(default)]
+    #[serde(default = "crate::calendar::rate_not_given", skip_serializing_if = "crate::calendar::is_rate_not_given")]
     pub annual_rate_bps: i64,
     /// Optional exact annual interest rate as a percentage (e.g. `11.987` = `11.987%`, overrides `annualRateBps`, #104).
     #[serde(default, skip_serializing_if = "Option::is_none")]

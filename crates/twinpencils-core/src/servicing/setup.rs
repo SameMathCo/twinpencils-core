@@ -411,6 +411,7 @@ pub(super) struct RunState {
     pub(super) mob_closing_split: Option<(Ymd, i64, Option<i64>)>,
     pub(super) mob_closing_split_wps: Option<(Ymd, i64, Option<i64>)>,
     pub(super) mob_closing_split_deltas: Vec<ServicingOpeningSplitDelta>,
+    pub(super) mob_closing_charged_ahead: Vec<ServicingOpeningPrepaidPeriod>,
     pub(super) amort_closing_split: Option<(Ymd, i64, Option<i64>)>,
     pub(super) amort_closing_stub_earned: Option<i64>,
     pub(super) dsi_closing_unpaid_interest: i64,
@@ -451,6 +452,9 @@ pub(super) fn prepare_loan<'a>(
     let mut warnings: Vec<ServicingWarning> = Vec::new();
     let agreement_warnings_init: Vec<ServicingWarning> = Vec::new();
 
+    if let Some(why) = option_without_effect(input) {
+        return Err(why);
+    }
     // Issue #178: `regularPaymentsCountFrom: 'DUE_DATE'` is defined only for `MONTHLY_ON_BALANCE`.
     if input.regular_payments_count_from == RegularPaymentCountRule::DueDate
         && input.billing_model != BillingModel::MonthlyOnBalance
@@ -517,6 +521,32 @@ pub(super) fn prepare_loan<'a>(
     if let Some(ref rule) = input.late_fee_rule {
         for h in &rule.custom_holidays {
             Ymd::parse(h).ok_or_else(|| format!("Invalid lateFeeRule.customHolidays date: {}", h))?;
+        }
+        let calc = &rule.calculation;
+        match calc.mode {
+            LateFeeCalcMode::FlatCents => {
+                if calc.flat_cents.is_none() {
+                    return Err("lateFeeRule.calculation with mode 'FLAT_CENTS' requires flatCents".into());
+                }
+            }
+            LateFeeCalcMode::PercentOfUnpaid | LateFeeCalcMode::PercentOfInstallment => {
+                if calc.rate_bps.is_none() && calc.rate_pct.is_none() {
+                    let mode_name = match calc.mode {
+                        LateFeeCalcMode::PercentOfUnpaid => "PERCENT_OF_UNPAID",
+                        LateFeeCalcMode::PercentOfInstallment => "PERCENT_OF_INSTALLMENT",
+                        LateFeeCalcMode::FlatCents => "FLAT_CENTS",
+                    };
+                    return Err(format!(
+                        "lateFeeRule.calculation with mode '{}' requires rateBps or ratePct",
+                        mode_name
+                    ));
+                }
+                if calc.flat_cents.is_some() {
+                    return Err(
+                        "lateFeeRule.calculation has flatCents without mode 'FLAT_CENTS'".into(),
+                    );
+                }
+            }
         }
     }
     let is_zero_term_opening = input
@@ -775,6 +805,15 @@ pub(super) fn prepare_loan<'a>(
         if op.prepaid_future_periods.len() > 1200 {
             return Err("opening.prepaidFuturePeriods exceeds maximum supported length of 1200".into());
         }
+        if op.earlier_due_dates.len() > 1200 {
+            return Err("opening.earlierDueDates exceeds maximum supported length of 1200".into());
+        }
+        if op.held_payments.len() > 1200 {
+            return Err("opening.heldPayments exceeds maximum supported length of 1200".into());
+        }
+        if let Some(d) = op.signed_start_date.iter().chain(&op.earlier_due_dates).find(|d| Ymd::parse(d).is_none()) {
+            return Err(format!("Invalid date in opening.signedStartDate or opening.earlierDueDates: {d}"));
+        }
         for pp in &op.prepaid_future_periods {
             let ps = Ymd::parse(&pp.period_start)
                 .ok_or_else(|| format!("Invalid opening.prepaidFuturePeriods periodStart: {}", pp.period_start))?;
@@ -983,6 +1022,14 @@ pub(super) fn prepare_loan<'a>(
             }
         }
     };
+    check_rate_clamp(
+        base_rate_m_raw,
+        None,
+        &input.start_date,
+        false,
+        false,
+        &mut warnings,
+    );
     for ro in &input.rate_overrides {
         if !event_known_on(&ro.entered_date, as_known_on)? {
             continue;
@@ -1075,6 +1122,7 @@ pub(super) fn prepare_loan<'a>(
     for pc in &parsed_changes {
         match pc.change {
             ServicingChange::Forgive {
+                id,
                 principal_cents,
                 interest_cents,
                 fees_cents,
@@ -1089,6 +1137,20 @@ pub(super) fn prepare_loan<'a>(
                     || *fees_cents > MAX_MONETARY_CENTS
                 {
                     return Err("Forgive amounts must be 0..MAX_MONETARY_CENTS".into());
+                }
+                if *principal_cents == 0
+                    && *interest_cents == 0
+                    && *fees_cents == 0
+                    && !*forgive_remaining
+                {
+                    warnings.push(ServicingWarning {
+                        code: "NO_OP_CHANGE".into(),
+                        id: Some(id.clone()),
+                        date: Some(pc.eff.to_iso()),
+                        message: format!(
+                            "FORGIVE '{id}' specifies no principal, interest, fees, or forgiveRemaining and has no effect."
+                        ),
+                    });
                 }
                 if pc.eff <= snapshot {
                     forgive_events.push((
@@ -2158,8 +2220,29 @@ pub(super) fn prepare_loan<'a>(
         pay_override_map
     };
     let pay_override_map = shifted_pay_override_map;
+    // #335 item 2: align skippedPeriods with paymentOverrides and dueDateOverrides (1 = first future bill after hand-over).
+    if onboarding_unpaid_count > 0 && !skipped_set.is_empty() {
+        let offset = onboarding_unpaid_count as u32;
+        skipped_set = skipped_set
+            .into_iter()
+            .map(|p| p.saturating_add(offset))
+            .collect();
+    }
     let total_bills_init = active_due_dates.len() as u32;
     let future_bills_init = active_due_dates.len().saturating_sub(onboarding_unpaid_count) as u32;
+    for &sp in &input.skipped_periods {
+        let max_sp = if opening_parsed.is_some() { future_bills_init } else { total_bills_init };
+        if sp == 0 || sp > max_sp {
+            warnings.push(ServicingWarning {
+                code: "SKIPPED_PERIOD_OUT_OF_RANGE".into(),
+                id: None,
+                date: None,
+                message: format!(
+                    "skippedPeriods entry {sp} is outside the valid range 1..={max_sp} and has no effect."
+                ),
+            });
+        }
+    }
     for po in &input.payment_overrides {
         let target = po.period.saturating_add(pay_override_offset);
         if po.period == 0 || target > total_bills_init {
@@ -2278,6 +2361,24 @@ pub(super) fn prepare_loan<'a>(
 
     for pc in &parsed_changes {
         if pc.eff > snapshot {
+            if !matches!(
+                pc.change,
+                ServicingChange::Rate { .. }
+                    | ServicingChange::AccrualSuspend { .. }
+                    | ServicingChange::AccrualResume { .. }
+            ) {
+                warnings.push(ServicingWarning {
+                    code: "CHANGE_AFTER_SNAPSHOT".into(),
+                    id: Some(pc.change.id().to_string()),
+                    date: Some(pc.eff.to_iso()),
+                    message: format!(
+                        "Change '{}' has effectiveDate {} after snapshotDate {} and is not applied to this report's bills.",
+                        pc.change.id(),
+                        pc.eff,
+                        snapshot
+                    ),
+                });
+            }
             continue;
         }
         due_dates_before.push((pc.eff, active_due_dates.clone()));
@@ -2785,13 +2886,15 @@ pub(super) fn prepare_loan<'a>(
         };
     
 
-    // Map per-term fees
+    // Map per-term fees (#335 item 2: align with paymentOverrides/dueDateOverrides when opening has unpaid bills)
     let mut fee_map: HashMap<u32, i64> = HashMap::new();
+    let fee_offset = if opening_parsed.is_some() { onboarding_unpaid_count as u32 } else { 0 };
     for f in &input.per_term_fees {
         if !(0..=MAX_MONETARY_CENTS).contains(&f.fee_cents) {
             return Err(format!("Per-term fee must be 0..{}", MAX_MONETARY_CENTS));
         }
-        let entry = fee_map.entry(f.period).or_insert(0);
+        let mapped_p = f.period.saturating_add(fee_offset);
+        let entry = fee_map.entry(mapped_p).or_insert(0);
         *entry = checked_add_i64(*entry, f.fee_cents, "perTermFees")?;
         if *entry > MAX_MONETARY_CENTS {
             return Err(format!("Combined per-term fees exceed {}", MAX_MONETARY_CENTS));
@@ -3083,6 +3186,7 @@ pub(super) fn prepare_loan<'a>(
                 is_io_bill.push(false);
                 bills.push(ServicingBill {
                     reopened: None,
+                    cut_cents: 0,
                     bill_no: period,
                     period_start: due.to_iso(),
                     open_date: open_ymd.to_iso(),
@@ -3929,6 +4033,7 @@ pub(super) fn prepare_loan<'a>(
         at_end_carried_after.push(skip_at_end_interest);
         bills.push(ServicingBill {
             reopened: None,
+            cut_cents: 0,
             bill_no: period,
             period_start: period_start.to_iso(),
             open_date: open_ymd.to_iso(),
@@ -4267,10 +4372,16 @@ pub(super) fn prepare_loan<'a>(
         validate_bucket_list(&dep.apply_to, "deposit.applyTo")?;
         let mut dep_refund_sum_known = 0i64;
         for r in &dep.refunds {
-            if Ymd::parse(&r.effective_date).is_none() {
-                return Err(format!(
+            let ref_ymd = Ymd::parse(&r.effective_date).ok_or_else(|| {
+                format!(
                     "Invalid refund date for {} on deposit {}: {}",
                     r.id, dep.id, r.effective_date
+                )
+            })?;
+            if ref_ymd < eff {
+                return Err(format!(
+                    "Refund {} date {} precedes deposit {} effectiveDate {}",
+                    r.id, ref_ymd, dep.id, eff
                 ));
             }
             if !(0..=MAX_MONETARY_CENTS).contains(&r.amount_cents) {
@@ -4292,8 +4403,15 @@ pub(super) fn prepare_loan<'a>(
             }
         }
         if let Some(rd_str) = &dep.returned_date {
-            if !rd_str.trim().is_empty() && Ymd::parse(rd_str).is_none() {
-                return Err(format!("Invalid returnedDate on deposit {}: {}", dep.id, rd_str));
+            if !rd_str.trim().is_empty() {
+                let rd = Ymd::parse(rd_str)
+                    .ok_or_else(|| format!("Invalid returnedDate on deposit {}: {}", dep.id, rd_str))?;
+                if rd < eff {
+                    return Err(format!(
+                        "Deposit {} returnedDate {} precedes effectiveDate {}",
+                        dep.id, rd, eff
+                    ));
+                }
             }
         }
         if let Some(red_str) = &dep.return_entered_date {
@@ -4461,6 +4579,7 @@ pub(super) fn prepare_loan<'a>(
     let mut mob_closing_split: Option<(Ymd, i64, Option<i64>)> = None;
     let mut mob_closing_split_wps: Option<(Ymd, i64, Option<i64>)> = None;
     let mob_closing_split_deltas: Vec<ServicingOpeningSplitDelta> = Vec::new();
+    let mob_closing_charged_ahead: Vec<ServicingOpeningPrepaidPeriod> = Vec::new();
     let amort_closing_split: Option<(Ymd, i64, Option<i64>)> = None;
     let amort_closing_stub_earned: Option<i64> = None;
     let mut closing_regular_pmt: i64 = active_regular_pmt;
@@ -4606,6 +4725,7 @@ pub(super) fn prepare_loan<'a>(
         mob_closing_split,
         mob_closing_split_wps,
         mob_closing_split_deltas,
+        mob_closing_charged_ahead,
         amort_closing_split,
         amort_closing_stub_earned,
         dsi_closing_unpaid_interest,

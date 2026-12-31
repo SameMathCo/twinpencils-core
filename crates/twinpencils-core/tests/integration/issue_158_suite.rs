@@ -71,12 +71,14 @@ fn given_back() -> Value {
     json!({"deposits": [pay("2026-02-01", 88_849), pay_and_refund("2026-03-01", "2026-04-20", 88_849), pay("2026-04-01", 88_849)]})
 }
 
-fn moves() -> Vec<(&'static str, Value)> {
+fn moves(model: &str) -> Vec<(&'static str, Value)> {
     let on_time = [pay("2026-02-01", 88_849), pay("2026-03-01", 88_849)];
     let with = |more: Vec<Value>| [on_time.to_vec(), more].concat();
     let mut extra = pay("2026-04-20", 40_000);
     extra["applyTo"] = json!(["PRINCIPAL"]);
-    extra["extraPrincipalRule"] = json!("BY_DAYS");
+    if model == "MONTHLY_ON_BALANCE" {
+        extra["extraPrincipalRule"] = json!("BY_DAYS");
+    }
     vec![
         ("a refund", json!({"deposits": with(vec![pay_and_refund("2026-04-01", "2026-04-20", 40_000)])})),
         ("set aside", json!({"deposits": with(vec![pay("2026-04-01", 88_849)]), "changes": [{"id": "S", "type": "SET_ASIDE", "effectiveDate": "2026-04-20", "principalCents": 40_000}]})),
@@ -128,7 +130,7 @@ fn issue_158_reopened_bill_keeps_past_due_since_after_handoff() {
 
 #[test]
 fn issue_158_monthly_on_balance_exact_across_handoff() {
-    for (name, more) in moves() {
+    for (name, more) in moves("MONTHLY_ON_BALANCE") {
         for later in ["2026-04-25", "2026-05-01", "2026-05-15"] {
             let after = report(&moved("MONTHLY_ON_BALANCE", "2026-04-25", &more, later, json!([])));
             assert_eq!(
@@ -157,11 +159,11 @@ fn issue_158_amortized_exact_when_older_bill_is_open() {
 
 #[test]
 fn issue_158_dsi_and_mob_certify_after_handoff_and_payments() {
-    for (name, more) in moves() {
-        let after = report(&moved("DAILY_SIMPLE_INTEREST", "2026-04-25", &more, "2026-05-15", json!([])));
+    for ((name, daily), (_, more)) in moves("DAILY_SIMPLE_INTEREST").into_iter().zip(moves("MONTHLY_ON_BALANCE")) {
+        let after = report(&moved("DAILY_SIMPLE_INTEREST", "2026-04-25", &daily, "2026-05-15", json!([])));
         assert_eq!(
             after["summary"]["payoffQuoteCents"],
-            stays("DAILY_SIMPLE_INTEREST", "2026-05-15", &more)["summary"]["payoffQuoteCents"],
+            stays("DAILY_SIMPLE_INTEREST", "2026-05-15", &daily)["summary"]["payoffQuoteCents"],
             "{name}"
         );
         let l = moved(
@@ -292,7 +294,9 @@ fn issue_158_randomized_handoff_sweep_450_loans() {
                 2 => {
                     let mut ex = pay(&rf_ymd.to_iso(), amt);
                     ex["applyTo"] = json!(["PRINCIPAL"]);
-                    ex["extraPrincipalRule"] = json!("BY_DAYS");
+                    if model == "MONTHLY_ON_BALANCE" {
+                        ex["extraPrincipalRule"] = json!("BY_DAYS");
+                    }
                     deps.push(ex);
                 }
                 _ => {}

@@ -232,6 +232,7 @@ fn fuzz_revolving_credit_and_heloc_certifications() {
             year_basis_days: Some(365),
             credit_limit_cents: Some(2_000_000),
             prior_statement_balance_cents: purch_bal + cash_bal,
+            opening_credit_balance_cents: 0,
             prior_min_payment_due_cents: min_due,
             prior_statement_paid_in_full: (i % 3) == 0,
             min_payment_floor_cents: Some(2_500),

@@ -742,7 +742,9 @@ mod tests {
         ] {
             let mut s = base.clone();
             s.allocation_strategy = strat;
-            s.custom_waterfall = vec!["INTEREST".into(), "PRINCIPAL".into(), "FEES".into()];
+            if strat == AllocationStrategy::CustomOrder {
+                s.custom_waterfall = vec!["INTEREST".into(), "PRINCIPAL".into(), "FEES".into()];
+            }
             let r = evaluate_servicing_loan(&s).unwrap();
             assert_eq!(r.bills.len(), 12);
         }

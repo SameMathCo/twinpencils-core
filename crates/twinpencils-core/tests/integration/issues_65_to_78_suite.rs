@@ -27,7 +27,7 @@ use twinpencils_core::servicing::{
     compare_interest_methods, evaluate_servicing_loan, generate_payoff_schedule,
     AllocationStrategy, BillingModel, CompareInterestMethodRule, CompareInterestMethodsInput,
     DatedFeeKind, EarlyInstallmentRule, PartialMonthMode, PartialMonthRule, PaymentFrequency,
-    RateChangePaymentRule, ServicingChange, ServicingDatedFee, ServicingDeposit,
+    RateChangePaymentRule, ServicingChange, ServicingDatedFee, ServicingDeposit, UnusedDaysCredit,
     ServicingDueDateOverride, ServicingLoanInput, ServicingRefund, TermChangePaymentRule,
 };
 use twinpencils_core::verify::{verify_loan, Loan, LoanCase, LoanPayment, Posting};
@@ -1020,27 +1020,27 @@ fn issue_73_certify_servicing_loan_amortized_near_payoff_and_icma_early_move() {
 #[test]
 fn issue_74_credit_unused_days_on_payoff_quote_schedule_compare_and_totals() {
     let mut l = base_10k_loan(BillingModel::MonthlyOnBalance);
-    l.credit_unused_days_on_payoff = true;
+    l.credit_unused_days_on_payoff = UnusedDaysCredit::All;
     l.snapshot_date = "2026-02-25".into();
     l.deposits = vec![pay("2026-02-01", 88_849), pay("2026-02-20", 88_849)];
 
     let rep = evaluate_servicing_loan(&l).unwrap();
-    assert_eq!(rep.summary.unused_interest_credit_cents, 1_683);
-    assert_eq!(rep.summary.payoff_quote_cents, 839_831);
+    assert_eq!(rep.summary.unused_interest_credit_cents, 1_843);
+    assert_eq!(rep.summary.payoff_quote_cents, 839_671);
     assert_eq!(certify_servicing_loan(&l).unwrap().status, "CERTIFIED");
 
     let sched = generate_payoff_schedule(&l, "2026-02-25", "2026-02-26").unwrap();
-    assert_eq!(sched.days[0].payoff_quote_cents, 839_831);
+    assert_eq!(sched.days[0].payoff_quote_cents, 839_671);
 
-    // Paying the exact quote closes with $0 owed, $0 overpaid, $10,000.00 principal, $175.29 interest!
+    // Paying the exact quote closes with $0 owed, $0 overpaid, $10,000.00 principal, $173.69 interest (#325 corrected #74)!
     let mut paid = l.clone();
-    paid.deposits.push(pay("2026-02-25", 839_831));
+    paid.deposits.push(pay("2026-02-25", 839_671));
     let rp = evaluate_servicing_loan(&paid).unwrap();
     assert_eq!(rp.summary.payoff_quote_cents, 0);
     assert_eq!(rp.summary.unallocated_overpayment_cents, 0);
     assert_eq!(rp.summary.total_paid_principal_cents, 1_000_000);
-    assert_eq!(rp.summary.total_paid_interest_cents, 17_529);
-    assert_eq!(rp.summary.unused_interest_credit_cents, 1_683);
+    assert_eq!(rp.summary.total_paid_interest_cents, 17_369);
+    assert_eq!(rp.summary.unused_interest_credit_cents, 1_843);
     assert_eq!(certify_servicing_loan(&paid).unwrap().status, "CERTIFIED");
 
     // compareInterestMethods uses the credited quote on closeOn
@@ -1049,21 +1049,21 @@ fn issue_74_credit_unused_days_on_payoff_quote_schedule_compare_and_totals() {
         deposits: l.deposits.clone(),
         a: CompareInterestMethodRule {
             label: Some("credit-on".into()),
-            credit_unused_days_on_payoff: Some(true),
+            credit_unused_days_on_payoff: Some(UnusedDaysCredit::All),
             ..Default::default()
         },
         b: CompareInterestMethodRule {
             label: Some("credit-off".into()),
-            credit_unused_days_on_payoff: Some(false),
+            credit_unused_days_on_payoff: Some(UnusedDaysCredit::None),
             ..Default::default()
         },
         close_on: Some("2026-02-25".into()),
     })
     .unwrap();
     let po = cmp.payoff.unwrap();
-    assert_eq!(po.a_payoff_cents, 839_831);
+    assert_eq!(po.a_payoff_cents, 839_671);
     assert_eq!(po.b_payoff_cents, 841_514);
-    assert_eq!(cmp.a_total_interest_cents, 17_529);
+    assert_eq!(cmp.a_total_interest_cents, 17_369);
     assert_eq!(cmp.b_total_interest_cents, 19_212);
 }
 

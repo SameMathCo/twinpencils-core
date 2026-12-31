@@ -11,6 +11,7 @@ use twinpencils_core::servicing::{
     DatedFeeKind, EarlyInstallmentRule, PartialMonthRule, RateChangePaymentRule, ServicingChange,
     ServicingDatedFee, ServicingDeposit, ServicingDueDateOverride, ServicingFeeItem,
     ServicingInterestAdjustment, ServicingLoanInput, ServicingOpeningState, SkipInterestRule,
+    UnusedDaysCredit,
 };
 use twinpencils_core::verify::{verify_loan, Loan, LoanCase, LoanPayment, Posting};
 
@@ -850,7 +851,7 @@ fn issue_56_mob_rate_change_partial_months_per_deposit_window_and_unused_days() 
     // 4b. creditUnusedDaysOnPayoff credits unused days when paying off before an early-paid due date
     let mut cu = base_10k_loan(BillingModel::MonthlyOnBalance);
     cu.early_payment_window_days = Some(15);
-    cu.credit_unused_days_on_payoff = true;
+    cu.credit_unused_days_on_payoff = UnusedDaysCredit::All;
     cu.snapshot_date = "2026-01-25".into();
     cu.deposits = vec![
         ServicingDeposit {

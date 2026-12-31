@@ -51,8 +51,9 @@ pub use self::types::{
     ServicingPaymentOverride, ServicingPortfolioItem, ServicingPortfolioOptions,
     ServicingPortfolioReport, ServicingPortfolioTotals, ServicingRateOverride, ServicingRefund,
     ServicingReportSection, ServicingSummary, ServicingWarning, SetAsideDueOn, SkipInterestRule,
-    TermChangePaymentRule, WaterfallScope,
+    TermChangePaymentRule, UnusedDaysCredit, WaterfallScope,
 };
+pub(crate) use self::types::ChargedAhead;
 
 pub(crate) use self::engine::{
     evaluate_servicing_loan_post_snapshot_replay,
@@ -64,6 +65,6 @@ pub(crate) use self::helpers::{
 };
 pub(crate) use self::rate_timeline::{
     build_effective_rate_timeline, mob_accrue_across_rates_and_anchors, mob_period_rate_plan,
-    mob_whole_period_share_at,
+    mob_whole_period_share_at, std_period_min_days,
 };
 pub(crate) use self::types::with_pending_changes;

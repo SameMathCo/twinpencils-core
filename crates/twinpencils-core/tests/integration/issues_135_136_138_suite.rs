@@ -459,10 +459,11 @@ fn issue_135_random_post_payoff_and_pre_bill_sweeps() {
             assert_certified(&s4_whole, &format!("#135 sweep[{i}] s4 whole {bm:?}"));
 
             let mut s4 = s4_whole.clone();
-            s4.partial_months = PartialMonthRule::ByDays;
+            s4.partial_months = if bm == BillingModel::MonthlyOnBalance { PartialMonthRule::ByDays } else { PartialMonthRule::Whole };
             let r4 = evaluate_servicing_loan(&s4).unwrap();
             let mut dsi_ref = s4.clone();
             dsi_ref.billing_model = BillingModel::DailySimpleInterest;
+            dsi_ref.partial_months = PartialMonthRule::Whole;
             dsi_ref.deposits = vec![dep("p1", &month_iso(2026, 1, 1, 1), principal / term as i64)];
             dsi_ref.snapshot_date = po_date.clone();
             let dsi_q = evaluate_servicing_loan(&dsi_ref).unwrap().summary.payoff_quote_cents;
@@ -654,7 +655,7 @@ fn issue_136_exact_six_row_table() {
 
     for c in cases {
         let mut l = base_loan(c.bm, c.snap);
-        l.partial_months = PartialMonthRule::ByDays;
+        l.partial_months = if c.bm == BillingModel::MonthlyOnBalance { PartialMonthRule::ByDays } else { PartialMonthRule::Whole };
         l.deposits = paid.clone();
         if let Some((ed, amt)) = c.extra {
             l.deposits.push(dep_prin("x", ed, amt));
@@ -789,7 +790,7 @@ fn issue_136_samemonth_pairwise_matrix_and_set_aside_extra() {
                         continue;
                     }
                     let mut l = base_loan(bm, "2026-05-01");
-                    l.partial_months = PartialMonthRule::ByDays;
+                    l.partial_months = if bm == BillingModel::MonthlyOnBalance { PartialMonthRule::ByDays } else { PartialMonthRule::Whole };
                     l.deposits = paid.clone();
                     apply_kind(&mut l, a, da);
                     apply_kind(&mut l, b, db);
@@ -797,6 +798,7 @@ fn issue_136_samemonth_pairwise_matrix_and_set_aside_extra() {
 
                     let mut dsi = l.clone();
                     dsi.billing_model = BillingModel::DailySimpleInterest;
+                    dsi.partial_months = PartialMonthRule::Whole;
 
                     let r = evaluate_servicing_loan(&l).unwrap();
                     let r_dsi = evaluate_servicing_loan(&dsi).unwrap();
@@ -825,7 +827,7 @@ fn issue_136_samemonth_pairwise_matrix_and_set_aside_extra() {
         for &a in &kinds {
             for &d in &days {
                 let mut l = base_loan(bm, "2026-05-01");
-                l.partial_months = PartialMonthRule::ByDays;
+                l.partial_months = if bm == BillingModel::MonthlyOnBalance { PartialMonthRule::ByDays } else { PartialMonthRule::Whole };
                 l.deposits = paid.clone();
                 apply_kind(&mut l, a, d);
                 l.deposits.sort_by(|x, y| x.effective_date.cmp(&y.effective_date));
@@ -861,7 +863,7 @@ fn issue_136_random_midmonth_sweep() {
             l.annual_rate_bps = rate_bps;
             l.annual_rate_pct = Some(rate_bps as f64 / 100.0);
             l.term_months = term;
-            l.partial_months = PartialMonthRule::ByDays;
+            l.partial_months = if bm == BillingModel::MonthlyOnBalance { PartialMonthRule::ByDays } else { PartialMonthRule::Whole };
             let pmt = evaluate_servicing_loan(&l).unwrap().summary.regular_payment_cents;
             l.deposits = vec![
                 dep("p1", "2026-02-01", pmt),
@@ -885,6 +887,7 @@ fn issue_136_random_midmonth_sweep() {
             let r = evaluate_servicing_loan(&l).unwrap();
             let mut dsi = l.clone();
             dsi.billing_model = BillingModel::DailySimpleInterest;
+            dsi.partial_months = PartialMonthRule::Whole;
             let r_dsi = evaluate_servicing_loan(&dsi).unwrap();
             assert!(
                 (r.summary.payoff_quote_cents - r_dsi.summary.payoff_quote_cents).abs() <= 3,

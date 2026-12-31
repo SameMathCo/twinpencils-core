@@ -3,7 +3,7 @@ use super::late_fees::{date_opt_in_window, date_str_in_window};
 use super::types::*;
 use crate::calendar::{year_fraction_with_anchor, DayCountConvention};
 use crate::date::Ymd;
-use crate::dsi::{accrue_across_rates_and_anchors, AccrualStretchLine};
+use crate::dsi::{accrue_across_rates_and_anchors, AccrualStretchLine, DsiInterestRoundingRule};
 use crate::rounding::{round_rational, RoundingMode};
 use crate::{checked_add_i64, checked_sub_i64, i128_to_i64_checked, MAX_MONETARY_CENTS};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1870,19 +1870,32 @@ pub(super) fn mark_due_bills_paid_through(
     }
 }
 
+/// The first day and all due dates of the loan as signed. After a hand-over `start` and `due_dates` only know the rest of it;
+/// `opening` has what came before.
+pub(super) fn whole_loan_dates(input: &ServicingLoanInput, start: Ymd, due_dates: impl Iterator<Item = Ymd>) -> (Ymd, Vec<Ymd>) {
+    let Some(op) = input.opening.as_ref() else {
+        return (start, due_dates.collect());
+    };
+    let first = op.signed_start_date.as_deref().and_then(Ymd::parse).unwrap_or(start);
+    let earlier = op.earlier_due_dates.iter().filter_map(|d| Ymd::parse(d));
+    let all: std::collections::BTreeSet<Ymd> = earlier.chain(due_dates).collect();
+    (first, all.into_iter().collect())
+}
+
+/// The refund of the origination fee when the loan is paid off on `as_of`.
 pub(crate) fn calc_origination_fee_rebate(
-    method: OriginationFeeRebateMethod,
-    origination_fee_cents: i64,
+    input: &ServicingLoanInput,
     start: Ymd,
-    maturity: Option<Ymd>,
-    due_dates: &[Ymd],
+    due_dates: impl Iterator<Item = Ymd>,
     as_of: Ymd,
-    rounding_mode: RoundingMode,
 ) -> Result<i64, String> {
+    let (method, origination_fee_cents, rounding_mode) =
+        (input.origination_fee_rebate_method, input.origination_fee_cents, input.rounding_mode);
     if method == OriginationFeeRebateMethod::None || origination_fee_cents <= 0 {
         return Ok(0);
     }
-    let Some(mat) = maturity else {
+    let (start, due_dates) = whole_loan_dates(input, start, due_dates);
+    let Some(&mat) = due_dates.last() else {
         return Ok(0);
     };
     if as_of >= mat {
@@ -1933,7 +1946,7 @@ pub(crate) fn calc_origination_fee_rebate(
 
 pub(super) fn can_use_payoff_fast_path(input: &ServicingLoanInput, from: Ymd, through: Ymd) -> bool {
     if input.small_balance_cents != 0
-        || input.credit_unused_days_on_payoff
+        || input.credit_unused_days_on_payoff.is_on()
         || input.late_fee_rule.is_some()
         || !input.changes.is_empty()
         || !input.rate_overrides.is_empty()
@@ -2215,4 +2228,57 @@ pub(super) fn non_slice_credits_for(
 #[inline]
 pub(super) fn mob_unbilled_principal(principal_cents: i64, open_billed_principal_cents: i64) -> i64 {
     (principal_cents - open_billed_principal_cents).max(0)
+}
+
+/// An option that is set although the billing model of the loan does not use it. It would change no number, so it is refused
+/// (`docs/QA.md`, law 10). A value that is the default is accepted in every model, and so is an early window of 0 days.
+pub(crate) fn option_without_effect(input: &ServicingLoanInput) -> Option<String> {
+    let is_window = |days: Option<u32>| days.is_some_and(|d| d > 0);
+    let only = |models: &str, options: &[(bool, &str)]| {
+        let (_, name) = options.iter().find(|(is_set, _)| *is_set)?;
+        Some(format!("{name} changes nothing in this loan: only {models} uses it. Leave it out"))
+    };
+    let monthly = [
+        (is_window(input.early_payment_window_days), "earlyPaymentWindowDays"),
+        (input.partial_months.period_length_is_by_days() || input.partial_months.extra_principal_is_by_days(), "partialMonths"),
+        (input.credit_unused_days_on_payoff.is_on(), "creditUnusedDaysOnPayoff"),
+        (input.deposits.iter().any(|d| is_window(d.early_payment_window_days)), "deposits[].earlyPaymentWindowDays"),
+        (input.deposits.iter().any(|d| d.extra_principal_rule.is_some()), "deposits[].extraPrincipalRule"),
+    ];
+    let daily = [(input.interest_rounding_rule != DsiInterestRoundingRule::PerPayment, "interestRoundingRule")];
+    let amortized =
+        [(input.allocation_strategy == AllocationStrategy::EqualDistribution, "allocationStrategy 'EQUAL_DISTRIBUTION'")];
+    let (is_monthly, is_daily) = (
+        input.billing_model == BillingModel::MonthlyOnBalance,
+        input.billing_model == BillingModel::DailySimpleInterest,
+    );
+    let not_used = (!is_monthly).then(|| only("MONTHLY_ON_BALANCE", &monthly)).flatten()
+        .or_else(|| (!is_daily).then(|| only("DAILY_SIMPLE_INTEREST", &daily)).flatten())
+        .or_else(|| (is_monthly || is_daily).then(|| only("AMORTIZED", &amortized)).flatten());
+    not_used.or_else(|| match (input.allocation_strategy == AllocationStrategy::CustomOrder, input.custom_waterfall.is_empty()) {
+        (true, true) => Some("allocationStrategy 'CUSTOM_ORDER' needs customWaterfall".into()),
+        (false, false) => Some("customWaterfall changes nothing without allocationStrategy 'CUSTOM_ORDER'".into()),
+        _ => None,
+    })
+}
+
+/// The loan with the options that its billing model does not use back at their default. `compareInterestMethods` runs one
+/// loan with two models, so the loan may have options that only one of them uses.
+pub(crate) fn drop_options_without_effect(input: &mut ServicingLoanInput) {
+    if input.billing_model != BillingModel::MonthlyOnBalance {
+        input.early_payment_window_days = None;
+        input.partial_months = PartialMonthRule::Whole;
+        input.credit_unused_days_on_payoff = UnusedDaysCredit::None;
+        input.regular_payments_count_from = RegularPaymentCountRule::Received;
+        for d in &mut input.deposits {
+            d.early_payment_window_days = None;
+            d.extra_principal_rule = None;
+        }
+    }
+    if input.billing_model != BillingModel::DailySimpleInterest {
+        input.interest_rounding_rule = DsiInterestRoundingRule::PerPayment;
+    }
+    if input.billing_model != BillingModel::Amortized && input.allocation_strategy == AllocationStrategy::EqualDistribution {
+        input.allocation_strategy = AllocationStrategy::Fifo;
+    }
 }

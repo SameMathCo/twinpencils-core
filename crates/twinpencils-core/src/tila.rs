@@ -235,7 +235,10 @@ fn solve_multi_advance_apr_pct(
         return Ok(0.0);
     }
     let total_pmt: f64 = dated_payments.iter().map(|&(_, _, p)| p as f64).sum();
-    if total_pmt <= total_adv {
+    if total_pmt < total_adv {
+        return Err("Total payments are less than amount financed; APR is undefined (negative return)".into());
+    }
+    if total_pmt == total_adv {
         return Ok(0.0);
     }
 

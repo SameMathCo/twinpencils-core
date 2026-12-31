@@ -51,6 +51,7 @@ pub(super) struct MobClosingState {
     pub(super) mob_closing_split: Option<SplitPair>,
     pub(super) mob_closing_split_wps: Option<SplitPair>,
     pub(super) mob_closing_split_deltas: Vec<ServicingOpeningSplitDelta>,
+    pub(super) mob_closing_charged_ahead: Vec<ServicingOpeningPrepaidPeriod>,
 }
 
 pub(super) struct AmortClosingState {

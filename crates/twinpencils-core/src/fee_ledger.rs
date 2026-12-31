@@ -63,7 +63,7 @@ pub struct FeeRuleDefinition {
 pub struct FeeLedgerContract {
     pub start_date: String,
     pub principal_cents: i64,
-    #[serde(default)]
+    #[serde(default = "crate::calendar::rate_not_given", skip_serializing_if = "crate::calendar::is_rate_not_given")]
     pub annual_rate_bps: i64,
     /// Optional exact annual interest rate as a percentage (e.g. `11.987`, overrides `annualRateBps`, #104).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -510,6 +510,7 @@ struct SinglePassOutcome {
     fees: Vec<FeeInstance>,
     totals: FeeTotals,
     reversed_fee_ids: Vec<String>,
+    cash_refunded_fees_cents: i64,
 }
 
 fn run_single_pass(
@@ -547,6 +548,7 @@ fn run_single_pass(
     let mut paid_fees_total = 0i64;
     let mut waived_fees_total = 0i64;
     let mut refunded_fees_total = 0i64;
+    let mut cash_refunded_fees_total = 0i64;
 
     let mut fee_order: Vec<FeeInstance> = Vec::new();
     let mut fee_index: HashMap<String, usize> = HashMap::new();
@@ -1298,6 +1300,9 @@ fn run_single_pass(
                     target.reversed_date = Some(effective_date.clone());
                     target.refund_mode = Some(mode.clone());
                     refunded_fees_total = checked_add_ev(refunded_fees_total, *amount_cents, at, Some(id), "refundedFeesTotalCents")?;
+                    if mode == "CASH_REFUND" {
+                        cash_refunded_fees_total = checked_add_ev(cash_refunded_fees_total, *amount_cents, at, Some(id), "cashRefundedFeesTotalCents")?;
+                    }
                     if reversed_set.insert(target.fee_id.clone()) {
                         reversed_fee_ids.push(target.fee_id.clone());
                     }
@@ -1463,6 +1468,7 @@ fn run_single_pass(
         },
         fees: fee_order,
         reversed_fee_ids,
+        cash_refunded_fees_cents: cash_refunded_fees_total,
     })
 }
 
@@ -1493,6 +1499,9 @@ pub fn replay_fee_ledger(input: &FeeLedgerInput) -> Value {
         );
     };
     let rate_m_res = resolve_rate_millionths(c.annual_rate_bps, c.annual_rate_pct);
+    if let Err(why) = &rate_m_res {
+        return fail_value("INVALID_INPUT", "CONTRACT", 0, why.clone(), None, None, None, None);
+    }
     if !c.start_date.ends_with("-01")
         || !(10_000..=100_000_000).contains(&c.principal_cents)
         || rate_m_res.map(|rm| !(0..=360_000).contains(&rm)).unwrap_or(true)
@@ -1629,6 +1638,26 @@ pub fn replay_fee_ledger(input: &FeeLedgerInput) -> Value {
                 None,
                 None,
             );
+        }
+        // #335 item 6: event period must not claim a future billing period that has not yet started on effectiveDate.
+        if let (Some(cs), Some(ey)) = (Ymd::parse(&c.start_date), Ymd::parse(ed)) {
+            if let Some(p_start) = cs.try_add_months((p - 1) as i32, Some(1)) {
+                if ey < p_start {
+                    return fail_value(
+                        "INVALID_INPUT",
+                        "EVENT_DATE",
+                        at,
+                        format!(
+                            "Event {} date {} precedes period {} start date {}.",
+                            eid, ed, p, p_start
+                        ),
+                        Some(eid),
+                        None,
+                        None,
+                        None,
+                    );
+                }
+            }
         }
         prev_date = ed;
         match ev {
@@ -1842,7 +1871,8 @@ pub fn replay_fee_ledger(input: &FeeLedgerInput) -> Value {
                 let primary_total_owed = primary
                     .totals
                     .ending_principal_cents
-                    .checked_add(primary.totals.unpaid_interest_cents);
+                    .checked_add(primary.totals.unpaid_interest_cents)
+                    .and_then(|v| v.checked_sub(primary.cash_refunded_fees_cents));
                 let clean_total_owed = clean
                     .totals
                     .ending_principal_cents
@@ -2011,8 +2041,31 @@ pub fn compare_fee_ledger(result: &Value, statement: Option<&ServicerFeeStatemen
             };
         }
     };
+    let cash_refunded_fees: i64 = result
+        .get("fees")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter(|f| f.get("refundMode").and_then(|m| m.as_str()) == Some("CASH_REFUND"))
+                .filter_map(|f| f.get("refundedCents").and_then(|c| c.as_i64()))
+                .fold(0i64, i64::saturating_add)
+        })
+        .unwrap_or(0);
     let target_principal = if audit.triggered {
-        audit.counterfactual_ending_principal_cents
+        match audit.counterfactual_ending_principal_cents.checked_add(cash_refunded_fees) {
+            Some(v) => v,
+            None => {
+                return FeeComparisonVerdict {
+                    status: "POLICY_BLOCKED".into(),
+                    headline: "INVALID_INPUT · ARITHMETIC_OVERFLOW".into(),
+                    ending_principal_delta_cents: None,
+                    interest_delta_cents: None,
+                    net_fees_delta_cents: None,
+                    unremediated_interest_delta_cents: None,
+                    findings: vec!["Target principal calculation overflowed signed 64-bit integer bounds.".into()],
+                };
+            }
+        }
     } else {
         totals.ending_principal_cents
     };
@@ -2058,12 +2111,14 @@ pub fn compare_fee_ledger(result: &Value, statement: Option<&ServicerFeeStatemen
     let mut ep_delta = None;
     let mut int_delta = None;
     let mut fee_delta = None;
+    let mut adj_delta = None;
 
     if let Some(st) = statement {
-        let (Some(ep), Some(id), Some(fd)) = (
+        let (Some(ep), Some(id), Some(fd), Some(iad)) = (
             st.reported_ending_principal_cents.checked_sub(target_principal),
             st.reported_total_interest_cents.checked_sub(target_interest),
             st.reported_net_fees_cents.checked_sub(expected_net_fees),
+            st.reported_interest_adjust_cents.checked_sub(totals.interest_adjusted_cents),
         ) else {
             return FeeComparisonVerdict {
                 status: "POLICY_BLOCKED".into(),
@@ -2078,6 +2133,7 @@ pub fn compare_fee_ledger(result: &Value, statement: Option<&ServicerFeeStatemen
         ep_delta = Some(ep);
         int_delta = Some(id);
         fee_delta = Some(fd);
+        adj_delta = Some(iad);
 
         if ep != 0 {
             findings.push(format!(
@@ -2107,6 +2163,15 @@ pub fn compare_fee_ledger(result: &Value, statement: Option<&ServicerFeeStatemen
                 fmt_signed_cents(fd)
             ));
         }
+        if iad != 0 {
+            findings.push(format!(
+                "Servicer reported interest adjustments {} vs. expected {} (delta {} / {}).",
+                fmt_usd(st.reported_interest_adjust_cents),
+                fmt_usd(totals.interest_adjusted_cents),
+                fmt_signed_usd(iad),
+                fmt_signed_cents(iad)
+            ));
+        }
     }
 
     if audit.triggered && !audit.fully_remediated {
@@ -2125,7 +2190,7 @@ pub fn compare_fee_ledger(result: &Value, statement: Option<&ServicerFeeStatemen
     }
 
     if statement.is_some()
-        && (ep_delta != Some(0) || int_delta != Some(0) || fee_delta != Some(0))
+        && (ep_delta != Some(0) || int_delta != Some(0) || fee_delta != Some(0) || adj_delta != Some(0))
     {
         return FeeComparisonVerdict {
             status: "SERVICER_DISCREPANCY".into(),

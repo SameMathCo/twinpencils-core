@@ -324,6 +324,25 @@ test('E-1 15 U.S.C. 1615(b): RULE_OF_78 emits warning over 61 months and matches
   assert.deepEqual([act.earnedInterestCents, act.unearnedRebateCents], [10000, 56185]);
 });
 
+test('E-3 ADR 0017: MOB creditUnusedDaysOnPayoff true refunds prepaid days and SAME_DAY makes split payoffs match one payment', () => {
+  const base = {
+    id: 'E3', name: 'E3', startDate: '2026-01-01', principalCents: 1_000_000, annualRatePct: 12, termMonths: 12,
+    billingModel: 'MONTHLY_ON_BALANCE', convention: 'THIRTY_360', allocationStrategy: 'FIFO', roundingMode: 'ROUND_HALF_UP',
+    partialMonths: { extraPrincipal: 'BY_DAYS' },
+  };
+  const sameDay = { ...base, creditUnusedDaysOnPayoff: 'SAME_DAY', snapshotDate: '2026-01-20' };
+  const quote = tp.evaluateServicingLoan({ ...sameDay, deposits: [] }).summary.payoffQuoteCents;
+  const half = Math.floor(quote / 2);
+  const afterSplit = tp.evaluateServicingLoan({
+    ...sameDay,
+    deposits: [{ id: 'P1', effectiveDate: '2026-01-20', amountCents: half }, { id: 'P2', effectiveDate: '2026-01-20', amountCents: quote - half }],
+  });
+  assert.equal(afterSplit.summary.payoffQuoteCents, 0);
+  assert.equal(afterSplit.summary.unallocatedOverpaymentCents, 0);
+  const prior = { ...base, creditUnusedDaysOnPayoff: true, snapshotDate: '2026-01-20', deposits: [{ id: 'P1', effectiveDate: '2026-01-20', amountCents: 88_849 }] };
+  assert.equal(tp.evaluateServicingLoan(prior).summary.payoffQuoteCents, 921_151 - 3_667);
+});
+
 // --- Phase B: Mortgage servicing (H-1..H-4)
 test('H-1 12 CFR 1024.17 aggregate escrow caps cushion at 2 months and flags $50+ surplus', () => {
   const base = { disbursements: [{ month: 6, amountCents: 180000 }, { month: 12, amountCents: 180000 }] };
@@ -331,6 +350,10 @@ test('H-1 12 CFR 1024.17 aggregate escrow caps cushion at 2 months and flags $50
   assert.deepEqual([exact.baseMonthlyDepositCents, exact.requiredStartingBalanceCents, exact.shortageCents], [30000, 60000, 0]);
   const surplus = tp.analyzeRespaEscrow({ ...base, startingBalanceCents: 70000 });
   assert.equal(surplus.surplusRefundRequired, true);
+  assert.equal(surplus.deficiencyCents, 0);
+  const neg = tp.analyzeRespaEscrow({ ...base, startingBalanceCents: -25000 });
+  assert.equal(neg.deficiencyCents, 25000);
+  assert.ok(neg.lowestProjectedBalanceCents < 0);
   assert.throws(() => tp.analyzeRespaEscrow({ ...base, startingBalanceCents: 60000, cushionMonths: 3 }), /cushionMonths/);
 });
 
@@ -370,6 +393,12 @@ test('C-1 15 U.S.C. 1666c / 12 CFR 1026.53: excess payment above minimum allocat
   const purch = r.buckets.find(b => b.id === 'purch');
   const cash = r.buckets.find(b => b.id === 'cash');
   assert.deepEqual([purch.paymentsMinimumCents, purch.paymentsExcessCents, cash.paymentsExcessCents], [5000, 0, 45000]);
+  const over = tp.evaluateRevolvingCycle({
+    cycleStartDate: '2026-01-01', cycleEndDate: '2026-01-31',
+    buckets: [{ id: 'purch', kind: 'PURCHASE', openingBalanceCents: 100000, annualRateBps: 2400 }],
+    transactions: [{ date: '2026-01-20', kind: 'PAYMENT', amountCents: 150000 }],
+  });
+  assert.equal(over.creditBalanceCents, 48751);
 });
 
 test('C-2 12 CFR 1026.5(b)(2)(ii): grace period waives purchase interest when prior statement paid in full', () => {
@@ -408,7 +437,7 @@ test('K-1 credit facility enforces commitment cap, draws reserve, and allocates 
   assert.equal(rep.periods[4].trancheAllocations[0].id, 'senior');
   assert.equal(rep.periods[4].trancheAllocations[0].endingBalanceMinorUnits, 0);
   assert.equal(rep.periods[4].trancheAllocations[1].principalPaidMinorUnits, 5000000);
-  assert.throws(() => tp.evaluateCreditFacility({ startDate: '2026-01-01', commitmentMinorUnits: 100000, termMonths: 3, draws: [{ period: 1, amountMinorUnits: 200000 }] }), /commitmentMinorUnits/);
+  assert.throws(() => tp.evaluateCreditFacility({ startDate: '2026-01-01', commitmentMinorUnits: 100000, termMonths: 3, annualRateBps: 800, draws: [{ period: 1, amountMinorUnits: 200000 }] }), /commitmentMinorUnits/);
 });
 
 test('K-2 MCA factor loan conserves payback, computes imputed APR, and supports 0-minor-unit JPY', () => {

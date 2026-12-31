@@ -49,6 +49,8 @@ Concise standing instructions for AI agents and contributors working on `twinpen
   - `NaN`, `±Infinity`, fractional floats, negative/out-of-range inputs, and WebIDL `ToUint32` wraps
   - Panics/unwraps, non-ASCII string slicing, unbounded loops/DoS, and silent data corruption
   - Embedded host/runner paths, secrets, and `ProofCertificateV1` invariant bypasses
+- **An expected number in an issue is a claim, like a patch.** Work it out from the written rule before you pin it, on a second loan too. If the rule isn't written down, write it down first (`#74`, `#325`).
+- **A field that is missing and a zero are not the same.** A hand-over writes every number that the next run would otherwise have to guess, also when it is zero (`#322`, `#330`).
 - **Fix the true root cause**, even when it differs from the reported symptom or contradicts the suggested patch. Reject or clarify invalid/out-of-scope requests honestly.
 
 ## 2. Design Review, Implementation Review & Gap Analysis (Mandatory)
@@ -65,7 +67,8 @@ Concise standing instructions for AI agents and contributors working on `twinpen
 - **Waterfall configuration is authoritative per loan and payment type.** Respect the user-configured `customWaterfall` (or per-deposit `applyTo`) across all billing models; never hardcode an order override that ignores a configured bucket position.
 - **Zero new runtime dependencies** in `crates/twinpencils-core/Cargo.toml` (`serde` + `serde_json` only).
 - Maintain Rust `edition = "2021"` and `rust-version = "1.85"` (avoid post-1.85 syntax/APIs).
-- Keep Rust core, `crates/twinpencils-wasm`, `packages/twinpencils-core/index.d.ts`, `formal_proofs/` (`mod.rs`, `invariants.rs`, `payoff.rs`, `conservation.rs`, `tila_and_accrual.rs`, `kani_proofs.rs`), and docs ([`CHANGELOG.md`](./CHANGELOG.md) Before/After table, [`docs/CALCULATION_SPEC.md`](./docs/CALCULATION_SPEC.md), [`docs/INTEGRATION_GUIDE.md`](./docs/INTEGRATION_GUIDE.md), [`docs/LLM_INSTRUCTIONS.md`](./docs/LLM_INSTRUCTIONS.md), [`docs/llms.txt`](./docs/llms.txt), [`docs/llms-full.txt`](./docs/llms-full.txt), READMEs) in sync.
+- Keep Rust core, `crates/twinpencils-wasm`, `packages/twinpencils-core/index.d.ts`, `formal_proofs/` (`mod.rs`, `invariants.rs`, `payoff.rs`, `conservation.rs`, `tila_and_accrual.rs`, `kani_proofs.rs`), and docs ([`CHANGELOG.md`](./CHANGELOG.md) Before/After table, [`docs/CALCULATION_SPEC.md`](./docs/CALCULATION_SPEC.md), [`docs/integration/`](./docs/integration/README.md), [`docs/INTEGRATION_GUIDE.md`](./docs/INTEGRATION_GUIDE.md), [`docs/LLM_INSTRUCTIONS.md`](./docs/LLM_INSTRUCTIONS.md), [`docs/llms.txt`](./docs/llms.txt), [`docs/llms-full.txt`](./docs/llms-full.txt), READMEs) in sync.
+- **A new option, value, report field or warning gets its row in `docs/integration` in the same pull request:** what it does, when to use it, what happens without it, and an example in which it changes a number. A setting that a billing model does not use is refused or gives a warning. A question about how to use the library that comes in as an issue is a gap in these pages: fix the page too.
 - Leave `packages/specs/` untouched unless v1 contracts or conformance fixtures change.
 
 ## 3. Verification & Negative/Adversarial Test Expansion
@@ -83,7 +86,7 @@ Run before opening/updating a PR:
 2. `TWINPENCILS_PROP_SCALE=10 cargo test --locked --workspace --release`, then `property_scale_suite` with five new seeds ([`docs/QA.md`](./docs/QA.md#4-random-loans)). Without `TWINPENCILS_PROP_SEED` it runs the same loans every time
 3. `RUSTFLAGS="-C overflow-checks=off" CARGO_TARGET_DIR=target/test-no-ovf TWINPENCILS_PROP_SCALE=5 cargo test --locked --workspace --release`
 4. Path-remapped `wasm-pack build`, release `twinpencils-cli conformance .`, and `node --test conformance/*.test.mjs`
-5. Pack/unpack all 5 archives into `dist/` and pass all 8 `scripts/ci/*.mjs` checks (`test-declaration-parity.mjs`, `test-binary-paths.mjs`, `test-doc-links.mjs`, `verify-apache2-candidate.mjs`, `test-overflow-boundaries.mjs`, `test-js-runtime-modes.mjs`, `test-installed-bin.mjs`, `test-standalone-crates.mjs`) plus `node scripts/release/release-all.mjs --self-test`
+5. Pack/unpack all 5 archives into `dist/` and pass all `scripts/ci/*.mjs` checks (`test-declaration-parity.mjs`, `test-binary-paths.mjs`, `test-doc-links.mjs`, `test-doc-coverage.mjs`, `test-doc-examples.mjs`, `write-declaration-comments.mjs`, `verify-apache2-candidate.mjs`, `test-overflow-boundaries.mjs`, `test-js-runtime-modes.mjs`, `test-installed-bin.mjs`, `test-standalone-crates.mjs`) plus `node scripts/release/release-all.mjs --self-test`
 6. `node scripts/ci/run-reports.mjs --package dist/unpacked/npm-core` (every reporter's test passes), `node scripts/ci/check-standards.mjs`, `node scripts/ci/run-reports.mjs --package dist/unpacked/npm-core --reports conformance/standards`, `SEED=<seed> N=20 TWINPENCILS_PKG=dist/unpacked/npm-core/index.mjs node --test scripts/ci/laws-on-every-event.test.mjs`, and `SEED=<seed> N=40 TWINPENCILS_PKG=dist/unpacked/npm-core/index.mjs node --test scripts/ci/fuzz-irregular-laws.test.mjs`
 7. Compare random loans (including irregular borrowers who miss bills, catch up on/before/after a change day, pay ahead, and get refunds) against the last published release (`OLD=/path/to/last/index.mjs` on both `laws-on-every-event.test.mjs` and `fuzz-irregular-laws.test.mjs`): every number that differs has a line in `CHANGELOG.md`
 8. Remove temporary `dist/`, `target/test-no-ovf`, and `target/standalone-check` before committing.

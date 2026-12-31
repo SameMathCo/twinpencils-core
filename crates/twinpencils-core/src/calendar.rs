@@ -10,6 +10,26 @@ use serde::{Deserialize, Serialize};
 /// Exact rate in millionths (1% = 10_000, 1 bp = 100, e.g. 11.375% = 113_750).
 pub const RATE_MILLIONTHS_DENOM: i128 = 1_000_000;
 
+/// What `annualRateBps` holds when the input names no rate. A loan without interest says so with 0.
+pub const RATE_NOT_GIVEN: i64 = i64::MIN;
+
+pub(crate) fn rate_not_given() -> i64 {
+    RATE_NOT_GIVEN
+}
+
+/// The same for a rate that is a fraction (`annualInterestRate: 0.12`).
+pub(crate) fn fraction_not_given() -> f64 {
+    f64::NAN
+}
+
+pub(crate) fn is_fraction_not_given(rate: &f64) -> bool {
+    rate.is_nan()
+}
+
+pub(crate) fn is_rate_not_given(annual_rate_bps: &i64) -> bool {
+    *annual_rate_bps == RATE_NOT_GIVEN
+}
+
 /// Convert optional `annualRatePct` (e.g. `11.375`) or `annualRateBps` (e.g. `1200`) into exact rate millionths.
 pub fn resolve_rate_millionths(annual_rate_bps: i64, annual_rate_pct: Option<f64>) -> Result<i64, String> {
     if let Some(pct) = annual_rate_pct {
@@ -21,6 +41,9 @@ pub fn resolve_rate_millionths(annual_rate_bps: i64, annual_rate_pct: Option<f64
             return Err("annualRatePct out of supported bounds".into());
         }
         return Ok(m);
+    }
+    if annual_rate_bps == RATE_NOT_GIVEN {
+        return Err("the interest rate is missing: give it in percent or in basis points, 0 for no interest".into());
     }
     if !(0..=100_000).contains(&annual_rate_bps) {
         return Err("annualRateBps must be 0..100000".into());

@@ -368,7 +368,7 @@ fn randomized_post_payoff_refund_sweep_passes_certification_and_conservation() {
             "annualRatePct": (rate_bps as f64) / 100.0,
             "termMonths": term,
             "convention": conv,
-            "partialMonths": pm_mode,
+            "partialMonths": if model == "MONTHLY_ON_BALANCE" { pm_mode } else { "WHOLE" },
             "convertExcessToPrincipal": conv_excess,
         });
         let sched_pmt = report(&input(model, start, vec![], base_terms.clone()))["bills"][0]["totalDueCents"]

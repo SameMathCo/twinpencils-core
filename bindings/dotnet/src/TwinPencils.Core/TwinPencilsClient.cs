@@ -3,7 +3,7 @@ using System.Text.Json;
 namespace TwinPencils.Core;
 
 /// <summary>
-/// Thread-safe static client wrapping all 43 TwinPencils Core v0.26.0 APIs plus ABI metadata.
+/// Thread-safe static client wrapping all 43 TwinPencils Core v0.27.0 APIs plus ABI metadata.
 /// </summary>
 public static class TwinPencilsClient
 {

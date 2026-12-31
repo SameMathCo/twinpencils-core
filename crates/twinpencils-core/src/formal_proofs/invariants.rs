@@ -1781,7 +1781,7 @@ pub fn verify_servicing_report_invariants(
                                 );
                             }
                         }
-                        BillingModel::MonthlyOnBalance if !input.credit_unused_days_on_payoff => {
+                        BillingModel::MonthlyOnBalance if !input.credit_unused_days_on_payoff.is_on() => {
                             let got = cs
                                 .unpaid_interest_cents
                                 .saturating_add(cs.next_bill_deferred_interest_cents)
