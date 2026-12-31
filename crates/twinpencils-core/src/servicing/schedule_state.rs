@@ -682,11 +682,6 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
         let mut sim_bal = recalc_bal;
         let mut sim_sa = cur_set_aside;
         let mut cur_pmt = base_pmt;
-        let mut sim_carry = if ledger.is_some() && self.input.billing_model == BillingModel::DailySimpleInterest {
-            initial_carry
-        } else {
-            None
-        };
         let (mut sim_prev_due, mut sim_deferred, first_idx) = match ledger {
             Some((d, owed, _)) => (
                 d,
@@ -709,6 +704,16 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                 let from = if own_start > prev_due && own_start < bd_list[first_fut].1 { own_start } else { prev_due };
                 (from, carried, first_fut)
             }
+        };
+        let at_period_boundary =
+            ledger.is_some_and(|(d, _, _)| first_idx > 0 && bd_list[first_idx - 1].1 == d);
+        let mut sim_carry = if ledger.is_some()
+            && !at_period_boundary
+            && self.input.billing_model == BillingModel::DailySimpleInterest
+        {
+            initial_carry
+        } else {
+            None
         };
         let last_idx = if trial { known_len - 1 } else { b_list.len() - 1 };
         let rates: &[(Ymd, i64)] = if trial { rates_known } else { self.rate_overrides_m };

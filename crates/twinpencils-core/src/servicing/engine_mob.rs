@@ -1945,6 +1945,7 @@ pub(super) fn run_mob_engine(
                     sched.reopened_by_advance = true;
                     sched.advance_payments.remove(&md);
                     paid_off_date = None;
+                    unused_interest_credit_cents = 0;
                     rebuild_reopened_bills_after_payoff(
                         po_d, md, amt, 0, true, false, active_regular_pmt,
                         input.billing_model, input.convention, input.rounding_mode,
@@ -2078,6 +2079,20 @@ pub(super) fn run_mob_engine(
                         &bill_dates, &period_anchor_days, &is_io_bill, &mut accrual_lines,
                     )?;
                 }
+                while mob_forgive_idx < forgive_events.len()
+                    && forgive_events[mob_forgive_idx].0 <= d
+                    && setup.small_balance_wo_change_idx == Some(forgive_events[mob_forgive_idx].1)
+                {
+                    let fd = forgive_events[mob_forgive_idx].0;
+                    apply_mob_forgiveness_up_to(&mut mob_open_billed_prin, mob_sm_pair, &mut bal_mod_reopens_mob, sched, 
+                        fd, false, &mut mob_forgive_idx, &mut mob_int_adj_idx, &mut dsi_principal,
+                        &mut dsi_unpaid_interest, &mut mob_at_end_deferred_int, &mut mob_at_end_released,
+                        &mut set_aside_cents, &mut mob_next_bill_idx, &mut mob_last_assessed_date,
+                        &mut dsi_bal_mod_idx, &mut mob_bal_mod_history, &mut total_forgiven_cents,
+                        &mut paid_off_date, &mut mob_paid_off_early, &mut dated_fees, &mut bills,
+                        &bill_dates, &period_anchor_days, &is_io_bill, &mut accrual_lines,
+                    )?;
+                }
                 apply_mob_cap_and_set_aside_up_to(&mut mob_open_billed_prin, mob_sm_pair, &mut bal_mod_reopens_mob, sched, 
                     d, false, &mut mob_cap_idx, &mut mob_sa_idx, &mut mob_int_adj_idx, &mut dsi_principal,
                     &mut dsi_unpaid_interest, &mut mob_at_end_deferred_int, &mut mob_at_end_released,
@@ -2187,6 +2202,7 @@ pub(super) fn run_mob_engine(
                     reopened_on_any = Some(reopened_on_any.map_or(ref_d, |e| e.max(ref_d)));
                     paid_off_date = None;
                     mob_paid_off_early = false;
+                    unused_interest_credit_cents = 0;
                     while mob_next_bill_idx < bill_dates.len() && bill_dates[mob_next_bill_idx].1 <= ref_d {
                         mob_last_assessed_date = bill_dates[mob_next_bill_idx].1;
                         mob_next_bill_idx += 1;
@@ -2678,6 +2694,8 @@ pub(super) fn run_mob_engine(
                 }
                 mob_last_assessed_date = mob_eff;
                 mob_paid_off_early = true;
+                mob_early_assessed.clear();
+                mob_next_bill_idx = bill_dates.partition_point(|&(_, d)| d <= mob_last_assessed_date);
                 settled_as_payoff_or_near_payoff = true;
             } else if (mob_after_last_due && mob_pays_int_or_prin)
                 || clears_principal.is_some_and(|need| net_cash >= need)
@@ -3300,6 +3318,7 @@ pub(super) fn run_mob_engine(
         {
             paid_off_date = Some(mob_eff);
             mob_paid_off_early = true;
+            mob_early_assessed.clear();
             drop_bill_fees_after_payoff(&mut bills, &bill_dates, mob_eff, input.fees_count_toward_delinquency);
         }
 
@@ -3438,6 +3457,20 @@ pub(super) fn run_mob_engine(
                     &bill_dates, &period_anchor_days, &is_io_bill, &mut accrual_lines,
                 )?;
             }
+            while mob_forgive_idx < forgive_events.len()
+                && forgive_events[mob_forgive_idx].0 <= d
+                && setup.small_balance_wo_change_idx == Some(forgive_events[mob_forgive_idx].1)
+            {
+                let fd = forgive_events[mob_forgive_idx].0;
+                apply_mob_forgiveness_up_to(&mut mob_open_billed_prin, mob_sm_pair, &mut bal_mod_reopens_mob, sched, 
+                    fd, false, &mut mob_forgive_idx, &mut mob_int_adj_idx, &mut dsi_principal,
+                    &mut dsi_unpaid_interest, &mut mob_at_end_deferred_int, &mut mob_at_end_released,
+                    &mut set_aside_cents, &mut mob_next_bill_idx, &mut mob_last_assessed_date,
+                    &mut dsi_bal_mod_idx, &mut mob_bal_mod_history, &mut total_forgiven_cents,
+                    &mut paid_off_date, &mut mob_paid_off_early, &mut dated_fees, &mut bills,
+                    &bill_dates, &period_anchor_days, &is_io_bill, &mut accrual_lines,
+                )?;
+            }
             apply_mob_cap_and_set_aside_up_to(&mut mob_open_billed_prin, mob_sm_pair, &mut bal_mod_reopens_mob, sched, 
                 d, false, &mut mob_cap_idx, &mut mob_sa_idx, &mut mob_int_adj_idx, &mut dsi_principal,
                 &mut dsi_unpaid_interest, &mut mob_at_end_deferred_int, &mut mob_at_end_released,
@@ -3547,6 +3580,7 @@ pub(super) fn run_mob_engine(
                 reopened_on_any = Some(reopened_on_any.map_or(ref_d, |e| e.max(ref_d)));
                 paid_off_date = None;
                 mob_paid_off_early = false;
+                unused_interest_credit_cents = 0;
                 while mob_next_bill_idx < bill_dates.len() && bill_dates[mob_next_bill_idx].1 <= ref_d {
                     mob_last_assessed_date = bill_dates[mob_next_bill_idx].1;
                     mob_next_bill_idx += 1;

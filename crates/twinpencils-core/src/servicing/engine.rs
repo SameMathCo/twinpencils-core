@@ -156,6 +156,7 @@ pub(super) fn evaluate_servicing_loan_inner(
         prepare_loan(input, skip_projection, post_snapshot_dep_start, paid_ahead_then)?;
     let wants_section = |sec: ServicingReportSection| -> bool { wants_report_section(input, sec) };
     let mut payoff_out = payoff_out;
+    let is_wo_candidate = input.small_balance_cents > 0 && input.late_fee_rule.is_none();
 
     let ((bill_gap_credits, skipped_set), (mut cls, closing_snapshot, highlights, summary, nsc_final)) = {
         let mut sched = setup.make_schedule_state(sched_init);
@@ -310,7 +311,12 @@ pub(super) fn evaluate_servicing_loan_inner(
             closing_next_bill_int: &mut run.closing_next_bill_int,
             closing_at_end_int_for_snap: &mut run.closing_at_end_int_for_snap,
         };
-        let mut cls = classify_bills_and_payoff(&ctx, &mut pl_mut, &dsi_closing, &mut amort_closing, payoff_out)?;
+        let payoff_out_pass = if is_wo_candidate {
+            None
+        } else {
+            payoff_out.as_mut().map(|(d, slot)| (*d, &mut **slot))
+        };
+        let mut cls = classify_bills_and_payoff(&ctx, &mut pl_mut, &dsi_closing, &mut amort_closing, payoff_out_pass)?;
         let mut closing_snapshot = build_closing_handoff(&ctx, &mut pl_mut, &mut dsi_closing, &mob_closing, &amort_closing, &cls)?;
         let (highlights, summary) = build_forecast_and_summary(&ctx, &mut pl_mut, &dsi_closing, &mob_closing, &amort_closing, &mut cls)?;
         super::handoff::refresh_closing_handoff_after_forecast(&ctx, pl_mut.bills, &amort_closing, &cls, &mut closing_snapshot);
@@ -358,7 +364,7 @@ pub(super) fn evaluate_servicing_loan_inner(
     let markdown_explanation = build_markdown_explanation(input, setup.base_rate_m, &setup.tila, &summary, &highlights);
     let fee_ledger = std::mem::take(&mut cls.fee_ledger);
 
-    Ok(ServicingEvaluationReport {
+    let report = ServicingEvaluationReport {
         core_version: env!("CARGO_PKG_VERSION").to_string(),
         loan_id: input.id.clone(),
         loan_name: input.name.clone(),
@@ -378,7 +384,213 @@ pub(super) fn evaluate_servicing_loan_inner(
         modifications: if wants_section(ServicingReportSection::Modifications) { run.modifications_records } else { Vec::new() },
         amounts_asked: Vec::new(),
         included_sections: input.include.clone(),
-    })
+    };
+    if input.small_balance_cents > 0 && input.late_fee_rule.is_none() {
+        return resolve_small_balance_writeoff(input, skip_projection, report, payoff_out);
+    }
+    Ok(report)
+}
+
+/// Collect candidate small-balance write-off dates in `[last_due, snapshot]` (chronological, deduped).
+pub(crate) fn small_balance_candidate_dates(
+    input: &ServicingLoanInput,
+    last_due: Ymd,
+    snapshot: Ymd,
+) -> Vec<Ymd> {
+    let as_known_on = input.as_known_on_date.as_deref().and_then(Ymd::parse);
+    let known = |entered: &Option<String>| -> bool {
+        match (as_known_on, entered.as_deref()) {
+            (Some(k), Some(e)) => Ymd::parse(e).is_some_and(|ed| ed <= k),
+            _ => true,
+        }
+    };
+    let mut dates = vec![last_due];
+    for d in &input.deposits {
+        if d.active && known(&d.entered_date) {
+            if let Some(ed) = Ymd::parse(&d.effective_date) {
+                dates.push(ed);
+            }
+            if known(&d.return_entered_date) {
+                if let Some(rd) = d.returned_date.as_deref().and_then(Ymd::parse) {
+                    dates.push(rd);
+                }
+            }
+            for r in &d.refunds {
+                if known(&r.entered_date) {
+                    if let Some(rd) = Ymd::parse(&r.effective_date) {
+                        dates.push(rd);
+                    }
+                }
+            }
+        }
+    }
+    for f in &input.fees {
+        if known(&f.entered_date) {
+            if let Some(fd) = Ymd::parse(&f.effective_date) {
+                dates.push(fd);
+            }
+            if known(&f.waive_entered_date) {
+                if let Some(wd) = f.waived_date.as_deref().and_then(Ymd::parse) {
+                    dates.push(wd);
+                }
+            }
+        }
+    }
+    for a in &input.interest_adjustments {
+        if known(&a.entered_date) {
+            if let Some(ad) = Ymd::parse(&a.effective_date) {
+                dates.push(ad);
+            }
+        }
+    }
+    for m in &input.balance_modifications {
+        if known(&m.entered_date) {
+            if let Some(md) = Ymd::parse(&m.effective_date) {
+                dates.push(md);
+            }
+        }
+    }
+    for c in &input.changes {
+        if known(c.entered_date()) {
+            if let Some(cd) = Ymd::parse(c.effective_date()) {
+                dates.push(cd);
+            }
+        }
+    }
+    dates.retain(|&d| d >= last_due && d <= snapshot);
+    dates.sort();
+    dates.dedup();
+    dates
+}
+
+/// Build the probe input used for small-balance write-off detection: clears `smallBalanceCents`
+/// and `lateFeeRule`, deactivates deposits returned on or before `snapshot` (causally honoring
+/// `returnEnteredDate <= asKnownOnDate`), and clamps known `BACKDATED_REVERSAL` refunds to the
+/// deposit's `effectiveDate` so bounced/reversed payments never trigger a false write-off (#329, #338).
+pub(crate) fn build_small_balance_probe_base(
+    input: &ServicingLoanInput,
+    snapshot: Ymd,
+) -> (ServicingLoanInput, bool) {
+    let as_known_on = input.as_known_on_date.as_deref().and_then(Ymd::parse);
+    let mut probe = input.clone();
+    probe.small_balance_cents = 0;
+    probe.late_fee_rule = None;
+    let mut modified_deposits = false;
+    for dep in &mut probe.deposits {
+        if !dep.active {
+            continue;
+        }
+        let returned_by_snap = event_known_on(&dep.return_entered_date, as_known_on).unwrap_or(false)
+            && dep
+                .returned_date
+                .as_deref()
+                .and_then(Ymd::parse)
+                .is_some_and(|rd| rd <= snapshot);
+        if returned_by_snap {
+            dep.active = false;
+            modified_deposits = true;
+            continue;
+        }
+        let dep_eff = Ymd::parse(&dep.effective_date);
+        for rf in &mut dep.refunds {
+            if rf.mode == RefundMode::BackdatedReversal
+                && event_known_on(&rf.entered_date, as_known_on).unwrap_or(false)
+                && Ymd::parse(&rf.effective_date).is_some_and(|rd| rd <= snapshot)
+            {
+                if let Some(de) = dep_eff {
+                    if Ymd::parse(&rf.effective_date).is_some_and(|rd| rd > de) {
+                        rf.effective_date = de.to_iso();
+                        modified_deposits = true;
+                    }
+                }
+            }
+        }
+    }
+    (probe, modified_deposits)
+}
+
+/// Chronological small-balance write-off (#36, #329, #338): find the earliest candidate date
+/// `w_day` in `[maturityDate, snapshotDate]` where `0 < payoff <= smallBalanceCents` (excluding
+/// bounced deposits and backdated reversals), then re-run with a synthetic full-remaining
+/// forgiveness on `w_day` so later positive receipts leave the loan closed with excess unapplied.
+fn resolve_small_balance_writeoff(
+    input: &ServicingLoanInput,
+    skip_projection: bool,
+    report: ServicingEvaluationReport,
+    payoff_out: Option<(Ymd, &mut Option<Vec<PayoffScheduleDay>>)>,
+) -> Result<ServicingEvaluationReport, String> {
+    if input.small_balance_cents <= 0 || input.late_fee_rule.is_some() || report.highlights.is_canceled {
+        return Ok(report);
+    }
+    let Some(snapshot) = Ymd::parse(&input.snapshot_date) else {
+        return Ok(report);
+    };
+    let Some(last_due) = report.summary.maturity_date.as_deref().and_then(Ymd::parse) else {
+        return Ok(report);
+    };
+    if last_due > snapshot {
+        return Ok(report);
+    }
+    let candidates = small_balance_candidate_dates(input, last_due, snapshot);
+    let (probe_base, modified_deposits) = build_small_balance_probe_base(input, snapshot);
+    let mut trigger: Option<(Ymd, i64)> = None;
+    for w_day in candidates {
+        let owed_and_forg = if w_day == snapshot && !modified_deposits {
+            (
+                report.highlights.is_paid_in_full,
+                report.summary.payoff_quote_cents,
+                report.summary.total_forgiven_cents,
+            )
+        } else {
+            let mut probe = probe_base.clone();
+            probe.snapshot_date = w_day.to_iso();
+            let r_w = evaluate_servicing_loan_inner(&probe, true, None, None, None)?;
+            (
+                r_w.highlights.is_paid_in_full,
+                r_w.summary.payoff_quote_cents,
+                r_w.summary.total_forgiven_cents,
+            )
+        };
+        let (paid_in_full, owed, forg_at_w) = owed_and_forg;
+        if !paid_in_full && owed > 0 && owed <= input.small_balance_cents {
+            trigger = Some((w_day, forg_at_w));
+            break;
+        }
+    }
+    let Some((w_day, forg_at_w)) = trigger else {
+        if let Some((through, out_slot)) = payoff_out {
+            if out_slot.is_none() {
+                let mut no_wo = input.clone();
+                no_wo.small_balance_cents = 0;
+                let _ = evaluate_servicing_loan_inner(&no_wo, skip_projection, Some((through, out_slot)), None, None)?;
+            }
+        }
+        return Ok(report);
+    };
+    let mut wo_input = input.clone();
+    wo_input.small_balance_cents = 0;
+    wo_input.late_fee_rule = None;
+    wo_input.changes.push(ServicingChange::Forgive {
+        id: "__tp_small_balance_writeoff__".into(),
+        effective_date: w_day.to_iso(),
+        entered_date: None,
+        reason: String::new(),
+        principal_cents: 0,
+        interest_cents: 0,
+        fees_cents: 0,
+        forgive_remaining: true,
+    });
+    let mut wo_report =
+        evaluate_servicing_loan_inner(&wo_input, skip_projection, payoff_out, None, None)?;
+    let w_delta = wo_report
+        .summary
+        .total_forgiven_cents
+        .saturating_sub(forg_at_w)
+        .max(0)
+        .min(wo_report.summary.total_forgiven_cents);
+    wo_report.summary.total_forgiven_cents -= w_delta;
+    wo_report.summary.written_off_small_balance_cents = w_delta;
+    Ok(wo_report)
 }
 
 fn cancel_loan(setup: &LoanSetup<'_>, run: &mut RunState, cancel_d: Ymd) -> Result<(), String> {

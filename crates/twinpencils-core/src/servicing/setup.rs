@@ -154,6 +154,7 @@ pub(super) struct LoanSetup<'a> {
     pub(super) input: &'a ServicingLoanInput,
     pub(super) skip_projection: bool,
     pub(super) post_snapshot_dep_start: Option<usize>,
+    pub(super) small_balance_wo_change_idx: Option<usize>,
     pub(super) start: Ymd,
     pub(super) schedule_start: Ymd,
     pub(super) snapshot: Ymd,
@@ -1112,6 +1113,7 @@ pub(super) fn prepare_loan<'a>(
     let accrual_suspended_as_of_snapshot = rate_timeline.is_suspended_at(snapshot);
     let mut cancel_date_as_of: Option<Ymd> = None;
     let mut forgive_events: Vec<(Ymd, usize, i64, i64, i64, bool)> = Vec::new();
+    let mut small_balance_wo_change_idx: Option<usize> = None;
     let mut re_age_events: Vec<(Ymd, String, bool)> = Vec::new();
     let mut add_to_principal_events: Vec<AddToPrincipalEvent> = Vec::new();
     let mut set_aside_events: Vec<SetAsideEvent> = Vec::new();
@@ -1153,6 +1155,9 @@ pub(super) fn prepare_loan<'a>(
                     });
                 }
                 if pc.eff <= snapshot {
+                    if id == "__tp_small_balance_writeoff__" {
+                        small_balance_wo_change_idx = Some(pc.idx);
+                    }
                     forgive_events.push((
                         pc.eff,
                         pc.idx,
@@ -4601,6 +4606,7 @@ pub(super) fn prepare_loan<'a>(
         input,
         skip_projection,
         post_snapshot_dep_start,
+        small_balance_wo_change_idx,
         start,
         schedule_start,
         snapshot,
