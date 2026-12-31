@@ -17,7 +17,7 @@
     2. `verify::{verify_loan, verify_portfolio, reconstruct_loan, explain_loan_differences, explain_portfolio_differences}` accept/emit USD dollar `f64` values for compatibility with portfolio variance reports, strictly validating whole-cent inputs via `usd_to_cents` before running all math in exact integer cents.
 - **What it is NOT:**
   - Not third-party legal/regulatory certification; synthetic product rules (`synthetic-relief.v1`, `synthetic-locked.v1`) are reference conformance profiles.
-  - Wave 1 is live on crates.io & npm (`v0.29.0`); Waves 2–3 (`crates/twinpencils-ffi` + `bindings/{python,go,java,dotnet,ruby,php,perl}/`) are **in-repo and CI-verified (`G8`/`G9`) but unpublished** (`publish = false`). WASI and MCP server packages are not yet built (see Section 8).
+  - Wave 1 is live on crates.io & npm (`v0.30.0`); Waves 2–3 (`crates/twinpencils-ffi` + `bindings/{python,go,java,dotnet,ruby,php,perl}/`) are **in-repo and CI-verified (`G8`/`G9`) but unpublished** (`publish = false`). WASI and MCP server packages are not yet built (see Section 8).
   - Any older legacy TypeScript reference engines are retired and excluded from public core distribution.
 
 ---
@@ -212,7 +212,7 @@ Takes `(log, catalog)` where `catalog` is a `fixed-installment-rules.v1` object 
 Replays ordered `payment`, `fee_assess`, `fee_waive`, `fee_refund`, and `interest_adjust` events against explicit `FeeRuleDefinition` policies (caps, grace days, per-period/lifetime limits, anti-pyramiding, exempt channels, capitalization). Computes `retroactiveAudit` by running a counterfactual replay when a capitalized/interest-bearing fee is refunded, quantifying exact `phantomInterestCents` and `endingBalanceDriftCents`.
 
 ### 5.4 `proof-certificate.v1`
-`certifyServicingLoan(input)` runs 7 live runtime mathematical **self-consistency** checks (`consistencyScope: "SELF_CONSISTENT_RUNTIME_INVARIANTS"`: `INV_BILL_CONSERVATION`, `INV_CASH_CONSERVATION`, `INV_NO_SILENT_NEG_AMORT`, `INV_PAYOFF_CONSERVATION`, `INV_SCHEDULE_CONSERVATION`, `INV_ROUNDING_12_MODE_BOUND`, and `INV_CALENDAR_ADDITIVITY` — or `INV_CALENDAR_ICMA_ADDITIVITY` / `INV_CALENDAR_ISDA_30U360`) and returns `status: "CERTIFIED"` or `"INVARIANT_FAILED"`. Note: `status: "CERTIFIED"` and `allInvariantsProved` certify that the library's outputs are internally self-consistent and satisfy conservation laws (including independent payoff/accrual reconciliation across all 3 billing models), NOT an external legal/regulatory audit.
+`certifyServicingLoan(input)` (or single-call `certify: true` on `ServicingLoanInput` / `ServicingPortfolioOptions`, attaching `report.certificate` computed over the full unfiltered report) runs 7 live runtime mathematical **self-consistency** checks (`consistencyScope: "SELF_CONSISTENT_RUNTIME_INVARIANTS"`: `INV_BILL_CONSERVATION`, `INV_CASH_CONSERVATION`, `INV_NO_SILENT_NEG_AMORT`, `INV_PAYOFF_CONSERVATION`, `INV_SCHEDULE_CONSERVATION`, `INV_ROUNDING_12_MODE_BOUND`, and `INV_CALENDAR_ADDITIVITY` — or `INV_CALENDAR_ICMA_ADDITIVITY` / `INV_CALENDAR_ISDA_30U360`) and returns `status: "CERTIFIED"` or `"INVARIANT_FAILED"`. As of `v0.30.0`, those 7 checks also cover partial forward cash-refund reverse-waterfall splits (`#358`, ADR `0001`), recalc-day payment monotonicity (`#359`, ADR `0011`), `closingSnapshot` hand-over self-consistency (Law 2), and `monthEndTotals` rollforward/forgiveness conservation (`#370`). Note: `status: "CERTIFIED"` and `allInvariantsProved` certify that the library's outputs are internally self-consistent and satisfy conservation laws (including independent payoff/accrual reconciliation across all 3 billing models), NOT an external legal/regulatory audit.
 
 ### 5.5 Full Servicing (`ServicingLoanInput` / `evaluateServicingLoan` / `generatePayoffSchedule` / `evaluateServicingPortfolio`)
 - **Billing models:**
@@ -416,10 +416,10 @@ assert_eq!(quote.total_payoff_cents, 3_693_500);
 
 | Language / Target | Target Ecosystem | Implementation Status | Notes |
 | --- | --- | --- | --- |
-| Rust library (`twinpencils-core`) | Rust / Cargo (`crates.io`) | **Published (`0.29.0`)** | `crates/twinpencils-core` (`serde` + `serde_json` only) |
-| JS / TS + WebAssembly (`@samemathco/twinpencils-core`) | JavaScript / TypeScript (`npm`) | **Published (`0.29.0`)** | `crates/twinpencils-wasm` + zero-dependency ESM/CJS wrapper and `.d.ts` declarations (43 WASM exports) |
+| Rust library (`twinpencils-core`) | Rust / Cargo (`crates.io`) | **Published (`0.30.0`)** | `crates/twinpencils-core` (`serde` + `serde_json` only) |
+| JS / TS + WebAssembly (`@samemathco/twinpencils-core`) | JavaScript / TypeScript (`npm`) | **Published (`0.30.0`)** | `crates/twinpencils-wasm` + zero-dependency ESM/CJS wrapper and `.d.ts` declarations (43 WASM exports) |
 | JSON Specs & Conformance (`@samemathco/specs`) | JSON Schema / Node.js (`npm`) | **Published (`0.1.0`)** | Versioned draft-07 contracts (`v1` + non-breaking `v2` under `contracts/v2/`), 51 conformance vectors, 43 golden servicing loans (`18` + `25` in source repo), zero-dependency comparator CLI (`twinpencils-conformance`) |
-| Native CLI (`twinpencils-cli`) | Native binary (`crates.io`) | **Published (`0.29.0`)** | `crates/twinpencils-cli` (`conformance`, `eval-log`, `calculate`, `benchmark`) |
+| Native CLI (`twinpencils-cli`) | Native binary (`crates.io`) | **Published (`0.30.0`)** | `crates/twinpencils-cli` (`conformance`, `eval-log`, `calculate`, `benchmark`) |
 | C ABI (`twinpencils-ffi`) | Shared library | **In-repo, CI `G8`/`G9`, unpublished** | Hardened JSON-in/JSON-out C99 ABI v1 (48 `extern "C"` symbols, `publish = false`) |
 | Python / Go / Java / .NET / PHP / Perl / Ruby | Native registries | **In-repo, CI `G8`/`G9`, unpublished** | Thin wrappers over `twinpencils-ffi` C ABI covering all 43 APIs + 30/21 fixtures |
 | WASI Component (WIT) | OCI / wa.dev | **Planned** | Via `wit-bindgen` for pure-WASM Go (`wazero`), Java (`Chicory`), .NET (`Wasmtime`) |

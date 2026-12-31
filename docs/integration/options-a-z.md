@@ -173,6 +173,8 @@ Written by `node scripts/ci/test-doc-coverage.mjs --write` from the tables of th
 | `cause` | [10-fees](./10-fees.md): in the result `ServicingAmountAskedCheck`; [14-verify](./14-verify.md): in the result `ComparedPaymentRow` |
 | `causeGroups` | [14-verify](./14-verify.md): in the result `PortfolioExplanationReport` |
 | `causes` | [14-verify](./14-verify.md): in the result `ExplainedDifference` |
+| `certificate` | [13-report](./13-report.md): in the result `ServicingEvaluationReport` |
+| `certify` | [14-verify](./14-verify.md): option of `ServicingLoanInput`; [15-portfolios](./15-portfolios.md): option of `ServicingPortfolioOptions` |
 | `certifyMortgageServicing` | [README](./README.md): function |
 | `certifyRevolvingAccount` | [README](./README.md): function |
 | `certifyServicingLoan` | [README](./README.md): function |

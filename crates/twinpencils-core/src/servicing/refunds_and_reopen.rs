@@ -1662,6 +1662,7 @@ pub(super) fn split_bill_lines_like_payments(
     bills: &mut [ServicingBill],
     traces: &mut [DepositAllocationTrace],
     before_refund: Option<&ServicingLoanInput>,
+    charged_early: &[(usize, Ymd, i64)],
 ) {
     let index: HashMap<u32, usize> = bills.iter().enumerate().map(|(i, b)| (b.bill_no, i)).collect();
     for t in traces.iter_mut() {
@@ -1677,7 +1678,22 @@ pub(super) fn split_bill_lines_like_payments(
                 order.reverse();
             }
         }
+        // #358, #377, `MONTHLY_ON_BALANCE`: the interest of a month this payment was charged early goes back with the money of that
+        // bill, so it stays there. Only the interest that was due comes first.
+        let mut kept_there = vec![0i64; t.bill_allocations.len()];
         let mut int_left = t.allocated_interest_cents.max(0);
+        for (ai, a) in t.bill_allocations.iter().enumerate() {
+            let month: i64 = charged_early
+                .iter()
+                .filter(|&&(bi, paid_on, _)| {
+                    index.get(&a.bill_no) == Some(&bi) && paid_on.to_iso() == t.effective_date
+                })
+                .map(|e| e.2.max(0))
+                .fold(0i64, i64::saturating_add);
+            let cash = a.allocated_interest_cents.saturating_add(a.allocated_principal_cents).max(0);
+            kept_there[ai] = month.min(cash).min(int_left);
+            int_left -= kept_there[ai];
+        }
         // Pass 1 (#319 Point 8): fill each bill's interest up to its scheduled interest first so an
         // earlier bill never absorbs interest earned on a later bill touched by the same deposit.
         let mut rem_after_pass1: Vec<(usize, i64)> = Vec::new();
@@ -1699,13 +1715,14 @@ pub(super) fn split_bill_lines_like_payments(
                         .saturating_add(b.scheduled_interest_cents.saturating_sub(b.paid_interest_cents).max(0)),
                 )
             };
-            let target_int = int_left.min(max_for_bill);
+            let own = kept_there[ai].min(max_for_bill);
+            let target_int = own + int_left.min(max_for_bill - own);
             let moved = target_int
                 .saturating_sub(a.allocated_interest_cents)
                 .clamp(-b.paid_interest_cents.max(0), b.paid_principal_cents.max(0));
             a.allocated_interest_cents = a.allocated_interest_cents.saturating_add(moved);
             a.allocated_principal_cents = a.allocated_principal_cents.saturating_sub(moved);
-            int_left = int_left.saturating_sub(a.allocated_interest_cents).max(0);
+            int_left = int_left.saturating_sub(a.allocated_interest_cents - own).max(0);
             line.allocated_interest_cents = line.allocated_interest_cents.saturating_add(moved);
             line.allocated_principal_cents = line.allocated_principal_cents.saturating_sub(moved);
             b.paid_interest_cents = b.paid_interest_cents.saturating_add(moved);
@@ -1973,10 +1990,20 @@ pub(super) fn sync_bill_payment_slices_to_totals(
                     - b.paid_fees_cents)
                     .max(0);
                 while excess > 0 {
-                    let Some(last_pos) = b.payments.iter().rposition(|p| p.total_cents > 0) else {
+                    // The payment gives back what the bill has too much of; a fee paid later on top of a full bill stays with its payment (#375).
+                    let too_much = |p: &BillPaymentSlice| {
+                        p.allocated_principal_cents.clamp(0, over_p)
+                            + p.allocated_interest_cents.clamp(0, over_i)
+                            + p.allocated_fees_cents.clamp(0, over_f)
+                    };
+                    let gives = b.payments.iter().rposition(|p| too_much(p) > 0);
+                    let Some(last_pos) = gives.or_else(|| b.payments.iter().rposition(|p| p.total_cents > 0)) else {
                         break;
                     };
-                    let take = excess.min(b.payments[last_pos].total_cents);
+                    let take = excess.min(match gives {
+                        Some(i) => too_much(&b.payments[i]).min(b.payments[i].total_cents),
+                        None => b.payments[last_pos].total_cents,
+                    });
                     let dep_id = b.payments[last_pos].deposit_id.clone();
                     let eff_date = b.payments[last_pos].effective_date.clone();
                     let mut cut_p = take

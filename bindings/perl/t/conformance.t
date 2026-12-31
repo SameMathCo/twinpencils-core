@@ -23,7 +23,7 @@ sub slurp {
 is(TwinPencils::abi_version(), 1, 'abi_version == 1');
 ok(TwinPencils::max_monetary_cents() > 0, 'max_monetary_cents > 0');
 my $ver = TwinPencils::core_version();
-like($ver, qr/twinpencils-core 0\.29\.0/, 'core_version contains 0.29.0');
+like($ver, qr/twinpencils-core 0\.30\.0/, 'core_version contains 0.30.0');
 like($ver, qr/Rust\/FFI/, 'core_version contains Rust/FFI');
 
 # 2. All 30 golden installment fixtures

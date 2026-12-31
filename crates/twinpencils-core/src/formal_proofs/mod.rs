@@ -10,7 +10,8 @@
 use crate::calendar::moved_period_takes_new_due_day;
 use crate::date::Ymd;
 use crate::servicing::{
-    evaluate_servicing_loan, PaymentFrequency, ServicingEvaluationReport, ServicingLoanInput,
+    evaluate_servicing_loan_uncertified, PaymentFrequency, ServicingEvaluationReport,
+    ServicingLoanInput,
 };
 use serde::{Deserialize, Serialize};
 
@@ -127,7 +128,8 @@ pub fn certify_servicing_loan(input: &ServicingLoanInput) -> Result<ProofCertifi
     // `include` is a response-shaping filter, never a loan rule (#251): evaluate unfiltered internally.
     let mut full_input = input.clone();
     full_input.include = None;
-    let report = evaluate_servicing_loan(&full_input)?;
+    full_input.certify = false;
+    let report = evaluate_servicing_loan_uncertified(&full_input)?;
     verify_servicing_report_invariants(&full_input, &report)
 }
 
@@ -142,7 +144,11 @@ mod tila_and_accrual;
 pub use self::conservation::verify_fixed_schedule_conservation;
 pub use self::invariants::verify_servicing_report_invariants;
 
-use self::conservation::verify_modify_frequency_monotonicity;
+use self::conservation::{
+    verify_handoff_snapshot_equivalence, verify_modify_frequency_monotonicity,
+    verify_month_end_rollforward_conservation, verify_partial_refund_split_conservation,
+    verify_recalc_day_payment_monotonicity,
+};
 use self::payoff::verify_payoff_invariant;
 use self::tila_and_accrual::{verify_daily_accrual_sanity, verify_tila_appendix_j};
 

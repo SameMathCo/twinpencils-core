@@ -904,7 +904,7 @@ pub(super) fn evaluate_contract_late_fees(
             sync_bill_payment_slices_to_totals(&mut bills, &mut deposit_traces, &nsc_final);
         } else {
             sync_bill_payment_slices_to_totals(&mut bills, &mut deposit_traces, &nsc_final);
-            split_bill_lines_like_payments(&mut bills, &mut deposit_traces, None);
+            split_bill_lines_like_payments(&mut bills, &mut deposit_traces, None, &[]);
         }
 
         let markdown_explanation = build_markdown_explanation(input, base_rate_m, &tila, &summary, &highlights);
@@ -929,6 +929,7 @@ pub(super) fn evaluate_contract_late_fees(
             late_fees: if wants_report_section(input, ServicingReportSection::LateFees) { late_fee_checks } else { Vec::new() },
             modifications: if wants_report_section(input, ServicingReportSection::Modifications) { modifications_records } else { Vec::new() },
             amounts_asked: Vec::new(),
+            certificate: None,
             included_sections: input.include.clone(),
             new_payments,
         });

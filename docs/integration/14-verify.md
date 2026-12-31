@@ -297,12 +297,23 @@ const compared = compareInterestMethods({
 
 ## The certificate
 
-`certifyServicingLoan` takes the same input as `evaluateServicingLoan`. It calculates the loan and then checks the result against itself in seven ways.
+`certifyServicingLoan` takes the same input as `evaluateServicingLoan`. It calculates the loan and then checks the result against itself in seven ways. You can also pass `certify: true` directly to `evaluateServicingLoan` (or `evaluateServicingPortfolio`) to get both the report and `report.certificate` in a single call — even when `include` filters the returned sections.
 
 ```js
 const certificate = certifyServicingLoan(servicingLoan);
 [certificate.status, certificate.skippedChecks, certificate.invariants.length]; // => ['CERTIFIED', [], 7]
+
+const withCert = evaluateServicingLoan({ ...servicingLoan, certify: true });
+[withCert.certificate.status, withCert.certificate.invariants.length]; // => ['CERTIFIED', 7]
+
+const slimCert = evaluateServicingLoan({ ...servicingLoan, include: ['SUMMARY'], certify: true });
+[Boolean(slimCert.summary), slimCert.bills, slimCert.certificate.status]; // => [true, undefined, 'CERTIFIED']
 ```
+
+<!-- options: ServicingLoanInput -->
+| Option | What it does | Use it when | If you leave it out |
+|---|---|---|---|
+| `certify` | Runs the seven runtime invariant checks over the full unfiltered report and attaches `report.certificate` in the same call. | You want both numbers and their `ProofCertificateV1` in one call. | `false` (`certificate` is omitted) |
 
 **What it proves:** the parts of the report fit together. No cent is lost between payments, bills and balances. **What it does not prove:** that your input is right, that the settings fit the contract, or that the law is met. A loan with a wrong rate is certified as well.
 
@@ -321,12 +332,12 @@ Use it in tests and in a nightly run over every loan. When the status is `'INVAR
 | `invariants` | The seven checks. |
 | `id`, `law`, `passed` | The name of the check, its rule as a formula, and the result. |
 | `detail`, `verifier` | The numbers of this loan in a sentence, and which program checked it. |
-| `engines` | Which kinds of proof exist for the library: this check on every call, and proofs that people run by hand. |
+| `engines` | The active runtime invariant verifier that checks the report on every certification call. |
 
 <!-- report: ProofEngineCapability -->
 | Field | What it is and when to use it |
 |---|---|
-| `engine`, `tier`, `target`, `notes` | One kind of proof: its name, its kind, on what it runs, and what it covers. |
-| `status` | `'ACTIVE'` for the check that runs in this call. The others are run by hand and say so here. |
+| `engine`, `tier`, `target`, `notes` | Name, tier, platform target, and scope of the verifier. |
+| `status` | `'ACTIVE'` for the pure-Rust runtime invariant verifier executed inside this call. |
 
 Next: [15. Many loans, month end and owners](./15-portfolios.md).

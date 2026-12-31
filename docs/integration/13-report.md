@@ -80,6 +80,7 @@ Object.keys(evaluateServicingLoan({ ...loan, include: ['SUMMARY', 'WARNINGS'] })
 <!-- report: ServicingEvaluationReport -->
 | Field | What it is and when to use it |
 |---|---|
+| `certificate` | Only present when `certify: true` is set on the loan or portfolio options. Holds the full `ProofCertificateV1` computed over the unfiltered report (page 14). |
 | `highlights`, `summary`, `tila`, `bills`, `depositTraces`, `feeLedger`, `interestAdjustments`, `accrualLines`, `closingSnapshot`, `markdownExplanation`, `warnings`, `lateFees`, `modifications`, `amountsAsked` | The sections of the report. `include` picks them; `amountsAsked` is only there when the input has it. |
 | `loanId`, `loanName`, `snapshotDate` | What you put in. |
 | `coreVersion` | The version that worked it out. Store it with the numbers. |

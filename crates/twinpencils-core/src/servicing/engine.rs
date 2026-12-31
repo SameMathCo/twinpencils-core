@@ -14,6 +14,23 @@ use crate::date::Ymd;
 use crate::tila::TilaDisclosure;
 
 pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEvaluationReport, String> {
+    if !input.certify {
+        return evaluate_servicing_loan_uncertified(input);
+    }
+    let orig_include = input.include.clone();
+    let mut full_input = input.clone();
+    full_input.include = None;
+    full_input.certify = false;
+    let mut report = evaluate_servicing_loan_uncertified(&full_input)?;
+    let cert = crate::formal_proofs::verify_servicing_report_invariants(&full_input, &report)?;
+    report.certificate = Some(cert);
+    report.included_sections = orig_include;
+    Ok(report)
+}
+
+pub(crate) fn evaluate_servicing_loan_uncertified(
+    input: &ServicingLoanInput,
+) -> Result<ServicingEvaluationReport, String> {
     if let Some(op) = input.opening.as_ref() {
         if op.pending_changes.len() > 500 {
             return Err("opening.pendingChanges exceeds maximum supported length of 500".into());
@@ -93,6 +110,14 @@ pub(crate) fn evaluate_servicing_loan_with_opts(
     evaluate_servicing_loan_inner(input, skip_projection, None, None, None, &[])
 }
 
+/// Evaluate without invoking `with_skipped_month_paid_back` so the `SKIP_ALREADY_PAID`
+/// probe inside `with_skipped_month_paid_back` cannot recurse (#378).
+pub(super) fn evaluate_servicing_loan_no_skip_paid_back(
+    input: &ServicingLoanInput,
+) -> Result<ServicingEvaluationReport, String> {
+    evaluate_servicing_loan_core(input, true, None, None, None, &[], true)
+}
+
 pub(crate) fn evaluate_servicing_loan_post_snapshot_replay(
     input: &ServicingLoanInput,
     post_snapshot_dep_start: Option<usize>,
@@ -116,6 +141,7 @@ pub(crate) fn as_known_on_day(input: &ServicingLoanInput, day: Ymd) -> Servicing
     let mut then = input.clone();
     then.as_known_on_date = None;
     then.amounts_asked.clear();
+    then.certify = false;
     then.deposits.retain(|dep| {
         dep.active
             && is_known(&dep.entered_date)
@@ -305,12 +331,36 @@ pub(super) fn evaluate_servicing_loan_inner(
     post_snapshot_dep_start: Option<usize>,
     payments_to_come: &[(Ymd, i64)],
 ) -> Result<ServicingEvaluationReport, String> {
+    evaluate_servicing_loan_core(
+        input,
+        skip_projection,
+        payoff_out,
+        late_fee_hook,
+        post_snapshot_dep_start,
+        payments_to_come,
+        false,
+    )
+}
+
+fn evaluate_servicing_loan_core(
+    input: &ServicingLoanInput,
+    skip_projection: bool,
+    payoff_out: Option<(Ymd, &mut Option<Vec<PayoffScheduleDay>>)>,
+    late_fee_hook: Option<&mut LateFeeCutoffHook<'_>>,
+    post_snapshot_dep_start: Option<usize>,
+    payments_to_come: &[(Ymd, i64)],
+    skip_paid_back: bool,
+) -> Result<ServicingEvaluationReport, String> {
     if let Some(op) = input.opening.as_ref() {
         if op.pending_changes.len() > 500 {
             return Err("opening.pendingChanges exceeds maximum supported length of 500".into());
         }
     }
-    let merged_input = with_pending_changes(input);
+    let merged_input = if skip_paid_back {
+        merge_opening(input)
+    } else {
+        with_pending_changes(input)
+    };
     let input: &ServicingLoanInput = &merged_input;
     // `AMORTIZED`: money paid ahead was split into interest and principal on the terms of the hand-over. A rate, a due date, a
     // skip, or an advance since then splits it differently, so the principal has to move by the difference.
@@ -442,6 +492,7 @@ pub(super) fn evaluate_servicing_loan_inner(
             mob_closing_split_wps: run.mob_closing_split_wps,
             mob_closing_split_deltas: std::mem::take(&mut run.mob_closing_split_deltas),
             mob_closing_charged_ahead: std::mem::take(&mut run.mob_closing_charged_ahead),
+            mob_closing_charged_early: std::mem::take(&mut run.mob_closing_charged_early),
         };
         let mut amort_closing = AmortClosingState {
             before_forecast: sched.before_forecast.take(),
@@ -534,7 +585,7 @@ pub(super) fn evaluate_servicing_loan_inner(
         sync_bill_payment_slices_to_totals(&mut run.bills, &mut run.deposit_traces, &nsc_final);
     } else {
         sync_bill_payment_slices_to_totals(&mut run.bills, &mut run.deposit_traces, &nsc_final);
-        split_bill_lines_like_payments(&mut run.bills, &mut run.deposit_traces, None);
+        split_bill_lines_like_payments(&mut run.bills, &mut run.deposit_traces, None, &[]);
     }
 
     let markdown_explanation = build_markdown_explanation(input, setup.base_rate_m, &setup.tila, &summary, &highlights);
@@ -559,6 +610,7 @@ pub(super) fn evaluate_servicing_loan_inner(
         late_fees: Vec::new(),
         modifications: if wants_section(ServicingReportSection::Modifications) { run.modifications_records } else { Vec::new() },
         amounts_asked: Vec::new(),
+        certificate: None,
         included_sections: input.include.clone(),
         new_payments,
     };

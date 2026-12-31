@@ -418,6 +418,8 @@ pub(super) struct RunState {
     pub(super) mob_closing_split_wps: Option<(Ymd, i64, Option<i64>)>,
     pub(super) mob_closing_split_deltas: Vec<ServicingOpeningSplitDelta>,
     pub(super) mob_closing_charged_ahead: Vec<ServicingOpeningPrepaidPeriod>,
+    /// Interest of a month that a payment ahead of its due date was charged: the bill index and the amount (#378).
+    pub(super) mob_closing_charged_early: Vec<(usize, i64)>,
     pub(super) amort_closing_split: Option<(Ymd, i64, Option<i64>)>,
     pub(super) amort_closing_stub_earned: Option<i64>,
     pub(super) dsi_closing_unpaid_interest: i64,
@@ -2428,8 +2430,10 @@ pub(super) fn prepare_loan<'a>(
             } => {
                 let target_due = Ymd::parse(due_date)
                     .ok_or_else(|| format!("Invalid SKIP dueDate: {}", due_date))?;
-                // #373: A bill paid before the hand-over has nothing left to skip, matching a single-run evaluation.
-                let paid_before = opening_prepaid_periods.iter().any(|pp| pp.1 == target_due);
+                // #373 / #378: A bill paid before the hand-over has nothing left to skip, matching a single-run evaluation.
+                // A bill paid only in part (e.g. under BY_DAYS) is still among the bills to come.
+                let paid_before = !active_due_dates.contains(&target_due)
+                    && opening_prepaid_periods.iter().any(|pp| pp.1 == target_due);
                 let pos = match active_due_dates.iter().position(|&d| d == target_due) {
                     Some(p) => p,
                     None if is_later || paid_before => 0,
@@ -4656,6 +4660,7 @@ pub(super) fn prepare_loan<'a>(
     let mut mob_closing_split_wps: Option<(Ymd, i64, Option<i64>)> = None;
     let mob_closing_split_deltas: Vec<ServicingOpeningSplitDelta> = Vec::new();
     let mob_closing_charged_ahead: Vec<ServicingOpeningPrepaidPeriod> = Vec::new();
+    let mob_closing_charged_early: Vec<(usize, i64)> = Vec::new();
     let amort_closing_split: Option<(Ymd, i64, Option<i64>)> = None;
     let amort_closing_stub_earned: Option<i64> = None;
     let mut closing_regular_pmt: i64 = active_regular_pmt;
@@ -4805,6 +4810,7 @@ pub(super) fn prepare_loan<'a>(
         mob_closing_split_wps,
         mob_closing_split_deltas,
         mob_closing_charged_ahead,
+        mob_closing_charged_early,
         amort_closing_split,
         amort_closing_stub_earned,
         dsi_closing_unpaid_interest,

@@ -4150,9 +4150,10 @@ pub(super) fn run_amort_engine(
              bs: &mut [ServicingBill],
              tcd: &mut Vec<u32>,
              ba: &mut Vec<DepositBillAllocation>|
-             -> Result<(), String> {
+             -> Result<i64, String> {
+                let mut beyond_bills = 0i64;
                 if input.fees_count_toward_delinquency || *rem <= 0 {
-                    return Ok(());
+                    return Ok(beyond_bills);
                 }
                 for (bi, b) in bs.iter_mut().enumerate() {
                     if *rem <= 0 {
@@ -4165,6 +4166,11 @@ pub(super) fn run_amort_engine(
                         let pf = (*rem).min(fee_due);
                         if pf > 0 {
                             *rem -= pf;
+                            beyond_bills = checked_add_i64(
+                                beyond_bills,
+                                fee_beyond_bill(b, pf),
+                                "feesBeyondBillsCents",
+                            )?;
                             b.paid_fees_cents =
                                 checked_add_i64(b.paid_fees_cents, pf, "paidFeesCents")?;
                             b.total_paid_cents =
@@ -4204,7 +4210,7 @@ pub(super) fn run_amort_engine(
                         }
                     }
                 }
-                Ok(())
+                Ok(beyond_bills)
             };
         let mut dated_fees_paid_before_bills = 0i64;
         if fees_first {
@@ -4225,7 +4231,10 @@ pub(super) fn run_amort_engine(
                     }
                 }
             }
-            pay_closed_bill_fees(&mut remaining, &mut dep_fees, &mut bills, &mut touched, &mut bill_allocs)?;
+            // #366, #374: The regular amount already paid this bill before it opened: its fee is no part of what a later bill is short of.
+            let beyond = pay_closed_bill_fees(&mut remaining, &mut dep_fees, &mut bills, &mut touched, &mut bill_allocs)?;
+            dated_fees_paid_before_bills =
+                checked_add_i64(dated_fees_paid_before_bills, beyond, "datedFeePaidCents")?;
         }
 
         // Pay opening unpaid interest (#35) / added interest (#167) if any
@@ -4317,7 +4326,9 @@ pub(super) fn run_amort_engine(
                             }
                         }
                     }
-                    pay_closed_bill_fees(&mut remaining, &mut dep_fees, &mut bills, &mut touched, &mut bill_allocs)?;
+                    let beyond = pay_closed_bill_fees(&mut remaining, &mut dep_fees, &mut bills, &mut touched, &mut bill_allocs)?;
+                    dated_fees_paid_before_bills =
+                        checked_add_i64(dated_fees_paid_before_bills, beyond, "datedFeePaidCents")?;
                 }
                 for &bi in group {
                     if remaining <= 0 {
@@ -4787,7 +4798,7 @@ pub(super) fn run_amort_engine(
                     }
                 }
             }
-            pay_closed_bill_fees(&mut remaining, &mut dep_fees, &mut bills, &mut touched, &mut bill_allocs)?;
+            let _ = pay_closed_bill_fees(&mut remaining, &mut dep_fees, &mut bills, &mut touched, &mut bill_allocs)?;
         }
 
         total_paid_prin_running =

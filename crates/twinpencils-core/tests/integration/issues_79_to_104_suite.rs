@@ -648,6 +648,7 @@ fn issue_90_include_projection_and_portfolio_totals() {
         &[l.clone(), l2],
         Some(&ServicingPortfolioOptions {
             include: Some(vec![ServicingReportSection::Summary]),
+            certify: false,
         }),
     );
     assert_eq!(batch.succeeded, 2);

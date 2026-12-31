@@ -2713,6 +2713,7 @@ pub fn verify_servicing_loan_case(
     let mut loan_in = case.servicing_loan.clone();
     // `include` is a response-shaping filter, never a loan rule (#251).
     loan_in.include = None;
+    loan_in.certify = false;
     if !as_of.trim().is_empty() {
         loan_in.snapshot_date = as_of.to_string();
     }

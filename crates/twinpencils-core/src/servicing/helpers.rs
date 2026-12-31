@@ -686,11 +686,27 @@ pub(super) fn validate_bucket_list(buckets: &[String], field_name: &str) -> Resu
     Ok(())
 }
 
-/// #366: What a payment of `fee` on the bill's own fee asks beyond the bill, because the bill was paid before it opened.
-/// A fee larger than its bill (interest-only months) is left out: the bill never asked for that part.
+/// #366, #374: What a payment of `fee` on the bill's own fee asks beyond what the bill still asks:
+/// the bill was paid before it opened, or a re-age or a new agreement dropped it. No later bill is short because of it.
 pub(super) fn fee_beyond_bill(bill: &ServicingBill, fee: i64) -> i64 {
-    let never_asked = bill.scheduled_fees_cents.saturating_sub(bill.total_due_cents).max(0);
-    fee.saturating_sub(bill.remaining_due_cents).saturating_sub(never_asked).max(0)
+    fee.saturating_sub(bill.remaining_due_cents).max(0)
+}
+
+/// The part of a bill's own fee that was paid on top, once earlier payments and credits had covered the bill (#366, #374).
+fn fee_on_top(bill: &ServicingBill, credits: i64) -> i64 {
+    let mut before = credits.max(0);
+    let mut on_top = 0i64;
+    for p in &bill.payments {
+        let fee = p.allocated_fees_cents.max(0);
+        on_top = on_top.saturating_add(
+            before
+                .saturating_add(fee)
+                .saturating_sub(bill.total_due_cents)
+                .clamp(0, fee),
+        );
+        before = before.saturating_add(p.total_cents.max(0));
+    }
+    on_top
 }
 
 /// #359: Interest and principal paid so far on the bills due by `day`.
@@ -1644,9 +1660,15 @@ pub(super) fn rebalance_io_bills(
         let mut extra = if fees_last_outside && !fees_in_total_due {
             max_ip.saturating_sub(b_list[i].scheduled_interest_cents.max(0)).max(0)
         } else {
+            let on_top = if fees_in_total_due {
+                0
+            } else {
+                fee_on_top(&b_list[i], non_slice_credits.get(i).copied().unwrap_or(0))
+            };
             b_list[i]
                 .total_paid_cents
                 .saturating_sub(b_list[i].total_due_cents)
+                .saturating_sub(on_top)
                 .max(0)
                 .min(max_ip)
         };

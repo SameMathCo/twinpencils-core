@@ -11,7 +11,7 @@ class TwinPencilsConformanceTest < Minitest::Test
     assert_equal 1, TwinPencils.abi_version
     assert_operator TwinPencils.max_monetary_cents, :>, 0
     ver = TwinPencils.core_version
-    assert_includes ver, "twinpencils-core 0.29.0"
+    assert_includes ver, "twinpencils-core 0.30.0"
     assert_includes ver, "Rust/FFI"
   end
 

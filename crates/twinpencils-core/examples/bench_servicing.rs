@@ -159,6 +159,7 @@ fn main() {
     let ms_full = t0.elapsed().as_secs_f64() * 1000.0;
     let sum_opts = ServicingPortfolioOptions {
         include: Some(vec![ServicingReportSection::Summary]),
+        certify: false,
     };
     let t1 = Instant::now();
     let pf_sum = evaluate_servicing_portfolio_with_options(&portfolio, Some(&sum_opts));

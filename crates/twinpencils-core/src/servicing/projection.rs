@@ -1340,7 +1340,13 @@ pub(super) fn build_forecast_and_summary(
                     .filter(|(_, &(_, d))| d <= ctx.snapshot)
                     .map(|(b, _)| (b.scheduled_fees_cents - b.paid_fees_cents).max(0))
                     .sum();
-                (cls.unpaid_fees_now - in_bills).max(0)
+                // The own fee of a bill that was paid before it opened leaves no bill open either (#374).
+                let early_bill_fees: i64 = state
+                    .bills
+                    .iter()
+                    .map(|b| fee_beyond_bill(b, (b.scheduled_fees_cents - b.paid_fees_cents).max(0)))
+                    .fold(0i64, i64::saturating_add);
+                (cls.unpaid_fees_now - in_bills).max(0).saturating_add(early_bill_fees)
             };
             let mut proj_set_aside = *state.set_aside_cents;
             let mut proj_amort_near_payoff = amort.amort_post_near_payoff_final.is_some();
@@ -1828,9 +1834,12 @@ pub(super) fn build_forecast_and_summary(
                         .filter(|(b, &(_, d))| d <= ctx.snapshot && b.remaining_due_cents > 0)
                         .map(|(b, _)| (b.scheduled_fees_cents - b.paid_fees_cents).max(0))
                         .sum();
-                    let outside = proj_fees_outside.min(fees_before - proj_fees);
-                    proj_fees_outside -= outside;
-                    proj_left_open = (fees_before - proj_fees - outside - own_fees).max(0);
+                    let outside = proj_fees_outside.min(fees_before.saturating_sub(proj_fees));
+                    let own_paid = fees_before.saturating_sub(proj_fees).saturating_sub(outside);
+                    proj_left_open = own_paid.saturating_sub(own_fees).max(0);
+                    proj_fees_outside = proj_fees_outside
+                        .saturating_add(own_fees.saturating_sub(own_paid).clamp(0, pay_now_initial.min(own_fees)))
+                        .saturating_sub(outside);
                 }
             }
             // A past-due payment applied on `snapshot` terminates the current PER_PAYMENT DSI stretch (#108).
@@ -2492,9 +2501,13 @@ pub(super) fn build_forecast_and_summary(
                     if mob_due_date_proj {
                         let p_paid = p_before - proj_prin;
                         proj_open_billed = (proj_open_billed - p_paid).max(0).min(proj_prin);
-                        let outside = proj_fees_outside.min(fees_before - proj_fees);
-                        proj_fees_outside -= outside;
-                        proj_left_open = (proj_left_open + fees_before - proj_fees - outside - sched_rem_f).max(0);
+                        let outside = proj_fees_outside.min(fees_before.saturating_sub(proj_fees));
+                        let own_paid = fees_before.saturating_sub(proj_fees).saturating_sub(outside);
+                        proj_left_open = proj_left_open.saturating_add(own_paid).saturating_sub(sched_rem_f).max(0);
+                        // The bill is covered though its own fee is still open: from here on that fee is outside the bills too (#374).
+                        proj_fees_outside = proj_fees_outside
+                            .saturating_add(sched_rem_f.saturating_sub(own_paid).clamp(0, eff_pmt_c.min(sched_rem_f)))
+                            .saturating_sub(outside);
                     }
                     proj_final = Some(eff_pmt_c);
                     if ctx.input.billing_model != BillingModel::MonthlyOnBalance
@@ -3370,7 +3383,20 @@ pub(super) fn build_forecast_and_summary(
                             } else {
                                 (wake_tot, 0)
                             };
+                            // The bill's own fee opens later than today: a bill that was paid before that does not ask it yet, but
+                            // it is owed when the rest falls due (#374).
                             let b = &mut state.bills[fi];
+                            let own_fee = b
+                                .scheduled_fees_cents
+                                .saturating_add(b.scheduled_interest_cents)
+                                .saturating_add(b.scheduled_principal_cents)
+                                .saturating_sub(b.total_due_cents)
+                                .clamp(0, (b.scheduled_fees_cents - b.paid_fees_cents).max(0));
+                            let wake_tot = if b.total_paid_cents > 0 && ctx.bill_dates[fi].0 > ctx.snapshot {
+                                checked_add_i64(wake_tot, own_fee, "reopenWakeOwnFee")?
+                            } else {
+                                wake_tot
+                            };
                             b.scheduled_interest_cents =
                                 checked_add_i64(b.scheduled_interest_cents, wake_i, "reopenWakeSchedInt")?;
                             b.scheduled_principal_cents =

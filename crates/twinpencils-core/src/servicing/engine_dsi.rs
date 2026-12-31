@@ -1415,7 +1415,7 @@ pub(super) fn run_dsi_engine(
             });
             let nsc_rf = sched.non_slice_credits_for(&bills);
             sync_bill_payment_slices_to_totals(&mut bills, &mut deposit_traces, &nsc_rf);
-            split_bill_lines_like_payments(&mut bills, &mut deposit_traces, Some(input));
+            split_bill_lines_like_payments(&mut bills, &mut deposit_traces, Some(input), &[]);
             let due_before = paid_on_due_bills(&bills, &bill_dates, ref_d);
             let rf_out = apply_cash_refund_event(
                 input,
@@ -2378,7 +2378,7 @@ pub(super) fn run_dsi_engine(
         });
         let nsc_rf = sched.non_slice_credits_for(&bills);
         sync_bill_payment_slices_to_totals(&mut bills, &mut deposit_traces, &nsc_rf);
-        split_bill_lines_like_payments(&mut bills, &mut deposit_traces, Some(input));
+        split_bill_lines_like_payments(&mut bills, &mut deposit_traces, Some(input), &[]);
         let due_before = paid_on_due_bills(&bills, &bill_dates, ref_d);
         let rf_out = apply_cash_refund_event(
             input,
