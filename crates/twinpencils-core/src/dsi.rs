@@ -61,7 +61,7 @@ pub struct AccrualStretchLine {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DsiRateSegment {
     pub effective_date: String,
-    #[serde(default)]
+    #[serde(default = "crate::calendar::rate_not_given", skip_serializing_if = "crate::calendar::is_rate_not_given")]
     pub annual_rate_bps: i64,
     /// Optional sub-basis-point percentage rate (e.g., `11.375` = `11.375%`). Overrides `annualRateBps` when set.
     #[serde(default)]
@@ -84,7 +84,7 @@ pub struct DsiReceipt {
 pub struct DsiInput {
     pub start_date: String,
     pub principal_cents: i64,
-    #[serde(default)]
+    #[serde(default = "crate::calendar::rate_not_given", skip_serializing_if = "crate::calendar::is_rate_not_given")]
     pub annual_rate_bps: i64,
     /// Optional sub-basis-point percentage rate (e.g., `11.375` = `11.375%`). Overrides `annualRateBps` when set.
     #[serde(default)]
@@ -1276,7 +1276,7 @@ pub struct DsiReamortInput {
     pub start_date: String,
     pub as_of_date: String,
     pub principal_cents: i64,
-    #[serde(default)]
+    #[serde(default = "crate::calendar::rate_not_given", skip_serializing_if = "crate::calendar::is_rate_not_given")]
     pub annual_rate_bps: i64,
     /// Optional exact annual interest rate as a percentage (e.g. `11.987`, overrides `annualRateBps`, #104).
     #[serde(default, skip_serializing_if = "Option::is_none")]

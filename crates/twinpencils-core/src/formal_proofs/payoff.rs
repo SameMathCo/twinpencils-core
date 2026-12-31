@@ -120,22 +120,9 @@ pub(super) fn verify_payoff_invariant(
     if input.origination_fee_rebate_method != crate::servicing::OriginationFeeRebateMethod::None
         && input.origination_fee_cents > 0
     {
-        let due_ys: Vec<Ymd> = report
-            .bills
-            .iter()
-            .filter_map(|b| Ymd::parse(&b.due_date))
-            .collect();
-        let mat_opt = due_ys.last().copied();
+        let due_ys = || report.bills.iter().filter_map(|b| Ymd::parse(&b.due_date));
         if !report.highlights.is_paid_in_full {
-            let Ok(exp_reb_raw) = crate::servicing::calc_origination_fee_rebate(
-                input.origination_fee_rebate_method,
-                input.origination_fee_cents,
-                start,
-                mat_opt,
-                &due_ys,
-                snapshot,
-                input.rounding_mode,
-            ) else {
+            let Ok(exp_reb_raw) = crate::servicing::calc_origination_fee_rebate(input, start, due_ys(), snapshot) else {
                 return (false, "Overflow computing independent originationFeeRebateCents.".into());
             };
             let exp_reb = pre_rebate_sum.map_or(exp_reb_raw, |v| exp_reb_raw.min(v.max(0)));
@@ -155,15 +142,7 @@ pub(super) fn verify_payoff_invariant(
                 .as_deref()
                 .and_then(Ymd::parse)
                 .unwrap_or(snapshot);
-            let Ok(max_reb) = crate::servicing::calc_origination_fee_rebate(
-                input.origination_fee_rebate_method,
-                input.origination_fee_cents,
-                start,
-                mat_opt,
-                &due_ys,
-                po_d,
-                input.rounding_mode,
-            ) else {
+            let Ok(max_reb) = crate::servicing::calc_origination_fee_rebate(input, start, due_ys(), po_d) else {
                 return (false, "Overflow verifying settled originationFeeRebateCents.".into());
             };
             if s.origination_fee_rebate_cents > max_reb {
@@ -581,7 +560,8 @@ pub(super) fn verify_payoff_invariant(
                 && input.due_days.is_none()
                 && input.payment_frequency == crate::servicing::PaymentFrequency::Monthly
                 && input.origination_fee_rebate_method == crate::servicing::OriginationFeeRebateMethod::None
-                && snapshot >= start;
+                && snapshot >= start
+                && !input.deposits.iter().any(|d| Ymd::parse(&d.effective_date).is_some_and(|dt| dt < start));
 
             if pure_dsi_oracle {
                 let dsi_payments: Vec<DsiReceipt> = input
@@ -1719,13 +1699,18 @@ pub(super) fn verify_payoff_invariant(
                         rate_timeline.has_suspension_in(p_start, p_due),
                     )
                 };
+                let rate_overrides_snap: Vec<(Ymd, i64)> = rate_overrides_m
+                    .iter()
+                    .copied()
+                    .filter(|&(rd, _)| rd <= snapshot)
+                    .collect();
                 let stub_by_days = |from_d: Ymd, to_d: Ymd, p_at_to: i64, mh: &[(Ymd, i64, bool)], cap_whole: bool, whole_period_share: Option<(Ymd, Ymd, u32)>| -> Result<i64, String> {
                     if p_at_to <= 0 || to_d <= from_d {
                         return Ok(0);
                     }
                     let (has_mid_split, eff_base_s, eff_rates_s) = crate::servicing::mob_period_rate_plan(
                         &rate_timeline,
-                        &rate_overrides_m,
+                        &rate_overrides_snap,
                         effective_base_rate_m,
                         from_d,
                         to_d,
@@ -1744,7 +1729,9 @@ pub(super) fn verify_payoff_invariant(
                         .map(|(sd, pre_dc, pre_wps)| {
                             (sd, if whole_period_share.is_some() { pre_wps.unwrap_or(pre_dc) } else { pre_dc })
                         });
-                    let whole_cap = if !mob_period_by_days && !has_mid_split && active_open_split.is_none() && cap_whole {
+                    let cap_allowed = !mob_period_by_days
+                        || from_d.days_between(to_d) < crate::servicing::std_period_min_days(b_ppy);
+                    let whole_cap = if cap_allowed && !has_mid_split && active_open_split.is_none() && cap_whole {
                         let num = (p_at_to as i128)
                             .checked_mul(sr as i128)
                             .ok_or_else(|| "verifyMob whole cap overflow".to_string())?;
@@ -1842,8 +1829,8 @@ pub(super) fn verify_payoff_invariant(
                         )?;
                         tot = tot.checked_add(acc).ok_or("verifyMob stub overflow")?;
                     }
-                    if !mob_period_by_days
-                        && !mob_extra_by_days_default
+                    if ((!mob_period_by_days && !mob_extra_by_days_default)
+                        || from_d.days_between(to_d) < crate::servicing::std_period_min_days(b_ppy))
                         && !has_mid_split
                         && cap_whole
                     {
@@ -1888,7 +1875,9 @@ pub(super) fn verify_payoff_invariant(
                     Ok(total)
                 };
 
-                let mut bill_rem: Vec<i64> = report.bills.iter().map(|b| b.total_due_cents).collect();
+                // What each bill asked for on its due date, before a later payment to principal made it smaller.
+                let mut bill_rem: Vec<i64> =
+                    report.bills.iter().map(|b| b.total_due_cents.saturating_add(b.cut_cents)).collect();
                 if let Some(op) = &input.opening {
                     if op.paid_ahead_cents > 0 {
                         let mut pa = op.paid_ahead_cents;
@@ -1902,9 +1891,16 @@ pub(super) fn verify_payoff_invariant(
                         }
                     }
                 }
+                // The fees of each bill that are still open: they are no principal.
+                let mut fee_rem: Vec<i64> = report.bills.iter().map(|b| b.scheduled_fees_cents.max(0)).collect();
+                let without_fees = |rem: &[i64], fees: &[i64]| -> Vec<i64> {
+                    rem.iter().zip(fees).map(|(&r, &f)| (r - f).max(0)).collect()
+                };
                 let assess_bill = |bi: usize,
                                    p: i64,
-                                   bill_rem_bi: i64,
+                                   rem: &[i64], // what each bill still asks for, without its fees
+                                   paid_now: i64,
+                                   adj_from: usize,
                                    ui: &mut i64,
                                    aei: &mut i64,
                                    aer: &mut bool,
@@ -1926,11 +1922,10 @@ pub(super) fn verify_payoff_invariant(
                     } else {
                         p
                     };
-                    let mut assessed = 0i64;
                     if basis > 0 && due_d > period_start {
                         let (has_mid_split, rate_at_start_m, _) = crate::servicing::mob_period_rate_plan(
                             &rate_timeline,
-                            &rate_overrides_m,
+                            &rate_overrides_snap,
                             effective_base_rate_m,
                             period_start,
                             due_d,
@@ -1964,7 +1959,6 @@ pub(super) fn verify_payoff_invariant(
                                 "verifyMobMonthlyInt",
                             )?
                         };
-                        assessed = monthly_int;
                         if is_skip && srule == Some(SkipInterestRule::AtEnd) {
                             *aei = aei.checked_add(monthly_int).ok_or("verifyMob atEnd overflow")?;
                         } else {
@@ -1976,17 +1970,11 @@ pub(super) fn verify_payoff_invariant(
                     let is_io_bi = bi >= onboarding_unpaid_count
                         && (bi - onboarding_unpaid_count) < input.interest_only_periods as usize;
                     if mob_due_date_mode && !is_skip && !is_io_bi && bi + 1 < report.bills.len() {
-                        let b = &report.bills[bi];
-                        let unpaid_bf = if input.fees_count_toward_delinquency {
-                            (b.scheduled_fees_cents - b.paid_fees_cents).max(0)
-                        } else {
-                            0
-                        };
-                        let open_bill_pi = (bill_rem_bi - unpaid_bf).max(0);
-                        let bp_part = (open_bill_pi - assessed).max(0).min(basis);
-                        if bp_part > 0 {
-                            mob_ob_cell.set(mob_ob_cell.get().saturating_add(bp_part).min(p));
-                        }
+                        // Open bills pay all unpaid interest first; the rest of what they ask for is billed principal.
+                        let asked = rem[..=bi].iter().fold(-paid_now, |a, &left| a.saturating_add(left.max(0)));
+                        let waiting: i64 = int_adjs[adj_from..].iter().take_while(|a| a.0 <= due_d).map(|a| a.2).sum();
+                        let unpaid = ui.saturating_add(waiting).max(0);
+                        mob_ob_cell.set(mob_ob_cell.get().max(asked.saturating_sub(unpaid)).min(p));
                     }
                     *last_a = due_d;
                     if !*aer && final_due_mob.is_some_and(|fd| due_d >= fd) && *aei > 0 {
@@ -2007,7 +1995,8 @@ pub(super) fn verify_payoff_invariant(
                                    mi: &mut usize,
                                    mh: &mut Vec<(Ymd, i64, bool)>,
                                    pe: &mut bool,
-                                   br_slice: &[i64]|
+                                   br_slice: &[i64],
+                                   adj_from: usize|
                  -> Result<(), String> {
                     loop {
                         let nm = if *mi < bal_mods.len() && bal_mods[*mi].0 <= target {
@@ -2044,7 +2033,7 @@ pub(super) fn verify_payoff_invariant(
                             (None, Some(_)) => {
                                 let bi = *nbi;
                                 *nbi += 1;
-                                assess_bill(bi, *p, br_slice[bi], ui, aei, aer, last_a, mh, None)?;
+                                assess_bill(bi, *p, br_slice, 0, adj_from, ui, aei, aer, last_a, mh, None)?;
                             }
                             (Some(md), Some(dd)) => {
                                 if md < dd {
@@ -2059,7 +2048,7 @@ pub(super) fn verify_payoff_invariant(
                                 } else {
                                     let bi = *nbi;
                                     *nbi += 1;
-                                    assess_bill(bi, *p, br_slice[bi], ui, aei, aer, last_a, mh, None)?;
+                                    assess_bill(bi, *p, br_slice, 0, adj_from, ui, aei, aer, last_a, mh, None)?;
                                 }
                             }
                         }
@@ -2067,6 +2056,70 @@ pub(super) fn verify_payoff_invariant(
                     Ok(())
                 };
 
+                let credit_rule = input.credit_unused_days_on_payoff;
+                let mut charged_ahead: Vec<crate::servicing::ChargedAhead> = Vec::new();
+                if let Some(op) = input.opening.as_ref().filter(|_| credit_rule.is_on() || mob_period_by_days) {
+                    for pp in &op.prepaid_future_periods {
+                        if let (Some(from), Some(due)) = (Ymd::parse(&pp.period_start), Ymd::parse(&pp.due_date)) {
+                            charged_ahead.push(crate::servicing::ChargedAhead {
+                                paid_on: pp.charged_on.as_deref().and_then(Ymd::parse).unwrap_or(schedule_start),
+                                from,
+                                due,
+                                principal: pp.opening_balance_cents,
+                                interest: pp.paid_interest_cents,
+                                changes_seen: 0,
+                            });
+                        }
+                    }
+                    if charged_ahead.is_empty() && credit_rule.is_on() && last_assessed > schedule_start {
+                        let principal = mob_basis(prin, next_bi);
+                        match calc_stub(schedule_start, last_assessed, principal, &[], false, None) {
+                            Ok(interest) => charged_ahead.push(crate::servicing::ChargedAhead {
+                                paid_on: schedule_start,
+                                from: schedule_start,
+                                due: last_assessed,
+                                principal,
+                                interest,
+                                changes_seen: 0,
+                            }),
+                            Err(e) => return (false, e),
+                        }
+                    }
+                }
+                if mob_period_by_days {
+                    let rate_changes_now: Vec<(Ymd, i64)> = rate_overrides_m
+                        .iter()
+                        .copied()
+                        .filter(|&(rd, _)| rd <= snapshot)
+                        .collect();
+                    for c in &mut charged_ahead {
+                        if rate_changes_now.iter().any(|&(rd, _)| rd > c.from && rd < c.due) {
+                            match calc_stub(c.from, c.due, c.principal, &[], false, None) {
+                                Ok(new_int) => {
+                                    let delta = new_int.saturating_sub(c.interest);
+                                    if delta != 0 {
+                                        unpaid_int = match crate::checked_add_i64(unpaid_int, delta, "verifyMobRateDiff") {
+                                            Ok(v) => v,
+                                            Err(e) => return (false, e),
+                                        };
+                                        c.interest = new_int;
+                                    }
+                                }
+                                Err(e) => return (false, e),
+                            }
+                        }
+                    }
+                }
+                let unused_days_credit = |day: Ymd, ahead: &[crate::servicing::ChargedAhead], mh: &[(Ymd, i64, bool)]| -> Result<i64, String> {
+                    let mut credit = 0i64;
+                    for c in ahead {
+                        let u = c.unused_on(day, credit_rule, |c| {
+                            calc_stub(c.from, day, c.principal, &mh[..c.changes_seen], true, None)
+                        })?;
+                        credit = crate::checked_add_i64(credit, u, "verifyMobUnusedCredit")?;
+                    }
+                    Ok(credit)
+                };
                 let dep_meta: std::collections::HashMap<&str, &crate::servicing::ServicingDeposit> =
                     input.deposits.iter().map(|d| (d.id.as_str(), d)).collect();
                 let mut mob_unused_credit_total = 0i64;
@@ -2151,7 +2204,7 @@ pub(super) fn verify_payoff_invariant(
                             let (mut pt, mut uit, mut aet, mut aert, mut nbit, mut lat, mut mit, mut mht, mut pet, mut ait) =
                                 (prin, unpaid_int, mob_at_end_int, mob_at_end_rel, next_bi, last_assessed, mod_idx, mod_hist.clone(), paid_early, adj_idx);
                             let saved_ob = mob_ob_cell.get();
-                            if advance_mob(cd, &mut pt, &mut uit, &mut aet, &mut aert, &mut nbit, &mut lat, &mut mit, &mut mht, &mut pet, &bill_rem).is_ok() {
+                            if advance_mob(cd, &mut pt, &mut uit, &mut aet, &mut aert, &mut nbit, &mut lat, &mut mit, &mut mht, &mut pet, &without_fees(&bill_rem, &fee_rem), ait).is_ok() {
                                 let before_p = pt;
                                 while ait < int_adjs.len() && int_adjs[ait].0 <= cd {
                                     let adj_d = int_adjs[ait].0;
@@ -2221,7 +2274,8 @@ pub(super) fn verify_payoff_invariant(
                         &mut mod_idx,
                         &mut mod_hist,
                         &mut paid_early,
-                        &bill_rem,
+                        &without_fees(&bill_rem, &fee_rem),
+                        adj_idx,
                     ) {
                         return (false, e);
                     }
@@ -2296,9 +2350,8 @@ pub(super) fn verify_payoff_invariant(
                                 Ok(v) => v,
                                 Err(_) => return (false, "Overflow computing MONTHLY_ON_BALANCE partial payoff stub.".into()),
                             }
-                        } else if input.credit_unused_days_on_payoff && eff < last_assessed {
-                            let cbi = bill_due_dates.iter().position(|&d| d == last_assessed).unwrap_or(next_bi);
-                            match calc_stub(eff, last_assessed, mob_basis(prin, next_bi), &mod_hist, false, wps_for_bi(eff, last_assessed, cbi)) {
+                        } else if credit_rule.is_on() && eff < last_assessed {
+                            match unused_days_credit(eff, &charged_ahead, &mod_hist) {
                                 Ok(v) => -v,
                                 Err(_) => return (false, "Overflow computing MONTHLY_ON_BALANCE unused-day credit.".into()),
                             }
@@ -2341,8 +2394,14 @@ pub(super) fn verify_payoff_invariant(
                             }
                             if unpaid_int < 0 {
                                 let extra_cr = (-unpaid_int).min((prin - unused_credit_this_dep).max(0));
-                                mob_unused_credit_total += extra_cr;
-                                unused_credit_this_dep += extra_cr;
+                                mob_unused_credit_total = match crate::checked_add_i64(mob_unused_credit_total, extra_cr, "verifyMobUnusedCredit") {
+                                    Ok(v) => v,
+                                    Err(e) => return (false, e),
+                                };
+                                unused_credit_this_dep = match crate::checked_add_i64(unused_credit_this_dep, extra_cr, "verifyMobUnusedCredit") {
+                                    Ok(v) => v,
+                                    Err(e) => return (false, e),
+                                };
                                 unpaid_int = 0;
                             }
                             last_assessed = eff;
@@ -2352,9 +2411,13 @@ pub(super) fn verify_payoff_invariant(
                             || clears_principal.is_some_and(|cash| net_cash >= cash)
                         {
                             if stub_preview > 0 {
-                                unpaid_int += stub_preview;
+                                unpaid_int = match crate::checked_add_i64(unpaid_int, stub_preview, "verifyMobUnpaidInt") {
+                                    Ok(v) => v,
+                                    Err(e) => return (false, e),
+                                };
                             }
-                            last_assessed = eff;
+                            // When the last bill was charged ahead, its month is already charged through its due date (#324).
+                            last_assessed = last_assessed.max(eff);
                             settled_or_near = true;
                         }
                         let int_pos = dep_order.iter().position(|b| b == "INTEREST");
@@ -2459,11 +2522,21 @@ pub(super) fn verify_payoff_invariant(
                                     }
                                 } else {
                                     let bi = next_bi;
+                                    let mut ahead = crate::servicing::ChargedAhead {
+                                        paid_on: eff,
+                                        from: last_assessed,
+                                        due: last_assessed,
+                                        principal: mob_basis(prin, bi),
+                                        interest: -unpaid_int - mob_at_end_int,
+                                        changes_seen: mod_hist.len(),
+                                    };
                                     next_bi += 1;
                                     if let Err(e) = assess_bill(
                                         bi,
                                         prin,
-                                        bill_rem[bi],
+                                        &without_fees(&bill_rem, &fee_rem),
+                                        early_int_paid + early_prin_paid,
+                                        int_adjs.len(),
                                         &mut unpaid_int,
                                         &mut mob_at_end_int,
                                         &mut mob_at_end_rel,
@@ -2473,6 +2546,9 @@ pub(super) fn verify_payoff_invariant(
                                     ) {
                                         return (false, e);
                                     }
+                                    ahead.due = last_assessed;
+                                    ahead.interest += unpaid_int + mob_at_end_int;
+                                    charged_ahead.push(ahead);
                                     first_step_bi = Some(bi);
                                     do_multi_early = !to_principal;
                                 }
@@ -2486,11 +2562,21 @@ pub(super) fn verify_payoff_invariant(
                                                 break;
                                             }
                                             let bi = next_bi;
+                                            let mut ahead = crate::servicing::ChargedAhead {
+                                                paid_on: eff,
+                                                from: last_assessed,
+                                                due: last_assessed,
+                                                principal: mob_basis(prin, bi),
+                                                interest: -unpaid_int - mob_at_end_int,
+                                                changes_seen: mod_hist.len(),
+                                            };
                                             next_bi += 1;
                                             if let Err(e) = assess_bill(
                                                 bi,
                                                 prin,
-                                                bill_rem[bi],
+                                                &without_fees(&bill_rem, &fee_rem),
+                                                early_int_paid + early_prin_paid,
+                                                int_adjs.len(),
                                                 &mut unpaid_int,
                                                 &mut mob_at_end_int,
                                                 &mut mob_at_end_rel,
@@ -2500,6 +2586,9 @@ pub(super) fn verify_payoff_invariant(
                                             ) {
                                                 return (false, e);
                                             }
+                                            ahead.due = last_assessed;
+                                            ahead.interest += unpaid_int + mob_at_end_int;
+                                            charged_ahead.push(ahead);
                                             Some(bi)
                                         };
                                         let Some(bi) = bi_opt else {
@@ -2615,6 +2704,7 @@ pub(super) fn verify_payoff_invariant(
                     for ba in &t.bill_allocations {
                         if let Some(pos) = report.bills.iter().position(|b| b.bill_no == ba.bill_no) {
                             bill_rem[pos] = ba.bill_remaining_after_cents;
+                            fee_rem[pos] = (fee_rem[pos] - ba.allocated_fees_cents).max(0);
                         }
                     }
                     // A late fee taken out of a payment does not leave the bill open (#66, #122, #123).
@@ -2667,7 +2757,7 @@ pub(super) fn verify_payoff_invariant(
                         let (mut pt, mut uit, mut aet, mut aert, mut nbit, mut lat, mut mit, mut mht, mut pet, mut ait) =
                             (prin, unpaid_int, mob_at_end_int, mob_at_end_rel, next_bi, last_assessed, mod_idx, mod_hist.clone(), paid_early, adj_idx);
                         let saved_ob = mob_ob_cell.get();
-                        if advance_mob(cd, &mut pt, &mut uit, &mut aet, &mut aert, &mut nbit, &mut lat, &mut mit, &mut mht, &mut pet, &bill_rem).is_ok() {
+                        if advance_mob(cd, &mut pt, &mut uit, &mut aet, &mut aert, &mut nbit, &mut lat, &mut mit, &mut mht, &mut pet, &without_fees(&bill_rem, &fee_rem), ait).is_ok() {
                             let before_p = pt;
                             while ait < int_adjs.len() && int_adjs[ait].0 <= cd {
                                 let adj_d = int_adjs[ait].0;
@@ -2727,7 +2817,8 @@ pub(super) fn verify_payoff_invariant(
                     &mut mod_idx,
                     &mut mod_hist,
                     &mut paid_early,
-                    &bill_rem,
+                    &without_fees(&bill_rem, &fee_rem),
+                    adj_idx,
                 ) {
                     return (false, e);
                 }
@@ -2757,9 +2848,8 @@ pub(super) fn verify_payoff_invariant(
                             Ok(stub) => unpaid_int = unpaid_int.saturating_add(stub),
                             Err(e) => return (false, e),
                         }
-                    } else if input.credit_unused_days_on_payoff && snapshot < last_assessed {
-                        let cbi = bill_due_dates.iter().position(|&d| d == last_assessed).unwrap_or(next_bi);
-                        match calc_stub(snapshot, last_assessed, mob_basis(prin, next_bi), &mod_hist, false, wps_for_bi(snapshot, last_assessed, cbi)) {
+                    } else if credit_rule.is_on() && snapshot < last_assessed {
+                        match unused_days_credit(snapshot, &charged_ahead, &mod_hist) {
                             Ok(credit) => mob_unused_credit_total += credit,
                             Err(e) => return (false, e),
                         }

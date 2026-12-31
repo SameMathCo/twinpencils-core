@@ -19,10 +19,14 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
             return Err("opening.pendingChanges exceeds maximum supported length of 500".into());
         }
     }
+    let pre_op_warnings = pre_opening_warnings(input);
     let merged = with_pending_changes(input);
     let input: &ServicingLoanInput = &merged;
     validate_amounts_asked(input)?;
     let mut report = evaluate_servicing_loan_inner(input, false, None, None, None)?;
+    if !pre_op_warnings.is_empty() {
+        report.warnings.extend(pre_op_warnings);
+    }
     let wants_asked = input
         .include
         .as_ref()
@@ -31,6 +35,51 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
         report.amounts_asked = check_amounts_asked(input)?;
     }
     Ok(report)
+}
+
+/// Warn when caller-supplied events are dated on or before `opening.asOf` (#335 item 1).
+/// Runs on the unmerged caller input so `opening.pendingChanges` and `opening.heldPayments` never trigger false warnings.
+fn pre_opening_warnings(input: &ServicingLoanInput) -> Vec<ServicingWarning> {
+    let Some(op_as_of) = input.opening.as_ref().and_then(|op| Ymd::parse(&op.as_of)) else {
+        return Vec::new();
+    };
+    let as_known_on = input.as_known_on_date.as_deref().and_then(Ymd::parse);
+    let mut out = Vec::new();
+    let mut push_w = |kind: &str, id: &str, date_str: &str, entered: &Option<String>| {
+        if !event_known_on(entered, as_known_on).unwrap_or(false) {
+            return;
+        }
+        if let Some(d) = Ymd::parse(date_str) {
+            if d <= op_as_of {
+                out.push(ServicingWarning {
+                    code: "EVENT_ON_OR_BEFORE_OPENING".into(),
+                    id: (!id.is_empty()).then(|| id.to_string()),
+                    date: Some(d.to_iso()),
+                    message: format!(
+                        "{kind} '{id}' effectiveDate {d} is on or before opening.asOf ({op_as_of}); events already reflected in opening are counted again if left in the input."
+                    ),
+                });
+            }
+        }
+    };
+    for dep in &input.deposits {
+        if dep.active {
+            push_w("Deposit", &dep.id, &dep.effective_date, &dep.entered_date);
+        }
+    }
+    for fee in &input.fees {
+        push_w("Fee", &fee.id, &fee.effective_date, &fee.entered_date);
+    }
+    for adj in &input.interest_adjustments {
+        push_w("Interest adjustment", &adj.id, &adj.effective_date, &adj.entered_date);
+    }
+    for bm in &input.balance_modifications {
+        push_w("Balance modification", &bm.id, &bm.effective_date, &bm.entered_date);
+    }
+    for ch in &input.changes {
+        push_w("Change", ch.id(), ch.effective_date(), ch.entered_date());
+    }
+    out
 }
 
 pub(crate) fn evaluate_servicing_loan_with_opts(
@@ -219,6 +268,7 @@ pub(super) fn evaluate_servicing_loan_inner(
             mob_closing_split: run.mob_closing_split,
             mob_closing_split_wps: run.mob_closing_split_wps,
             mob_closing_split_deltas: std::mem::take(&mut run.mob_closing_split_deltas),
+            mob_closing_charged_ahead: std::mem::take(&mut run.mob_closing_charged_ahead),
         };
         let mut amort_closing = AmortClosingState {
             amort_paid_off: run.amort_paid_off,

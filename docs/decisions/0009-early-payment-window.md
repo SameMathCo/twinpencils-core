@@ -13,7 +13,7 @@ Default `earlyPaymentWindowDays` by payment frequency:
 - `SEMI_MONTHLY` / `BI_WEEKLY`: `7` days
 - `WEEKLY`: `3` days
 
-Callers may override `earlyPaymentWindowDays` loan-wide or per deposit (including `0` to disable early-bill assessment). Separately, `earlyInstallments: 'ON_DUE_DATE'` holds payments received before `nextDueDate` until their due date (across all three models) instead of applying them immediately on receipt (`'ON_RECEIPT'`, default).
+Callers may override `earlyPaymentWindowDays` loan-wide or per deposit (including `0` to disable early-bill assessment). Separately, `earlyInstallments: 'ON_DUE_DATE'` holds payments received before `nextDueDate` — up to the amount of the next open bill (`net_cash <= remainingDueCents`) — until their due date (across all three models) instead of applying them immediately on receipt (`'ON_RECEIPT'`, default). Payments strictly larger than the next open bill apply immediately.
 
 ## Where it comes from
 

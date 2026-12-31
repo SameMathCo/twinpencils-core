@@ -50,7 +50,7 @@ pub struct PeriodInterestInput {
     pub start_date: String,
     pub end_date: String,
     pub principal_cents: i64,
-    #[serde(default)]
+    #[serde(default = "crate::calendar::rate_not_given", skip_serializing_if = "crate::calendar::is_rate_not_given")]
     pub annual_rate_bps: i64,
     #[serde(default)]
     pub annual_rate_pct: Option<f64>,

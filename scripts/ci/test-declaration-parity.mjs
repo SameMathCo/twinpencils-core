@@ -682,7 +682,12 @@ for (const billingModel of parseStringEnum(dts, 'BillingModel')) {
   enumValuesVerified += 1;
 }
 for (const allocationStrategy of parseStringEnum(dts, 'AllocationStrategy')) {
-  core.evaluateServicingLoan({ ...servIn, allocationStrategy });
+  core.evaluateServicingLoan({
+    ...servIn,
+    allocationStrategy,
+    ...(allocationStrategy === 'CUSTOM_ORDER' ? { customWaterfall: ['FEES', 'INTEREST', 'PRINCIPAL'] } : {}),
+    ...(allocationStrategy === 'EQUAL_DISTRIBUTION' ? { billingModel: 'AMORTIZED' } : {}),
+  });
   enumValuesVerified += 1;
 }
 for (const paymentFrequency of parseStringEnum(dts, 'PaymentFrequency')) {
@@ -744,7 +749,8 @@ for (const sec of parseStringEnum(dts, 'ServicingReportSection')) {
   enumValuesVerified += 1;
 }
 for (const mode of parseStringEnum(dts, 'LateFeeCalcMode')) {
-  core.evaluateServicingLoan({ ...servIn, lateFeeRule: { graceDays: 10, calculation: { mode, flatCents: 1500, rateBps: 500 } } });
+  const calculation = mode === 'FLAT_CENTS' ? { mode, flatCents: 1500 } : { mode, rateBps: 500 };
+  core.evaluateServicingLoan({ ...servIn, lateFeeRule: { graceDays: 10, calculation } });
   enumValuesVerified += 1;
 }
 for (const dueOn of parseStringEnum(dts, 'SetAsideDueOn')) {

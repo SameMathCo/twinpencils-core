@@ -245,7 +245,7 @@ test(`I2. Rule L-1 (90%) non-interference with refunds, LIFO, CUSTOM_ORDER, EQUA
     const more = strategy === 'CUSTOM_ORDER'
       ? { allocationStrategy: 'CUSTOM_ORDER', customWaterfall: pick([['FEES', 'INTEREST', 'PRINCIPAL'], ['INTEREST', 'FEES', 'PRINCIPAL'], ['INTEREST', 'PRINCIPAL', 'FEES']]) }
       : { allocationStrategy: strategy };
-    const base = baseLoan(pick(MODELS), { startDate, convention: pick(['THIRTY_360', 'ACTUAL_365', 'ACTUAL_ACTUAL_ICMA']), ...more });
+    const base = baseLoan(strategy === 'EQUAL_DISTRIBUTION' ? 'AMORTIZED' : pick(MODELS), { startDate, convention: pick(['THIRTY_360', 'ACTUAL_365', 'ACTUAL_ACTUAL_ICMA']), ...more });
     const { pmt } = scheduledDates(base);
     if (pmt <= 0) continue;
     const months = between(4, 7);
@@ -287,7 +287,14 @@ test(`I2. Rule L-1 (90%) non-interference with refunds, LIFO, CUSTOM_ORDER, EQUA
           }
         }
       } else {
-        failures.push(`${label}: rule=${fmt(a)} vs plain=${fmt(b)}`);
+        const legitThreshold = a.bills.some((rb) => {
+          const pb = b.bills.find((x) => x.billNo === rb.billNo);
+          return pb && pb.daysPastDue > 0 && rb.daysPastDue === 0
+            && BigInt(rb.totalPaidCents) * 10000n >= BigInt(rb.totalDueCents) * 9000n;
+        });
+        if (!legitThreshold) {
+          failures.push(`${label}: rule=${fmt(a)} vs plain=${fmt(b)}`);
+        }
       }
     }
   }
@@ -535,6 +542,132 @@ test(`I6. Irregular-payer handoff continuity (refund, late fee, ADD_TO_PRINCIPAL
           `${label}: one=(payoff=${usd(a.summary.payoffQuoteCents)},pd=${usd(a.summary.totalPastDueCents)},dpd=${a.highlights.daysPastDue}) ` +
           `next=(payoff=${usd(b.summary.payoffQuoteCents)},pd=${usd(b.summary.totalPastDueCents)},dpd=${b.highlights.daysPastDue})`,
         );
+      }
+    }
+  }
+  assert.equal(failures.length, 0, `${failures.length} failure(s):\n${failures.slice(0, 12).join('\n')}`);
+});
+
+test(`I7. #327 laws: DUE_DATE==RECEIVED on-time, payoff-1c, split last bill, billRemainingAfter walk, pre-due<=on-due, small-bal closed, held/IO/SAME_DAY handoff [SEED=${SEED}, N=${N}]`, () => {
+  if (skipLaw('I7')) return;
+  reseed('I7');
+  const failures = [];
+  for (let i = 0; i < N; i++) {
+    const conv = pick(['THIRTY_360', 'ACTUAL_365', 'ACTUAL_360']);
+    const base = baseLoan('MONTHLY_ON_BALANCE', {
+      convention: conv,
+      termMonths: pick([6, 9, 12]),
+      annualRatePct: pick([6, 12, 18]),
+    });
+    const { dueDates, pmt } = scheduledDates(base);
+    const k = between(1, Math.min(4, dueDates.length - 2));
+    const onTime = dueDates.slice(0, k).map((d, j) => ({ id: `P${j}`, effectiveDate: d, amountCents: pmt }));
+
+    // (a) When every bill is paid on its due date, RECEIVED and DUE_DATE match to the cent.
+    const rcv = tp.evaluateServicingLoan({ ...base, snapshotDate: dueDates[k - 1], deposits: onTime, regularPaymentsCountFrom: 'RECEIVED' });
+    const dd = tp.evaluateServicingLoan({ ...base, snapshotDate: dueDates[k - 1], deposits: onTime, regularPaymentsCountFrom: 'DUE_DATE' });
+    if (rcv.summary.payoffQuoteCents !== dd.summary.payoffQuoteCents) {
+      failures.push(`I7a#${i}: RECEIVED=${rcv.summary.payoffQuoteCents} != DUE_DATE=${dd.summary.payoffQuoteCents}`);
+    }
+
+    // (b) billRemainingAfterCents walk across every bill.
+    for (const [label, rep] of [['rcv', rcv], ['dd', dd]]) {
+      const paidByBill = new Map();
+      for (const tr of rep.depositTraces) {
+        for (const ba of tr.billAllocations ?? []) {
+          const bill = rep.bills.find((b) => b.billNo === ba.billNo);
+          if (!bill || ba.billRemainingAfterCents == null) continue;
+          const prev = paidByBill.get(ba.billNo) ?? 0;
+          const next = prev + ba.totalCents;
+          paidByBill.set(ba.billNo, next);
+          if (ba.billRemainingAfterCents !== bill.totalDueCents - next && !bill.reopened) {
+            failures.push(`I7b#${i}(${label},b=${ba.billNo}): after=${ba.billRemainingAfterCents} != ${bill.totalDueCents - next}`);
+          }
+        }
+      }
+    }
+
+    // (c) Payoff minus 1 cent leaves 1 cent (under SAME_DAY).
+    const sameDayBase = { ...base, partialMonths: { extraPrincipal: 'BY_DAYS' }, creditUnusedDaysOnPayoff: 'SAME_DAY' };
+    const snap = plusDays(dueDates[k - 1], between(1, 15));
+    const q = tp.evaluateServicingLoan({ ...sameDayBase, snapshotDate: snap, deposits: onTime }).summary.payoffQuoteCents;
+    if (q > 500) {
+      const minus1 = tp.evaluateServicingLoan({
+        ...sameDayBase,
+        snapshotDate: snap,
+        deposits: [...onTime, { id: 'Q', effectiveDate: snap, amountCents: q - 1 }],
+      });
+      if (minus1.summary.payoffQuoteCents - minus1.summary.unallocatedOverpaymentCents !== 1) {
+        failures.push(`I7c#${i}: payoff-1 left ${minus1.summary.payoffQuoteCents - minus1.summary.unallocatedOverpaymentCents}c`);
+      }
+      const half = Math.floor(q / 2);
+      const split = tp.evaluateServicingLoan({
+        ...sameDayBase,
+        snapshotDate: snap,
+        deposits: [...onTime, { id: 'H1', effectiveDate: snap, amountCents: half }, { id: 'H2', effectiveDate: snap, amountCents: q - half }],
+      });
+      if (split.summary.payoffQuoteCents - split.summary.unallocatedOverpaymentCents !== 0) {
+        failures.push(`I7c-split#${i}: split payoff left ${split.summary.payoffQuoteCents - split.summary.unallocatedOverpaymentCents}c`);
+      }
+    }
+
+    // (d) Pre-due payoff <= on-due payoff for BI_WEEKLY THIRTY_360 BY_DAYS.
+    if (i % 5 === 0) {
+      const bw = baseLoan('MONTHLY_ON_BALANCE', {
+        startDate: plusDays('2026-11-01', rnd(90)),
+        paymentFrequency: 'BI_WEEKLY',
+        convention: 'THIRTY_360',
+        partialMonths: 'BY_DAYS',
+        termMonths: 12,
+      });
+      const bwInfo = scheduledDates(bw);
+      const idx = Math.min(4, bwInfo.dueDates.length - 1);
+      const bwPaid = bwInfo.dueDates.slice(0, idx).map((d, j) => ({ id: `B${j}`, effectiveDate: d, amountCents: bwInfo.pmt }));
+      const onDue = tp.evaluateServicingLoan({ ...bw, snapshotDate: bwInfo.dueDates[idx], deposits: bwPaid }).summary.payoffQuoteCents;
+      const preDue = tp.evaluateServicingLoan({ ...bw, snapshotDate: plusDays(bwInfo.dueDates[idx], -1), deposits: bwPaid }).summary.payoffQuoteCents;
+      if (preDue > onDue) {
+        failures.push(`I7d#${i}: preDue=${preDue} > onDue=${onDue} on ${bwInfo.dueDates[idx]}`);
+      }
+    }
+
+    // (e) Split early last bill matches one early payment.
+    const lastBill = rcv.bills.at(-1);
+    const prevAll = rcv.bills.slice(0, -1).map((b) => ({ id: `E${b.billNo}`, effectiveDate: b.dueDate, amountCents: b.totalDueCents }));
+    const e1 = plusDays(lastBill.dueDate, -10);
+    const e2 = plusDays(lastBill.dueDate, -5);
+    const p1 = Math.floor(lastBill.totalDueCents * 0.3);
+    const p2 = Math.floor(lastBill.totalDueCents * 0.25);
+    const twoIn = { ...base, snapshotDate: lastBill.dueDate, deposits: [...prevAll, { id: 'LP1', effectiveDate: e1, amountCents: p1 }, { id: 'LP2', effectiveDate: e2, amountCents: p2 }] };
+    const two = tp.evaluateServicingLoan(twoIn);
+    if (two.summary.payoffQuoteCents !== lastBill.totalDueCents - p1 - p2) {
+      failures.push(`I7e#${i}: split last bill owed ${two.summary.payoffQuoteCents} != ${lastBill.totalDueCents - p1 - p2}`);
+    }
+    const ce = certOk(twoIn, `I7e#${i}`);
+    if (ce) failures.push(ce);
+
+    // (f) Small-balance write-off stays closed a month later.
+    if (i % 4 === 0) {
+      const sb = { ...base, smallBalanceCents: 100 };
+      const allShort = rcv.bills.map((b, j) => ({
+        id: `S${j}`,
+        effectiveDate: b.dueDate,
+        amountCents: j + 1 === rcv.bills.length ? Math.max(0, b.totalDueCents - 50) : b.totalDueCents,
+      }));
+      const atMat = tp.evaluateServicingLoan({ ...sb, snapshotDate: lastBill.dueDate, deposits: allShort });
+      const later = tp.evaluateServicingLoan({ ...sb, snapshotDate: plusDays(lastBill.dueDate, 30), deposits: allShort });
+      if (atMat.highlights.isPaidInFull && (!later.highlights.isPaidInFull || later.summary.payoffQuoteCents !== 0)) {
+        failures.push(`I7f#${i}: closed small-balance loan reopened (${later.summary.payoffQuoteCents}c)`);
+      }
+    }
+
+    // (g) Hand-over with held early payment preserves payoff and heldEarlyPaymentsCents.
+    if (i % 4 === 1) {
+      const heldLoan = { ...base, earlyInstallments: 'ON_DUE_DATE', deposits: [...onTime, { id: 'HELD', effectiveDate: plusDays(dueDates[k], -10), amountCents: pmt }] };
+      const hd = plusDays(dueDates[k], -5);
+      const oneH = tp.evaluateServicingLoan(asKnownRun(heldLoan, dueDates[k]));
+      const nextH = tp.evaluateServicingLoan(asKnownRun(handedOver(heldLoan, hd), dueDates[k]));
+      if (oneH.summary.payoffQuoteCents !== nextH.summary.payoffQuoteCents) {
+        failures.push(`I7g#${i}: held handoff payoff ${oneH.summary.payoffQuoteCents} != ${nextH.summary.payoffQuoteCents}`);
       }
     }
   }

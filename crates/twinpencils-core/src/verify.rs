@@ -40,7 +40,7 @@ pub struct Loan {
     pub id: String,
     pub loan_amount: f64,
     /// Annual interest rate as a decimal fraction (e.g. `0.12` for 12%). Optional when `annualRatePct` is provided (#57).
-    #[serde(default)]
+    #[serde(default = "crate::calendar::fraction_not_given", skip_serializing_if = "crate::calendar::is_fraction_not_given")]
     pub annual_interest_rate: f64,
     /// Optional annual interest rate as a percentage (e.g. `12` for 12%, matching `ServicingLoanInput`, #57).
     #[serde(default)]
@@ -51,7 +51,7 @@ pub struct Loan {
     /// Optional billing model (`AMORTIZED` default, or `DAILY_SIMPLE_INTEREST` for daily-interest books, #25).
     #[serde(default)]
     pub billing_model: Option<BillingModel>,
-    /// Optional day-count convention (defaults to `THIRTY_E_360` for Amortized, `ACTUAL_365` for DSI, #25).
+    /// Optional day-count convention (defaults to `THIRTY_360` for Amortized, `ACTUAL_365` for DSI, #25).
     #[serde(default)]
     pub convention: Option<DayCountConvention>,
     /// Optional rounding mode (defaults to `ROUND_HALF_EVEN`, #25).
@@ -325,6 +325,12 @@ fn loan_rate_millionths(loan: &Loan) -> Result<i64, String> {
             ));
         }
         return Ok((pct * 10_000.0).round() as i64);
+    }
+    if loan.annual_interest_rate.is_nan() {
+        return Err(format!(
+            "{}: the interest rate is missing: give annualInterestRate (0.12 for 12%) or annualRatePct, 0 for no interest",
+            loan.id
+        ));
     }
     if !loan.annual_interest_rate.is_finite() || loan.annual_interest_rate < 0.0 {
         return Err(format!(

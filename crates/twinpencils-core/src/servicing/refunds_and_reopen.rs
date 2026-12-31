@@ -1940,6 +1940,22 @@ pub(super) fn sync_bill_payment_slices_to_totals(
             }
         }
     }
+    // Payments stand in the order they came in. What a bill still asked for after one of them is what is open now
+    // plus what the later ones paid.
+    for b in bills.iter_mut().filter(|b| b.payments.len() > 1) {
+        let of = |s: &BillPaymentSlice| trace_idx.get(&s.deposit_id).copied();
+        if !b.payments.iter().any(|s| of(s).is_some_and(|ti| touched_traces.contains(&ti))) {
+            continue;
+        }
+        b.payments.sort_by_key(of);
+        let mut open = b.remaining_due_cents;
+        for s in b.payments.iter().rev() {
+            if let Some(a) = of(s).and_then(|ti| traces[ti].bill_allocations.iter_mut().find(|a| a.bill_no == b.bill_no)) {
+                a.bill_remaining_after_cents = open;
+            }
+            open = open.saturating_add(s.total_cents);
+        }
+    }
     for ti in touched_traces {
         traces[ti].bill_allocations.sort_by_key(|a| a.bill_no);
         traces[ti].bills_touched.sort();

@@ -250,7 +250,7 @@ pub(super) fn verify_daily_accrual_sanity(
     let s = &report.summary;
     if input.opening.is_some()
         || input.interest_only_periods > 0
-        || input.credit_unused_days_on_payoff
+        || input.credit_unused_days_on_payoff.is_on()
         || input.small_balance_cents > 0
         || s.origination_fee_rebate_cents > 0
         || s.total_forgiven_cents > 0
@@ -319,8 +319,8 @@ pub(super) fn verify_daily_accrual_sanity(
             continue;
         }
         if let Some(d) = Ymd::parse(&t.effective_date) {
-            if d >= start && d <= snapshot {
-                *delta_by_day.entry(d).or_insert(0) -= t.allocated_principal_cents;
+            if d <= snapshot {
+                *delta_by_day.entry(d.max(start)).or_insert(0) -= t.allocated_principal_cents;
                 applied_deposits += 1;
             }
         }
@@ -542,6 +542,21 @@ pub(super) fn verify_daily_accrual_sanity(
                 // A bill's interest, but never more than the lowest balance held in its month would earn (#159):
                 // principal paid early lowers every later month, while bills keep listing the contract schedule.
                 // Exclude the final bill because post-maturity interest is already appended to `bills.last()`.
+                // With `DUE_DATE` (#178) a month runs only on principal that no earlier bill has asked for:
+                // `open` is what those bills asked for and is still unpaid.
+                let from_due_date = input.billing_model == BillingModel::MonthlyOnBalance
+                    && input.regular_payments_count_from == crate::servicing::RegularPaymentCountRule::DueDate;
+                let mut open = 0i64;
+                let mut pays_open: std::collections::BTreeMap<Ymd, i64> = std::collections::BTreeMap::new();
+                for t in report.deposit_traces.iter().filter(|t| t.active && t.applied_as_of_snapshot) {
+                    let principal_only = input
+                        .deposits
+                        .iter()
+                        .any(|d| d.id == t.deposit_id && d.apply_to.len() == 1 && d.apply_to[0] == "PRINCIPAL");
+                    if let Some(d) = Ymd::parse(&t.effective_date).filter(|_| !principal_only) {
+                        *pays_open.entry(d).or_insert(0) += t.allocated_principal_cents;
+                    }
+                }
                 let mut sched_int = 0i64;
                 let mut held = input.principal_cents;
                 let mut from = start;
@@ -550,10 +565,11 @@ pub(super) fn verify_daily_accrual_sanity(
                     let Some(due) = Ymd::parse(&b.due_date) else {
                         continue;
                     };
-                    let mut lowest = held;
-                    while let Some((_, &delta)) = moves.next_if(|&(&d, _)| d < due) {
+                    let mut lowest = held - open;
+                    while let Some((d, &delta)) = moves.next_if(|&(&d, _)| d < due) {
                         held = (held + delta).max(0);
-                        lowest = lowest.min(held);
+                        open = (open - pays_open.get(d).copied().unwrap_or(0)).clamp(0, held);
+                        lowest = lowest.min(held - open);
                     }
                     let (mut num, mut den) = crate::calendar::year_fraction_with_anchor(
                         from,
@@ -577,6 +593,16 @@ pub(super) fn verify_daily_accrual_sanity(
                         0
                     };
                     sched_int = sched_int.saturating_add(b.scheduled_interest_cents.min(earned));
+                    if from_due_date {
+                        let principal_before: i64 = b
+                            .payments
+                            .iter()
+                            .filter(|p| Ymd::parse(&p.effective_date).is_some_and(|d| d < due))
+                            .map(|p| p.allocated_principal_cents)
+                            .sum();
+                        let asked = b.scheduled_interest_cents + b.scheduled_principal_cents + b.cut_cents - principal_before;
+                        open = (open + (asked - earned).max(0)).min(held);
+                    }
                     from = due;
                 }
                 let floor_int = sched_int.saturating_add(post_mat_daily_cents).saturating_sub(applied_deposits * 2 + report.bills.len() as i64 * 3 + 25);
@@ -593,5 +619,40 @@ pub(super) fn verify_daily_accrual_sanity(
         }
     }
     (true, String::new())
+}
+
+#[cfg(test)]
+mod due_date_floor {
+    //! `regularPaymentsCountFrom: 'DUE_DATE'`: the floor accepts a right report and still refuses one whose interest after the last due date is gone (#141, #323).
+    use super::verify_daily_accrual_sanity;
+    use crate::servicing::{evaluate_servicing_loan, ServicingLoanInput};
+
+    fn check(snapshot: &str, taken_out: i64) -> (i64, bool) {
+        let input: ServicingLoanInput = serde_json::from_value(serde_json::json!({
+            "id": "L", "name": "L", "startDate": "2026-01-01", "principalCents": 1_000_000, "annualRatePct": 12.0, "termMonths": 3,
+            "billingModel": "MONTHLY_ON_BALANCE", "regularPaymentsCountFrom": "DUE_DATE", "convention": "THIRTY_360",
+            "allocationStrategy": "FIFO", "roundingMode": "ROUND_HALF_UP", "snapshotDate": snapshot,
+            "deposits": [{ "id": "E", "effectiveDate": "2026-02-20", "amountCents": 200_000, "applyTo": ["PRINCIPAL"] }]
+        }))
+        .expect("input");
+        let mut report = evaluate_servicing_loan(&input).expect("report");
+        let interest = report.summary.total_paid_interest_cents + report.summary.accrued_interest_to_snapshot_cents;
+        report.summary.accrued_interest_to_snapshot_cents -= taken_out;
+        (interest, verify_daily_accrual_sanity(&input, &report).0)
+    }
+
+    #[test]
+    fn accepts_the_right_interest() {
+        for (snapshot, interest) in [("2026-04-11", 18_714), ("2026-05-01", 24_047), ("2026-07-01", 40_047)] {
+            assert_eq!(check(snapshot, 0), (interest, true), "{snapshot}");
+        }
+    }
+
+    #[test]
+    fn refuses_a_report_without_the_interest_after_the_last_due_date() {
+        for (snapshot, after) in [("2026-05-01", 8_000), ("2026-07-01", 24_000)] {
+            assert!(!check(snapshot, after).1, "{snapshot}");
+        }
+    }
 }
 

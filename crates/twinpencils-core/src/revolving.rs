@@ -63,7 +63,7 @@ pub struct RevolvingBucketInput {
     pub kind: RevolvingBucketKind,
     #[serde(default)]
     pub opening_balance_cents: i64,
-    #[serde(default)]
+    #[serde(default = "crate::calendar::rate_not_given", skip_serializing_if = "crate::calendar::is_rate_not_given")]
     pub annual_rate_bps: i64,
     #[serde(default)]
     pub annual_rate_pct: Option<f64>,
@@ -99,6 +99,10 @@ pub struct RevolvingCycleInput {
     /// Prior statement balance used for grace-period eligibility (12 CFR § 1026.5(b)(2)(ii)).
     #[serde(default)]
     pub prior_statement_balance_cents: i64,
+    /// What the lender owes the cardholder when the cycle starts: `creditBalanceCents` of the cycle before. Charges, fees and
+    /// interest use it up first.
+    #[serde(default)]
+    pub opening_credit_balance_cents: i64,
     /// Prior cycle minimum payment due; payments >= this amount avoid late flag and define CARD Act excess threshold.
     #[serde(default)]
     pub prior_min_payment_due_cents: i64,
@@ -134,6 +138,8 @@ pub struct RevolvingBucketResult {
     pub payments_minimum_cents: i64,
     pub payments_excess_cents: i64,
     pub total_payments_cents: i64,
+    /// Taken from the credit balance of the account.
+    pub credit_balance_used_cents: i64,
     pub average_daily_balance_cents: i64,
     pub interest_cents: i64,
     pub closing_balance_cents: i64,
@@ -153,11 +159,15 @@ pub struct RevolvingCycleReport {
     pub total_charges_cents: i64,
     pub total_fees_cents: i64,
     pub total_credits_cents: i64,
+    /// Everything paid in this cycle, also what was paid above the balance.
     pub total_payments_cents: i64,
     pub minimum_payment_allocated_cents: i64,
     pub excess_payment_allocated_cents: i64,
     pub total_interest_cents: i64,
     pub closing_total_cents: i64,
+    /// What the lender owes the cardholder at the end: money paid or credited above the balance (12 CFR 1026.11).
+    /// It is `openingCreditBalanceCents` of the next cycle.
+    pub credit_balance_cents: i64,
     pub new_minimum_payment_due_cents: i64,
     pub late_fee_triggered: bool,
     pub over_limit: bool,
@@ -177,10 +187,9 @@ struct BucketState {
     credits: i64,
     pay_min: i64,
     pay_excess: i64,
+    credit_used: i64,
     sum_daily_bal: i128,
     daily_interest_acc: i128,
-    /// Snapshot of balance immediately before first excess-payment slice touched this cycle (for invariant audit).
-    had_bal_when_excess_ran: bool,
 }
 
 fn default_grace_eligible(kind: RevolvingBucketKind) -> bool {
@@ -210,6 +219,9 @@ pub fn evaluate_revolving_cycle(input: &RevolvingCycleInput) -> Result<Revolving
     }
     if input.prior_statement_balance_cents < 0 || input.prior_min_payment_due_cents < 0 {
         return Err("prior statement amounts must be non-negative".into());
+    }
+    if !(0..=MAX_MONETARY_CENTS).contains(&input.opening_credit_balance_cents) {
+        return Err(format!("openingCreditBalanceCents must be 0..={}", MAX_MONETARY_CENTS));
     }
 
     let mut states: Vec<BucketState> = Vec::with_capacity(input.buckets.len());
@@ -241,15 +253,16 @@ pub fn evaluate_revolving_cycle(input: &RevolvingCycleInput) -> Result<Revolving
             credits: 0,
             pay_min: 0,
             pay_excess: 0,
+            credit_used: 0,
             sum_daily_bal: 0,
             daily_interest_acc: 0,
-            had_bal_when_excess_ran: false,
         });
     }
 
     // Parse & validate transactions, grouping by day offset within cycle.
     let mut tx_by_day: Vec<Vec<&RevolvingTransaction>> = vec![Vec::new(); cycle_days as usize];
     let mut total_payments_all = 0i64;
+    let mut total_credits = 0i64;
     for tx in &input.transactions {
         let d = Ymd::parse(&tx.date)
             .ok_or_else(|| format!("Invalid transaction date: {}", tx.date))?;
@@ -273,6 +286,9 @@ pub fn evaluate_revolving_cycle(input: &RevolvingCycleInput) -> Result<Revolving
             if !states.iter().any(|s| s.id == bid) {
                 return Err(format!("Unknown bucketId '{}'", bid));
             }
+            if tx.kind == RevolvingTxKind::Credit {
+                total_credits = checked_add_i64(total_credits, tx.amount_cents, "totalCreditsCents")?;
+            }
         }
         let off = start.days_between(d) as usize;
         tx_by_day[off].push(tx);
@@ -287,6 +303,8 @@ pub fn evaluate_revolving_cycle(input: &RevolvingCycleInput) -> Result<Revolving
     let mut min_remaining = input.prior_min_payment_due_cents;
     let mut total_min_alloc = 0i64;
     let mut total_excess_alloc = 0i64;
+    // Money of the cardholder that nothing is owed for yet. It pays the next charge, fee or interest.
+    let mut credit_balance = input.opening_credit_balance_cents;
 
     for day_txs in &tx_by_day {
         // Apply charges, fees, credits first.
@@ -306,11 +324,19 @@ pub fn evaluate_revolving_cycle(input: &RevolvingCycleInput) -> Result<Revolving
                     s.balance = checked_add_i64(s.balance, tx.amount_cents, "bucketBalance")?;
                 }
                 RevolvingTxKind::Credit => {
-                    s.credits = checked_add_i64(s.credits, tx.amount_cents, "bucketCredits")?;
-                    s.balance = (s.balance - tx.amount_cents).max(0);
+                    let used = tx.amount_cents.min(s.balance);
+                    s.credits = checked_add_i64(s.credits, used, "bucketCredits")?;
+                    s.balance -= used;
+                    credit_balance = checked_add_i64(credit_balance, tx.amount_cents - used, "creditBalanceCents")?;
                 }
                 RevolvingTxKind::Payment => unreachable!(),
             }
+        }
+        for &idx in &desc_order {
+            let used = credit_balance.min(states[idx].balance);
+            states[idx].balance -= used;
+            states[idx].credit_used = checked_add_i64(states[idx].credit_used, used, "creditBalanceUsedCents")?;
+            credit_balance -= used;
         }
 
         // Apply payments: minimum payment to lowest-APR first; CARD Act excess strictly to highest-APR first.
@@ -339,11 +365,6 @@ pub fn evaluate_revolving_cycle(input: &RevolvingCycleInput) -> Result<Revolving
                 }
             }
             if rem > 0 {
-                for s in &mut states {
-                    if s.balance > 0 {
-                        s.had_bal_when_excess_ran = true;
-                    }
-                }
                 for &idx in &desc_order {
                     if rem == 0 {
                         break;
@@ -358,6 +379,7 @@ pub fn evaluate_revolving_cycle(input: &RevolvingCycleInput) -> Result<Revolving
                         rem -= take;
                     }
                 }
+                credit_balance = checked_add_i64(credit_balance, rem, "creditBalanceCents")?;
             }
         }
 
@@ -382,7 +404,6 @@ pub fn evaluate_revolving_cycle(input: &RevolvingCycleInput) -> Result<Revolving
     let mut opening_total = 0i64;
     let mut total_charges = 0i64;
     let mut total_fees = 0i64;
-    let mut total_credits = 0i64;
     let mut total_interest = 0i64;
     let mut closing_total = 0i64;
     let mut buckets_out = Vec::with_capacity(states.len());
@@ -429,13 +450,15 @@ pub fn evaluate_revolving_cycle(input: &RevolvingCycleInput) -> Result<Revolving
                 )?,
             }
         };
-        let closing = checked_add_i64(s.balance, interest, "bucketClosingCents")?;
+        let owed = checked_add_i64(s.balance, interest, "bucketClosingCents")?;
+        let used = credit_balance.min(owed);
+        credit_balance -= used;
+        let closing = owed - used;
         let total_pay = checked_add_i64(s.pay_min, s.pay_excess, "bucketTotalPayments")?;
 
         opening_total = checked_add_i64(opening_total, s.opening, "openingTotalCents")?;
         total_charges = checked_add_i64(total_charges, s.charges, "totalChargesCents")?;
         total_fees = checked_add_i64(total_fees, s.fees, "totalFeesCents")?;
-        total_credits = checked_add_i64(total_credits, s.credits, "totalCreditsCents")?;
         total_interest = checked_add_i64(total_interest, interest, "totalInterestCents")?;
         closing_total = checked_add_i64(closing_total, closing, "closingTotalCents")?;
 
@@ -452,6 +475,7 @@ pub fn evaluate_revolving_cycle(input: &RevolvingCycleInput) -> Result<Revolving
             payments_minimum_cents: s.pay_min,
             payments_excess_cents: s.pay_excess,
             total_payments_cents: total_pay,
+            credit_balance_used_cents: s.credit_used + used,
             average_daily_balance_cents: adb,
             interest_cents: interest,
             closing_balance_cents: closing,
@@ -490,11 +514,12 @@ pub fn evaluate_revolving_cycle(input: &RevolvingCycleInput) -> Result<Revolving
         total_charges_cents: total_charges,
         total_fees_cents: total_fees,
         total_credits_cents: total_credits,
-        total_payments_cents: checked_add_i64(total_min_alloc, total_excess_alloc, "totalPaymentsAllocated")?,
+        total_payments_cents: total_payments_all,
         minimum_payment_allocated_cents: total_min_alloc,
         excess_payment_allocated_cents: total_excess_alloc,
         total_interest_cents: total_interest,
         closing_total_cents: closing_total,
+        credit_balance_cents: credit_balance,
         new_minimum_payment_due_cents: new_min,
         late_fee_triggered,
         over_limit,
@@ -519,7 +544,7 @@ pub struct HelocDraw {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HelocRateReset {
     pub effective_period: u32,
-    #[serde(default)]
+    #[serde(default = "crate::calendar::rate_not_given", skip_serializing_if = "crate::calendar::is_rate_not_given")]
     pub annual_rate_bps: i64,
     #[serde(default)]
     pub annual_rate_pct: Option<f64>,
@@ -535,7 +560,7 @@ pub struct HelocScheduleInput {
     pub opening_balance_cents: i64,
     pub draw_months: u32,
     pub repayment_months: u32,
-    #[serde(default)]
+    #[serde(default = "crate::calendar::rate_not_given", skip_serializing_if = "crate::calendar::is_rate_not_given")]
     pub annual_rate_bps: i64,
     #[serde(default)]
     pub annual_rate_pct: Option<f64>,
@@ -776,6 +801,72 @@ pub struct RevolvingCertificationReport {
     pub invariants: Vec<RevolvingInvariantCheck>,
 }
 
+/// What each bucket should get above the minimum: the month walked again, day by day, on balances of its own.
+/// Uses `i128` throughout so `-C overflow-checks=off` cannot wrap on boundary inputs.
+fn excess_by_card_act(cyc: &RevolvingCycleInput) -> Vec<(&str, i128)> {
+    struct Row<'a> {
+        id: &'a str,
+        rate: f64,
+        owed: i128,
+        excess: i128,
+    }
+    let mut rows: Vec<Row<'_>> = cyc
+        .buckets
+        .iter()
+        .map(|b| Row {
+            id: &b.id,
+            rate: b.annual_rate_pct.unwrap_or(b.annual_rate_bps as f64 / 100.0),
+            owed: b.opening_balance_cents as i128,
+            excess: 0,
+        })
+        .collect();
+    rows.sort_by(|a, b| b.rate.total_cmp(&a.rate)); // the highest rate first, the order of the input when equal
+    let (mut min_left, mut credit) = (
+        cyc.prior_min_payment_due_cents as i128,
+        cyc.opening_credit_balance_cents as i128,
+    );
+    let mut days: Vec<&str> = cyc.transactions.iter().map(|t| t.date.as_str()).collect();
+    days.extend([cyc.cycle_start_date.as_str()]);
+    days.sort_unstable();
+    days.dedup();
+    // Pays from `cash` in the order of `rows` and returns what is left of it.
+    fn pay<'a, 'b: 'a>(rows: impl Iterator<Item = &'a mut Row<'b>>, mut cash: i128, is_excess: bool) -> i128 {
+        for r in rows {
+            let part = cash.min(r.owed);
+            r.owed -= part;
+            r.excess += if is_excess { part } else { 0 };
+            cash -= part;
+        }
+        cash
+    }
+    for day in days {
+        let today = || cyc.transactions.iter().filter(move |t| t.date == day);
+        for t in today().filter(|t| t.kind != RevolvingTxKind::Payment) {
+            let Some(r) = rows.iter_mut().find(|r| Some(r.id) == t.bucket_id.as_deref()) else { continue };
+            let amt = t.amount_cents as i128;
+            if t.kind == RevolvingTxKind::Credit {
+                let used = amt.min(r.owed);
+                r.owed -= used;
+                credit += amt - used;
+            } else {
+                r.owed += amt;
+            }
+        }
+        credit = pay(rows.iter_mut(), credit, false);
+        for t in today().filter(|t| t.kind == RevolvingTxKind::Payment) {
+            // The minimum goes to the lowest rate first; among equal rates to the first one of the input.
+            let amt = t.amount_cents as i128;
+            let to_min = amt.min(min_left);
+            let mut lowest_first: Vec<&mut Row<'_>> = rows.iter_mut().collect();
+            lowest_first.sort_by(|a, b| a.rate.total_cmp(&b.rate));
+            let not_used = pay(lowest_first.into_iter(), to_min, false);
+            min_left -= to_min - not_used;
+            credit += pay(rows.iter_mut(), amt - to_min + not_used, true);
+        }
+    }
+    rows.into_iter().map(|r| (r.id, r.excess)).collect()
+}
+
 /// Independently verify bucket conservation, CARD Act excess allocation, and HELOC bounds.
 pub fn certify_revolving_account(
     input: &RevolvingCertificationInput,
@@ -789,37 +880,44 @@ pub fn certify_revolving_account(
     if let Some(ref cyc) = input.cycle {
         let rep = evaluate_revolving_cycle(cyc)?;
         let bucket_ok = rep.buckets.iter().all(|b| {
-            let expected_close = b.opening_balance_cents + b.charges_cents + b.fees_cents
-                + b.interest_cents
-                - b.credits_cents
-                - b.total_payments_cents;
-            expected_close == b.closing_balance_cents && b.closing_balance_cents >= 0
+            let expected_close = (b.opening_balance_cents as i128)
+                + (b.charges_cents as i128)
+                + (b.fees_cents as i128)
+                + (b.interest_cents as i128)
+                - (b.credits_cents as i128)
+                - (b.total_payments_cents as i128)
+                - (b.credit_balance_used_cents as i128);
+            expected_close == (b.closing_balance_cents as i128) && b.closing_balance_cents >= 0
         });
-        let sum_close: i64 = rep.buckets.iter().map(|b| b.closing_balance_cents).sum();
-        let sum_ok = sum_close == rep.closing_total_cents;
+        let sum_close: i128 = rep.buckets.iter().map(|b| b.closing_balance_cents as i128).sum();
+        let sum_ok = sum_close == (rep.closing_total_cents as i128);
+        // Every cent in or out of the account: what was paid above the balance is owed to the cardholder, not gone.
+        let given = |kind: RevolvingTxKind| -> i128 {
+            cyc.transactions
+                .iter()
+                .filter(|t| t.kind == kind)
+                .map(|t| t.amount_cents as i128)
+                .sum()
+        };
+        let account_ok = (rep.opening_total_cents as i128) - (cyc.opening_credit_balance_cents as i128)
+            + given(RevolvingTxKind::Charge)
+            + given(RevolvingTxKind::Fee)
+            + (rep.total_interest_cents as i128)
+            - given(RevolvingTxKind::Credit)
+            - given(RevolvingTxKind::Payment)
+            == (rep.closing_total_cents as i128) - (rep.credit_balance_cents as i128)
+            && (rep.closing_total_cents == 0 || rep.credit_balance_cents == 0);
         invariants.push(RevolvingInvariantCheck {
             id: "INV_REVOLVING_BUCKET_CONSERVATION".into(),
-            passed: bucket_ok && sum_ok,
-            detail: format!("bucket_ok={bucket_ok}, sum_ok={sum_ok}"),
+            passed: bucket_ok && sum_ok && account_ok,
+            detail: format!("bucket_ok={bucket_ok}, sum_ok={sum_ok}, account_ok={account_ok}"),
         });
 
-        // Verify CARD Act § 1666c: when excess payment hits multiple buckets, no lower-APR bucket
-        // may receive excess while a strictly higher-APR bucket still carries pre-interest principal.
-        let mut by_apr_desc: Vec<&RevolvingBucketResult> = rep.buckets.iter().collect();
-        by_apr_desc.sort_by_key(|a| std::cmp::Reverse(a.annual_rate_bps));
-        let mut card_act_ok = true;
-        for i in 0..by_apr_desc.len() {
-            for j in (i + 1)..by_apr_desc.len() {
-                let hi = by_apr_desc[i];
-                let lo = by_apr_desc[j];
-                if hi.annual_rate_bps > lo.annual_rate_bps
-                    && lo.payments_excess_cents > 0
-                    && (hi.closing_balance_cents - hi.interest_cents) > 0
-                {
-                    card_act_ok = false;
-                }
-            }
-        }
+        // CARD Act § 1666c: on the day of a payment, what is above the minimum goes to a bucket only when every bucket with a
+        // higher rate is at zero. The balances of that day count, not those at the end: a charge may come after the payment.
+        let card_act_ok = excess_by_card_act(cyc)
+            .iter()
+            .all(|(id, cents)| rep.buckets.iter().any(|b| b.id == *id && (b.payments_excess_cents as i128) == *cents));
         invariants.push(RevolvingInvariantCheck {
             id: "INV_CARD_ACT_EXCESS_ALLOCATION".into(),
             passed: card_act_ok,
@@ -867,6 +965,7 @@ mod tests {
             year_basis_days: Some(365),
             credit_limit_cents: Some(500_000),
             prior_statement_balance_cents: 100_000,
+            opening_credit_balance_cents: 0,
             prior_min_payment_due_cents: 5_000,
             prior_statement_paid_in_full: paid_in_full,
             min_payment_floor_cents: Some(2_500),

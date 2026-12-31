@@ -1,8 +1,8 @@
 # @samemathco/twinpencils-core
 
-Deterministic financial calculation kernel compiled from `twinpencils-core` (Rust) into a zero-dependency WebAssembly module (~2.8 MiB raw WASM / ~1,025 KiB gzipped) with TypeScript declarations. Verified in **Node.js 20, 22, and 24** (ESM + CommonJS `require()` on Node 22.12+/24+, main thread and worker threads, Linux & Windows CI + macOS ARM64) and **Chrome** (main thread and module Web Workers). Targets standard ESM + WebAssembly hosts (**Node.js 20+**, modern browsers, Web Workers, and custom `initSync(WebAssembly.Module)` loaders); **Deno, Bun, and Cloudflare Workers are currently unverified**.
+Deterministic financial calculation kernel compiled from `twinpencils-core` (Rust) into a zero-dependency WebAssembly module (~4.8 MiB raw WASM / ~1,144 KiB gzipped) with TypeScript declarations. Verified in **Node.js 20, 22, and 24** (ESM + CommonJS `require()` on Node 22.12+/24+, main thread and worker threads, Linux & Windows CI + macOS ARM64) and **Chrome** (main thread and module Web Workers). Targets standard ESM + WebAssembly hosts (**Node.js 20+**, modern browsers, Web Workers, and custom `initSync(WebAssembly.Module)` loaders); **Deno, Bun, and Cloudflare Workers are currently unverified**.
 
-## Capabilities (`v0.26.0`)
+## Capabilities (`v0.27.0`)
 
 - **Exact integer/rational schedules (`fixed-monthly.v1`)**: `calculateFixedMonthly`, `calculateLoanSchedule` (with optional sub-bp `annualRatePct`)
 - **Fail-closed transaction-log validation (`transaction-log.v1` -> `validation-result.v1`)**: `validateTransactionLog`
@@ -95,7 +95,8 @@ const cert = certifyServicingLoan(loan); // cert.status === 'CERTIFIED'
 ## AI Agent Guidance & Contributing
 
 - See bundled [`llms.txt`](./llms.txt) for concise agent-readable API rules, enums, and servicing options, plus bundled `CALCULATION_SPEC.md` (plain-text mathematical specification), `STANDARDS.md` (published source/decision-record mapping), and `CHANGELOG.md` (release notes) included in the published npm tarball.
-- Full integration recipes (`docs/INTEGRATION_GUIDE.md`) and `docs/llms-full.txt` live at `https://github.com/SameMathCo/twinpencils-core`.
+- **How to set up a loan:** the bundled `integration/README.md` guide (in the published npm tarball, and at `docs/integration/README.md` in the repository) explains every option, change, report field and warning, with tested examples and a list from A to Z.
+- Install notes for other languages (`docs/INTEGRATION_GUIDE.md`) and `docs/llms-full.txt` live at `https://github.com/SameMathCo/twinpencils-core`.
 - Contributions are welcome under Apache-2.0 (Inbound = Outbound; no separate CLA); see [`CONTRIBUTING.md`](./CONTRIBUTING.md).
 
 ## License & Notices

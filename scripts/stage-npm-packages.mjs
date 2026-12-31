@@ -19,6 +19,7 @@ if (cleanOnly) {
   fs.rmSync(path.join(pkgCore, 'CALCULATION_SPEC.md'), { force: true });
   fs.rmSync(path.join(pkgCore, 'STANDARDS.md'), { force: true });
   fs.rmSync(path.join(pkgCore, 'CHANGELOG.md'), { force: true });
+  fs.rmSync(path.join(pkgCore, 'integration'), { recursive: true, force: true });
   for (const rel of ['contracts', 'products', 'reference-data', 'conformance']) {
     fs.rmSync(path.join(pkgSpecs, rel), { recursive: true, force: true });
   }
@@ -54,6 +55,17 @@ const standardsText = fs
   .readFileSync(path.join(repoRoot, 'docs/STANDARDS.md'), 'utf8')
   .replace(/\]\(\.\/decisions\/([^)#]+)\)/g, '](https://github.com/SameMathCo/twinpencils-core/blob/main/docs/decisions/$1)');
 fs.writeFileSync(path.join(pkgCore, 'STANDARDS.md'), standardsText);
+// The integration guide. Links to files that are not in the package go to GitHub.
+const guideDir = path.join(pkgCore, 'integration');
+fs.rmSync(guideDir, { recursive: true, force: true });
+fs.mkdirSync(guideDir, { recursive: true });
+for (const file of fs.readdirSync(path.join(repoRoot, 'docs/integration')).filter((f) => f.endsWith('.md'))) {
+  const page = fs
+    .readFileSync(path.join(repoRoot, 'docs/integration', file), 'utf8')
+    .replace(/\]\(\.\.\/decisions/g, '](https://github.com/SameMathCo/twinpencils-core/blob/main/docs/decisions')
+    .replace(/\]\(\.\.\/\.\.\/contracts\//g, '](https://github.com/SameMathCo/twinpencils-core/blob/main/contracts/');
+  fs.writeFileSync(path.join(guideDir, file), page);
+}
 
 // 2. Stage WASM artifacts into packages/twinpencils-core/wasm/ if --wasm-dir is provided
 if (wasmDir) {

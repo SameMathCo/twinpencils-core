@@ -10,7 +10,7 @@ A `DAILY_SIMPLE_INTEREST` loan rounds accrued interest according to one of three
 
 1. **`PER_PAYMENT` (default):** Each constant-rate accrual stretch `[cursor, end)` rounds once with `round_rational(P * R * yf_num, 1_000_000 * yf_den, roundingMode)` and adds the rounded cents to `unpaidInterest`. Moving a due date never splits a constant-rate stretch.
 2. **`WITHIN_BILLING_PERIOD`:** Maintains an exact reduced rational accumulator `exact_num / exact_den` since the last billing due date (real schedule due dates in servicing, or `firstDueDate` / `dueDates` / `dueDay` in `replayDsiLoan`). At every payment date and due date, books `max(round_rational(exact_num, exact_den, mode) - booked_since_due, 0)` into `unpaidInterest`, then resets the accumulator on each due date.
-3. **`KEEP_FRACTION`:** Carries the exact unrounded rational remainder (`accrualCarryExactNum / accrualCarryExactDen`) across payment and billing boundaries without rounding loss between receipts.
+3. **`KEEP_FRACTION`:** Carries the exact unrounded rational remainder (`accrualCarryExactNum / accrualCarryExactDen`) across payment and billing boundaries until all unpaid interest owed is cleared (a payment that clears all interest drops any remaining sub-cent fraction).
 
 ## Where it comes from
 
@@ -31,7 +31,7 @@ Two payments arrive mid-month: 1 day of interest on Jan 2, another 1 day on Jan 
   - Jan 2 (1 day exact): `328.7671¢ -> $3.29` (`booked = $3.29`)
   - Jan 3 (2 days exact): `657.5342¢ -> $6.58`, delta = `$6.58 - $3.29 = $3.29`
   - Feb 1 (31 days exact): `10,191.7808¢ -> $101.92`, delta = `$101.92 - $6.58 = $95.34`, accumulator resets to `0`.
-  - When a period produces smaller fractions (e.g. `10` days of `$0.444...` paid daily), `PER_PAYMENT` drops `$0.44 × 10 = $4.40`, whereas `WITHIN_BILLING_PERIOD` books `$4.44` by period end and `KEEP_FRACTION` carries the remaining `0.4¢` into the next period.
+  - When a period produces smaller fractions (e.g. `10` days of `$0.444...` paid daily, clearing interest each day), `PER_PAYMENT` gives `$4.40`, `WITHIN_BILLING_PERIOD` books `$4.44` by period end, and `KEEP_FRACTION` gives `$4.40` (because clearing all interest owed resets the unbilled fraction; the fraction carries only while interest remains unpaid).
 
 ## Readings we rejected
 

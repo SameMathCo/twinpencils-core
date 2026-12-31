@@ -84,6 +84,7 @@ const EVENTS = {
   'late fee': d => ({ fees: [{ id: 'f', effectiveDate: plus(d[between(1, 3)], 15), amountCents: 1500, kind: 'LATE' }] }),
   'interest-only months': () => ({ interestOnlyPeriods: 3 }),
   'regularPaymentsCountFrom DUE_DATE': (_d, _p, model) => (model === 'MONTHLY_ON_BALANCE' ? { regularPaymentsCountFrom: 'DUE_DATE' } : {}),
+  'creditUnusedDaysOnPayoff SAME_DAY (#326)': (_d, _p, model) => (model === 'MONTHLY_ON_BALANCE' ? { partialMonths: { extraPrincipal: 'BY_DAYS' }, creditUnusedDaysOnPayoff: 'SAME_DAY' } : {}),
   'advance without contractPaymentCents': d => ({ omitContractPayment: true, balanceModifications: [{ id: 'b', effectiveDate: plus(d[between(1, 3)], between(0, 20)), amountCents: between(50, 500) * 100 }] }),
   'skip with per-term fees': d => ({
     perTermFees: d.map((_, i) => ({ period: i + 1, feeCents: 500, label: 'Fee' })),

@@ -9,6 +9,73 @@ use crate::dsi::{accrue_across_rates_and_anchors, accrue_across_rates_and_anchor
 use crate::rounding::{round_rational, RoundingMode};
 use crate::{checked_add_i64, i128_to_i64_checked};
 
+/// The last day up to `through` on which something was entered for the loan: a payment, a return or a refund, a fee or its
+/// waiver, a correction, or a change. After that day only interest is added.
+/// Respects `enteredDate <= asKnownOnDate` so retroactive views remain strictly causal.
+fn last_entry_through(input: &ServicingLoanInput, through: Ymd) -> Option<Ymd> {
+    let as_known_on = input.as_known_on_date.as_deref().and_then(Ymd::parse);
+    let known = |entered: &Option<String>| -> bool {
+        match (as_known_on, entered.as_deref()) {
+            (Some(k), Some(e)) => Ymd::parse(e).is_some_and(|ed| ed <= k),
+            _ => true,
+        }
+    };
+    let payments = input
+        .deposits
+        .iter()
+        .filter(|d| d.active && known(&d.entered_date))
+        .flat_map(|d| {
+            let ret = if known(&d.return_entered_date) {
+                d.returned_date.as_deref()
+            } else {
+                None
+            };
+            std::iter::once(d.effective_date.as_str())
+                .chain(ret)
+                .chain(
+                    d.refunds
+                        .iter()
+                        .filter(|r| known(&r.entered_date))
+                        .map(|r| r.effective_date.as_str()),
+                )
+        });
+    let fees = input
+        .fees
+        .iter()
+        .filter(|f| known(&f.entered_date))
+        .flat_map(|f| {
+            let waived = if known(&f.waive_entered_date) {
+                f.waived_date.as_deref()
+            } else {
+                None
+            };
+            std::iter::once(f.effective_date.as_str()).chain(waived)
+        });
+    let adjs = input
+        .interest_adjustments
+        .iter()
+        .filter(|a| known(&a.entered_date))
+        .map(|a| a.effective_date.as_str());
+    let mods = input
+        .balance_modifications
+        .iter()
+        .filter(|m| known(&m.entered_date))
+        .map(|m| m.effective_date.as_str());
+    let changes = input
+        .changes
+        .iter()
+        .filter(|c| known(c.entered_date()))
+        .map(|c| c.effective_date());
+    payments
+        .chain(fees)
+        .chain(adjs)
+        .chain(mods)
+        .chain(changes)
+        .filter_map(Ymd::parse)
+        .filter(|&d| d <= through)
+        .max()
+}
+
 pub(super) fn classify_bills_and_payoff(
     ctx: &PostLoopContext<'_>,
     state: &mut PostLoopMut<'_>,
@@ -243,8 +310,22 @@ pub(super) fn classify_bills_and_payoff(
             0
         };
         if df.effective_date <= ctx.snapshot {
+            let counted = if active_now { df.amount_cents } else { df.paid_cents };
             total_scheduled_fees_cents =
-                checked_add_i64(total_scheduled_fees_cents, df.amount_cents, "totalScheduledFeesCents")?;
+                checked_add_i64(total_scheduled_fees_cents, counted, "totalScheduledFeesCents")?;
+            if let Some(wd) = df.waived_date.filter(|&w| w <= ctx.snapshot) {
+                if df.paid_cents > 0 && df.paid_cents >= df.amount_cents {
+                    state.warnings.push(ServicingWarning {
+                        code: "WAIVED_FEE_ALREADY_PAID".into(),
+                        id: Some(df.id.clone()),
+                        date: Some(wd.to_iso()),
+                        message: format!(
+                            "Fee '{}' ({}¢) was already paid in full before waivedDate {}; waiver does not refund paid cash (record a deposit refund instead).",
+                            df.id, df.amount_cents, wd
+                        ),
+                    });
+                }
+            }
         }
         unpaid_fees_now = checked_add_i64(unpaid_fees_now, rem_u, "unpaidFeesCents")?;
         fee_ledger.push(ServicingFeeRecord {
@@ -643,17 +724,7 @@ pub(super) fn classify_bills_and_payoff(
         let raw_orig_rebate = if ctx.cancel_date_as_of.is_some() || amort.amort_paid_off || payoff_quote_cents <= 0 {
             0i64
         } else {
-            let all_due_y: Vec<Ymd> = ctx.bill_dates.iter().map(|&(_, d)| d).collect();
-            let mat_opt = all_due_y.last().copied();
-            calc_origination_fee_rebate(
-                ctx.input.origination_fee_rebate_method,
-                ctx.input.origination_fee_cents,
-                ctx.start,
-                mat_opt,
-                &all_due_y,
-                ctx.snapshot,
-                ctx.input.rounding_mode,
-            )?
+            calc_origination_fee_rebate(ctx.input, ctx.start, ctx.bill_dates.iter().map(|&(_, d)| d), ctx.snapshot)?
         };
         let reb = raw_orig_rebate.min(payoff_quote_cents.max(0));
         if reb > 0 {
@@ -662,12 +733,22 @@ pub(super) fn classify_bills_and_payoff(
         reb
     };
 
-    // Issue #36 (item 4): Small-balance write-off at maturity when payoff <= smallBalanceCents
+    // Issue #36 (item 4): a rest of `smallBalanceCents` or less is written off once, on the last due date or on the day of the
+    // last entry after it. Nothing accrues from then on: every later snapshot has the same amount and the same `paidOffDate`.
     let mut written_off_small_balance_cents = 0i64;
-    if ctx.input.small_balance_cents > 0 && payoff_quote_cents > 0 && payoff_quote_cents <= ctx.input.small_balance_cents {
-        if let Some(&(_, last_due)) = ctx.bill_dates.last() {
-            if last_due <= ctx.snapshot {
-                written_off_small_balance_cents = payoff_quote_cents;
+    if ctx.input.small_balance_cents > 0 && payoff_quote_cents > 0 {
+        if let Some(last_due) = ctx.bill_dates.last().map(|&(_, d)| d).filter(|&d| d <= ctx.snapshot) {
+            let day = last_entry_through(ctx.input, ctx.snapshot).map_or(last_due, |d| d.max(last_due));
+            let owed = if day < ctx.snapshot {
+                let mut then = ctx.input.clone();
+                then.snapshot_date = day.to_iso();
+                then.small_balance_cents = 0;
+                super::engine::evaluate_servicing_loan_with_opts(&then, true)?.summary.payoff_quote_cents
+            } else {
+                payoff_quote_cents
+            };
+            if owed > 0 && owed <= ctx.input.small_balance_cents {
+                written_off_small_balance_cents = owed;
                 remaining_principal = 0;
                 accrued_interest_to_snapshot_cents = 0;
                 unpaid_fees_now = 0;
@@ -675,7 +756,7 @@ pub(super) fn classify_bills_and_payoff(
                 per_diem_micro_cents = 0;
                 payoff_accrual_principal_cents = 0;
                 if state.paid_off_date.is_none() {
-                    *state.paid_off_date = Some(last_due);
+                    *state.paid_off_date = Some(day);
                 }
             }
         }
@@ -694,6 +775,83 @@ pub(super) fn classify_bills_and_payoff(
     } else {
         payoff_quote_cents == 0 && *state.set_aside_cents == 0 && unpaid_fees_now == 0
     };
+
+    // #335 item 7: Warn when SET_ASIDE or explicit FORGIVE requested more than the available balance and was clamped.
+    {
+        let sa_prin_req: i128 = ctx
+            .parsed_changes
+            .iter()
+            .filter(|pc| pc.eff <= ctx.snapshot)
+            .filter_map(|pc| match pc.change {
+                ServicingChange::SetAside { principal_cents, .. } => Some(*principal_cents as i128),
+                ServicingChange::Modify { set_aside_cents, .. } => set_aside_cents.map(|v| v as i128),
+                _ => None,
+            })
+            .sum();
+        if sa_prin_req > (ctx.total_set_aside_from_principal_cents as i128) {
+            if let Some(pc) = ctx.parsed_changes.iter().find(|pc| {
+                pc.eff <= ctx.snapshot
+                    && matches!(
+                        pc.change,
+                        ServicingChange::SetAside { principal_cents, .. } if *principal_cents > 0
+                    )
+            }) {
+                state.warnings.push(ServicingWarning {
+                    code: "CHANGE_EXCEEDS_BALANCE".into(),
+                    id: Some(pc.change.id().to_string()),
+                    date: Some(pc.eff.to_iso()),
+                    message: format!(
+                        "SET_ASIDE '{}' requested more principal than remained ({}¢ applied of {}¢ requested); clamped to available balance.",
+                        pc.change.id(),
+                        ctx.total_set_aside_from_principal_cents,
+                        sa_prin_req
+                    ),
+                });
+            }
+        }
+        let fg_req: i128 = ctx
+            .parsed_changes
+            .iter()
+            .filter(|pc| pc.eff <= ctx.snapshot)
+            .filter_map(|pc| match pc.change {
+                ServicingChange::Forgive {
+                    principal_cents,
+                    interest_cents,
+                    fees_cents,
+                    forgive_remaining: false,
+                    ..
+                } => Some((*principal_cents as i128) + (*interest_cents as i128) + (*fees_cents as i128)),
+                _ => None,
+            })
+            .sum();
+        if fg_req > (ctx.total_forgiven_cents as i128) {
+            if let Some(pc) = ctx.parsed_changes.iter().find(|pc| {
+                pc.eff <= ctx.snapshot
+                    && matches!(
+                        pc.change,
+                        ServicingChange::Forgive {
+                            principal_cents,
+                            interest_cents,
+                            fees_cents,
+                            forgive_remaining: false,
+                            ..
+                        } if *principal_cents > 0 || *interest_cents > 0 || *fees_cents > 0
+                    )
+            }) {
+                state.warnings.push(ServicingWarning {
+                    code: "CHANGE_EXCEEDS_BALANCE".into(),
+                    id: Some(pc.change.id().to_string()),
+                    date: Some(pc.eff.to_iso()),
+                    message: format!(
+                        "FORGIVE '{}' requested more than remained ({}¢ forgiven of {}¢ requested); clamped to available balance.",
+                        pc.change.id(),
+                        ctx.total_forgiven_cents,
+                        fg_req
+                    ),
+                });
+            }
+        }
+    }
 
     // Issue #135: Warn when a negative interestAdjustment lands after the loan is already paid off.
     if is_paid_in_full && ctx.cancel_date_as_of.is_none() {
@@ -1243,6 +1401,20 @@ pub(super) fn build_forecast_and_summary(
             } else {
                 0
             };
+            // Fees are paid first: a listed bill stays open by what they take beyond its own fee.
+            // Fees outside the bills do that only when fees count toward delinquency.
+            let mut proj_left_open = 0i64;
+            let mut proj_fees_outside = if ctx.input.fees_count_toward_delinquency {
+                0
+            } else {
+                let in_bills: i64 = state.bills
+                    .iter()
+                    .zip(ctx.bill_dates.iter())
+                    .filter(|(_, &(_, d))| d <= ctx.snapshot)
+                    .map(|(b, _)| (b.scheduled_fees_cents - b.paid_fees_cents).max(0))
+                    .sum();
+                (cls.unpaid_fees_now - in_bills).max(0)
+            };
             let mut proj_set_aside = *state.set_aside_cents;
             let mut proj_amort_near_payoff = amort.amort_post_near_payoff_final.is_some();
             let amort_sched_mode = is_amort && !proj_amort_near_payoff;
@@ -1697,10 +1869,20 @@ pub(super) fn build_forecast_and_summary(
                     proj_amort_near_payoff = true;
                     proj_cursor = ctx.snapshot;
                 }
+                let fees_before = proj_fees;
                 pay(pay_now, &mut proj_fees, &mut proj_int, &mut proj_prin, &mut proj_set_aside, &mut proj_end);
                 mob_due_paid_prin = mob_prin_before_due_paid - proj_prin;
                 if mob_due_date_proj {
                     proj_open_billed = (proj_open_billed - mob_due_paid_prin).max(0).min(proj_prin);
+                    let own_fees: i64 = state.bills
+                        .iter()
+                        .zip(ctx.bill_dates.iter())
+                        .filter(|(b, &(_, d))| d <= ctx.snapshot && b.remaining_due_cents > 0)
+                        .map(|(b, _)| (b.scheduled_fees_cents - b.paid_fees_cents).max(0))
+                        .sum();
+                    let outside = proj_fees_outside.min(fees_before - proj_fees);
+                    proj_fees_outside -= outside;
+                    proj_left_open = (fees_before - proj_fees - outside - own_fees).max(0);
                 }
             }
             // A past-due payment applied on `snapshot` terminates the current PER_PAYMENT DSI stretch (#108).
@@ -2229,12 +2411,11 @@ pub(super) fn build_forecast_and_summary(
                     break;
                 } else {
                     if mob_due_date_proj && skip.is_none() && !ctx.is_io_bill.get(bill_idx).copied().unwrap_or(false) && bill_idx + 1 < state.bills.len() {
-                        let mob_proj_b = mob_unbilled_principal(proj_prin, proj_open_billed);
-                        let unpaid_bf = if ctx.input.fees_count_toward_delinquency { sched_rem_f } else { 0 };
-                        let bp_part = (pmt_c - unpaid_bf - period_int).max(0).min(mob_proj_b);
-                        proj_open_billed = proj_open_billed.saturating_add(bp_part).min(proj_prin);
+                        // Same rule as the ledger: what the open bills ask for, less all unpaid interest (the bills before are paid as listed).
+                        let asked = pmt_c - sched_rem_f + proj_left_open;
+                        proj_open_billed = proj_open_billed.max(asked - proj_int.max(0)).min(proj_prin);
                     }
-                    let p_before = proj_prin;
+                    let (p_before, fees_before) = (proj_prin, proj_fees);
                     pay(eff_pmt_c, &mut proj_fees, &mut proj_int, &mut proj_prin, &mut proj_set_aside, &mut proj_end);
                     if ctx.input.interest_rounding_rule == DsiInterestRoundingRule::KeepFraction
                         && eff_pmt_c > 0
@@ -2245,6 +2426,9 @@ pub(super) fn build_forecast_and_summary(
                     if mob_due_date_proj {
                         let p_paid = p_before - proj_prin;
                         proj_open_billed = (proj_open_billed - p_paid).max(0).min(proj_prin);
+                        let outside = proj_fees_outside.min(fees_before - proj_fees);
+                        proj_fees_outside -= outside;
+                        proj_left_open = (proj_left_open + fees_before - proj_fees - outside - sched_rem_f).max(0);
                     }
                     proj_final = Some(eff_pmt_c);
                     if ctx.input.billing_model != BillingModel::MonthlyOnBalance
@@ -2508,6 +2692,7 @@ pub(super) fn build_forecast_and_summary(
                                 let cut = p_to_cut.min(p_rem).min(b.remaining_due_cents);
                                 if cut > 0 {
                                     b.scheduled_principal_cents -= cut;
+                                    b.cut_cents += cut;
                                     b.remaining_due_cents -= cut;
                                     b.total_due_cents = (b.total_due_cents - cut).max(b.total_paid_cents);
                                     if b.remaining_due_cents == 0 {
@@ -2533,6 +2718,7 @@ pub(super) fn build_forecast_and_summary(
                                 let cut_p = (cut - cut_i).min(p_rem);
                                 b.scheduled_interest_cents -= cut_i;
                                 b.scheduled_principal_cents -= cut_p;
+                                b.cut_cents += cut;
                                 cls.total_scheduled_interest_cents =
                                     (cls.total_scheduled_interest_cents - cut_i).max(0);
                                 b.remaining_due_cents -= cut;

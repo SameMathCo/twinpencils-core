@@ -1586,6 +1586,7 @@ pub(super) fn run_dsi_engine(
                 &mut accrual_lines,
             )?;
         }
+        let pre_deposit_stretch_carry = dsi_stretch_carry;
         // A deposit terminates the current PER_PAYMENT stretch (fresh carry starts after this payment).
         // Under KEEP_FRACTION (#145 Missing #8), retain the fractional cent while unpaid interest remains.
         if input.interest_rounding_rule != DsiInterestRoundingRule::KeepFraction {
@@ -1634,11 +1635,17 @@ pub(super) fn run_dsi_engine(
         // Snapshot bill remaining balances BEFORE this deposit for #48 fee-gap check
         let bill_rem_before: Vec<i64> = bills.iter().map(|b| b.remaining_due_cents).collect();
         if applied_now && net_cash > 0 {
+            let snap_carry = if input.interest_rounding_rule == DsiInterestRoundingRule::WithinBillingPeriod {
+                dsi_wbp_state.to_carry()
+            } else {
+                pre_deposit_stretch_carry
+            };
             sched.snapshot_recalc_balance_before_payments(
                 *eff,
                 live_recalc_idx,
                 dsi_principal,
                 dsi_unpaid_interest,
+                snap_carry,
                 &bills,
                 &bill_dates,
             )?;
@@ -1696,17 +1703,8 @@ pub(super) fn run_dsi_engine(
                 && input.origination_fee_rebate_method != OriginationFeeRebateMethod::None
                 && input.origination_fee_cents > 0
             {
-                let all_due_y: Vec<Ymd> = bill_dates.iter().map(|&(_, d)| d).collect();
-                calc_origination_fee_rebate(
-                    input.origination_fee_rebate_method,
-                    input.origination_fee_cents,
-                    start,
-                    all_due_y.last().copied(),
-                    &all_due_y,
-                    *eff,
-                    input.rounding_mode,
-                )?
-                .min(need_with_at_end)
+                calc_origination_fee_rebate(input, start, bill_dates.iter().map(|&(_, d)| d), *eff)?
+                    .min(need_with_at_end)
             } else {
                 0
             };

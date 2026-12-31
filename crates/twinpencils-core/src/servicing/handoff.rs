@@ -488,9 +488,16 @@ pub(super) fn build_closing_handoff(
             .fold(0i64, i64::saturating_add);
         let default_sched_prin = (cls.remaining_principal - unpaid_bills_prin_sum).max(0);
         first_future_bill_idx.and_then(|fi| {
-            let mut plan = plan_opening(fi)
-                .saturating_add(closing_advances_this_period(fi))
-                .max(0);
+            // `MONTHLY_ON_BALANCE`, as above: the plan's balance stands on the first bill after the interest-only ones.
+            let after_io = (fi..state.bills.len())
+                .find(|&i| !ctx.is_io_bill.get(i).copied().unwrap_or(false))
+                .filter(|&i| i > fi && ctx.input.billing_model == BillingModel::MonthlyOnBalance);
+            let mut plan = match after_io {
+                Some(i) => state.bills[i].opening_balance_cents.max(0),
+                None => plan_opening(fi)
+                    .saturating_add(closing_advances_this_period(fi))
+                    .max(0),
+            };
             if closing_paid_ahead > 0 && ctx.skipped_set.contains(&state.bills[fi].bill_no) {
                 if let Some(fi2) = ((fi + 1)..state.bills.len())
                     .find(|&j| !ctx.skipped_set.contains(&state.bills[j].bill_no))
@@ -871,6 +878,7 @@ pub(super) fn build_closing_handoff(
                     due_date: b.due_date.clone(),
                     opening_balance_cents: b.opening_balance_cents,
                     paid_interest_cents: b.paid_interest_cents.saturating_sub(waited(i)).max(0),
+                    charged_on: None,
                 })
                 .collect();
             if let Some(op) = ctx.input.opening.as_ref() {
@@ -884,6 +892,8 @@ pub(super) fn build_closing_handoff(
             }
             list.sort_by(|a, b| a.due_date.cmp(&b.due_date));
             list
+        } else if ctx.input.billing_model == BillingModel::MonthlyOnBalance && !cls.is_paid_in_full {
+            mob.mob_closing_charged_ahead.clone()
         } else {
             Vec::new()
         };
@@ -941,8 +951,29 @@ pub(super) fn build_closing_handoff(
         && mob.mob_closing_split.is_none_or(|(d, _, _)| d < ctx.snapshot))
     .then_some((ctx.snapshot, closing_accrued_stub));
 
+    // The refund of the origination fee goes by the whole loan: its first day and the due dates before the next one come along.
+    let fee_rebate_open = !cls.is_paid_in_full
+        && ctx.input.origination_fee_cents > 0
+        && ctx.input.origination_fee_rebate_method != OriginationFeeRebateMethod::None;
+    let (signed_start_date, earlier_due_dates) = if fee_rebate_open {
+        let (first, all) = whole_loan_dates(ctx.input, ctx.start, ctx.bill_dates.iter().map(|&(_, d)| d));
+        let next = Ymd::parse(&closing_next_due);
+        let earlier = all.into_iter().filter(|&d| next.is_none_or(|n| d < n));
+        (Some(first.to_iso()), earlier.map(|d| d.to_iso()).collect())
+    } else {
+        (None, Vec::new())
+    };
+    // A payment that is still held is in none of the amounts.
+    let is_held = |d: &&ServicingDeposit| {
+        state.deposit_traces.iter().any(|t| t.deposit_id == d.id && t.held_until_due_date.is_some())
+    };
+    let held_payments: Vec<ServicingDeposit> = ctx.input.deposits.iter().filter(is_held).cloned().collect();
+
     let closing_snapshot = ServicingOpeningState {
         without_late_fees: None,
+        held_payments,
+        signed_start_date,
+        earlier_due_dates,
         as_of: ctx.snapshot.to_iso(),
         principal_cents: closing_principal,
         unpaid_interest_cents: closing_unpaid_int,
@@ -1081,8 +1112,7 @@ pub(super) fn build_closing_handoff(
         open_billed_principal_cents: (ctx.input.billing_model == BillingModel::MonthlyOnBalance
             && ctx.input.regular_payments_count_from == RegularPaymentCountRule::DueDate
             && !cls.is_paid_in_full
-            && closing_payments_left > 0
-            && mob.mob_closing_open_billed_prin > 0)
+            && closing_payments_left > 0)
             .then_some(mob.mob_closing_open_billed_prin),
         added_interest_cents: if cls.is_paid_in_full {
             None

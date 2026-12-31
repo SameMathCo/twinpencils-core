@@ -642,8 +642,10 @@ fn issue_90_include_projection_and_portfolio_totals() {
     assert!(slim.markdown_explanation.is_empty());
     assert_eq!(slim.tila.payment_schedule.len(), 0);
 
+    let mut l2 = l.clone();
+    l2.id = format!("{}-2", l.id);
     let batch = evaluate_servicing_portfolio_with_options(
-        &[l.clone(), l.clone()],
+        &[l.clone(), l2],
         Some(&ServicingPortfolioOptions {
             include: Some(vec![ServicingReportSection::Summary]),
         }),

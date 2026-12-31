@@ -284,6 +284,23 @@ pub(crate) fn mob_whole_period_share_at(
     }
 }
 
+/// Minimum calendar length of a standard whole period for `ppy` payments per year.
+/// Used to cap `BY_DAYS` partial-period interest inside a standard period (e.g. `BI_WEEKLY`
+/// `THIRTY_360` across Feb end where 13 actual days count as 15/360 > 1/26, #327.3) without
+/// capping genuinely longer moved/odd periods.
+pub(crate) fn std_period_min_days(ppy: u32) -> i64 {
+    match ppy {
+        52 => 7,
+        26 => 14,
+        24 => 15,
+        12 => 28,
+        4 => 90,
+        2 => 181,
+        1 => 365,
+        _ => 0,
+    }
+}
+
 /// Resolve effective base rate and mid-period rate transitions for `MONTHLY_ON_BALANCE` over `(from, to)`.
 /// Returns `(has_mid_split, eff_base_rate_m, eff_transitions)` (#107):
 /// - Under `periodLength == BY_DAYS`, splits on all rate transitions strictly inside `(from, to)`.

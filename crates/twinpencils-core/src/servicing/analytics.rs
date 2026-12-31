@@ -86,7 +86,16 @@ pub fn evaluate_servicing_portfolio_with_options(
     let mut failed = 0usize;
     let mut totals = ServicingPortfolioTotals::default();
     let batch_include = options.and_then(|o| o.include.as_ref());
+    let mut seen_ids = std::collections::HashSet::with_capacity(inputs.len());
     for inp in inputs {
+        if !inp.id.is_empty() && !seen_ids.insert(inp.id.clone()) {
+            failed += 1;
+            items.push(ServicingPortfolioItem::Error {
+                loan_id: inp.id.clone(),
+                error: format!("Duplicate loan ID '{}' in portfolio", inp.id),
+            });
+            continue;
+        }
         let mut owned;
         let target: &ServicingLoanInput = if let Some(inc) = batch_include {
             if inp.include.is_none() {
@@ -156,6 +165,7 @@ pub fn evaluate_servicing_portfolio_values(
     let mut totals = ServicingPortfolioTotals::default();
     let batch_include = options.and_then(|o| o.include.as_ref());
 
+    let mut seen_ids = std::collections::HashSet::with_capacity(values.len());
     for (idx, val) in values.iter().enumerate() {
         let fallback_id = val
             .get("id")
@@ -165,6 +175,14 @@ pub fn evaluate_servicing_portfolio_values(
             .unwrap_or_else(|| format!("loans[{}]", idx));
         match diagnose_json_value_error::<ServicingLoanInput>(val, &format!("{} (index {})", fallback_id, idx)) {
             Ok(mut inp) => {
+                if !inp.id.is_empty() && !seen_ids.insert(inp.id.clone()) {
+                    failed += 1;
+                    items.push(ServicingPortfolioItem::Error {
+                        loan_id: inp.id.clone(),
+                        error: format!("Duplicate loan ID '{}' in portfolio", inp.id),
+                    });
+                    continue;
+                }
                 if inp.include.is_none() {
                     if let Some(inc) = batch_include {
                         inp.include = Some(inc.clone());
@@ -243,11 +261,13 @@ pub struct CompareInterestMethodRule {
     #[serde(default)]
     pub partial_months: Option<PartialMonthRule>,
     #[serde(default)]
-    pub credit_unused_days_on_payoff: Option<bool>,
+    pub credit_unused_days_on_payoff: Option<UnusedDaysCredit>,
     #[serde(default)]
     pub early_installments: Option<EarlyInstallmentRule>,
     #[serde(default)]
     pub interest_rounding_rule: Option<DsiInterestRoundingRule>,
+    #[serde(default)]
+    pub regular_payments_count_from: Option<RegularPaymentCountRule>,
 }
 
 /// Input for `compare_interest_methods` (#58).
@@ -320,6 +340,7 @@ pub(super) fn apply_compare_rule(base: &ServicingLoanInput, rule: &CompareIntere
     if let Some(bm) = rule.billing_model {
         out.billing_model = bm;
     }
+    drop_options_without_effect(&mut out);
     if let Some(conv) = rule.convention {
         out.convention = conv;
     }
@@ -340,6 +361,9 @@ pub(super) fn apply_compare_rule(base: &ServicingLoanInput, rule: &CompareIntere
     }
     if let Some(irr) = rule.interest_rounding_rule {
         out.interest_rounding_rule = irr;
+    }
+    if let Some(from) = rule.regular_payments_count_from {
+        out.regular_payments_count_from = from;
     }
     out
 }
@@ -832,7 +856,9 @@ pub(super) fn eval_month_end_snapshot_state(
                 s.unearned_interest_paid_cents,
                 "monthEndIntBal",
             )?,
-            if rep.highlights.is_paid_in_full {
+            if rep.highlights.is_paid_in_full
+                || loan.credit_unused_days_on_payoff == UnusedDaysCredit::SameDay
+            {
                 0
             } else {
                 s.unused_interest_credit_cents

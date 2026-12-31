@@ -30,7 +30,7 @@ SameMathCo design decisions resolving multi-definition ambiguity on early-ending
 - `summary.maturityDate` is **`2028-01-01`** across all three billing models (`AMORTIZED`, `DAILY_SIMPLE_INTEREST`, `MONTHLY_ON_BALANCE`).
 - Paying `$130.00` on `2027-02-01`..`2027-09-01` and nothing after:
   - On `2027-12-15` with `$5.40` tolerance, `post_maturity_interest_cents` is `0¢` (not yet past `2028-01-01`), so `2027-10-01` (`$5.41` left) stays `PAST_DUE` and `closingSnapshot.unpaidBills` marks `delinquencySatisfied: false`.
-  - On `2028-01-15` with `$0` tolerance, the woken `2028-01-01` bill is **`14` days past due**, `totalPastDueCents === payoffQuoteCents`, and a 10-day `$15.00` late fee triggers on `2028-01-01`.
+  - On `2028-01-15` with `$0` tolerance, the woken `2028-01-01` bill is **`14` days past due** on `DAILY_SIMPLE_INTEREST` and `MONTHLY_ON_BALANCE` (`totalPastDueCents === payoffQuoteCents`, and a 10-day `$15.00` late fee triggers on `2028-01-01`), whereas on `AMORTIZED` the `2028-01-01` bill stays `PAID` (ADR 0016 / post-maturity off-bill accrual).
 - Paying `$100.00` on each due date through `2027-10-01`:
   - Seen `2027-10-15`, `2027-11-15`, or `2027-12-15`, `certifyServicingLoan` sets `closureChecked: true` and never silently certifies an unbilled-principal gap.
 

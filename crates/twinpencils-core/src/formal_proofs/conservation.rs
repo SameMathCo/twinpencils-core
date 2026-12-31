@@ -364,7 +364,7 @@ pub(super) fn verify_forward_cash_refund_conservation(
         && input.per_term_fees.is_empty()
         && input.late_fee_rule.is_none()
         && input.interest_only_periods == 0
-        && !input.credit_unused_days_on_payoff
+        && !input.credit_unused_days_on_payoff.is_on()
         && input.small_balance_cents == 0
         && input.origination_fee_cents == 0
         && s.written_off_small_balance_cents == 0
@@ -490,7 +490,7 @@ pub(super) fn verify_forward_cash_refund_conservation(
         && input.late_fee_rule.is_none()
         && input.origination_fee_cents == 0
         && input.small_balance_cents == 0
-        && !input.credit_unused_days_on_payoff
+        && !input.credit_unused_days_on_payoff.is_on()
         && input.interest_only_periods == 0
         && s.unallocated_overpayment_cents == 0
         && s.unused_interest_credit_cents == 0

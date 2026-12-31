@@ -935,7 +935,7 @@ fn issue_215_actual_actual_icma_moved_to_feb_end_and_tamper_killer() {
                 l.interest_only_periods = 23;
                 l.contract_payment_cents = None;
                 l.convention = DayCountConvention::ActualActualIcma;
-                l.partial_months = PartialMonthRule::ByDays;
+                l.partial_months = if model == BillingModel::MonthlyOnBalance { PartialMonthRule::ByDays } else { PartialMonthRule::Whole };
                 l.changes = vec![ServicingChange::DueDate {
                     id: "c".into(),
                     effective_date: "2027-01-07".into(),
@@ -969,7 +969,7 @@ fn issue_215_actual_actual_icma_moved_to_feb_end_and_tamper_killer() {
                 l.interest_only_periods = 23;
                 l.contract_payment_cents = None;
                 l.convention = DayCountConvention::ActualActualIcma;
-                l.partial_months = PartialMonthRule::ByDays;
+                l.partial_months = if model == BillingModel::MonthlyOnBalance { PartialMonthRule::ByDays } else { PartialMonthRule::Whole };
                 l.changes = vec![ServicingChange::DueDate {
                     id: "c".into(),
                     effective_date: "2028-01-07".into(),
@@ -1002,7 +1002,7 @@ fn issue_215_actual_actual_icma_moved_to_feb_end_and_tamper_killer() {
                 l.interest_only_periods = 23;
                 l.contract_payment_cents = None;
                 l.convention = DayCountConvention::ActualActualIcma;
-                l.partial_months = PartialMonthRule::ByDays;
+                l.partial_months = if model == BillingModel::MonthlyOnBalance { PartialMonthRule::ByDays } else { PartialMonthRule::Whole };
                 l.changes = vec![ServicingChange::DueDate {
                     id: "c".into(),
                     effective_date: format!("2027-01-{dd}"),
@@ -1033,7 +1033,7 @@ fn issue_215_actual_actual_icma_moved_to_feb_end_and_tamper_killer() {
                 l.interest_only_periods = 23;
                 l.contract_payment_cents = None;
                 l.convention = conv;
-                l.partial_months = PartialMonthRule::ByDays;
+                l.partial_months = if model == BillingModel::MonthlyOnBalance { PartialMonthRule::ByDays } else { PartialMonthRule::Whole };
                 l.changes = vec![ServicingChange::DueDate {
                     id: "c".into(),
                     effective_date: "2027-01-07".into(),

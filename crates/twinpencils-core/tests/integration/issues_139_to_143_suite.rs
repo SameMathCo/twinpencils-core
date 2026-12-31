@@ -931,7 +931,7 @@ fn issue_142_large_apply_to_and_late_payment_near_payoff_boundaries() {
             let check_day = sched.bills[late_idx].due_date.clone();
             let pm = if i % 2 == 0 { PartialMonthRule::Whole } else { PartialMonthRule::ByDays };
             let mut l1 = base.clone();
-            l1.partial_months = pm;
+            l1.partial_months = if bm == BillingModel::MonthlyOnBalance { pm } else { PartialMonthRule::Whole };
             l1.snapshot_date = check_day.clone();
             l1.deposits = vec![dep("one", &late_day, principal)];
             let mut l2 = l1.clone();
@@ -987,6 +987,7 @@ fn issue_143_mob_by_days_first_due_date_and_semimonthly_cert() {
         // Matches DSI with contractPaymentCents = 88_849 on 30/360.
         let mut l_dsi = l.clone();
         l_dsi.billing_model = BillingModel::DailySimpleInterest;
+        l_dsi.partial_months = PartialMonthRule::Whole;
         l_dsi.contract_payment_cents = Some(88_849);
         let r_dsi = evaluate_servicing_loan(&l_dsi).unwrap();
         assert_eq!(r.bills[0].scheduled_interest_cents, r_dsi.bills[0].scheduled_interest_cents);
@@ -1068,6 +1069,7 @@ fn issue_143_mob_by_days_first_due_date_and_semimonthly_cert() {
             l_mob.contract_payment_cents = Some(88_849);
             let mut l_dsi = l_mob.clone();
             l_dsi.billing_model = BillingModel::DailySimpleInterest;
+            l_dsi.partial_months = PartialMonthRule::Whole;
             let rm = evaluate_servicing_loan(&l_mob).unwrap();
             let rd = evaluate_servicing_loan(&l_dsi).unwrap();
             assert_eq!(

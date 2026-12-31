@@ -1151,8 +1151,8 @@ export function runRegressionsV01ToV04(ctx) {
     ],
   };
   const i74 = core.evaluateServicingLoan(i74In);
-  assert.equal(i74.summary.payoffQuoteCents, 839831);
-  assert.equal(i74.summary.unusedInterestCreditCents, 1683);
+  assert.equal(i74.summary.payoffQuoteCents, 839671);
+  assert.equal(i74.summary.unusedInterestCreditCents, 1843);
   assert.equal(core.certifyServicingLoan(i74In).status, 'CERTIFIED');
 
   // #75 held early payments in MONTHLY_ON_BALANCE & AMORTIZED + #77 separate partialMonths + #78 DUE_DATE.dueDay

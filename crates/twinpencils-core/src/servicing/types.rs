@@ -173,7 +173,6 @@ impl PaymentFrequency {
     }
 }
 
-/// Single partial-month rule value (`WHOLE` or `BY_DAYS`, #56, #77).
 /// Rule controlling when regular payments reduce the interest-bearing balance on
 /// `MONTHLY_ON_BALANCE` loans (#178).
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -189,6 +188,7 @@ pub enum RegularPaymentCountRule {
     DueDate,
 }
 
+/// Single partial-month rule value (`WHOLE` or `BY_DAYS`, #56, #77).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum PartialMonthMode {
@@ -300,6 +300,92 @@ impl<'de> Deserialize<'de> for PartialMonthRule {
     }
 }
 
+/// What a payoff gives back of months an early payment was charged ahead for (#56, #74).
+/// In JSON `false`, `"SAME_DAY"` or `true`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum UnusedDaysCredit {
+    #[default]
+    None,
+    /// Only what a payment on the payoff day itself was charged ahead.
+    SameDay,
+    All,
+}
+
+impl From<bool> for UnusedDaysCredit {
+    fn from(on: bool) -> Self {
+        if on { UnusedDaysCredit::All } else { UnusedDaysCredit::None }
+    }
+}
+
+impl UnusedDaysCredit {
+    pub fn is_on(self) -> bool {
+        self != UnusedDaysCredit::None
+    }
+}
+
+impl Serialize for UnusedDaysCredit {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            UnusedDaysCredit::None => serializer.serialize_bool(false),
+            UnusedDaysCredit::All => serializer.serialize_bool(true),
+            UnusedDaysCredit::SameDay => serializer.serialize_str("SAME_DAY"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for UnusedDaysCredit {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        enum Word {
+            #[serde(rename = "SAME_DAY")]
+            SameDay,
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Helper {
+            Flag(bool),
+            Word(Word),
+        }
+        Ok(match Helper::deserialize(deserializer)? {
+            Helper::Flag(on) => on.into(),
+            Helper::Word(Word::SameDay) => UnusedDaysCredit::SameDay,
+        })
+    }
+}
+
+/// Interest an early payment was charged for a month that isn't over yet.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ChargedAhead {
+    pub(crate) paid_on: Ymd,
+    pub(crate) from: Ymd,
+    pub(crate) due: Ymd,
+    pub(crate) principal: i64,
+    pub(crate) interest: i64,
+    /// How many balance changes were known when the month was charged.
+    pub(crate) changes_seen: usize,
+}
+
+impl ChargedAhead {
+    /// The month's unused part on `day`: what was charged less what its days so far cost.
+    pub(crate) fn unused_on(
+        &self,
+        day: Ymd,
+        rule: UnusedDaysCredit,
+        cost_through: impl Fn(&Self) -> Result<i64, String>,
+    ) -> Result<i64, String> {
+        let gives_back = match rule {
+            UnusedDaysCredit::None => false,
+            UnusedDaysCredit::SameDay => self.paid_on == day,
+            UnusedDaysCredit::All => true,
+        };
+        if !gives_back || self.due <= day {
+            return Ok(0);
+        }
+        let used = if day > self.from { cost_through(self)? } else { 0 };
+        Ok((self.interest - used).max(0))
+    }
+}
+
 /// Horizontal (bill-by-bill) vs vertical (bucket-by-bucket across all due bills) waterfall scope (#36).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -406,7 +492,7 @@ pub struct ServicingRateOverride {
     pub effective_date: String,
     #[serde(default)]
     pub entered_date: Option<String>,
-    #[serde(default)]
+    #[serde(default = "crate::calendar::rate_not_given", skip_serializing_if = "crate::calendar::is_rate_not_given")]
     pub annual_rate_bps: i64,
     /// Optional sub-basis-point rate (e.g., `11.375` = `11.375%`). Overrides `annualRateBps` when set.
     #[serde(default)]
@@ -785,7 +871,7 @@ pub enum ServicingChange {
         effective_date: String,
         #[serde(default)]
         entered_date: Option<String>,
-        #[serde(default)]
+        #[serde(default = "crate::calendar::rate_not_given", skip_serializing_if = "crate::calendar::is_rate_not_given")]
         annual_rate_bps: i64,
         #[serde(default)]
         annual_rate_pct: Option<f64>,
@@ -1124,6 +1210,18 @@ pub struct ServicingOpeningState {
     /// same `id` in `changes` wins (#169).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_changes: Vec<ServicingChange>,
+    /// Payments that arrived on or before `asOf` and are held until their due date (`earlyInstallments: 'ON_DUE_DATE'`). They
+    /// are in none of the amounts above. The next run books them on that day, as if they were in `deposits`. One with the same
+    /// `id` in `deposits` wins.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held_payments: Vec<ServicingDeposit>,
+    /// With `originationFeeRebateMethod`: the first day of the loan as signed. The refund of the fee goes by the whole loan,
+    /// not by what is left of it on `asOf`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_start_date: Option<String>,
+    /// With `originationFeeRebateMethod`: all due dates of the loan before `nextDueDate`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub earlier_due_dates: Vec<String>,
     /// `MONTHLY_ON_BALANCE` with `regularPaymentsCountFrom: 'DUE_DATE'`: billed principal already stepped out of the interest basis (#178).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_billed_principal_cents: Option<i64>,
@@ -1151,6 +1249,7 @@ pub struct ServicingOpeningState {
 }
 
 /// Fully-paid future `AMORTIZED` period carried across `closingSnapshot -> opening` handoffs (#168 Case 8).
+/// `MONTHLY_ON_BALANCE`: a month an early payment was charged ahead for, from the last day its balance changed.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ServicingOpeningPrepaidPeriod {
@@ -1158,6 +1257,9 @@ pub struct ServicingOpeningPrepaidPeriod {
     pub due_date: String,
     pub opening_balance_cents: i64,
     pub paid_interest_cents: i64,
+    /// `MONTHLY_ON_BALANCE`: the day of the early payment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charged_on: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1260,7 +1362,7 @@ pub struct ServicingLoanInput {
     #[serde(default)]
     pub as_known_on_date: Option<String>,
     pub principal_cents: i64,
-    #[serde(default)]
+    #[serde(default = "crate::calendar::rate_not_given", skip_serializing_if = "crate::calendar::is_rate_not_given")]
     pub annual_rate_bps: i64,
     /// Optional sub-basis-point percentage rate (e.g., `11.375` = `11.375%`). Overrides `annualRateBps` when set (#40).
     #[serde(default)]
@@ -1365,7 +1467,7 @@ pub struct ServicingLoanInput {
     pub partial_months: PartialMonthRule,
     /// For `MONTHLY_ON_BALANCE` (#56): when true, paying off before a due date whose full month was already paid early credits back unused days.
     #[serde(default)]
-    pub credit_unused_days_on_payoff: bool,
+    pub credit_unused_days_on_payoff: UnusedDaysCredit,
     /// For `DAILY_SIMPLE_INTEREST` (#62): round accrued interest at each payment (`PER_PAYMENT`, default) or accumulate exact rational interest within each real billing period (`WITHIN_BILLING_PERIOD`).
     #[serde(default)]
     pub interest_rounding_rule: DsiInterestRoundingRule,
@@ -1444,7 +1546,7 @@ impl Default for ServicingLoanInput {
             pre_bill_days: 0,
             early_payment_window_days: None,
             partial_months: PartialMonthRule::Whole,
-            credit_unused_days_on_payoff: false,
+            credit_unused_days_on_payoff: UnusedDaysCredit::None,
             interest_rounding_rule: DsiInterestRoundingRule::PerPayment,
             first_due_date: None,
             due_day: None,
@@ -1507,6 +1609,10 @@ pub struct ServicingBill {
     /// Only for the closing snapshot: this bill was written again when a refund or an advance reopened a paid-off loan (#291).
     #[serde(skip)]
     pub(super) reopened: Option<ReopenedBill>,
+    /// Only for the certificate: taken off this due bill at the end because less is owed than the open bills asked for.
+    /// On its due date the bill asked for `totalDueCents` plus this.
+    #[serde(skip)]
+    pub(crate) cut_cents: i64,
 }
 
 /// Internal snapshot metadata for a bill rewritten when a payoff was reopened (#291).
@@ -1955,17 +2061,29 @@ impl ServicingChange {
     }
 }
 
-/// The input with `opening.pendingChanges` moved into `changes` (#169).
+/// The input with `opening.pendingChanges` moved into `changes` (#169) and `opening.heldPayments` into `deposits` (#330).
+/// A loan without a rate of its own goes on with the rate of `opening` (#333).
 /// Deduplicates pending entries against caller-supplied `input.changes` IDs (caller wins),
 /// while preserving any duplicate IDs within `pendingChanges` or within `changes` for `validate_unique_ids`.
 pub(crate) fn with_pending_changes(input: &ServicingLoanInput) -> std::borrow::Cow<'_, ServicingLoanInput> {
+    let rate_from_opening = |op: &ServicingOpeningState| {
+        crate::calendar::is_rate_not_given(&input.annual_rate_bps)
+            && input.annual_rate_pct.is_none()
+            && (op.current_annual_rate_pct.is_some() || op.permanent_annual_rate_pct.is_some())
+    };
     let Some(op) = input.opening.as_ref().filter(|op| {
         !op.pending_changes.is_empty()
+            || !op.held_payments.is_empty()
+            || rate_from_opening(op)
             || op.payment_frequency.is_some_and(|pf| pf != input.payment_frequency)
     }) else {
         return std::borrow::Cow::Borrowed(input);
     };
     let mut merged = input.clone();
+    if rate_from_opening(op) {
+        merged.annual_rate_bps = 0;
+        merged.annual_rate_pct = op.permanent_annual_rate_pct.or(op.current_annual_rate_pct);
+    }
     if let Some(pf) = op.payment_frequency {
         merged.payment_frequency = pf;
     }
@@ -2009,6 +2127,10 @@ pub(crate) fn with_pending_changes(input: &ServicingLoanInput) -> std::borrow::C
                 });
         }
     }
+    // A payment that is still held was booked nowhere yet, so it is a payment of this run too.
+    let held = merged.opening.as_mut().map(|op| std::mem::take(&mut op.held_payments)).unwrap_or_default();
+    let held = held.into_iter().filter(|h| !input.deposits.iter().any(|d| d.id == h.id));
+    merged.deposits.splice(0..0, held);
     std::borrow::Cow::Owned(merged)
 }
 
