@@ -980,6 +980,7 @@ pub(super) fn build_closing_handoff(
         accrued_since_due_date_cents: closing_accrued_stub,
         interest_charged_through: closing_charged_through,
         paid_ahead_cents: closing_paid_ahead,
+        unallocated_overpayment_cents: (*state.total_overpayment_cents).max(0),
         unpaid_fees_cents: cls.unpaid_fees_now,
         unpaid_bills: closing_unpaid_bills,
         next_due_date: closing_next_due,
@@ -1068,10 +1069,17 @@ pub(super) fn build_closing_handoff(
             && mob_suspended_split.is_none()
         {
             mob.mob_closing_split_deltas.clone()
-        } else if ctx.input.billing_model == BillingModel::DailySimpleInterest {
+        } else if ctx.input.billing_model == BillingModel::DailySimpleInterest
+            || (ctx.input.billing_model == BillingModel::Amortized
+                && amort.amort_post_near_payoff_final.is_none())
+        {
             if let Some(ps) = closing_current_period_start.as_deref().and_then(Ymd::parse) {
-                let mut agg: Vec<(Ymd, i64)> = ctx
-                    .principal_moves
+                let src = if ctx.input.billing_model == BillingModel::Amortized {
+                    ctx.amort_paid_ahead
+                } else {
+                    ctx.principal_moves
+                };
+                let mut agg: Vec<(Ymd, i64)> = src
                     .iter()
                     .copied()
                     .filter(|&(d, a)| a != 0 && d > ps && d <= ctx.snapshot)
@@ -1380,9 +1388,82 @@ pub(super) fn build_closing_handoff(
             }
         };
         let has_pending_term = pending.iter().any(|c| matches!(c, ServicingChange::Term { .. }));
-        snap.pending_changes = pending
-            .into_iter()
-            .map(|c| match c {
+        let mut emitted_pending: Vec<ServicingChange> = Vec::with_capacity(pending.len() + 1);
+        for c in pending {
+            match c {
+                ServicingChange::Term {
+                    id,
+                    effective_date,
+                    entered_date,
+                    add_payments,
+                    payment: TermChangePaymentRule::Recalculate,
+                    first_due_date: Some(first),
+                } if after_snapshot(first) => {
+                    // #348: A TERM(RECALCULATE) with a future `firstDueDate` already locked its
+                    // payment on `effective_date`; preserve it as KEEP + locked PAYMENT so extra
+                    // principal paid before `closingSnapshot.asOf` does not re-solve the installment.
+                    let is_regular_term_bill = |idx: usize, b: &ServicingBill| {
+                        b.due_date.as_str() >= first.as_str()
+                            && !ctx.is_io_bill.get(idx).copied().unwrap_or(false)
+                            && !ctx.skipped_set.contains(&b.bill_no)
+                            && b.total_due_cents > 0
+                    };
+                    let prev_nb_of = |idx: usize| {
+                        idx.checked_sub(1)
+                            .and_then(|p| ctx.next_bill_carried_after.get(p).copied())
+                            .unwrap_or(0)
+                    };
+                    let last_idx = state.bills.len().saturating_sub(1);
+                    let locked_pmt = state
+                        .bills
+                        .iter()
+                        .enumerate()
+                        .find(|&(idx, b)| {
+                            is_regular_term_bill(idx, b)
+                                && b.total_paid_cents == 0
+                                && prev_nb_of(idx) == 0
+                                && idx < last_idx
+                        })
+                        .or_else(|| {
+                            state.bills.iter().enumerate().find(|&(idx, b)| {
+                                is_regular_term_bill(idx, b)
+                                    && b.total_paid_cents == 0
+                                    && prev_nb_of(idx) == 0
+                            })
+                        })
+                        .or_else(|| {
+                            state
+                                .bills
+                                .iter()
+                                .enumerate()
+                                .find(|&(idx, b)| is_regular_term_bill(idx, b))
+                        })
+                        .map(|(idx, b)| {
+                            (b.scheduled_interest_cents - prev_nb_of(idx))
+                                .max(0)
+                                .saturating_add(b.scheduled_principal_cents)
+                        })
+                        .filter(|&v| v > 0)
+                        .unwrap_or(ctx.active_regular_pmt);
+                    emitted_pending.push(ServicingChange::Term {
+                        id: id.clone(),
+                        effective_date: effective_date.clone(),
+                        entered_date: entered_date.clone(),
+                        add_payments: *add_payments,
+                        payment: TermChangePaymentRule::Keep,
+                        first_due_date: Some(first.clone()),
+                    });
+                    if locked_pmt > 0 {
+                        emitted_pending.push(ServicingChange::Payment {
+                            id: format!("{}:locked_payment", id),
+                            effective_date: effective_date.clone(),
+                            entered_date: None,
+                            payment_cents: locked_pmt,
+                            first_due_date: first.clone(),
+                            last_due_date: None,
+                        });
+                    }
+                }
                 ServicingChange::Rate {
                     id,
                     effective_date,
@@ -1390,14 +1471,16 @@ pub(super) fn build_closing_handoff(
                     first_due_date: Some(first),
                     until: None,
                     ..
-                } if !has_pending_term && ctx.active_regular_pmt > 0 => ServicingChange::Payment {
-                    id: id.clone(),
-                    effective_date: effective_date.clone(),
-                    entered_date: None,
-                    payment_cents: ctx.active_regular_pmt,
-                    first_due_date: first.clone(),
-                    last_due_date: None,
-                },
+                } if !has_pending_term && ctx.active_regular_pmt > 0 => {
+                    emitted_pending.push(ServicingChange::Payment {
+                        id: id.clone(),
+                        effective_date: effective_date.clone(),
+                        entered_date: None,
+                        payment_cents: ctx.active_regular_pmt,
+                        first_due_date: first.clone(),
+                        last_due_date: None,
+                    });
+                }
                 ServicingChange::Rate {
                     effective_date,
                     until: Some(_),
@@ -1433,11 +1516,12 @@ pub(super) fn build_closing_handoff(
                     if let ServicingChange::Rate { payment, .. } = &mut rewritten {
                         *payment = RateChangePaymentRule::Recalculate;
                     }
-                    rewritten
+                    emitted_pending.push(rewritten);
                 }
-                other => other.clone(),
-            })
-            .collect();
+                other => emitted_pending.push(other.clone()),
+            }
+        }
+        snap.pending_changes = emitted_pending;
         snap
     };
 

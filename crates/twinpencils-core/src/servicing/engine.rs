@@ -230,6 +230,7 @@ pub(super) fn evaluate_servicing_loan_inner(
             bal_mods: &setup.bal_mods,
             bal_mods_as_of_snapshot: &setup.bal_mods_as_of_snapshot,
             principal_moves: &sched.principal_moves,
+            amort_paid_ahead: &sched.amort_paid_ahead,
             amort_refund_moves: &sched.amort_refund_moves,
             dated_fees: &run.dated_fees,
             late_fee_credits: &sched.late_fee_credits,
@@ -244,6 +245,7 @@ pub(super) fn evaluate_servicing_loan_inner(
             total_capitalized_principal_cents: run.total_capitalized_principal_cents,
             total_set_aside_from_principal_cents: run.total_set_aside_from_principal_cents,
             total_forgiven_cents: run.total_forgiven_cents,
+            written_off_small_balance_cents: run.written_off_small_balance_cents,
             total_refunded_cents: run.total_refunded_cents,
             total_interest_adjustments_cents: setup.total_interest_adjustments_cents,
             settled_origination_fee_rebate_cents: run.settled_origination_fee_rebate_cents,
@@ -282,6 +284,7 @@ pub(super) fn evaluate_servicing_loan_inner(
             amort_fee_pushed_int_final: run.amort_fee_pushed_int_final,
             amort_io_overpaid_credit_final: run.amort_io_overpaid_credit_final,
             amort_opening_prin_reclass: run.amort_opening_prin_reclass,
+            amort_unmatched_refund_prin: run.amort_unmatched_refund_prin,
             amort_prin_timeline_final: run.amort_prin_timeline_final,
             amort_post_near_payoff_final: run.amort_post_near_payoff_final,
             prin_asked_on_last_due: sched
@@ -533,13 +536,12 @@ fn resolve_small_balance_writeoff(
     }
     let candidates = small_balance_candidate_dates(input, last_due, snapshot);
     let (probe_base, modified_deposits) = build_small_balance_probe_base(input, snapshot);
-    let mut trigger: Option<(Ymd, i64)> = None;
+    let mut trigger: Option<Ymd> = None;
     for w_day in candidates {
-        let owed_and_forg = if w_day == snapshot && !modified_deposits {
+        let (paid_in_full, owed) = if w_day == snapshot && !modified_deposits {
             (
                 report.highlights.is_paid_in_full,
                 report.summary.payoff_quote_cents,
-                report.summary.total_forgiven_cents,
             )
         } else {
             let mut probe = probe_base.clone();
@@ -548,16 +550,14 @@ fn resolve_small_balance_writeoff(
             (
                 r_w.highlights.is_paid_in_full,
                 r_w.summary.payoff_quote_cents,
-                r_w.summary.total_forgiven_cents,
             )
         };
-        let (paid_in_full, owed, forg_at_w) = owed_and_forg;
         if !paid_in_full && owed > 0 && owed <= input.small_balance_cents {
-            trigger = Some((w_day, forg_at_w));
+            trigger = Some(w_day);
             break;
         }
     }
-    let Some((w_day, forg_at_w)) = trigger else {
+    let Some(w_day) = trigger else {
         if let Some((through, out_slot)) = payoff_out {
             if out_slot.is_none() {
                 let mut no_wo = input.clone();
@@ -580,17 +580,9 @@ fn resolve_small_balance_writeoff(
         fees_cents: 0,
         forgive_remaining: true,
     });
-    let mut wo_report =
-        evaluate_servicing_loan_inner(&wo_input, skip_projection, payoff_out, None, None)?;
-    let w_delta = wo_report
-        .summary
-        .total_forgiven_cents
-        .saturating_sub(forg_at_w)
-        .max(0)
-        .min(wo_report.summary.total_forgiven_cents);
-    wo_report.summary.total_forgiven_cents -= w_delta;
-    wo_report.summary.written_off_small_balance_cents = w_delta;
-    Ok(wo_report)
+    // Each engine directly books `__tp_small_balance_writeoff__` into `writtenOffSmallBalanceCents`
+    // rather than `totalForgivenCents` so later explicit `FORGIVE` events stay separate (#352).
+    evaluate_servicing_loan_inner(&wo_input, skip_projection, payoff_out, None, None)
 }
 
 fn cancel_loan(setup: &LoanSetup<'_>, run: &mut RunState, cancel_d: Ymd) -> Result<(), String> {

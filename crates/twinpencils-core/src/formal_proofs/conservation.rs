@@ -244,14 +244,74 @@ pub(super) fn verify_forward_cash_refund_conservation(
         .map(|bm| bm.amount_cents)
         .fold(0i64, i64::saturating_add);
     let base_prin = input.opening.as_ref().map_or(input.principal_cents, |o| o.principal_cents);
-    let expected_prin = base_prin
-        .saturating_add(bal_mod_sum)
-        .saturating_sub(s.total_paid_principal_cents);
     let as_known_ymd = input
         .as_known_on_date
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .and_then(Ymd::parse);
+    let opening_overpay = input
+        .opening
+        .as_ref()
+        .map_or(0, |o| o.unallocated_overpayment_cents.max(0));
+    let mut adhoc_sum = 0i64;
+    let mut non_adhoc_paid_sum = 0i64;
+    for d in &input.deposits {
+        if !d.active
+            || as_known_ymd.is_some_and(|ak| {
+                d.entered_date
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .and_then(Ymd::parse)
+                    .is_some_and(|ed| ed > ak)
+            })
+        {
+            continue;
+        }
+        let Some(deff) = Ymd::parse(&d.effective_date) else {
+            continue;
+        };
+        if deff > snapshot {
+            continue;
+        }
+        let returned = d.returned_date.as_deref().is_some_and(|rs| {
+            as_known_ymd.is_none_or(|ak| {
+                d.return_entered_date
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .and_then(Ymd::parse)
+                    .is_none_or(|ed| ed <= ak)
+            }) && Ymd::parse(rs).is_some_and(|rd| rd <= snapshot)
+        });
+        if returned {
+            continue;
+        }
+        if d.is_adhoc_refund {
+            adhoc_sum = adhoc_sum.saturating_add(d.amount_cents.max(0));
+        } else {
+            let own_rf: i64 = d
+                .refunds
+                .iter()
+                .filter(|r| {
+                    Ymd::parse(&r.effective_date).is_some_and(|re| re <= snapshot)
+                        && as_known_ymd.is_none_or(|ak| {
+                            r.entered_date
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty())
+                                .and_then(Ymd::parse)
+                                .is_none_or(|ed| ed <= ak)
+                        })
+                })
+                .map(|r| r.amount_cents.max(0))
+                .fold(0i64, i64::saturating_add);
+            non_adhoc_paid_sum =
+                non_adhoc_paid_sum.saturating_add((d.amount_cents - own_rf).max(0));
+        }
+    }
+    let unmatched_adhoc_prin = (adhoc_sum - non_adhoc_paid_sum - opening_overpay).max(0);
+    let expected_prin = base_prin
+        .saturating_add(bal_mod_sum)
+        .saturating_add(unmatched_adhoc_prin)
+        .saturating_sub(s.total_paid_principal_cents);
     let neg_int_adj_cap: i64 = if input.interest_adjustment_credit_to_principal {
         input
             .interest_adjustments

@@ -376,6 +376,7 @@ pub(super) struct RunState {
     pub(super) total_refunded_cents: i64,
     pub(super) total_overpayment_cents: i64,
     pub(super) total_forgiven_cents: i64,
+    pub(super) written_off_small_balance_cents: i64,
     pub(super) held_early_payments_cents: i64,
     pub(super) unused_interest_credit_cents: i64,
     pub(super) settled_origination_fee_rebate_cents: i64,
@@ -425,6 +426,7 @@ pub(super) struct RunState {
     pub(super) amort_fee_pushed_int_final: i64,
     pub(super) amort_io_overpaid_credit_final: i64,
     pub(super) amort_opening_prin_reclass: i64,
+    pub(super) amort_unmatched_refund_prin: i64,
     pub(super) amort_prin_timeline_final: Vec<(Ymd, i64)>,
     pub(super) amort_post_near_payoff_final: Option<(Ymd, i64, i64)>,
     pub(super) post_maturity_interest_cents: i64,
@@ -733,6 +735,7 @@ pub(super) fn prepare_loan<'a>(
             || !(-MAX_MONETARY_CENTS..=MAX_MONETARY_CENTS).contains(&op.unpaid_interest_cents)
             || !(0..=MAX_MONETARY_CENTS).contains(&op.accrued_since_due_date_cents)
             || !(0..=MAX_MONETARY_CENTS).contains(&op.paid_ahead_cents)
+            || !(0..=MAX_MONETARY_CENTS).contains(&op.unallocated_overpayment_cents)
             || !(0..=MAX_MONETARY_CENTS).contains(&op.unpaid_fees_cents)
             || !(0..=MAX_MONETARY_CENTS).contains(&op.set_aside_cents)
             || !(0..=MAX_MONETARY_CENTS).contains(&op.next_bill_deferred_interest_cents)
@@ -4335,7 +4338,28 @@ pub(super) fn prepare_loan<'a>(
         principal_moves: init_principal_moves,
         amort_refund_moves: Vec::new(),
         amort_int_credit_spilled_dates: HashSet::new(),
-        amort_paid_ahead: Vec::new(),
+        amort_paid_ahead: if input.billing_model == BillingModel::Amortized {
+            opening_parsed
+                .as_ref()
+                .map(|po| {
+                    let ps = po
+                        .current_period_start
+                        .or(opening_charged_through)
+                        .unwrap_or(schedule_start);
+                    po.op
+                        .current_period_split_deltas
+                        .iter()
+                        .filter_map(|sd| {
+                            let d = Ymd::parse(&sd.date)?;
+                            (d > ps && d <= po.as_of && sd.delta_cents != 0)
+                                .then_some((d, sd.delta_cents))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        },
         io_taken_off: HashMap::new(),
         io_closed: HashSet::new(),
         io_end: onboarding_unpaid_count + active_io_periods as usize,
@@ -4529,8 +4553,11 @@ pub(super) fn prepare_loan<'a>(
     sched_init.opening_prepaid_periods = opening_prepaid_periods;
 
     let mut total_refunded_cents = 0i64;
-    let mut total_overpayment_cents = 0i64;
+    let mut total_overpayment_cents = opening_parsed
+        .as_ref()
+        .map_or(0, |po| po.op.unallocated_overpayment_cents);
     let mut total_forgiven_cents = 0i64;
+    let mut written_off_small_balance_cents = 0i64;
     let mut held_early_payments_cents = 0i64;
     let mut unused_interest_credit_cents = 0i64;
     let mut deposit_traces: Vec<DepositAllocationTrace> = Vec::with_capacity(indexed_deposits.len());
@@ -4598,6 +4625,7 @@ pub(super) fn prepare_loan<'a>(
     let mut amort_fee_pushed_int_final: i64 = 0;
     let mut amort_io_overpaid_credit_final: i64 = 0;
     let mut amort_opening_prin_reclass: i64 = 0;
+    let mut amort_unmatched_refund_prin: i64 = 0;
     let mut amort_prin_timeline_final: Vec<(Ymd, i64)> = Vec::new();
     let mut amort_post_near_payoff_final: Option<(Ymd, i64, i64)> = None;
 
@@ -4695,6 +4723,7 @@ pub(super) fn prepare_loan<'a>(
         total_refunded_cents,
         total_overpayment_cents,
         total_forgiven_cents,
+        written_off_small_balance_cents,
         held_early_payments_cents,
         unused_interest_credit_cents,
         settled_origination_fee_rebate_cents,
@@ -4744,6 +4773,7 @@ pub(super) fn prepare_loan<'a>(
         amort_fee_pushed_int_final,
         amort_io_overpaid_credit_final,
         amort_opening_prin_reclass,
+        amort_unmatched_refund_prin,
         amort_prin_timeline_final,
         amort_post_near_payoff_final,
         post_maturity_interest_cents: 0,

@@ -65,6 +65,7 @@ pub(super) struct AmortClosingState {
     pub(super) amort_fee_pushed_int_final: i64,
     pub(super) amort_io_overpaid_credit_final: i64,
     pub(super) amort_opening_prin_reclass: i64,
+    pub(super) amort_unmatched_refund_prin: i64,
     pub(super) amort_prin_timeline_final: Vec<(Ymd, i64)>,
     pub(super) amort_post_near_payoff_final: Option<AmortPostNearPayoff>,
     /// Principal the bills ask above the schedule since the last due date (#277).
@@ -128,6 +129,7 @@ pub(super) struct PostLoopContext<'a> {
     pub(super) bal_mods: &'a [(Ymd, i64)],
     pub(super) bal_mods_as_of_snapshot: &'a [(Ymd, i64)],
     pub(super) principal_moves: &'a [(Ymd, i64)],
+    pub(super) amort_paid_ahead: &'a [(Ymd, i64)],
     pub(super) amort_refund_moves: &'a [(Ymd, i64)],
     pub(super) dated_fees: &'a [super::helpers::DatedFeeState],
     pub(super) late_fee_credits: &'a [LateFeeCreditTuple],
@@ -142,6 +144,7 @@ pub(super) struct PostLoopContext<'a> {
     pub(super) total_capitalized_principal_cents: i64,
     pub(super) total_set_aside_from_principal_cents: i64,
     pub(super) total_forgiven_cents: i64,
+    pub(super) written_off_small_balance_cents: i64,
     pub(super) total_refunded_cents: i64,
     pub(super) total_interest_adjustments_cents: i64,
     pub(super) settled_origination_fee_rebate_cents: i64,

@@ -1103,6 +1103,9 @@ pub struct ServicingOpeningState {
     /// Optional cash already paid ahead toward `nextDueDate` when partially paid before handoff (#52).
     #[serde(default)]
     pub paid_ahead_cents: i64,
+    /// Unallocated borrower overpayment credit held on the account as of `asOf` (#350).
+    #[serde(default)]
+    pub unallocated_overpayment_cents: i64,
     #[serde(default)]
     pub unpaid_fees_cents: i64,
     #[serde(default)]

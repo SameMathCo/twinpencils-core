@@ -106,6 +106,7 @@ const inOneRun = (billingModel) => evaluateServicingLoan({ ...loan, billingModel
 | `nextDueDate` | The due date of the next bill. | Always, except after the last bill. | Required while `paymentsLeft` is above 0 |
 | `paymentsLeft` | The number of bills after `asOf`, without the unpaid ones. | Always | Required |
 | `paidAheadCents` | Money that is already on the next bill. | The borrower has paid part of it. | 0 |
+| `unallocatedOverpaymentCents` | Overpayment credit held on the account as of `asOf` (e.g. after paying more than the payoff quote). Always carried in `closingSnapshot` across all 3 billing models (#350). | There is held overpayment credit. | 0 |
 | `unpaidFeesCents` | Fees that are owed. | There are any. | 0 |
 | `setAsideCents` | Principal that waits without interest until the last bill (`SET_ASIDE`, page 9). | There is any. | 0 |
 | `scheduledPrincipalCents` | The balance the loan would have if each bill had been paid on time and nothing else. | `AMORTIZED`, when extra principal or a later bill was paid. | `principalCents` without the principal in `unpaidBills` |

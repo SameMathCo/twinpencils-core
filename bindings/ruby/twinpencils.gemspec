@@ -2,7 +2,7 @@
 
 Gem::Specification.new do |spec|
   spec.name          = "twinpencils-core"
-  spec.version       = "0.28.0"
+  spec.version       = "0.29.0"
   spec.authors       = ["SameMathCo / TwinPencils Core Contributors"]
   spec.summary       = "Zero-dependency Ruby Fiddle bindings for TwinPencils Core (in-repo, unpublished)."
   spec.description   = "Calls libtwinpencils_ffi via stdlib Fiddle pointer-ABI dispatch (twinpencils_call_json)."

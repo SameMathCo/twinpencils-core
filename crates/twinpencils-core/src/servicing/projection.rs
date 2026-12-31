@@ -7,7 +7,7 @@ use crate::calendar::{calculate_payoff_quote, days_between_convention, DayCountC
 use crate::date::{days_in_month, days_in_year, Ymd};
 use crate::dsi::{accrue_across_rates_and_anchors, accrue_across_rates_and_anchors_with_carry, accrue_within_billing_period, AccrualStretchLine, DsiInterestRoundingRule, WithinBillingPeriodAccrual};
 use crate::rounding::{round_rational, RoundingMode};
-use crate::{checked_add_i64, i128_to_i64_checked};
+use crate::{checked_add_i64, checked_sub_i64, i128_to_i64_checked};
 
 pub(super) fn classify_bills_and_payoff(
     ctx: &PostLoopContext<'_>,
@@ -495,9 +495,13 @@ pub(super) fn classify_bills_and_payoff(
         )?;
         (np_prin, eff_int, payoff_total, pd, 0i64, np_prin, 0i64, np_prin)
     } else {
-        let amort_effective_paid_prin = checked_add_i64(
-            total_paid_principal,
-            amort.amort_opening_prin_reclass,
+        let amort_effective_paid_prin = checked_sub_i64(
+            checked_add_i64(
+                total_paid_principal,
+                amort.amort_opening_prin_reclass,
+                "amortEffectivePaidPrin",
+            )?,
+            amort.amort_unmatched_refund_prin,
             "amortEffectivePaidPrin",
         )?;
         if let Some((range_through, out_slot)) = payoff_out.as_mut() {
@@ -666,11 +670,11 @@ pub(super) fn classify_bills_and_payoff(
         reb
     };
 
-    // Issue #36 (item 4) & #338: chronological small-balance write-off is resolved in `engine.rs`
-    // via `resolve_small_balance_writeoff` so later positive receipts never reopen a written-off loan.
-    let written_off_small_balance_cents = 0i64;
+    // Issue #36 (item 4), #338 & #352: chronological small-balance write-off is resolved in `engine.rs`
+    // via `resolve_small_balance_writeoff`; keep its amount even if a later cash refund reopens the loan.
+    let written_off_small_balance_cents = ctx.written_off_small_balance_cents;
 
-    let is_paid_in_full = if ctx.cancel_date_as_of.is_some() || amort.amort_paid_off || written_off_small_balance_cents > 0 {
+    let is_paid_in_full = if ctx.cancel_date_as_of.is_some() || amort.amort_paid_off {
         true
     } else if matches!(
         ctx.input.billing_model,
@@ -1577,8 +1581,11 @@ pub(super) fn build_forecast_and_summary(
                 if !proj_fees_first && !proj_fees_before_prin && rem > 0 && proj_has_fees {
                     let pf2 = rem.min(*p_dated_fees);
                     *p_dated_fees -= pf2;
+                    rem -= pf2;
                 }
+                rem
             };
+            let mut proj_spill_cash = 0i64;
             if due_paid && amort_sched_mode {
                 let due_open: Vec<(i64, i64, i64, i64)> = state.bills
                     .iter()
@@ -1661,7 +1668,22 @@ pub(super) fn build_forecast_and_summary(
                     let gross_owed = proj_prin + proj_set_aside + all_fees_now + raw_int_all;
                     let amort_payoff_pre = (gross_owed - excess_prepaid).max(0);
                     let applied_cr = excess_cr.min((amort_payoff_pre - all_fees_now).max(0));
-                    let amort_payoff_now = (amort_payoff_pre - applied_cr).max(0);
+                    let amort_payoff_pre_reb = (amort_payoff_pre - applied_cr).max(0);
+                    let reb_at_snap = if amort_payoff_pre_reb > 0
+                        && ctx.input.origination_fee_rebate_method != OriginationFeeRebateMethod::None
+                        && ctx.input.origination_fee_cents > 0
+                    {
+                        calc_origination_fee_rebate(
+                            ctx.input,
+                            ctx.start,
+                            ctx.bill_dates.iter().map(|&(_, d)| d),
+                            ctx.snapshot,
+                        )?
+                        .min(amort_payoff_pre_reb)
+                    } else {
+                        0
+                    };
+                    let amort_payoff_now = (amort_payoff_pre_reb - reb_at_snap).max(0);
                     let eff_rem_prin_now = (proj_prin - excess_prepaid).max(0);
                     let np_need_now = checked_add_i64(eff_rem_prin_now, proj_set_aside, "projDuePaidNpNeed")?;
                     let pays_all_snap = proj_has_prin
@@ -1717,7 +1739,7 @@ pub(super) fn build_forecast_and_summary(
                         proj_amort_near_payoff = true;
                         proj_cursor = ctx.snapshot;
                     } else {
-                        amort_apply_regular(
+                        let rem_left = amort_apply_regular(
                             amt,
                             b_f_rem,
                             b_i_rem,
@@ -1733,6 +1755,9 @@ pub(super) fn build_forecast_and_summary(
                             &mut proj_set_aside,
                             false,
                         );
+                        if !ctx.input.convert_excess_to_principal && rem_left > 0 {
+                            proj_spill_cash = checked_add_i64(proj_spill_cash, rem_left, "projSpillCash")?;
+                        }
                     }
                 }
             } else if due_paid {
@@ -2193,6 +2218,87 @@ pub(super) fn build_forecast_and_summary(
                     }
                 }
                 if is_amort && !proj_amort_near_payoff {
+                    // #357: Recompute non-skipped IO period interest when `due_paid` changed `proj_prin`
+                    // relative to `cls.remaining_principal`: full period if `p_start >= snapshot`,
+                    // or split at `snapshot` if the period straddles `snapshot` (`p_start < snapshot < due_d`).
+                    let p_start = Ymd::parse(&state.bills[bill_idx].period_start).unwrap_or(proj_cursor);
+                    let eff_sched_rem_i = if skip.is_none()
+                        && ctx.is_io_bill.get(bill_idx).copied().unwrap_or(false)
+                        && proj_prin != cls.remaining_principal
+                        && due_d > ctx.snapshot
+                    {
+                        let recomputed = if p_start >= ctx.snapshot {
+                            if due_d > p_start && proj_prin > 0 {
+                                accrue_across_rates_and_anchors(
+                                    proj_prin,
+                                    p_start,
+                                    due_d,
+                                    ctx.effective_base_rate_m,
+                                    ctx.rate_overrides_m,
+                                    ctx.input.convention,
+                                    ctx.input.rounding_mode,
+                                    Some(anc),
+                                    ctx.anchor_schedule,
+                                    pf_ppy,
+                                    None,
+                                    None,
+                                )?
+                                .0
+                            } else {
+                                0
+                            }
+                        } else {
+                            let pre_prin = state.bills[bill_idx].opening_balance_cents.max(0);
+                            let pre_i = if pre_prin > 0 && ctx.snapshot > p_start {
+                                accrue_across_rates_and_anchors(
+                                    pre_prin,
+                                    p_start,
+                                    ctx.snapshot,
+                                    ctx.effective_base_rate_m,
+                                    ctx.rate_overrides_m,
+                                    ctx.input.convention,
+                                    ctx.input.rounding_mode,
+                                    Some(anc),
+                                    ctx.anchor_schedule,
+                                    pf_ppy,
+                                    None,
+                                    None,
+                                )?
+                                .0
+                            } else {
+                                0
+                            };
+                            let post_i = if proj_prin > 0 {
+                                accrue_across_rates_and_anchors(
+                                    proj_prin,
+                                    ctx.snapshot,
+                                    due_d,
+                                    ctx.effective_base_rate_m,
+                                    ctx.rate_overrides_m,
+                                    ctx.input.convention,
+                                    ctx.input.rounding_mode,
+                                    Some(anc),
+                                    ctx.anchor_schedule,
+                                    pf_ppy,
+                                    None,
+                                    None,
+                                )?
+                                .0
+                            } else {
+                                0
+                            };
+                            checked_add_i64(pre_i, post_i, "projStraddleIoInt")?
+                        };
+                        let net = (recomputed - state.bills[bill_idx].paid_interest_cents).max(0);
+                        if proj_prin < cls.remaining_principal {
+                            net.min(sched_rem_i)
+                        } else {
+                            net
+                        }
+                    } else {
+                        sched_rem_i
+                    };
+                    let period_int = eff_sched_rem_i;
                     let def_at = ctx.deferred_carried_after.get(bill_idx).copied().unwrap_or(0)
                         + ctx.next_bill_carried_after.get(bill_idx).copied().unwrap_or(0)
                         + ctx.at_end_carried_after.get(bill_idx).copied().unwrap_or(0);
@@ -2233,7 +2339,23 @@ pub(super) fn build_forecast_and_summary(
                     let gross_needed = proj_prin + proj_set_aside + all_fees + raw_int_all;
                     let total_needed_pre = (gross_needed - excess_prepaid).max(0);
                     let applied_cr = excess_cr.min((total_needed_pre - all_fees).max(0));
-                    let total_needed = (total_needed_pre - applied_cr).max(0);
+                    let total_needed_after_spill =
+                        ((total_needed_pre - applied_cr).max(0) - proj_spill_cash).max(0);
+                    let reb_at_due = if total_needed_after_spill > 0
+                        && ctx.input.origination_fee_rebate_method != OriginationFeeRebateMethod::None
+                        && ctx.input.origination_fee_cents > 0
+                    {
+                        calc_origination_fee_rebate(
+                            ctx.input,
+                            ctx.start,
+                            ctx.bill_dates.iter().map(|&(_, d)| d),
+                            due_d,
+                        )?
+                        .min(total_needed_after_spill)
+                    } else {
+                        0
+                    };
+                    let total_needed = (total_needed_after_spill - reb_at_due).max(0);
                     let eff_rem_prin = (proj_prin - excess_prepaid).max(0);
                     // Pay each future open bill's exact listed `remaining_due_cents` (`pmt_c`): nothing on a bill already paid (#81, #108, #119).
                     let eff_pmt_c = pmt_c;
@@ -2246,7 +2368,8 @@ pub(super) fn build_forecast_and_summary(
                         proj_final_fees = all_fees;
                         break;
                     } else if eff_rem_prin > 0 && eff_pmt_c >= np_need && sched_rem_p >= np_need {
-                        let mut rem = eff_pmt_c;
+                        let mut rem = eff_pmt_c + proj_spill_cash;
+                        proj_spill_cash = 0;
                         let mut fees_left = all_fees;
                         let mut int_left = (raw_int_all - excess_prepaid).max(0);
                         // `AT_END` interest comes after principal and set-aside and bears no interest (#128).
@@ -2275,10 +2398,10 @@ pub(super) fn build_forecast_and_summary(
                         proj_final = Some(eff_pmt_c);
                         proj_cursor = due_d;
                     } else {
-                        amort_apply_regular(
-                            eff_pmt_c,
+                        let rem_left = amort_apply_regular(
+                            eff_pmt_c + proj_spill_cash,
                             sched_rem_f,
-                            sched_rem_i,
+                            eff_sched_rem_i,
                             sched_rem_p,
                             &mut proj_dated_fees,
                             &mut proj_open_bill_fees,
@@ -2291,6 +2414,11 @@ pub(super) fn build_forecast_and_summary(
                             &mut proj_set_aside,
                             true,
                         );
+                        proj_spill_cash = if ctx.input.convert_excess_to_principal {
+                            0
+                        } else {
+                            rem_left
+                        };
                         proj_final = Some(eff_pmt_c);
                         proj_cursor = due_d;
                     }
@@ -2301,11 +2429,26 @@ pub(super) fn build_forecast_and_summary(
                 let fees_needed = (proj_fees - fees_not_due).max(0);
                 let net_int_with_end = checked_add_i64(proj_int, proj_end, "projNeed")?;
                 let excess_cr = (-net_int_with_end).max(0).min(total_prin_need);
-                let total_needed = checked_add_i64(
+                let total_needed_pre_reb = checked_add_i64(
                     checked_add_i64(total_prin_need - excess_cr, net_int_with_end.max(0), "projNeed")?,
                     fees_needed,
                     "projNeed",
                 )?;
+                let reb_at_due = if total_needed_pre_reb > 0
+                    && ctx.input.origination_fee_rebate_method != OriginationFeeRebateMethod::None
+                    && ctx.input.origination_fee_cents > 0
+                {
+                    calc_origination_fee_rebate(
+                        ctx.input,
+                        ctx.start,
+                        ctx.bill_dates.iter().map(|&(_, d)| d),
+                        due_d,
+                    )?
+                    .min(total_needed_pre_reb)
+                } else {
+                    0
+                };
+                let total_needed = (total_needed_pre_reb - reb_at_due).max(0);
                 // Pay each future open bill's exact listed `remaining_due_cents` (`pmt_c`): nothing on a bill already paid (#81, #108, #119).
                 let eff_pmt_c = pmt_c;
                 if eff_pmt_c > 0 || (i == last_sched_idx && total_needed > 0) {
@@ -3184,7 +3327,23 @@ pub(super) fn build_forecast_and_summary(
                             } else {
                                 0
                             };
-                            let wake_tot = checked_add_i64(eff_shortfall, extra_i, "reopenWakeTotal")?;
+                            let wake_tot = if cls.origination_fee_rebate_cents > 0 {
+                                let pre_reb = checked_add_i64(
+                                    checked_add_i64(eff_shortfall, cls.origination_fee_rebate_cents, "reopenWakePreReb")?,
+                                    extra_i,
+                                    "reopenWakePreReb",
+                                )?;
+                                let reb_due = calc_origination_fee_rebate(
+                                    ctx.input,
+                                    ctx.start,
+                                    ctx.bill_dates.iter().map(|&(_, d)| d),
+                                    due_y,
+                                )?
+                                .min(pre_reb);
+                                (pre_reb - reb_due).max(0)
+                            } else {
+                                checked_add_i64(eff_shortfall, extra_i, "reopenWakeTotal")?
+                            };
                             // #243: On non-reopened early-ending schedules, earlier bills already
                             // scheduled all of the loan principal, so bill the leftover as interest
                             // (matching `#15 Case 1` at maturity).

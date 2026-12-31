@@ -411,7 +411,10 @@ pub(super) fn evaluate_contract_late_fees(
             input.changes.iter().any(|c| later(c.effective_date(), c.entered_date()))
                 || input.balance_modifications.iter().any(|m| later(&m.effective_date, &m.entered_date))
                 || input.interest_adjustments.iter().any(|a| later(&a.effective_date, &a.entered_date))
-                || input.deposits.iter().any(|d| d.refunds.iter().any(|r| later(&r.effective_date, &r.entered_date)))
+                || input.deposits.iter().any(|d| {
+                    (d.active && later(&d.effective_date, &d.entered_date))
+                        || d.refunds.iter().any(|r| later(&r.effective_date, &r.entered_date))
+                })
         };
         // What a bill asked for on its own due date. The last bill takes in all later interest, and is $0.00 again after a payoff (#286);
         // any other bill can ask for less after a change, or after a payment that leaves less owed than the bill.
@@ -422,7 +425,7 @@ pub(super) fn evaluate_contract_late_fees(
             let taken_over = probe.opening.as_ref().and_then(|o| Ymd::parse(&o.as_of));
             let mut on_due = probe.clone();
             on_due.snapshot_date = taken_over.map_or(due, |t| due.max(t)).to_iso();
-            let rep = evaluate_servicing_loan_with_opts(&on_due, true)?;
+            let rep = evaluate_servicing_loan_with_opts(&on_due, false)?;
             let on_day = rep.bills.iter().find(|b| Ymd::parse(&b.due_date) == Some(due));
             Ok(on_day.map_or(now, |b| bill_pct_rule_base(b, probe.opening.as_ref())))
         };
@@ -432,7 +435,7 @@ pub(super) fn evaluate_contract_late_fees(
             let mut cutoff_items: Vec<LateFeeCutoffItem> = Vec::new();
             let mut not_due_checks: Vec<(usize, ServicingLateFeeCheck)> = Vec::new();
             for (bi, (b, &(_, due_ymd))) in bills.iter().zip(bill_dates.iter()).enumerate() {
-                if b.total_due_cents <= 0 && bi + 1 != bills.len() {
+                if b.total_due_cents <= 0 && bi + 1 != bills.len() && !changed_after(due_ymd) {
                     continue;
                 }
                 let mut last_grace = due_ymd.add_days(rule.grace_days as i64);
@@ -536,7 +539,8 @@ pub(super) fn evaluate_contract_late_fees(
                     if rule.anti_pyramiding {
                         probe = without_late_fees(&probe);
                     }
-                    let probe_rep = evaluate_servicing_loan_with_opts(&probe, true)?;
+                    // Run full projection so grace-date probe reflects shortened/zeroed bills (#347).
+                    let probe_rep = evaluate_servicing_loan_with_opts(&probe, false)?;
                     let rem_on_grace = probe_rep
                         .bills
                         .iter()
@@ -713,7 +717,8 @@ pub(super) fn evaluate_contract_late_fees(
                     probe = without_late_fees(&probe);
                 }
                 let unpaid_on_grace = |p: &ServicingLoanInput| -> Result<i64, String> {
-                    let rep = evaluate_servicing_loan_with_opts(p, true)?;
+                    // Run full projection so grace-date probe reflects shortened/zeroed bills (#347).
+                    let rep = evaluate_servicing_loan_with_opts(p, false)?;
                     // Match both dueDate and billNo first so two bills sharing a dueDate after MODIFY(KEEP) stay distinct (#313 Point 1).
                     let bill_idx_r = rep
                         .bills

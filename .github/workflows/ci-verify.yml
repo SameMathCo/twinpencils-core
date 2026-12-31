@@ -275,6 +275,7 @@ jobs:
           node scripts/ci/run-reports.mjs --package dist/unpacked/npm-core --reports conformance/standards
           SEED=20261224 N=3 TWINPENCILS_PKG="${PWD}/dist/unpacked/npm-core/index.mjs" node --test scripts/ci/laws-on-every-event.test.mjs
           SEED=20261229 N=25 TWINPENCILS_PKG="${PWD}/dist/unpacked/npm-core/index.mjs" node --test scripts/ci/fuzz-irregular-laws.test.mjs
+          TWINPENCILS_PKG="${PWD}/dist/unpacked/npm-core/index.mjs" node --test scripts/ci/audit-all-constructs.test.mjs
 
   # ---------------------------------------------------------------------------
   # G6: Node 20/22/24 Runtime Modes & Worker Threads

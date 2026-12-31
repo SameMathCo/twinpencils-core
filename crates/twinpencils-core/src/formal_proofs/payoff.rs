@@ -1227,22 +1227,27 @@ pub(super) fn verify_payoff_invariant(
                     Ok(v) => v,
                     Err(e) => return (false, e),
                 };
+                let opening_overpay = input
+                    .opening
+                    .as_ref()
+                    .map_or(0, |o| o.unallocated_overpayment_cents.max(0));
+                let expected_overpay = trace_overpayment.checked_add(opening_overpay);
                 if prin != s.remaining_principal_cents
                     || eff_unpaid_int != s.accrued_interest_to_snapshot_cents
                     || dsi_unused_credit_total != s.unused_interest_credit_cents
                     || expected_payoff != Some(s.payoff_quote_cents)
-                    || trace_overpayment != s.unallocated_overpayment_cents
+                    || expected_overpay != Some(s.unallocated_overpayment_cents)
                     || report.highlights.overpayment_cents != s.unallocated_overpayment_cents
                 {
                     return (
                         false,
                         format!(
-                            "DSI ledger mismatch: expected(prin={}, unpaidInt={}, credit={}, payoff={:?}, overpay={}) != summary(prin={}, unpaidInt={}, credit={}, payoff={}, overpay={}).",
+                            "DSI ledger mismatch: expected(prin={}, unpaidInt={}, credit={}, payoff={:?}, overpay={:?}) != summary(prin={}, unpaidInt={}, credit={}, payoff={}, overpay={}).",
                             prin,
                             eff_unpaid_int,
                             dsi_unused_credit_total,
                             expected_payoff,
-                            trace_overpayment,
+                            expected_overpay,
                             s.remaining_principal_cents,
                             s.accrued_interest_to_snapshot_cents,
                             s.unused_interest_credit_cents,
@@ -2317,14 +2322,15 @@ pub(super) fn verify_payoff_invariant(
                         }
                     }
                     mob_fees_paid_so_far = mob_fees_paid_so_far.saturating_add(t.allocated_fees_cents);
-                    if last_mob_applied_dep_id == Some(t.deposit_id.as_str()) && s.origination_fee_rebate_cents > 0 {
-                        let off_p = s.origination_fee_rebate_cents.min(prin);
-                        prin -= off_p;
-                        let r_left = s.origination_fee_rebate_cents - off_p;
-                        if r_left > 0 && unpaid_int > 0 {
-                            unpaid_int -= r_left.min(unpaid_int);
-                        }
-                    }
+                    // #353: Defer origination fee rebate deduction until AFTER computing stub_preview on full `prin`,
+                    // matching `engine_mob.rs` so the payoff check compares `net_cash >= need - mob_reb_eff`.
+                    let mut mob_reb_eff = if last_mob_applied_dep_id == Some(t.deposit_id.as_str())
+                        && s.origination_fee_rebate_cents > 0
+                    {
+                        s.origination_fee_rebate_cents
+                    } else {
+                        0
+                    };
 
                     let dep_ref = dep_meta.get(t.deposit_id.as_str()).copied();
                     let is_po = dep_ref.is_some_and(|d| d.apply_to.len() == 1 && d.apply_to[0] == "PRINCIPAL");
@@ -2365,7 +2371,9 @@ pub(super) fn verify_payoff_invariant(
                         } else {
                             prin
                         };
-                        let need = t.allocated_fees_cents + quote_int.max(0) + eff_prin;
+                        let need_pre_reb = t.allocated_fees_cents + quote_int.max(0) + eff_prin;
+                        let reb_for_need = mob_reb_eff.min(need_pre_reb.max(0));
+                        let need = (need_pre_reb - reb_for_need).max(0);
                         let pays = |part: &str| dep_order.iter().any(|b| b == part);
                         let pays_all = pays("PRINCIPAL")
                             && (pays("INTEREST") || quote_int <= 0)
@@ -2378,6 +2386,15 @@ pub(super) fn verify_payoff_invariant(
                         );
                         let mut settled_or_near = false;
                         if pays_all && net_cash >= need {
+                            if mob_reb_eff > 0 {
+                                let off_p = mob_reb_eff.min(prin);
+                                prin -= off_p;
+                                let r_left = mob_reb_eff - off_p;
+                                if r_left > 0 && unpaid_int > 0 {
+                                    unpaid_int -= r_left.min(unpaid_int);
+                                }
+                                mob_reb_eff = 0;
+                            }
                             if stub_preview > 0 {
                                 unpaid_int += stub_preview;
                             } else if stub_preview < 0 {
@@ -2745,6 +2762,14 @@ pub(super) fn verify_payoff_invariant(
                             break;
                         }
                     }
+                    if mob_reb_eff > 0 {
+                        let off_p = mob_reb_eff.min(prin);
+                        prin -= off_p;
+                        let r_left = mob_reb_eff - off_p;
+                        if r_left > 0 && unpaid_int > 0 {
+                            unpaid_int -= r_left.min(unpaid_int);
+                        }
+                    }
                     if prin == 0 && unpaid_int <= 0 && mob_at_end_int == 0 {
                         paid_early = true;
                     }
@@ -2883,22 +2908,27 @@ pub(super) fn verify_payoff_invariant(
                     Ok(v) => v,
                     Err(e) => return (false, e),
                 };
+                let opening_overpay = input
+                    .opening
+                    .as_ref()
+                    .map_or(0, |o| o.unallocated_overpayment_cents.max(0));
+                let expected_overpay = trace_overpayment.checked_add(opening_overpay);
                 if prin != s.remaining_principal_cents
                     || eff_unpaid_int != s.accrued_interest_to_snapshot_cents
                     || mob_unused_credit_total != s.unused_interest_credit_cents
                     || expected_payoff != Some(s.payoff_quote_cents)
-                    || trace_overpayment != s.unallocated_overpayment_cents
+                    || expected_overpay != Some(s.unallocated_overpayment_cents)
                     || report.highlights.overpayment_cents != s.unallocated_overpayment_cents
                 {
                     return (
                         false,
                         format!(
-                            "MONTHLY_ON_BALANCE ledger mismatch: expected(prin={}, unpaidInt={}, credit={}, payoff={:?}, overpay={}) != summary(prin={}, unpaidInt={}, credit={}, payoff={}, overpay={}).",
+                            "MONTHLY_ON_BALANCE ledger mismatch: expected(prin={}, unpaidInt={}, credit={}, payoff={:?}, overpay={:?}) != summary(prin={}, unpaidInt={}, credit={}, payoff={}, overpay={}).",
                             prin,
                             eff_unpaid_int,
                             mob_unused_credit_total,
                             expected_payoff,
-                            trace_overpayment,
+                            expected_overpay,
                             s.remaining_principal_cents,
                             s.accrued_interest_to_snapshot_cents,
                             s.unused_interest_credit_cents,
@@ -4010,7 +4040,13 @@ pub(super) fn verify_payoff_invariant(
                 Ok(v) => v,
                 Err(e) => return (false, e),
             };
-            let expected_overpayment = trace_overpayment.checked_add(expected_prepaid_overpayment);
+            let opening_overpay = input
+                .opening
+                .as_ref()
+                .map_or(0, |o| o.unallocated_overpayment_cents.max(0));
+            let expected_overpayment = trace_overpayment
+                .checked_add(expected_prepaid_overpayment)
+                .and_then(|v| v.checked_add(opening_overpay));
             if expected_prin != s.remaining_principal_cents || expected_unearned != s.unearned_interest_paid_cents {
                 return (
                     false,

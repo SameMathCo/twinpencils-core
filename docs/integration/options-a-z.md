@@ -1060,7 +1060,7 @@ Written by `node scripts/ci/test-doc-coverage.mjs --write` from the tables of th
 | `triggered` | [18-fee-ledger](./18-fee-ledger.md): in the result `RetroactiveInterestAudit` |
 | `type` | [09-changes](./09-changes.md): option of `ServicingChange/*`; [18-fee-ledger](./18-fee-ledger.md): option of `FeeLedgerEvent/payment`, option of `FeeLedgerEvent/fee_assess`, option of `FeeLedgerEvent/fee_waive`, option of `FeeLedgerEvent/fee_refund`, option of `FeeLedgerEvent/interest_adjust`, in the result `FeeLedgerStep` |
 | `unallocatedExcessCents` | [13-report](./13-report.md): in the result `DepositAllocationTrace` |
-| `unallocatedOverpaymentCents` | [13-report](./13-report.md): in the result `ServicingSummary` |
+| `unallocatedOverpaymentCents` | [12-hand-over](./12-hand-over.md): option of `ServicingOpeningState`; [13-report](./13-report.md): in the result `ServicingSummary` |
 | `undrawnBalanceMinorUnits` | [21-commercial](./21-commercial.md): in the result `CreditFacilityPeriodRow` |
 | `undrawnFeeBps` | [21-commercial](./21-commercial.md): option of `CreditFacilityInput` |
 | `undrawnFeeMinorUnits` | [21-commercial](./21-commercial.md): in the result `CreditFacilityPeriodRow` |

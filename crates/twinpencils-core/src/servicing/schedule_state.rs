@@ -2095,8 +2095,20 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
             || self.add_to_principal_events.iter().any(|e| e.eff == day)
             || self.forgive_events.iter().any(|e| e.0 == day && e.2 > 0)
             || self.amort_int_credit_spilled_dates.contains(&day);
+        let has_pre_handoff_extra_prin = !*did_recalc
+            && self.opening_parsed.as_ref().is_some_and(|po| {
+                po.op
+                    .scheduled_principal_cents
+                    .is_some_and(|sp| sp > po.op.principal_cents)
+            });
+        let has_pre_day_paid_ahead = !batch.only_if_reopened
+            && batch.first_due_override.is_none()
+            && (self.amort_paid_ahead.iter().any(|&(pd, _)| pd < day)
+                || has_pre_handoff_extra_prin);
         if self.rebuilt_on == Some(day)
-            || !(principal_moved || self.re_age_events.iter().any(|e| e.0 == day))
+            || !(principal_moved
+                || self.re_age_events.iter().any(|e| e.0 == day)
+                || has_pre_day_paid_ahead)
         {
             return Ok(false);
         }

@@ -2369,6 +2369,8 @@ export interface ServicingOpeningState {
   interestChargedThrough?: string;
   /** Cash already applied to bills from `nextDueDate` onward. With a pending `SKIP`, holds all money on bills from the skipped bill onward (#193). */
   paidAheadCents?: number;
+  /** Unallocated borrower overpayment credit held on the account as of `asOf` (#350). */
+  unallocatedOverpaymentCents?: number;
   /**
    * Fees that are owed.
    * Use it when: There are any.
