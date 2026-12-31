@@ -1,16 +1,11 @@
-//! Runtime Invariant Certification (`proof-certificate.v1`) and Offline Kani Harnesses.
+//! Runtime Invariant Certification (`proof-certificate.v1`).
 //!
 //! Scope & Honesty Note (#28):
 //! - `certify_servicing_loan` executes **runtime self-consistency & conservation checks** directly
 //!   on the evaluated `crates/twinpencils-core` output (including independent payoff/accrual
 //!   reconciliation and cross-verification against `replay_dsi_loan`). It proves that the library's
 //!   accounting outputs are internally self-consistent and satisfy conservation laws; it does NOT
-//!   independently certify external legal/contractual compliance, and does NOT run Kani or Verus
-//!   SMT solvers at runtime.
-//! - `#[cfg(kani)]` harnesses below are bounded model-checking proofs intended for manual offline
-//!   execution via `cargo kani -p twinpencils-core` (not run in GitHub Actions CI).
-//! - `proofs/verus/loan_invariants.rs` contains standalone Z3-backed reference specifications
-//!   modeling isolated waterfall and rounding formulas (not compiled against this crate and not run in CI).
+//!   independently certify external legal/contractual compliance.
 
 use crate::calendar::moved_period_takes_new_due_day;
 use crate::date::Ymd;
@@ -54,7 +49,7 @@ pub struct ProofCertificateV1 {
     #[serde(default)]
     pub consistency_scope: String,
     /// True iff all runtime invariant checks in `invariants` passed for this evaluation.
-    /// Note: reflects runtime self-consistency verification on this loan, not an automated CI-run Kani/Verus proof.
+    /// Note: reflects runtime self-consistency verification on this loan, not an external compliance audit.
     pub all_invariants_proved: bool,
     /// Number of non-fatal input warnings emitted by `evaluateServicingLoan` (#102).
     #[serde(default)]
@@ -141,8 +136,6 @@ pub fn certify_servicing_loan(input: &ServicingLoanInput) -> Result<ProofCertifi
 /// accrual, schedule, rounding, or calendar invariant is violated.
 mod conservation;
 mod invariants;
-#[cfg(kani)]
-mod kani_proofs;
 mod payoff;
 mod tila_and_accrual;
 

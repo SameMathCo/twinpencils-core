@@ -42,7 +42,6 @@ node scripts/release/release-all.mjs \
 | What is red | What it means | What to do |
 |---|---|---|
 | Nightly random suite | A loan of today's seed breaks a law | Open an issue with seed, family and case. Fix before releasing |
-| Nightly Kani | A proof found a counterexample, or ran out of time | Say which one, and for which harness |
 | Clippy on the pull request | Toolchain mismatch vs CI `1.100.1` | Fix all `1.100.1` lints locally / on the PR branch until green |
 | macOS or Windows job, "not acquired by Runner" | No runner free | `gh run rerun <ID> --failed` |
 | Release run, "No Trusted Publishing config found" on crates.io | Owner hasn't linked crates.io OIDC yet | `crates-auth` uses `continue-on-error: true` so npm OIDC `--provenance` still runs; crates publish locally via `release-all.mjs` |

@@ -680,14 +680,15 @@ pub(super) fn run_amort_engine(
                     } else {
                         0
                     };
-                    let ui = checked_add_i64(np_i, stub, "forgivenInterest")?.max(0);
+                    let ui = checked_add_i64(np_i, stub, "forgivenInterest")?;
                     let mut uf = 0i64;
                     for df in df_list.iter() {
                         if df.effective_date <= fd && df.waived_date.is_none_or(|w| fd < w) {
                             uf = checked_add_i64(uf, (df.amount_cents - df.paid_cents).max(0), "forgivenFees")?;
                         }
                     }
-                    (np_p, ui, checked_add_i64(checked_add_i64(np_p, ui, "tf")?, uf, "tf")?)
+                    // #369: What is given up is what was owed: an interest credit that is still open has already lowered it.
+                    (np_p, ui.max(0), checked_add_i64(checked_add_i64(np_p, ui, "tf")?.max(0), uf, "tf")?)
                 } else {
                     let q = compute_amortized_payoff_as_of(
                         &sched.waived_skip_intervals,
@@ -5368,6 +5369,14 @@ pub(super) fn run_amort_engine(
         } else {
             None
         };
+        // #371: Changes after the snapshot plan the bills to come again. The payoff of today counts on what was there before.
+        if live_recalc_idx < live_recalc_batches.len() {
+            sched.before_forecast = Some(BeforeForecast {
+                balances: bills.iter().map(|b| (b.opening_balance_cents, b.balance_mod_cents)).collect(),
+                principal_moves: sched.principal_moves.clone(),
+                amort_refund_moves: sched.amort_refund_moves.clone(),
+            });
+        }
         sched.apply_live_recalc_up_to(
             last_bill_date,
             false,

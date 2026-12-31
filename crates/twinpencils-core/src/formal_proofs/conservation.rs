@@ -174,7 +174,7 @@ pub(super) fn verify_modify_frequency_monotonicity(
     (true, String::new())
 }
 
-/// Pure schedule-level conservation certification (used by tests and Kani harnesses).
+/// Pure schedule-level conservation certification (used by tests).
 /// Fails closed (`false`) on invalid, negative, zero-term, or overflowing inputs.
 pub fn verify_fixed_schedule_conservation(
     start: Ymd,
@@ -216,7 +216,6 @@ pub fn verify_fixed_schedule_conservation(
     sum_prin == principal_cents && sched.schedule.last().map(|r| r.closing_cents) == Some(0)
 }
 
-// ==================== TIER 1: NATIVE RUST KANI FORMAL PROOF HARNESSES ====================
 /// Independent forward-cash-refund sanity verifier for DSI & MONTHLY_ON_BALANCE (#147).
 /// Verifies that forward-dated cash refunds (`mode == CASH_REFUND` / `isAdhocRefund == true`)
 /// never back-date interest before their effective date and that principal conservation holds.

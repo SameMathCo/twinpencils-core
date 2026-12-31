@@ -264,6 +264,8 @@ pub(super) struct LateFeeEvalArgs<'a> {
     pub(super) bill_gap_credits: &'a [BillGapCreditRecord],
     pub(super) amort_closing_deposits: &'a [String],
     pub(super) post_snapshot_dep_start: Option<usize>,
+    pub(super) new_payments: Vec<(Ymd, i64)>,
+    pub(super) payments_to_come: &'a [(Ymd, i64)],
 }
 
 /// The loan without any late fee, so an earlier late fee never makes a later one bigger (anti-pyramiding, #92, #293).
@@ -339,6 +341,8 @@ pub(super) fn evaluate_contract_late_fees(
         bill_gap_credits,
         amort_closing_deposits,
         post_snapshot_dep_start,
+        new_payments,
+        payments_to_come,
     } = args;
     // Issue #92: Contract-driven late-fee evaluation & optional auto-application
     if let Some(ref rule) = input.late_fee_rule {
@@ -522,7 +526,7 @@ pub(super) fn evaluate_contract_late_fees(
                 opening: input.opening.as_ref(),
                 auto_added_fees: Vec::new(),
             };
-            let _ = evaluate_servicing_loan_inner(&pass_in, true, None, Some(&mut hook), None)?;
+            let _ = evaluate_servicing_loan_inner(&pass_in, true, None, Some(&mut hook), None, &[])?;
             working.fees.extend(hook.auto_added_fees);
 
             let mut collected: Vec<(usize, ServicingLateFeeCheck)> = not_due_checks;
@@ -885,6 +889,7 @@ pub(super) fn evaluate_contract_late_fees(
                 None,
                 None,
                 post_snapshot_dep_start,
+                payments_to_come,
             )?;
             applied_rep.closing_snapshot.without_late_fees = closing_state_without_late_fees(rule, &working)?;
             if wants_report_section(input, ServicingReportSection::LateFees) {
@@ -899,7 +904,7 @@ pub(super) fn evaluate_contract_late_fees(
             sync_bill_payment_slices_to_totals(&mut bills, &mut deposit_traces, &nsc_final);
         } else {
             sync_bill_payment_slices_to_totals(&mut bills, &mut deposit_traces, &nsc_final);
-            split_bill_lines_like_payments(&mut bills, &mut deposit_traces);
+            split_bill_lines_like_payments(&mut bills, &mut deposit_traces, None);
         }
 
         let markdown_explanation = build_markdown_explanation(input, base_rate_m, &tila, &summary, &highlights);
@@ -925,6 +930,7 @@ pub(super) fn evaluate_contract_late_fees(
             modifications: if wants_report_section(input, ServicingReportSection::Modifications) { modifications_records } else { Vec::new() },
             amounts_asked: Vec::new(),
             included_sections: input.include.clone(),
+            new_payments,
         });
     }
 

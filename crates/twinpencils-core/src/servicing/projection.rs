@@ -504,12 +504,27 @@ pub(super) fn classify_bills_and_payoff(
             amort.amort_unmatched_refund_prin,
             "amortEffectivePaidPrin",
         )?;
+        // #371: Changes after the snapshot plan the bills to come again. The payoff of today counts on what was there before.
+        let before = amort.before_forecast.take();
+        let as_of_today = before.as_ref().map(|before| {
+            let mut kept = state.bills.to_vec();
+            for ((b, &(_, due)), &(opening, moved)) in kept.iter_mut().zip(ctx.bill_dates).zip(&before.balances) {
+                if due > ctx.snapshot {
+                    b.opening_balance_cents = opening;
+                    b.balance_mod_cents = moved;
+                }
+            }
+            kept
+        });
+        let payoff_bills: &[ServicingBill] = as_of_today.as_deref().unwrap_or(&*state.bills);
+        let payoff_moves = before.as_ref().map_or(ctx.principal_moves, |b| b.principal_moves.as_slice());
+        let payoff_refund_moves = before.as_ref().map_or(ctx.amort_refund_moves, |b| b.amort_refund_moves.as_slice());
         if let Some((range_through, out_slot)) = payoff_out.as_mut() {
             if *state.held_early_payments_cents == 0 {
                 let span = ctx.snapshot.days_between(*range_through);
                 let mut pr_days = Vec::with_capacity((span + 1) as usize);
-                let pm_ref = ctx.principal_moves;
-                let arm_ref = ctx.amort_refund_moves;
+                let pm_ref = payoff_moves;
+                let arm_ref = payoff_refund_moves;
                 for offset in 0..=span {
                     let d = ctx.snapshot.add_days(offset);
                     let qd = compute_amortized_payoff_as_of(
@@ -534,7 +549,7 @@ pub(super) fn classify_bills_and_payoff(
                         amort.amort_unapplied_int_credit_final,
                         pm_ref,
                         arm_ref,
-                        state.bills,
+                        payoff_bills,
                         ctx.bill_dates,
                         ctx.deferred_carried_after,
                         ctx.next_bill_carried_after,
@@ -586,9 +601,9 @@ pub(super) fn classify_bills_and_payoff(
             ctx.total_capitalized_principal_cents,
             ctx.total_set_aside_from_principal_cents,
             amort.amort_unapplied_int_credit_final,
-            ctx.principal_moves,
-            ctx.amort_refund_moves,
-            state.bills,
+            payoff_moves,
+            payoff_refund_moves,
+            payoff_bills,
             ctx.bill_dates,
             ctx.deferred_carried_after,
             ctx.next_bill_carried_after,

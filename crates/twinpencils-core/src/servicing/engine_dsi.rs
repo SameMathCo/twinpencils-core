@@ -462,13 +462,15 @@ pub(super) fn run_dsi_engine(
             apply_int_adjs_up_to(fd, a_idx, prin, unpaid_int)?;
             if f_rem {
                 let rem_fees = waive_all_open_fees(df_list, b_list, fd)?;
-                let forg_int = checked_add_i64((*unpaid_int).max(0), *at_end_int, "totalForgivenCents")?;
+                // #369: What is given up is what was owed: an interest credit that is still open has already lowered it.
+                let forg_int = checked_add_i64(*unpaid_int, *at_end_int, "totalForgivenCents")?;
                 let forg_now = checked_add_i64(
                     checked_add_i64(
                         checked_add_i64(*prin, *sa_cents, "totalForgivenCents")?,
                         forg_int,
                         "totalForgivenCents",
-                    )?,
+                    )?
+                    .max(0),
                     rem_fees,
                     "totalForgivenCents",
                 )?;
@@ -1413,7 +1415,8 @@ pub(super) fn run_dsi_engine(
             });
             let nsc_rf = sched.non_slice_credits_for(&bills);
             sync_bill_payment_slices_to_totals(&mut bills, &mut deposit_traces, &nsc_rf);
-            split_bill_lines_like_payments(&mut bills, &mut deposit_traces);
+            split_bill_lines_like_payments(&mut bills, &mut deposit_traces, Some(input));
+            let due_before = paid_on_due_bills(&bills, &bill_dates, ref_d);
             let rf_out = apply_cash_refund_event(
                 input,
                 ref_d,
@@ -1432,6 +1435,12 @@ pub(super) fn run_dsi_engine(
                 &mut sched.bill_gap_credits,
             )?;
             sched.principal_beyond_bills(ref_d, -rf_out.rev_prin_on_top);
+            let due_after = paid_on_due_bills(&bills, &bill_dates, ref_d);
+            let on_due = (
+                due_before.0.saturating_sub(due_after.0).max(0),
+                due_before.1.saturating_sub(due_after.1).max(0),
+            );
+            sched.paid_beyond_due_bills(ref_d, rf_out.rev_int, rf_out.rev_prin, on_due, -1);
             let (mut rev_prin, mut rev_int) = (rf_out.rev_prin, rf_out.rev_int);
             reconcile_refund_against_interest_credit_traces(
                 &mut deposit_traces,
@@ -1657,6 +1666,24 @@ pub(super) fn run_dsi_engine(
             dsi_prin_timeline.push((effective_accrual_date, dsi_principal));
             sched.principal_moves.push((effective_accrual_date, -(before_dep_adj_p - dsi_principal)));
         }
+        // #362: Today's payment goes to the bills as they are after today's `RE_AGE` (#280).
+        if paid_off_date.is_none() && re_age_events.iter().any(|e| e.0 == effective_accrual_date) {
+            sched.rebuild_before_payments(
+                effective_accrual_date, &mut live_recalc_idx, &mut live_recalc_occurred, &mut active_regular_pmt,
+                LiveRecalcContext {
+                    real_principal: dsi_principal,
+                    interest_to: Some((dsi_cursor, dsi_unpaid_interest, dsi_at_end_deferred_int)),
+                    bal_mods_applied: dsi_bal_mod_idx,
+                    cur_set_aside: set_aside_cents,
+                    future_unpaid_dated_fees: 0,
+                    future_opening_int: 0,
+                    future_int_credit: 0,
+                    dsi_carry: if input.interest_rounding_rule == DsiInterestRoundingRule::WithinBillingPeriod { dsi_wbp_state.to_carry() } else { dsi_stretch_carry },
+                },
+                &mut bills, &bill_dates, &mut deferred_carried_after, &mut next_bill_carried_after,
+                &mut at_end_carried_after, &period_anchor_days, &is_io_bill,
+            )?;
+        }
         let _ = try_close_dsi_by_credit_on(&mut bal_mod_reopens_dsi, sched, 
             effective_accrual_date, &mut dsi_principal, &mut dsi_unpaid_interest, &mut dsi_at_end_deferred_int,
             &mut dsi_at_end_released, &mut dsi_cursor, &mut dsi_bal_mod_idx, &mut int_adj_idx,
@@ -1721,6 +1748,7 @@ pub(super) fn run_dsi_engine(
         let loan_prin_before = dsi_principal;
         let mut remaining = net_cash;
         let mut dep_fees = 0i64;
+        let mut early_bill_fees = 0i64;
         let mut dep_int = 0i64;
         let mut dep_prin = 0i64;
         let mut touched: Vec<u32> = Vec::new();
@@ -1849,6 +1877,8 @@ pub(super) fn run_dsi_engine(
                             remaining -= pf;
                             b.paid_fees_cents = checked_add_i64(b.paid_fees_cents, pf, "paidFeesCents")?;
                             b.total_paid_cents = checked_add_i64(b.total_paid_cents, pf, "billTotalPaidCents")?;
+                            // #366: The regular amount already paid this bill before it opened: its fee is no part of what a later bill is short of.
+                            early_bill_fees = checked_add_i64(early_bill_fees, fee_beyond_bill(b, pf), "earlyBillFeesCents")?;
                             b.remaining_due_cents = (b.remaining_due_cents - pf).max(0);
                             b.payments.push(BillPaymentSlice {
                                 deposit_id: dep.id.clone(),
@@ -1924,7 +1954,11 @@ pub(super) fn run_dsi_engine(
         };
 
         let per_term_fees_this_dep: i64 = bill_allocs.iter().map(|a| a.allocated_fees_cents).sum();
-        let dated_fees_this_dep = (dep_fees - per_term_fees_this_dep).max(0);
+        let dated_fees_this_dep = checked_add_i64(
+            (dep_fees - per_term_fees_this_dep).max(0),
+            early_bill_fees,
+            "datedFeesThisDepCents",
+        )?;
         let mut bill_budget = if is_principal_only {
             // Issue #36 / Loan A6: principal-only payment never satisfies an installment bill
             0i64
@@ -2070,6 +2104,13 @@ pub(super) fn run_dsi_engine(
             0
         };
         sched.principal_beyond_bills(*eff, excess_prin_reported);
+        let on_due = bill_allocs
+            .iter()
+            .filter(|a| Ymd::parse(&a.due_date).is_some_and(|d| d <= *eff))
+            .fold((0i64, 0i64), |(i, p), a| {
+                (i.saturating_add(a.allocated_interest_cents), p.saturating_add(a.allocated_principal_cents))
+            });
+        sched.paid_beyond_due_bills(*eff, dep_int, dep_prin, on_due, 1);
         total_overpayment_cents =
             checked_add_i64(total_overpayment_cents, remaining, "unallocatedOverpaymentCents")?;
 
@@ -2337,7 +2378,8 @@ pub(super) fn run_dsi_engine(
         });
         let nsc_rf = sched.non_slice_credits_for(&bills);
         sync_bill_payment_slices_to_totals(&mut bills, &mut deposit_traces, &nsc_rf);
-        split_bill_lines_like_payments(&mut bills, &mut deposit_traces);
+        split_bill_lines_like_payments(&mut bills, &mut deposit_traces, Some(input));
+        let due_before = paid_on_due_bills(&bills, &bill_dates, ref_d);
         let rf_out = apply_cash_refund_event(
             input,
             ref_d,
@@ -2356,6 +2398,12 @@ pub(super) fn run_dsi_engine(
             &mut sched.bill_gap_credits,
         )?;
         sched.principal_beyond_bills(ref_d, -rf_out.rev_prin_on_top);
+        let due_after = paid_on_due_bills(&bills, &bill_dates, ref_d);
+        let on_due = (
+            due_before.0.saturating_sub(due_after.0).max(0),
+            due_before.1.saturating_sub(due_after.1).max(0),
+        );
+        sched.paid_beyond_due_bills(ref_d, rf_out.rev_int, rf_out.rev_prin, on_due, -1);
         let (mut rev_prin, mut rev_int) = (rf_out.rev_prin, rf_out.rev_int);
         reconcile_refund_against_interest_credit_traces(
             &mut deposit_traces,

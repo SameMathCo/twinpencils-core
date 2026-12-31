@@ -156,6 +156,10 @@ pub(crate) fn pct_rule_status_remaining(
             }) {
                 return 0;
             }
+            // #367: What the bill still needed for this rule when the loan was handed over (its cash can be more).
+            let needed = opening
+                .and_then(|op| op.unpaid_bills.iter().find(|ub| ub.due_date == b.due_date))
+                .and_then(|ub| ub.delinquency_remaining_cents);
             let full = b.total_due_cents.max(0);
             let tol_base = bill_pct_rule_base(b, opening);
             let slice_sum = b
@@ -167,7 +171,7 @@ pub(crate) fn pct_rule_status_remaining(
                 .saturating_sub(b.remaining_due_cents.max(0))
                 .saturating_sub(slice_sum)
                 .max(0);
-            let init = full.saturating_sub(non_slice).max(0);
+            let init = needed.unwrap_or(full).min(full).saturating_sub(non_slice).max(0);
             let tol = bill_delinquency_limit_cents(0, Some(pct_bps), tol_base);
             if non_slice > 0 && init <= tol {
                 0
@@ -647,6 +651,24 @@ pub(super) fn validate_bucket_list(buckets: &[String], field_name: &str) -> Resu
         }
     }
     Ok(())
+}
+
+/// #366: What a payment of `fee` on the bill's own fee asks beyond the bill, because the bill was paid before it opened.
+/// A fee larger than its bill (interest-only months) is left out: the bill never asked for that part.
+pub(super) fn fee_beyond_bill(bill: &ServicingBill, fee: i64) -> i64 {
+    let never_asked = bill.scheduled_fees_cents.saturating_sub(bill.total_due_cents).max(0);
+    fee.saturating_sub(bill.remaining_due_cents).saturating_sub(never_asked).max(0)
+}
+
+/// #359: Interest and principal paid so far on the bills due by `day`.
+pub(super) fn paid_on_due_bills(bills: &[ServicingBill], bill_dates: &[(Ymd, Ymd)], day: Ymd) -> (i64, i64) {
+    bills
+        .iter()
+        .zip(bill_dates.iter())
+        .filter(|(_, &(_, due))| due <= day)
+        .fold((0i64, 0i64), |(i, p), (b, _)| {
+            (i.saturating_add(b.paid_interest_cents), p.saturating_add(b.paid_principal_cents))
+        })
 }
 
 pub(super) fn event_known_on(entered_date: &Option<String>, as_known_on: Option<Ymd>) -> Result<bool, String> {
@@ -2159,7 +2181,7 @@ pub(super) fn check_amounts_asked(input: &ServicingLoanInput) -> Result<Vec<Serv
         day.snapshot_date = a.date.clone();
         day.deposits
             .retain(|p| Ymd::parse(&p.effective_date).is_some_and(|e| e < d));
-        let r = evaluate_servicing_loan_inner(&day, true, None, None, None)?;
+        let r = evaluate_servicing_loan_inner(&day, true, None, None, None, &[])?;
         let expected = if r.highlights.is_paid_in_full {
             0
         } else {

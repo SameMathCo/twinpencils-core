@@ -1,5 +1,6 @@
 use super::helpers::fmt_usd;
 use super::rate_timeline::EffectiveRateTimeline;
+use super::schedule_state::BeforeForecast;
 use super::types::*;
 use crate::date::Ymd;
 use crate::dsi::{AccrualStretchLine, DsiExactCarry, WithinBillingPeriodAccrual};
@@ -70,6 +71,8 @@ pub(super) struct AmortClosingState {
     pub(super) amort_post_near_payoff_final: Option<AmortPostNearPayoff>,
     /// Principal the bills ask above the schedule since the last due date (#277).
     pub(super) prin_asked_on_last_due: i64,
+    /// What the payoff counts on, from before changes after the snapshot planned the bills to come again (#371).
+    pub(super) before_forecast: Option<BeforeForecast>,
 }
 
 pub(super) struct PostLoopContext<'a> {

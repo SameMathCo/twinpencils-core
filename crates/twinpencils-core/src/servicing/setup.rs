@@ -298,6 +298,7 @@ impl<'a> LoanSetup<'a> {
             last_bill_asked_on: None,
             last_due_changes: Vec::new(),
             asked_when_paid: Vec::new(),
+            before_forecast: None,
             bills_reopened: false,
             rebuilt_on: None,
             interest_charged_to: init.interest_charged_to,
@@ -305,10 +306,13 @@ impl<'a> LoanSetup<'a> {
             modify_phase_a_unpaid_int: init.modify_phase_a_unpaid_int,
             bill_gap_credits: init.bill_gap_credits,
             late_fee_credits: init.late_fee_credits,
+            fee_gap_day: None,
             opening_prepaid_periods: init.opening_prepaid_periods,
             paid_month_cut: None,
             recalc_day: None,
             modify_keep_day: None,
+            new_payments: Vec::new(),
+            payments_to_come: Vec::new(),
         }
     }
 }
@@ -806,6 +810,11 @@ pub(super) fn prepare_loan<'a>(
                 return Err("opening.currentPeriodUnpaidInterestCents out of supported range".into());
             }
         }
+        if let Some(paid) = op.current_period_paid_interest_cents {
+            if !(0..=MAX_MONETARY_CENTS).contains(&paid) {
+                return Err("opening.currentPeriodPaidInterestCents out of supported range".into());
+            }
+        }
         if op.prepaid_future_periods.len() > 1200 {
             return Err("opening.prepaidFuturePeriods exceeds maximum supported length of 1200".into());
         }
@@ -881,6 +890,9 @@ pub(super) fn prepare_loan<'a>(
                 if !(0..=ub.remaining_cents).contains(&rp) {
                     return Err("opening.unpaidBills remainingPrincipalCents out of range".into());
                 }
+            }
+            if ub.delinquency_remaining_cents.is_some_and(|r| !(0..=ub.remaining_cents).contains(&r)) {
+                return Err("opening.unpaidBills delinquencyRemainingCents out of range".into());
             }
             if let Some(orig) = ub.original_total_due_cents {
                 if orig < ub.remaining_cents || orig > MAX_MONETARY_CENTS {
@@ -3715,8 +3727,16 @@ pub(super) fn prepare_loan<'a>(
             .unwrap_or(RateChangePaymentRule::Keep);
         // #195: Do not overwrite `opening.regularPaymentCents` when a temporary rate's Recalculate
         // was already reflected before handoff (still allow SCRA ReduceByInterestSaved).
+        // #364: On the day that temporary rate ends the new payment is worked out after the day's payments (ADR 0011),
+        // as in one piece: until then the bills keep the payment they were handed over with.
+        let ends_carried_rate = |d: Ymd| {
+            rate_timeline
+                .temporary
+                .iter()
+                .any(|&(from, until, _, rule)| until == d && rule == RateChangePaymentRule::Recalculate && payment_follows(from))
+        };
         let rate_rule = if raw_rate_rule == RateChangePaymentRule::Recalculate
-            && new_rate_entry.is_some_and(|(d, _)| payment_follows(d))
+            && new_rate_entry.is_some_and(|(d, _)| payment_follows(d) || ends_carried_rate(d))
         {
             RateChangePaymentRule::Keep
         } else {

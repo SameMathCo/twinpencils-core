@@ -55,7 +55,6 @@ Use `include` to omit unneeded heavy arrays (`bills`, `accrualLines`, `depositTr
 - `packages/specs/` — zero-dependency npm specifications & conformance package manifest (`package.json`, `README.md`, `llms.txt`) staged from root `contracts/`, `products/`, `reference-data/`, and `conformance/` via `scripts/stage-npm-packages.mjs`
 - `scripts/ci/`, `scripts/release/` & `ci/` — zero-dependency Node 20+ verification scripts, unified single-command release orchestrator (`scripts/release/release-all.mjs`), and isolated CI-only schema/TypeScript check manifests (excluded from published `.crate` and `.tgz` archives)
 - `contracts/`, `products/fixed-installment/v1/`, `reference-data/installments/v1/`, `conformance/` — versioned JSON contracts (`v1` + non-breaking `v2` schemas under `contracts/v2/`), 51 contract conformance vectors, 43 golden servicing loans (`contracts/golden-servicing-17/v1/loans.json` + `contracts/golden-servicing-25/v1/loans.json`), and zero-dependency Node.js conformance comparator
-- `proofs/verus/` — Standalone Verus Z3 reference specification (`loan_invariants.rs`, manual/offline, not compiled against `crates/twinpencils-core` and not run in CI)
 - `docs/` — Plain-text mathematical specification (`CALCULATION_SPEC.md`), published standards & source mapping (`STANDARDS.md`), and AI-readable guidance (`llms.txt`, `llms-full.txt`, `LLM_INSTRUCTIONS.md`, `INTEGRATION_GUIDE.md`)
 
 ## Build & Verify

@@ -1653,15 +1653,37 @@ pub(super) fn reconcile_amort_paid_ahead_after_prin_move(
     Ok((net_prin_delta, unnamed_prin_delta))
 }
 
-pub(super) fn split_bill_lines_like_payments(bills: &mut [ServicingBill], traces: &mut [DepositAllocationTrace]) {
+/// Splits every payment's lines on the bills into interest and principal like the payment itself was split.
+/// `before_refund`: a refund takes back the last bill first. A payment that pays interest first gives its principal
+/// back first (decision 0001: "as if only the money that was kept had been paid"), so all of its interest goes on its
+/// first bills, and the other way round for a payment that pays principal first. `None` is for the report: up to each
+/// bill's own interest, the rest on the last bill (#319 Point 8, #358).
+pub(super) fn split_bill_lines_like_payments(
+    bills: &mut [ServicingBill],
+    traces: &mut [DepositAllocationTrace],
+    before_refund: Option<&ServicingLoanInput>,
+) {
     let index: HashMap<u32, usize> = bills.iter().enumerate().map(|(i, b)| (b.bill_no, i)).collect();
     for t in traces.iter_mut() {
+        let mut order: Vec<usize> = (0..t.bill_allocations.len()).collect();
+        if let Some(loan) = before_refund {
+            order.sort_by_key(|&ai| t.bill_allocations[ai].bill_no);
+            let principal_first = loan.deposits.iter().find(|d| d.id == t.deposit_id).is_some_and(|d| {
+                let parts = payment_order(loan, d);
+                let at = |part: &str| parts.iter().position(|p| p == part).unwrap_or(parts.len());
+                at("PRINCIPAL") < at("INTEREST")
+            });
+            if principal_first {
+                order.reverse();
+            }
+        }
         let mut int_left = t.allocated_interest_cents.max(0);
         // Pass 1 (#319 Point 8): fill each bill's interest up to its scheduled interest first so an
         // earlier bill never absorbs interest earned on a later bill touched by the same deposit.
         let mut rem_after_pass1: Vec<(usize, i64)> = Vec::new();
-        for (ai, a) in t.bill_allocations.iter_mut().enumerate() {
-            let cash = a.allocated_interest_cents + a.allocated_principal_cents;
+        for ai in order {
+            let a = &mut t.bill_allocations[ai];
+            let cash = a.allocated_interest_cents.saturating_add(a.allocated_principal_cents);
             let Some(b) = index.get(&a.bill_no).map(|&i| &mut bills[i]) else {
                 continue;
             };
@@ -1669,20 +1691,25 @@ pub(super) fn split_bill_lines_like_payments(bills: &mut [ServicingBill], traces
                 continue;
             };
             // Part of an interest-only bill's money may have moved to a later bill (#119): never move more than is there.
-            let max_for_bill = cash.min(
-                a.allocated_interest_cents
-                    .saturating_add((b.scheduled_interest_cents - b.paid_interest_cents).max(0)),
-            );
+            let max_for_bill = if before_refund.is_some() {
+                cash
+            } else {
+                cash.min(
+                    a.allocated_interest_cents
+                        .saturating_add(b.scheduled_interest_cents.saturating_sub(b.paid_interest_cents).max(0)),
+                )
+            };
             let target_int = int_left.min(max_for_bill);
-            let moved = (target_int - a.allocated_interest_cents)
+            let moved = target_int
+                .saturating_sub(a.allocated_interest_cents)
                 .clamp(-b.paid_interest_cents.max(0), b.paid_principal_cents.max(0));
-            a.allocated_interest_cents += moved;
-            a.allocated_principal_cents -= moved;
-            int_left = (int_left - a.allocated_interest_cents).max(0);
-            line.allocated_interest_cents += moved;
-            line.allocated_principal_cents -= moved;
-            b.paid_interest_cents += moved;
-            b.paid_principal_cents -= moved;
+            a.allocated_interest_cents = a.allocated_interest_cents.saturating_add(moved);
+            a.allocated_principal_cents = a.allocated_principal_cents.saturating_sub(moved);
+            int_left = int_left.saturating_sub(a.allocated_interest_cents).max(0);
+            line.allocated_interest_cents = line.allocated_interest_cents.saturating_add(moved);
+            line.allocated_principal_cents = line.allocated_principal_cents.saturating_sub(moved);
+            b.paid_interest_cents = b.paid_interest_cents.saturating_add(moved);
+            b.paid_principal_cents = b.paid_principal_cents.saturating_sub(moved);
             if a.allocated_interest_cents < cash {
                 rem_after_pass1.push((ai, cash));
             }

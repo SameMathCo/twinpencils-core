@@ -23,7 +23,11 @@ pub fn evaluate_servicing_loan(input: &ServicingLoanInput) -> Result<ServicingEv
     let merged = with_pending_changes(input);
     let input: &ServicingLoanInput = &merged;
     validate_amounts_asked(input)?;
-    let mut report = evaluate_servicing_loan_inner(input, false, None, None, None)?;
+    let mut report = evaluate_servicing_loan_inner(input, false, None, None, None, &[])?;
+    let to_come = payments_to_come(input, &report)?;
+    if !to_come.is_empty() {
+        report = evaluate_servicing_loan_inner(input, false, None, None, None, &to_come)?;
+    }
     if !pre_op_warnings.is_empty() {
         report.warnings.extend(pre_op_warnings);
     }
@@ -86,14 +90,176 @@ pub(crate) fn evaluate_servicing_loan_with_opts(
     input: &ServicingLoanInput,
     skip_projection: bool,
 ) -> Result<ServicingEvaluationReport, String> {
-    evaluate_servicing_loan_inner(input, skip_projection, None, None, None)
+    evaluate_servicing_loan_inner(input, skip_projection, None, None, None, &[])
 }
 
 pub(crate) fn evaluate_servicing_loan_post_snapshot_replay(
     input: &ServicingLoanInput,
     post_snapshot_dep_start: Option<usize>,
 ) -> Result<ServicingEvaluationReport, String> {
-    evaluate_servicing_loan_inner(input, false, None, None, post_snapshot_dep_start)
+    evaluate_servicing_loan_inner(input, false, None, None, post_snapshot_dep_start, &[])
+}
+
+/// The loan as known on `day`: without what is dated or entered later. A later `RATE` stays, for it is in the bills already (#363).
+pub(crate) fn as_known_on_day(input: &ServicingLoanInput, day: Ymd) -> ServicingLoanInput {
+    let cutoff = input
+        .as_known_on_date
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .and_then(Ymd::parse);
+    let is_known = |ed: &Option<String>| -> bool {
+        match (cutoff, ed.as_deref().filter(|s| !s.trim().is_empty())) {
+            (Some(c), Some(s)) => Ymd::parse(s).is_none_or(|d| d <= c),
+            _ => true,
+        }
+    };
+    let mut then = input.clone();
+    then.as_known_on_date = None;
+    then.amounts_asked.clear();
+    then.deposits.retain(|dep| {
+        dep.active
+            && is_known(&dep.entered_date)
+            && Ymd::parse(&dep.effective_date).is_some_and(|d| d <= day)
+    });
+    for dep in &mut then.deposits {
+        if dep.returned_date.as_deref().is_some_and(|rs| {
+            Ymd::parse(rs).is_some_and(|rd| rd > day)
+                || !is_known(&dep.return_entered_date)
+        }) {
+            dep.returned_date = None;
+        }
+        dep.refunds.retain(|rf| {
+            is_known(&rf.entered_date)
+                && Ymd::parse(&rf.effective_date).is_some_and(|d| d <= day)
+        });
+    }
+    then.fees.retain(|f| {
+        is_known(&f.entered_date)
+            && Ymd::parse(&f.effective_date).is_some_and(|d| d <= day)
+    });
+    for f in &mut then.fees {
+        if f.waived_date.as_deref().is_some_and(|ws| {
+            Ymd::parse(ws).is_some_and(|wd| wd > day)
+                || !is_known(&f.waive_entered_date)
+        }) {
+            f.waived_date = None;
+        }
+    }
+    then.interest_adjustments.retain(|a| {
+        is_known(&a.entered_date)
+            && Ymd::parse(&a.effective_date).is_some_and(|d| d <= day)
+    });
+    then.balance_modifications.retain(|bm| {
+        is_known(&bm.entered_date)
+            && Ymd::parse(&bm.effective_date).is_some_and(|d| d <= day)
+    });
+    then.rate_overrides.retain(|ro| is_known(&ro.entered_date));
+    then.changes.retain(|c| match c {
+        ServicingChange::Rate { entered_date, .. }
+        | ServicingChange::AccrualSuspend { entered_date, .. }
+        | ServicingChange::AccrualResume { entered_date, .. } => is_known(entered_date),
+        ServicingChange::Skip { effective_date, entered_date, .. }
+        | ServicingChange::DueDate { effective_date, entered_date, .. }
+        | ServicingChange::Term { effective_date, entered_date, .. }
+        | ServicingChange::Payment { effective_date, entered_date, .. }
+        | ServicingChange::Forgive { effective_date, entered_date, .. }
+        | ServicingChange::Cancel { effective_date, entered_date, .. }
+        | ServicingChange::ReAge { effective_date, entered_date, .. }
+        | ServicingChange::AddToPrincipal { effective_date, entered_date, .. }
+        | ServicingChange::SetAside { effective_date, entered_date, .. }
+        | ServicingChange::Modify { effective_date, entered_date, .. }
+        | ServicingChange::Frequency { effective_date, entered_date, .. } => {
+            is_known(entered_date) && Ymd::parse(effective_date).is_some_and(|d| d <= day)
+        }
+    });
+    then
+}
+
+/// Daily and monthly interest: a payment that is worked out after `snapshotDate` (a planned rate, the end of a temporary rate or
+/// of the interest-only months) starts from what is owed on that day, and that follows from the days the borrower paid. So pay
+/// the bills until then as listed, bills already due on `snapshotDate`, and take the payment the loan arrives at (#363).
+/// `AMORTIZED` doesn't need it: its balance follows the schedule.
+fn payments_to_come(
+    input: &ServicingLoanInput,
+    report: &ServicingEvaluationReport,
+) -> Result<Vec<(Ymd, i64)>, String> {
+    let Some(look) = Ymd::parse(&input.snapshot_date) else {
+        return Ok(Vec::new());
+    };
+    let mut days: Vec<Ymd> = report
+        .new_payments
+        .iter()
+        .map(|&(d, _)| d)
+        .filter(|&d| d > look)
+        .collect();
+    days.sort_unstable();
+    days.dedup();
+    if days.is_empty()
+        || input.billing_model == BillingModel::Amortized
+        || report.highlights.is_paid_in_full
+        || report.highlights.is_canceled
+    {
+        return Ok(Vec::new());
+    }
+    let mut ahead = as_known_on_day(input, look);
+    ahead.include = None;
+    ahead.small_balance_cents = 0;
+    let mut bills = if wants_report_section(input, ServicingReportSection::Bills) {
+        report.bills.clone()
+    } else {
+        evaluate_servicing_loan_inner(&ahead, false, None, None, None, &[])?.bills
+    };
+    let synthetic_start = ahead.deposits.len();
+    let agreed_today = ahead.changes.iter().any(|c| {
+        matches!(
+            c,
+            ServicingChange::Modify { effective_date, .. }
+                | ServicingChange::Frequency { effective_date, .. }
+                if Ymd::parse(effective_date) == Some(look)
+        )
+    });
+    let mut held = report.summary.held_early_payments_cents;
+    let mut from = look;
+    let mut to_come = Vec::with_capacity(days.len());
+    for day in days {
+        let mut by_day: std::collections::BTreeMap<Ymd, i64> = std::collections::BTreeMap::new();
+        let mut added_due_on_look = false;
+        for b in bills.iter().filter(|b| b.remaining_due_cents > 0) {
+            let Some(due) = Ymd::parse(&b.due_date).filter(|&d| d <= day) else {
+                continue;
+            };
+            if due <= look {
+                added_due_on_look = true;
+            }
+            let by_held = held.min(b.remaining_due_cents);
+            held -= by_held;
+            let pay = b.remaining_due_cents - by_held;
+            if pay > 0 {
+                let e = by_day.entry(due.max(from)).or_insert(0);
+                *e = e.saturating_add(pay);
+            }
+        }
+        for (d, amount_cents) in by_day {
+            ahead.deposits.push(ServicingDeposit {
+                id: format!("__AS_LISTED_{}", d.to_iso()),
+                effective_date: d.to_iso(),
+                amount_cents,
+                active: true,
+                ..Default::default()
+            });
+        }
+        ahead.snapshot_date = day.to_iso();
+        let post_snap = (agreed_today && added_due_on_look).then_some(synthetic_start);
+        let then = evaluate_servicing_loan_inner(&ahead, false, None, None, post_snap, &[])?;
+        let Some(&(_, amount)) = then.new_payments.iter().rev().find(|&&(d, _)| d == day) else {
+            break;
+        };
+        to_come.push((day, amount));
+        bills = then.bills;
+        held = then.summary.held_early_payments_cents;
+        from = day;
+    }
+    Ok(to_come)
 }
 
 /// The loan as it was handed over: without the changes, rate overrides, and balance modifications
@@ -137,6 +303,7 @@ pub(super) fn evaluate_servicing_loan_inner(
     payoff_out: Option<(Ymd, &mut Option<Vec<PayoffScheduleDay>>)>,
     late_fee_hook: Option<&mut LateFeeCutoffHook<'_>>,
     post_snapshot_dep_start: Option<usize>,
+    payments_to_come: &[(Ymd, i64)],
 ) -> Result<ServicingEvaluationReport, String> {
     if let Some(op) = input.opening.as_ref() {
         if op.pending_changes.len() > 500 {
@@ -157,9 +324,11 @@ pub(super) fn evaluate_servicing_loan_inner(
     let wants_section = |sec: ServicingReportSection| -> bool { wants_report_section(input, sec) };
     let mut payoff_out = payoff_out;
     let is_wo_candidate = input.small_balance_cents > 0 && input.late_fee_rule.is_none();
+    let new_payments: Vec<(Ymd, i64)>;
 
     let ((bill_gap_credits, skipped_set), (mut cls, closing_snapshot, highlights, summary, nsc_final)) = {
         let mut sched = setup.make_schedule_state(sched_init);
+        sched.payments_to_come = payments_to_come.to_vec();
         if let Some(cancel_d) = setup.cancel_date_as_of {
             cancel_loan(&setup, &mut run, cancel_d)?;
         } else if input.billing_model == BillingModel::DailySimpleInterest {
@@ -170,6 +339,7 @@ pub(super) fn evaluate_servicing_loan_inner(
             run_amort_engine(&setup, &mut sched, &mut run, late_fee_hook, &mut payoff_out)?;
         }
 
+        new_payments = std::mem::take(&mut sched.new_payments);
         // Drain agreement warnings emitted during schedule rebuilds before post-loop stages.
         run.warnings.append(&mut sched.agreement_warnings);
 
@@ -274,6 +444,7 @@ pub(super) fn evaluate_servicing_loan_inner(
             mob_closing_charged_ahead: std::mem::take(&mut run.mob_closing_charged_ahead),
         };
         let mut amort_closing = AmortClosingState {
+            before_forecast: sched.before_forecast.take(),
             amort_paid_off: run.amort_paid_off,
             amort_forgiven_prin: run.amort_forgiven_prin,
             amort_int_credit_to_prin: run.amort_int_credit_to_prin,
@@ -353,6 +524,8 @@ pub(super) fn evaluate_servicing_loan_inner(
             bill_gap_credits: &bill_gap_credits,
             amort_closing_deposits: &run.amort_closing_deposits,
             post_snapshot_dep_start,
+            new_payments,
+            payments_to_come,
         });
     }
 
@@ -361,7 +534,7 @@ pub(super) fn evaluate_servicing_loan_inner(
         sync_bill_payment_slices_to_totals(&mut run.bills, &mut run.deposit_traces, &nsc_final);
     } else {
         sync_bill_payment_slices_to_totals(&mut run.bills, &mut run.deposit_traces, &nsc_final);
-        split_bill_lines_like_payments(&mut run.bills, &mut run.deposit_traces);
+        split_bill_lines_like_payments(&mut run.bills, &mut run.deposit_traces, None);
     }
 
     let markdown_explanation = build_markdown_explanation(input, setup.base_rate_m, &setup.tila, &summary, &highlights);
@@ -387,6 +560,7 @@ pub(super) fn evaluate_servicing_loan_inner(
         modifications: if wants_section(ServicingReportSection::Modifications) { run.modifications_records } else { Vec::new() },
         amounts_asked: Vec::new(),
         included_sections: input.include.clone(),
+        new_payments,
     };
     if input.small_balance_cents > 0 && input.late_fee_rule.is_none() {
         return resolve_small_balance_writeoff(input, skip_projection, report, payoff_out);
@@ -546,7 +720,7 @@ fn resolve_small_balance_writeoff(
         } else {
             let mut probe = probe_base.clone();
             probe.snapshot_date = w_day.to_iso();
-            let r_w = evaluate_servicing_loan_inner(&probe, true, None, None, None)?;
+            let r_w = evaluate_servicing_loan_inner(&probe, true, None, None, None, &[])?;
             (
                 r_w.highlights.is_paid_in_full,
                 r_w.summary.payoff_quote_cents,
@@ -562,7 +736,7 @@ fn resolve_small_balance_writeoff(
             if out_slot.is_none() {
                 let mut no_wo = input.clone();
                 no_wo.small_balance_cents = 0;
-                let _ = evaluate_servicing_loan_inner(&no_wo, skip_projection, Some((through, out_slot)), None, None)?;
+                let _ = evaluate_servicing_loan_inner(&no_wo, skip_projection, Some((through, out_slot)), None, None, &[])?;
             }
         }
         return Ok(report);
@@ -582,7 +756,7 @@ fn resolve_small_balance_writeoff(
     });
     // Each engine directly books `__tp_small_balance_writeoff__` into `writtenOffSmallBalanceCents`
     // rather than `totalForgivenCents` so later explicit `FORGIVE` events stay separate (#352).
-    evaluate_servicing_loan_inner(&wo_input, skip_projection, payoff_out, None, None)
+    evaluate_servicing_loan_inner(&wo_input, skip_projection, payoff_out, None, None, &[])
 }
 
 fn cancel_loan(setup: &LoanSetup<'_>, run: &mut RunState, cancel_d: Ymd) -> Result<(), String> {

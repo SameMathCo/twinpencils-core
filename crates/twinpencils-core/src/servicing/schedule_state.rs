@@ -93,6 +93,22 @@ pub(super) struct LiveRecalcContext {
     pub(super) dsi_carry: Option<DsiExactCarry>,
 }
 
+/// What the payoff of the snapshot counts on (`AMORTIZED`), from before changes after the snapshot planned the bills to come again (#371).
+pub(super) struct BeforeForecast {
+    /// Balance and `balanceModCents` of every bill.
+    pub(super) balances: Vec<(i64, i64)>,
+    pub(super) principal_moves: Vec<(Ymd, i64)>,
+    pub(super) amort_refund_moves: Vec<(Ymd, i64)>,
+}
+
+/// Payments of one day: what was open on the bills before them, and for each payment its id, the dated fees it paid, its cash and
+/// how much of those fees filled a gap on a bill (#366).
+pub(super) struct FeeGapDay {
+    pub(super) day: Ymd,
+    pub(super) rem_before: Vec<i64>,
+    pub(super) paid: Vec<(String, i64, i64, i64)>,
+}
+
 pub(super) struct ScheduleState<'a, 'b> {
     // Read-only setup references
     pub(super) input: &'a ServicingLoanInput,
@@ -179,6 +195,8 @@ pub(super) struct ScheduleState<'a, 'b> {
     pub(super) last_due_changes: Vec<(usize, i64, i64)>,
     /// `AMORTIZED`: principal that late fees and added interest pushed onto the last bill, paid before its due date.
     pub(super) asked_when_paid: Vec<(usize, i64)>,
+    /// `AMORTIZED`: what the payoff of the snapshot counts on, from before later changes planned the bills to come again (#371).
+    pub(super) before_forecast: Option<BeforeForecast>,
     /// `AMORTIZED`: a refund or advance reopened the loan and rebuilt the bills, so they carry what is owed (#278).
     pub(super) bills_reopened: bool,
     /// The day whose changes are in the bills already, before that day's payments (#280).
@@ -188,6 +206,8 @@ pub(super) struct ScheduleState<'a, 'b> {
     pub(super) modify_phase_a_unpaid_int: Vec<Option<i64>>,
     pub(super) bill_gap_credits: Vec<BillGapCreditRecord>,
     pub(super) late_fee_credits: Vec<LateFeeCreditTuple>,
+    /// Fees that payments of one day paid, to fill the gap they leave on that day's bills (#366).
+    pub(super) fee_gap_day: Option<FeeGapDay>,
     pub(super) opening_prepaid_periods: Vec<PrepaidPeriodTuple>,
     /// First day and balance of the month paid before the hand-over that a new payment frequency cuts.
     pub(super) paid_month_cut: Option<(Ymd, i64)>,
@@ -195,6 +215,10 @@ pub(super) struct ScheduleState<'a, 'b> {
     pub(super) recalc_day: Option<RecalcDayPayments>,
     /// Pre-payment state of a `MODIFY(pastDueBills: KEEP)` day so paying open bills does not change the new plan.
     pub(super) modify_keep_day: Option<ModifyKeepDaySnapshot>,
+    /// Day and amount of each new payment that was worked out (#363).
+    pub(super) new_payments: Vec<(Ymd, i64)>,
+    /// Internal override of post-snapshot recalculated payments (#363).
+    pub(super) payments_to_come: Vec<(Ymd, i64)>,
 }
 
 /// Pre-payment principal and unpaid interest snapshot for a `MODIFY(pastDueBills: KEEP)` day.
@@ -216,6 +240,8 @@ pub(super) struct RecalcDayPayments {
     pub(super) from_real_pre: Option<(i64, i64, i64, i64, Option<DsiExactCarry>)>,
     /// Principal they pay on due bills that `MONTHLY_ON_BALANCE` counts by days.
     pub(super) by_days: i64,
+    /// Principal they pay beyond the bills due by then, extra or on later bills (#359).
+    pub(super) beyond: i64,
 }
 
 impl<'a, 'b> ScheduleState<'a, 'b> {
@@ -505,6 +531,7 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
             bal: (!from_real).then_some(bal),
             from_real_pre,
             by_days: 0,
+            beyond: 0,
         });
         Ok(())
     }
@@ -532,7 +559,12 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
         let Some(mv) = self.modify_events.get(modify_idx) else {
             return Ok(());
         };
-        if mv.eff != day || mv.past_due_bills != ModifyPastDueBillsRule::Keep {
+        // #359: Interest the day's payments pay can't be forgiven any more: that plan starts from the balance after them,
+        // or its last bill would ask for that interest on top.
+        if mv.eff != day
+            || mv.past_due_bills != ModifyPastDueBillsRule::Keep
+            || mv.unpaid_interest == ModifyUnpaidInterestRule::Forgive
+        {
             return Ok(());
         }
         let has_open_due = b_list
@@ -631,16 +663,49 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
     /// Principal a payment of `day` paid beyond the bills lowers the payment a recalculation of that day sets.
     /// A refund gives it back (below zero).
     pub(super) fn principal_beyond_bills(&mut self, day: Ymd, cents: i64) {
-        if let Some(r) = self.recalc_day.as_mut().filter(|r| r.day == day) {
-            if let Some(bal) = r.bal.as_mut() {
-                *bal = bal.saturating_sub(cents);
+        if let Some(bal) = self.recalc_day.as_mut().filter(|r| r.day == day).and_then(|r| r.bal.as_mut()) {
+            *bal = bal.saturating_sub(cents);
+        }
+        if self.input.billing_model == BillingModel::Amortized {
+            if let Some(mk) = self.modify_keep_day.as_mut().filter(|m| m.day == day) {
+                mk.mod_prin = mk.mod_prin.saturating_sub(cents);
             }
+        }
+    }
+
+    /// `MONTHLY_ON_BALANCE`: a payment of `day` that paid the next bill early had its month charged in full. The plan a `MODIFY` of that
+    /// day makes charges no month twice, so the interest charged ahead goes into it. Below zero when a refund takes it back (#360).
+    pub(super) fn charged_ahead_on(&mut self, day: Ymd, interest: i64) {
+        if let Some(mk) = self.modify_keep_day.as_mut().filter(|m| m.day == day) {
+            mk.mod_open_int = mk.mod_open_int.saturating_add(interest);
+        }
+    }
+
+    /// `DAILY_SIMPLE_INTEREST` and `MONTHLY_ON_BALANCE`: what a payment of `day` paid beyond the bills due by then, also when it paid
+    /// later bills early. A plan that starts from the real balance before the day's payments, and a `MODIFY` that keeps the bills
+    /// past due, start lower by it (ADR 0011, #359). `on_due` is the interest and principal it paid on the bills due by then.
+    /// A refund gives it back (`sign` -1).
+    pub(super) fn paid_beyond_due_bills(&mut self, day: Ymd, interest: i64, principal: i64, on_due: (i64, i64), sign: i64) {
+        let beyond = interest
+            .saturating_add(principal)
+            .saturating_sub(on_due.0.saturating_add(on_due.1))
+            .max(0);
+        let prin = principal.saturating_sub(on_due.1).clamp(0, beyond);
+        let int = beyond.saturating_sub(prin);
+        let s_prin = sign.saturating_mul(prin);
+        let s_int = sign.saturating_mul(int);
+        if let Some(r) = self.recalc_day.as_mut().filter(|r| r.day == day) {
+            r.beyond = r.beyond.saturating_add(s_prin);
             if let Some(pre) = r.from_real_pre.as_mut() {
-                pre.0 = pre.0.saturating_sub(cents);
+                pre.0 = pre.0.saturating_sub(s_prin);
+                pre.1 = pre.1.saturating_sub(s_int);
             }
         }
         if let Some(mk) = self.modify_keep_day.as_mut().filter(|m| m.day == day) {
-            mk.mod_prin = mk.mod_prin.saturating_sub(cents);
+            let from_int = if sign > 0 { int.min(mk.mod_open_int) } else { int };
+            let s_from_int = sign.saturating_mul(from_int);
+            mk.mod_open_int = mk.mod_open_int.saturating_sub(s_from_int);
+            mk.mod_prin = mk.mod_prin.saturating_sub(s_prin.saturating_add(s_int.saturating_sub(s_from_int)));
         }
     }
 
@@ -1766,7 +1831,8 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
             // A bill was overdue when the day's payments came in: the new payment is the one without them, lowered by the
             // principal they paid beyond the bills (ADR 0011, #313 Q D, #315). Late interest, unpaid fees and open interest
             // credits stay on the last bill, as when nothing is paid that day.
-            let (ledger, recalc_bal, open_override, effective_carry) = match self.recalc_day.filter(|r| r.day == ev_date && is_post_payment_recalc) {
+            let mut real_start = None;
+            let (mut ledger, mut recalc_bal, open_override, effective_carry) = match self.recalc_day.filter(|r| r.day == ev_date && is_post_payment_recalc) {
                 Some(r) => {
                     if r.by_days != 0 {
                         let moves = &mut self.principal_moves;
@@ -1787,10 +1853,13 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                             pre_carry,
                         )
                     } else {
-                        r.bal.map_or(
-                            (ledger, recalc_bal, None, ctx.dsi_carry),
-                            |bal| (None, bal.max(0), None, ctx.dsi_carry),
-                        )
+                        match r.bal {
+                            Some(bal) => {
+                                real_start = ledger.filter(|_| r.beyond > 0).map(|l| (Some(l), recalc_bal));
+                                (None, bal.max(0), None, ctx.dsi_carry)
+                            }
+                            None => (ledger, recalc_bal, None, ctx.dsi_carry),
+                        }
                     }
                 }
                 None => (ledger, recalc_bal, None, ctx.dsi_carry),
@@ -1881,6 +1950,7 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                 let before = self.regular_payment_on(starts.add_days(-1), *cur_reg_pmt);
                 self.payments_until.retain(|&(first, _)| first < starts);
                 let bd_known = self.bill_dates_known_on(ev_date, bd_list);
+                let mut level_payment = |ledger: Option<(Ymd, i64, i64)>, recalc_bal: i64| -> Result<i64, String> {
                 let start_bal = self.run_tail_bills(
                     ev_date,
                     first_fut,
@@ -1956,9 +2026,25 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                         new_pmt = if gap(lo)?.abs() < gap(hi)?.abs() { lo } else { hi };
                     }
                 }
+                Ok(new_pmt)
+                };
+                let mut new_pmt = level_payment(ledger, recalc_bal)?;
+                // #359: Catching up does not raise the payment, and principal beyond all that was due lowers it (ADR 0011):
+                // the lower one of the payment of that plan and the level payment on the real balance.
+                if let Some((real_ledger, real_bal)) = real_start {
+                    let level = level_payment(real_ledger, real_bal)?;
+                    if level < new_pmt {
+                        (new_pmt, ledger, recalc_bal) = (level, real_ledger, real_bal);
+                    }
+                }
                 if batch.first_due_override.is_some() {
                     self.payments_until.push((starts, before));
                 }
+                // #363: After the look day, use the payment the loan arrives at when the bills until then are paid as listed.
+                if let Some(&(_, listed)) = self.payments_to_come.iter().find(|&&(d, _)| ev_date > self.snapshot && d == ev_date) {
+                    new_pmt = listed;
+                }
+                self.new_payments.push((ev_date, new_pmt));
                 *cur_reg_pmt = new_pmt;
             }
             let base_for_commit = *cur_reg_pmt;
@@ -2072,6 +2158,8 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
     /// A partial `FORGIVE`, `ADD_TO_PRINCIPAL`, `SET_ASIDE`, and `RE_AGE` come before the payments
     /// of their day (#98, #134, #280), so on `AMORTIZED` those payments go to the updated bills.
     /// A `RATE`, `TERM`, or `PAYMENT` recalculation of the same day still follows the payments.
+    /// On the other two models only a `RE_AGE` needs it (#362): the bills it withdrew are owed on later bills,
+    /// so a payment of that day already goes to bills of the new plan.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn rebuild_before_payments(
         &mut self,
@@ -2091,17 +2179,21 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
         let Some(batch) = self.live_recalc_batches.get(*lr_idx).filter(|b| b.ev_date == day) else {
             return Ok(false);
         };
-        let principal_moved = self.set_aside_events.iter().any(|e| e.eff == day)
-            || self.add_to_principal_events.iter().any(|e| e.eff == day)
-            || self.forgive_events.iter().any(|e| e.0 == day && e.2 > 0)
-            || self.amort_int_credit_spilled_dates.contains(&day);
-        let has_pre_handoff_extra_prin = !*did_recalc
+        let is_amort = self.input.billing_model == BillingModel::Amortized;
+        let principal_moved = is_amort
+            && (self.set_aside_events.iter().any(|e| e.eff == day)
+                || self.add_to_principal_events.iter().any(|e| e.eff == day)
+                || self.forgive_events.iter().any(|e| e.0 == day && e.2 > 0)
+                || self.amort_int_credit_spilled_dates.contains(&day));
+        let has_pre_handoff_extra_prin = is_amort
+            && !*did_recalc
             && self.opening_parsed.as_ref().is_some_and(|po| {
                 po.op
                     .scheduled_principal_cents
                     .is_some_and(|sp| sp > po.op.principal_cents)
             });
-        let has_pre_day_paid_ahead = !batch.only_if_reopened
+        let has_pre_day_paid_ahead = is_amort
+            && !batch.only_if_reopened
             && batch.first_due_override.is_none()
             && (self.amort_paid_ahead.iter().any(|&(pd, _)| pd < day)
                 || has_pre_handoff_extra_prin);
@@ -2192,6 +2284,7 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                         moved_prin = checked_add_i64(moved_prin, missed_p, "reAgedPrincipal")?;
                         b.scheduled_interest_cents = b.paid_interest_cents;
                         b.scheduled_principal_cents = b.paid_principal_cents;
+                        b.cut_cents = b.cut_cents.saturating_add(b.total_due_cents.saturating_sub(b.total_paid_cents).max(0));
                         b.total_due_cents = b.total_paid_cents;
                     }
                     b.remaining_due_cents = 0;
@@ -3076,6 +3169,7 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                     if due_y <= mv.eff && b.remaining_due_cents > 0 {
                         b.scheduled_interest_cents = b.paid_interest_cents;
                         b.scheduled_principal_cents = b.paid_principal_cents;
+                        b.cut_cents = b.cut_cents.saturating_add(b.total_due_cents.saturating_sub(b.total_paid_cents).max(0));
                         b.total_due_cents = b.total_paid_cents;
                         b.remaining_due_cents = 0;
                         b.days_past_due = 0;
@@ -3163,14 +3257,23 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                 }
             }
 
-            // Helper to simulate a candidate payment over a list of due dates starting from `mv.eff`
+            // #360 (incl. Comment 1): A month a payment had charged ahead is not charged again: the plan bears interest from its due date on.
+            // If that is the first new due date or later, the first bill has no interest, and its period still starts on the day of the agreement.
+            let mod_from = if self.input.billing_model == BillingModel::MonthlyOnBalance
+                && self.interest_charged_to < mv.first_due
+            {
+                mv.eff.max(self.interest_charged_to)
+            } else {
+                mv.eff
+            };
+            // Helper to simulate a candidate payment over a list of due dates starting from `mod_from`
             let mob_first_mod_by_days = self.input.billing_model == BillingModel::MonthlyOnBalance
-                && !mod_freq.is_whole_period(mv.eff, mv.first_due, mod_anchor, *sm_pair);
+                && !mod_freq.is_whole_period(mod_from, mv.first_due, mod_anchor, *sm_pair);
             let sim_modify = |due_list: &[Ymd], pmt_c: i64| -> Result<(i64, i64), String> {
                 let mut sb = mod_prin;
                 let mut si_rem = mod_open_int;
                 let mut s_sa = mod_sa;
-                let mut prev = mv.eff;
+                let mut prev = mod_from;
                 let mut tot_int = mod_open_int;
                 let mut last_pmt = 0i64;
                 for (i, &due_d) in due_list.iter().enumerate() {
@@ -3290,7 +3393,7 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                     let mut sb = mod_prin;
                     let mut si_rem = mod_open_int;
                     let mut s_sa = mod_sa;
-                    let mut prev = mv.eff;
+                    let mut prev = mod_from;
                     let mut k = 0u32;
                     while sb > 0 || si_rem > 0 || s_sa > 0 {
                         if dts.len() >= max_rem {
@@ -3364,7 +3467,7 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
             let mut sb = mod_prin;
             let mut rem_sa = mod_sa;
             let mut si_rem = mod_open_int;
-            let mut prev = mv.eff;
+            let mut prev = mod_from;
             let mut tot_rem_int = mod_open_int;
             let mut last_bill_pmt = 0i64;
             let n_new = new_due_dates.len();
@@ -4671,15 +4774,31 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                                  order: &[usize],
                                  b_list: &mut [ServicingBill],
                                  bd_list: &[(Ymd, Ymd)]) -> Result<i64, String> {
-        let mut fee_credit = if self.input.fees_count_toward_delinquency {
+        // #366: Two payments of one day count as one: fees the first one paid still fill the gap once the second one covers the bill.
+        let net_cash_of_dep = net_cash;
+        let own_fees = if self.input.fees_count_toward_delinquency {
             0
         } else {
             dated_fees_paid.max(0)
         };
+        let mut gap_day = match self.fee_gap_day.take().filter(|g| g.day == eff && g.rem_before.len() == rem_before.len()) {
+            Some(g) => g,
+            None => FeeGapDay { day: eff, rem_before: rem_before.to_vec(), paid: Vec::new() },
+        };
+        gap_day.paid.retain(|p| p.0 != dep_id);
+        let left_before: i64 = gap_day.paid.iter().map(|p| p.1.saturating_sub(p.3).max(0)).fold(0i64, i64::saturating_add);
+        let net_cash = gap_day.paid.iter().map(|p| p.2).fold(net_cash, i64::saturating_add);
+        let rem_day_start = gap_day.rem_before.clone();
+        let rem_before = rem_day_start.as_slice();
+        let mut fee_credit = own_fees.saturating_add(left_before);
         let mut int_credit = added_interest_paid.max(0);
+        gap_day.paid.push((dep_id.to_string(), own_fees, net_cash_of_dep, 0));
+        self.fee_gap_day = Some(gap_day);
         if fee_credit <= 0 && int_credit <= 0 {
             return Ok(0);
         }
+        // Only the first upcoming bill that was unpaid before the day's payments (#66).
+        let first_upcoming = (0..rem_before.len()).find(|&i| bd_list[i].1 > eff && rem_before[i] > 0);
         // #182: Respect applyTo restrictions when added-interest credit spills onto upcoming bills.
         let pays_principal = self.input
             .deposits
@@ -4693,7 +4812,7 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
             .filter(|&(i, _)| bd_list[i].1 <= eff)
             .map(|(i, _)| rem_before[i])
             .fold(0i64, i64::saturating_add);
-        let cash_after_due = (net_cash - due_rem_before_total).max(0);
+        let cash_after_due = net_cash.saturating_sub(due_rem_before_total).max(0);
         for &bi in order {
             let rem_cred = checked_add_i64(fee_credit, int_credit, "billGapCreditCents")?;
             if rem_cred <= 0 {
@@ -4704,7 +4823,8 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
             // #182: Apply restricted fee credit FIRST (Issue #66: only due bills or the first unpaid
             // upcoming bill when cash covers it), then apply added-interest credit across subsequent
             // bills because added interest is not due before the final bill (#167).
-            let fee_can_credit = due_y <= eff || (rem_before[bi] > 0 && cash_after_due >= rem_before[bi]);
+            let fee_can_credit = due_y <= eff
+                || (first_upcoming == Some(bi) && cash_after_due >= rem_before[bi]);
             let from_fee = if fee_can_credit {
                 fee_credit.min(b.remaining_due_cents)
             } else {
@@ -4764,6 +4884,13 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                 credited_int = checked_add_i64(credited_int, ci, "feePushedIntCents")?;
                 fee_credit -= from_fee;
                 int_credit -= from_int;
+                // #366: The first payments' fees are used up first.
+                let mut used = from_fee;
+                for p in self.fee_gap_day.iter_mut().flat_map(|g| g.paid.iter_mut()) {
+                    let take = used.min(p.1.saturating_sub(p.3).max(0));
+                    p.3 = p.3.saturating_add(take);
+                    used -= take;
+                }
             }
             if due_y > eff && rem_before[bi] > 0 {
                 // Issue #66: look ONLY at the first upcoming bill that was unpaid before this deposit

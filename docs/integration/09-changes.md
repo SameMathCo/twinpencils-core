@@ -138,6 +138,8 @@ ahead(rate({ payment: 'REDUCE_BY_INTEREST_SAVED' })); // => [88_098, 85_387, 88_
 ahead(rate({ until: '2026-07-01' })); // => [86_996, 86_996, 88_526, 9]
 ```
 
+`RECALCULATE` uses only events known on `effectiveDate` and future rate changes planned for after `snapshotDate` never alter today's `AMORTIZED` payoff quote (a rate change scheduled for tomorrow leaves today's open bill and payoff unchanged until that day arrives, #371).
+
 <!-- options: ServicingChange/TERM -->
 | Option | What it does | Use it when | If you leave it out |
 |---|---|---|---|
@@ -220,7 +222,7 @@ These three are for a loan that is behind. None of them makes the debt smaller.
 <!-- options: ServicingChange/RE_AGE -->
 | Option | What it does | Use it when | If you leave it out |
 |---|---|---|---|
-| `moveMissedToEnd` | `true`: the missed bills go to $0 and the same number of new bills is added at the end. `false`: no bills are added, and the last one asks for all missed money. Either way the loan is current from `effectiveDate` on. | The end date may not move. | `true` |
+| `moveMissedToEnd` | `true`: the missed bills go to $0 and the same number of new bills is added at the end. `false`: no bills are added, and the last one asks for all missed money. Either way the loan is current from `effectiveDate` on. On `MONTHLY_ON_BALANCE` with `regularPaymentsCountFrom: 'DUE_DATE'`, cleared missed principal resumes bearing interest from `effectiveDate` onward (#361). | The end date may not move. | `true` |
 | `reason` | A note. | You want to name the reason. | Nothing |
 
 <!-- options: ServicingChange/ADD_TO_PRINCIPAL -->

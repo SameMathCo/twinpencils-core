@@ -246,6 +246,7 @@ Written by `node scripts/ci/test-doc-coverage.mjs --write` from the tables of th
 | `currentPeriodAnnualRatePct` | [12-hand-over](./12-hand-over.md): option of `ServicingOpeningState` |
 | `currentPeriodClamp31st` | [12-hand-over](./12-hand-over.md): option of `ServicingOpeningState` |
 | `currentPeriodForcedByDays` | [12-hand-over](./12-hand-over.md): option of `ServicingOpeningState` |
+| `currentPeriodPaidInterestCents` | [12-hand-over](./12-hand-over.md): option of `ServicingOpeningState` |
 | `currentPeriodPaymentFrequency` | [12-hand-over](./12-hand-over.md): option of `ServicingOpeningState` |
 | `currentPeriodPreSplitInterestCents` | [12-hand-over](./12-hand-over.md): option of `ServicingOpeningState` |
 | `currentPeriodPreSplitWholeShareInterestCents` | [12-hand-over](./12-hand-over.md): option of `ServicingOpeningState` |
@@ -293,6 +294,7 @@ Written by `node scripts/ci/test-doc-coverage.mjs --write` from the tables of th
 | `DEFAULT` | [18-fee-ledger](./18-fee-ledger.md): value of `FeeCategory` |
 | `deficiencyCents` | [19-mortgages](./19-mortgages.md): in the result `RespaEscrowReport` |
 | `DELINQUENCY` | [18-fee-ledger](./18-fee-ledger.md): value of `FeeCategory` |
+| `delinquencyRemainingCents` | [12-hand-over](./12-hand-over.md): option of `ServicingOpeningUnpaidBill` |
 | `delinquencySatisfied` | [12-hand-over](./12-hand-over.md): option of `ServicingOpeningUnpaidBill` |
 | `delinquencyThresholdCents` | [10-fees](./10-fees.md): option of `ServicingLoanInput` |
 | `delinquencyThresholdPctBps` | [10-fees](./10-fees.md): option of `ServicingLoanInput` |

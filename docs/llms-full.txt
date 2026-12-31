@@ -167,7 +167,7 @@ Additional Rust-only primitives in `twinpencils-core` (not separately exposed in
 - `servicing::solve_level_payment_on_dates`
 - `tila::{generate_tila_disclosure, generate_tila_disclosure_with_frequency, generate_tila_disclosure_dated}` (also embedded inside `evaluate_servicing_loan` output under `.tila`)
 - `verify::{reconstruct_loan, dashboard_totals, try_dashboard_totals}`
-- `formal_proofs::verify_fixed_schedule_conservation` + `#[cfg(kani)]` harnesses
+- `formal_proofs::verify_fixed_schedule_conservation`
 
 ---
 
@@ -212,7 +212,7 @@ Takes `(log, catalog)` where `catalog` is a `fixed-installment-rules.v1` object 
 Replays ordered `payment`, `fee_assess`, `fee_waive`, `fee_refund`, and `interest_adjust` events against explicit `FeeRuleDefinition` policies (caps, grace days, per-period/lifetime limits, anti-pyramiding, exempt channels, capitalization). Computes `retroactiveAudit` by running a counterfactual replay when a capitalized/interest-bearing fee is refunded, quantifying exact `phantomInterestCents` and `endingBalanceDriftCents`.
 
 ### 5.4 `proof-certificate.v1`
-`certifyServicingLoan(input)` runs 7 live runtime mathematical **self-consistency** checks (`consistencyScope: "SELF_CONSISTENT_RUNTIME_INVARIANTS"`: `INV_BILL_CONSERVATION`, `INV_CASH_CONSERVATION`, `INV_NO_SILENT_NEG_AMORT`, `INV_PAYOFF_CONSERVATION`, `INV_SCHEDULE_CONSERVATION`, `INV_ROUNDING_12_MODE_BOUND`, and `INV_CALENDAR_ADDITIVITY` — or `INV_CALENDAR_ICMA_ADDITIVITY` / `INV_CALENDAR_ISDA_30U360`) and returns `status: "CERTIFIED"` or `"INVARIANT_FAILED"`. Note: `status: "CERTIFIED"` and `allInvariantsProved` certify that the library's outputs are internally self-consistent and satisfy conservation laws (including independent payoff/accrual reconciliation across all 3 billing models), NOT an external legal/regulatory audit or CI-run SMT proof; offline Kani harnesses live in `crates/twinpencils-core/src/formal_proofs/kani_proofs.rs` (`#[cfg(kani)]`) and standalone Verus reference specs live in `proofs/verus/loan_invariants.rs` (neither runs in GitHub Actions CI).
+`certifyServicingLoan(input)` runs 7 live runtime mathematical **self-consistency** checks (`consistencyScope: "SELF_CONSISTENT_RUNTIME_INVARIANTS"`: `INV_BILL_CONSERVATION`, `INV_CASH_CONSERVATION`, `INV_NO_SILENT_NEG_AMORT`, `INV_PAYOFF_CONSERVATION`, `INV_SCHEDULE_CONSERVATION`, `INV_ROUNDING_12_MODE_BOUND`, and `INV_CALENDAR_ADDITIVITY` — or `INV_CALENDAR_ICMA_ADDITIVITY` / `INV_CALENDAR_ISDA_30U360`) and returns `status: "CERTIFIED"` or `"INVARIANT_FAILED"`. Note: `status: "CERTIFIED"` and `allInvariantsProved` certify that the library's outputs are internally self-consistent and satisfy conservation laws (including independent payoff/accrual reconciliation across all 3 billing models), NOT an external legal/regulatory audit.
 
 ### 5.5 Full Servicing (`ServicingLoanInput` / `evaluateServicingLoan` / `generatePayoffSchedule` / `evaluateServicingPortfolio`)
 - **Billing models:**

@@ -2320,6 +2320,13 @@ export interface ServicingOpeningUnpaidBill {
   pastDueSince?: string;
   /** True when this bill was satisfied for delinquency/late-fee status under `delinquencyThresholdPctBps` (Rule `L-1`) prior to handoff (#236). */
   delinquencySatisfied?: boolean;
+  /**
+   * What the bill still needs to count as paid under `delinquencyThresholdPctBps`, when that is less than `remainingCents`.
+   * Use it when: An earlier payment counted for all of the bill before this one, so a part of it was free for this bill. `closingSnapshot` fills it in.
+   * Left out: `remainingCents`
+   * Guide: 12-hand-over
+   */
+  delinquencyRemainingCents?: number;
   /** Original scheduled `totalDueCents` before partial payment (or Rule `L-1` tolerance base for a woken `$0.00` maturity bill), preserved across handoffs (#259). */
   originalTotalDueCents?: number;
   /** Manual or auto `LATE` fee cents already charged for this bill before handoff (#319 Point 2). */
@@ -2476,6 +2483,8 @@ export interface ServicingOpeningState {
   currentPeriodAnnualRatePct?: number;
   /** `DAILY_SIMPLE_INTEREST` (#168): part of `unpaidInterestCents` earned since the last due date. */
   currentPeriodUnpaidInterestCents?: number;
+  /** `DAILY_SIMPLE_INTEREST`: interest earned since the last due date that payments have already paid. If an agreement after the handoff skips the open month (`WAIVED`, `AT_END`), this part goes on principal, as on a loan that was never handed over. */
+  currentPeriodPaidInterestCents?: number;
   /** `AMORTIZED` (#168 Case 8): future bills fully paid ahead of their due date before handoff. */
   prepaidFuturePeriods?: ServicingOpeningPrepaidPeriod[];
   /** Changes agreed before the handoff for a bill after it (#169). Carries pending `SKIP`, `TERM`, `PAYMENT`, `RATE` (`RECALCULATE` with future `firstDueDate`), active temporary `RATE` (`until > asOf`), deferred permanent `RATE`, and `DUE_DATE` for bills strictly after `nextDueDate` (#195). With a pending `SKIP`, `nextDueDate` stops at the skipped bill at the latest, `paidAheadCents` holds all money from there on, `paymentsLeft` omits extending skips' end bills, and non-`TERM`-created pending skips stay active alongside pending `TERM`/`RATE` (#193). */
@@ -4251,7 +4260,7 @@ export interface ProofCertificateV1 {
   status: 'CERTIFIED' | 'INVARIANT_FAILED';
   /** Clarifies scope (`'SELF_CONSISTENT_RUNTIME_INVARIANTS'`). */
   consistencyScope: string;
-  /** True iff all runtime self-consistency invariant checks in `invariants` passed (does not run Kani/Verus SMT solvers at runtime). */
+  /** True iff all runtime self-consistency invariant checks in `invariants` passed (not an external compliance audit). */
   allInvariantsProved: boolean;
   /** Count of non-fatal input warnings emitted during evaluation (#102). */
   warningCount: number;

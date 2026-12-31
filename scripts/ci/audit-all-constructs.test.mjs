@@ -422,3 +422,117 @@ test('audit: closed-end, mortgage, commercial, fee ledger, TILA APR & helper API
   assert.ok(tp.verifyLoan(vc, '2026-02-15'));
   assert.ok(tp.explainLoanDifferences(vc, '2026-02-15'));
 });
+
+test('audit: Batch 2 cross-construct laws (#358-#371)', () => {
+  // #358: late partial refund keeps interest paid (principal reversed first)
+  for (const billingModel of ['DAILY_SIMPLE_INTEREST', 'MONTHLY_ON_BALANCE']) {
+    const r = assertCert({
+      id: `B2-358-${billingModel}`, name: 'B2', startDate: '2026-01-01', snapshotDate: '2026-03-25',
+      principalCents: 1_000_000, annualRatePct: 12, termMonths: 12, billingModel,
+      convention: 'THIRTY_360', allocationStrategy: 'FIFO', roundingMode: 'ROUND_HALF_UP',
+      deposits: [{ id: 'P1', effectiveDate: '2026-03-20', amountCents: 150_000, refunds: [{ id: 'R1', effectiveDate: '2026-03-25', amountCents: 100_000 }] }],
+    }, `#358 ${billingModel}`);
+    const ref = assertCert({
+      id: `B2-358R-${billingModel}`, name: 'B2', startDate: '2026-01-01', snapshotDate: '2026-03-25',
+      principalCents: 1_000_000, annualRatePct: 12, termMonths: 12, billingModel,
+      convention: 'THIRTY_360', allocationStrategy: 'FIFO', roundingMode: 'ROUND_HALF_UP',
+      deposits: [{ id: 'P1', effectiveDate: '2026-03-20', amountCents: 50_000 }],
+    }, `#358 ref ${billingModel}`);
+    assert.equal(r.summary.totalPaidInterestCents, ref.summary.totalPaidInterestCents, billingModel);
+  }
+
+  // #359: extra payment beyond due bills on recalc day lowers payment (DSI/MOB) and never raises it (AMORTIZED)
+  for (const billingModel of MODELS) {
+    const base = {
+      id: `B2-359-${billingModel}`, name: 'B2', startDate: '2026-01-01', snapshotDate: '2026-03-01',
+      principalCents: 1_000_000, annualRatePct: 12, termMonths: 12, billingModel,
+      convention: 'THIRTY_360', allocationStrategy: 'FIFO', roundingMode: 'ROUND_HALF_UP',
+      changes: [{ id: 'R', type: 'RATE', effectiveDate: '2026-03-01', annualRatePct: 6, payment: 'RECALCULATE' }],
+    };
+    const exact = assertCert({ ...base, deposits: [{ id: 'P1', effectiveDate: '2026-02-01', amountCents: 88_849 }, { id: 'P2', effectiveDate: '2026-03-01', amountCents: 88_849 }] }, `#359 exact ${billingModel}`);
+    const extra = assertCert({ ...base, deposits: [{ id: 'P1', effectiveDate: '2026-02-01', amountCents: 88_849 }, { id: 'P2', effectiveDate: '2026-03-01', amountCents: 188_849 }] }, `#359 extra ${billingModel}`);
+    const exactJune = exact.bills.find((b) => b.dueDate === '2026-06-01').totalDueCents;
+    const extraJune = extra.bills.find((b) => b.dueDate === '2026-06-01').totalDueCents;
+    if (billingModel === 'AMORTIZED') {
+      assert.equal(extraJune, exactJune, billingModel);
+    } else {
+      assert.ok(extraJune < exactJune, billingModel);
+    }
+  }
+
+  // #361: DUE_DATE + RE_AGE smooth daily payoff across due date
+  const qApr30 = assertCert({
+    id: 'B2-361', name: 'B2', startDate: '2026-01-01', snapshotDate: '2026-04-30',
+    principalCents: 1_000_000, annualRatePct: 12, termMonths: 12, billingModel: 'MONTHLY_ON_BALANCE',
+    regularPaymentsCountFrom: 'DUE_DATE', convention: 'THIRTY_360', allocationStrategy: 'FIFO', roundingMode: 'ROUND_HALF_UP',
+    changes: [{ id: 'RA', type: 'RE_AGE', effectiveDate: '2026-04-10', moveMissedToEnd: false }],
+  }, '#361 Apr 30').summary.payoffQuoteCents;
+  const qMay1 = assertCert({
+    id: 'B2-361', name: 'B2', startDate: '2026-01-01', snapshotDate: '2026-05-01',
+    principalCents: 1_000_000, annualRatePct: 12, termMonths: 12, billingModel: 'MONTHLY_ON_BALANCE',
+    regularPaymentsCountFrom: 'DUE_DATE', convention: 'THIRTY_360', allocationStrategy: 'FIFO', roundingMode: 'ROUND_HALF_UP',
+    changes: [{ id: 'RA', type: 'RE_AGE', effectiveDate: '2026-04-10', moveMissedToEnd: false }],
+  }, '#361 May 1').summary.payoffQuoteCents;
+  assert.equal(qMay1 - qApr30, 333);
+
+  // #367: 90% rule partial-payment handoff parity across all 3 models
+  for (const billingModel of MODELS) {
+    const l = {
+      id: `B2-367-${billingModel}`, name: 'B2', startDate: '2026-01-01', snapshotDate: '2026-05-20',
+      principalCents: 1_000_000, annualRatePct: 12, termMonths: 12, contractPaymentCents: 88_849, billingModel,
+      convention: 'THIRTY_360', allocationStrategy: 'FIFO', roundingMode: 'ROUND_HALF_UP', delinquencyThresholdPctBps: 9_000,
+      deposits: [
+        { id: 'P1', effectiveDate: '2026-02-02', amountCents: 75_069 },
+        { id: 'P2', effectiveDate: '2026-03-01', amountCents: 60_000 },
+        { id: 'P3', effectiveDate: '2026-04-03', amountCents: 34_916 },
+        { id: 'P4', effectiveDate: '2026-05-08', amountCents: 80_000 },
+      ],
+    };
+    const one = assertCert(l, `#367 one ${billingModel}`);
+    const snap = assertCert({ ...l, snapshotDate: '2026-04-15', deposits: l.deposits.slice(0, 3) }, `#367 snap ${billingModel}`).closingSnapshot;
+    const ho = assertCert({ ...l, opening: snap, deposits: l.deposits.slice(3) }, `#367 ho ${billingModel}`);
+    assert.equal(ho.highlights.daysPastDue, one.highlights.daysPastDue, billingModel);
+    assert.equal(ho.summary.totalPastDueCents, one.summary.totalPastDueCents, billingModel);
+  }
+
+  // #370: monthEndTotals forgiveness conservation
+  for (const billingModel of MODELS) {
+    const me = tp.monthEndTotals({
+      loan: {
+        id: `B2-370-${billingModel}`, name: 'B2', startDate: '2026-01-01', snapshotDate: '2026-04-30',
+        principalCents: 1_000_000, annualRatePct: 12, termMonths: 12, billingModel,
+        convention: 'THIRTY_360', allocationStrategy: 'FIFO', roundingMode: 'ROUND_HALF_UP',
+        deposits: [
+          { id: 'P1', effectiveDate: '2026-02-01', amountCents: 88_849 },
+          { id: 'P2', effectiveDate: '2026-03-01', amountCents: 88_849 },
+          { id: 'P3', effectiveDate: '2026-04-01', amountCents: 88_849 },
+        ],
+        changes: [{ id: 'F', type: 'FORGIVE', effectiveDate: '2026-04-16', forgiveRemaining: true }],
+      },
+      from: '2026-04-01',
+      through: '2026-04-30',
+    });
+    assert.equal(me.principal.activity.forgivenCents, 761_080, billingModel);
+    assert.equal(me.principal.activity.chargedCents, 0, billingModel);
+  }
+
+  // #371: tomorrow's rate change leaves today's payoff unchanged across all 3 models
+  for (const billingModel of MODELS) {
+    const base = {
+      id: `B2-371-${billingModel}`, name: 'B2', startDate: '2026-01-01', snapshotDate: '2026-03-19',
+      principalCents: 1_000_000, annualRatePct: 12, termMonths: 12, billingModel,
+      convention: 'THIRTY_360', allocationStrategy: 'FIFO', roundingMode: 'ROUND_HALF_UP',
+      deposits: [
+        { id: 'P1', effectiveDate: '2026-02-01', amountCents: 88_849 },
+        { id: 'P2', effectiveDate: '2026-03-01', amountCents: 88_849 },
+        { id: 'EX', effectiveDate: '2026-03-01', amountCents: 300_000, applyTo: ['PRINCIPAL'] },
+      ],
+    };
+    const without = assertPayoffCloses(base, `#371 without ${billingModel}`);
+    const withLater = assertPayoffCloses({
+      ...base,
+      changes: [{ id: 'R', type: 'RATE', effectiveDate: '2026-03-20', annualRatePct: 6, payment: 'RECALCULATE' }],
+    }, `#371 withLater ${billingModel}`);
+    assert.equal(withLater.summary.payoffQuoteCents, without.summary.payoffQuoteCents, billingModel);
+  }
+});

@@ -19,7 +19,7 @@ With `opening`, these fields no longer make bills: `startDate`, `principalCents`
 
 Every report has a `closingSnapshot`: the state of the loan at the end of `snapshotDate`, in the form that `opening` wants. Pass it on as it is, with
 
-1. the payment now in force: `contractPaymentCents: closingSnapshot.regularPaymentCents`,
+1. the payment now in force, if the loan has a `contractPaymentCents`: replace it with `closingSnapshot.regularPaymentCents`. A loan without `contractPaymentCents` stays without. The library takes the payment from the snapshot and works it out again after a later payout (`balanceModifications`), as in one run,
 2. only what happened **after** that day. A payment, fee or change of that day or before is already in the state. If you give it again, the library emits `EVENT_ON_OR_BEFORE_OPENING` with the item's `id` and warns you so it is not overlooked.
 3. A payment that is still held (`earlyInstallments: 'ON_DUE_DATE'`, page 7) is preserved automatically inside `closingSnapshot.heldPayments` (along with origination-fee rebate anchors `signedStartDate` and `earlierDueDates`).
 
@@ -58,6 +58,23 @@ evaluateServicingLoan({ ...loan, opening: state, deposits: [...before, ...after]
 ```
 
 The last line shows the mistake of point 2: the February and March payments are given again, and the payoff is far too low.
+
+Point 1 matters for a loan that was given without a payment, so that the library works it out. Here $1,000.00 more are paid out on April 10. That raises the payment, but only if the payment was not fixed at the hand-over:
+
+```js
+const { contractPaymentCents, ...unsigned } = { ...loan, convention: 'THIRTY_360' };
+const paid = [...before, pay('2026-04-01')];
+const payout = [{ id: 'A', effectiveDate: '2026-04-10', amountCents: 100_000 }];
+const april5 = evaluateServicingLoan({ ...unsigned, deposits: paid, snapshotDate: '2026-04-05' }).closingSnapshot;
+const goOn = { ...unsigned, opening: april5, balanceModifications: payout };
+const lastBills = (l) => evaluateServicingLoan(l).bills.slice(-2).map((b) => b.totalDueCents);
+
+lastBills({ ...unsigned, deposits: paid, balanceModifications: payout }); // => [100_523, 100_197]
+lastBills(goOn); // => [100_523, 100_197]
+lastBills({ ...goOn, contractPaymentCents: april5.regularPaymentCents }); // => [88_849, 197_890]
+```
+
+In the last line the payment stays at $888.49, and the payout waits for the last bill.
 
 **Period numbers start consistently after a hand-over.** After a hand-over, `period: 1` in `paymentOverrides`, `dueDateOverrides`, `skippedPeriods`, and `perTermFees` is the first bill after `asOf`. Use dated changes (`PAYMENT`, `DUE_DATE`, `SKIP`, page 9) when you want to name a due date directly.
 
@@ -125,6 +142,7 @@ const inOneRun = (billingModel) => evaluateServicingLoan({ ...loan, billingModel
 | `remainingPrincipalCents`, `remainingInterestCents` | How the missing amount is split. | Always with `AMORTIZED`. | All of it counts as principal |
 | `pastDueSince` | Days past due are counted from here and not from `dueDate`. | The bill had been paid, and a refund or a return opened it again on this day. | `dueDate` |
 | `delinquencySatisfied` | The bill does not make the loan past due, although something is missing. | Together with `delinquencyThresholdPctBps` (page 10), when the bill had reached that percentage. | Worked out from `originalTotalDueCents` |
+| `delinquencyRemainingCents` | What the bill still needs to count as paid under `delinquencyThresholdPctBps`, when that is less than `remainingCents`. | An earlier payment counted for all of the bill before this one, so a part of it was free for this bill. `closingSnapshot` fills it in. | `remainingCents` |
 | `originalTotalDueCents` | What the bill had asked for before any payment. | Part of it is paid, and a percentage is worked out from the bill: `delinquencyThresholdPctBps`, or a late fee in percent of the installment. | `remainingCents` |
 | `chargedLateFeeCents` | The late fee that was already charged for this bill, so it is not charged again. New in 0.26.0. | `lateFeeRule` is set and the fee was charged before. | 0 |
 
@@ -137,6 +155,7 @@ They are in `closingSnapshot` so that not a cent changes when a loan is handed o
 |---|---|
 | `accrualCarryExactNum`, `accrualCarryExactDen`, `accrualCarryBookedCents` | Daily interest before rounding, as a fraction, and the cents already booked for it. |
 | `currentPeriodUnpaidInterestCents` | Daily interest: the part of `unpaidInterestCents` since the last due date. |
+| `currentPeriodPaidInterestCents` | Daily interest: the interest since the last due date that payments have already paid. If the open month is skipped later (`SKIP` with `WAIVED` or `AT_END`, page 9), it goes on principal. |
 | `currentPeriodStart`, `currentPeriodAnchorDay`, `currentPeriodClamp31st` | Where the open billing period began, its due day, and how a 31st counts in it. |
 | `currentPeriodSplitDate`, `currentPeriodPreSplitInterestCents`, `currentPeriodPreSplitWholeShareInterestCents`, `currentPeriodStubPrincipalCents`, `currentPeriodSplitDeltas` | A change of the balance inside the open period: its day, the interest before it, the balance after it. `currentPeriodSplitDeltas` is new in 0.26.0. |
 | `currentPeriodScheduledInterestCents`, `currentPeriodAnnualRatePct`, `currentPeriodPaymentFrequency`, `currentPeriodForcedByDays` | What a rate change or a new agreement inside the open period made of its interest, rate and length. |

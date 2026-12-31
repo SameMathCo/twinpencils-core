@@ -79,14 +79,12 @@ pub(super) fn build_closing_unpaid_bills(
             } else {
                 bill_pct_rule_base(b, opening)
             };
-            let delinq_limit = bill_delinquency_limit_cents(
-                delinquency_threshold_cents,
-                delinquency_threshold_pct_bps,
-                orig_base,
-            );
+            let mut delinquency_remaining_cents = None;
             let delinquency_satisfied = if let Some(s) = pct_status.as_ref() {
-                (s.get(i).copied().unwrap_or(rem_cents) <= delinq_limit)
-                    .then_some(true)
+                // #367: Only a bill that one payment closed for this rule. A bill that is open by less than the limit still takes the
+                // next money first, and that money no longer counts for the bill after it.
+                delinquency_remaining_cents = s.get(i).copied().filter(|&r| r > 0 && r < rem_cents);
+                (s.get(i).copied().unwrap_or(rem_cents) == 0).then_some(true)
             } else if delinquency_threshold_cents > 0 && i + 1 == bills.len() && due <= snapshot {
                 let owed_ex_pmi = rem_cents.max(0).saturating_sub(pmi);
                 let opening_sat = opening.is_some_and(|op| {
@@ -140,6 +138,7 @@ pub(super) fn build_closing_unpaid_bills(
                     .filter(|&day| day > due)
                     .map(|day| day.to_iso()),
                 delinquency_satisfied,
+                delinquency_remaining_cents,
                 original_total_due_cents: (orig_base > rem_cents).then_some(orig_base),
                 charged_late_fee_cents: (charged_late > 0).then_some(charged_late),
             })
@@ -535,11 +534,24 @@ pub(super) fn build_closing_handoff(
     let open_month_waits = ctx.at_end_skip_intervals
         .iter()
         .any(|&(a, b)| a <= ctx.snapshot && ctx.snapshot < b);
+    // #365: A loan that was taken over in this same month: the lines of this run start at `opening.asOf`, the month before that is in
+    // the opening. A month that is waived has no interest of its own.
+    let open_month_waived = ctx.waived_skip_intervals
+        .iter()
+        .any(|&(a, b)| a <= ctx.snapshot && ctx.snapshot < b);
+    let taken_over_in = |ps: Ymd| ctx.opening_parsed.as_ref().filter(|po| ps < po.as_of && !open_month_waived);
+    let mut closing_current_period_paid_interest_cents = None;
     let closing_current_period_unpaid_interest_cents = first_future_bill_idx
         .filter(|_| ctx.input.billing_model == BillingModel::DailySimpleInterest && !cls.is_paid_in_full)
         .and_then(|fi| Ymd::parse(&state.bills[fi].period_start))
         .filter(|&ps| ps < ctx.snapshot)
         .map(|ps| {
+            let (unpaid_then, paid_then) = taken_over_in(ps).map_or((0, 0), |po| {
+                (
+                    po.op.current_period_unpaid_interest_cents.unwrap_or(0),
+                    po.op.current_period_paid_interest_cents.unwrap_or(0),
+                )
+            });
             let own = state.accrual_lines
                 .iter()
                 .filter_map(|l| {
@@ -571,7 +583,7 @@ pub(super) fn build_closing_handoff(
                         None
                     }
                 })
-                .fold(0i64, i64::saturating_add);
+                .fold(unpaid_then, i64::saturating_add);
             if open_month_waits {
                 let own = own.min(*state.closing_at_end_int_for_snap);
                 *state.closing_at_end_int_for_snap = state.closing_at_end_int_for_snap.saturating_sub(own);
@@ -579,11 +591,25 @@ pub(super) fn build_closing_handoff(
                 own
             } else {
                 // #204 #4: Negative interest adjustments (credits) must not mask current-period accrued interest.
-                own.min(
+                let still_open = own.min(
                     dsi.dsi_closing_unpaid_interest
                         .saturating_add(ctx.closing_next_bill_paid_int)
                         .saturating_add(dsi.dsi_neg_int_adj_credits),
+                );
+                let paid_since: i64 = state
+                    .deposit_traces
+                    .iter()
+                    .filter(|t| t.applied_as_of_snapshot && Ymd::parse(&t.effective_date).is_some_and(|d| d > ps))
+                    .map(|t| t.allocated_interest_cents.max(0))
+                    .fold(0i64, i64::saturating_add);
+                closing_current_period_paid_interest_cents = Some(
+                    own.saturating_sub(still_open.max(0))
+                        .min(paid_since)
+                        .max(0)
+                        .saturating_add(paid_then),
                 )
+                .filter(|&paid| paid > 0 && !open_month_waived);
+                still_open
             }
         })
         .filter(|&own| own > 0);
@@ -1115,6 +1141,7 @@ pub(super) fn build_closing_handoff(
         current_period_scheduled_interest_cents: closing_current_period_scheduled_interest_cents,
         current_period_annual_rate_pct: closing_current_period_annual_rate_pct,
         current_period_unpaid_interest_cents: closing_current_period_unpaid_interest_cents,
+        current_period_paid_interest_cents: closing_current_period_paid_interest_cents,
         prepaid_future_periods: closing_prepaid_future_periods,
         pending_changes: Vec::new(),
         open_billed_principal_cents: (ctx.input.billing_model == BillingModel::MonthlyOnBalance
@@ -1348,7 +1375,7 @@ pub(super) fn build_closing_handoff(
             }
         } else {
             let pre_snap =
-                evaluate_servicing_loan_inner(&without, true, None, None, None)?.closing_snapshot;
+                evaluate_servicing_loan_inner(&without, true, None, None, None, &[])?.closing_snapshot;
             let pending_term_added: u32 = pending
                 .iter()
                 .filter_map(|c| match c {

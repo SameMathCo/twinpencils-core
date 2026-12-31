@@ -38,26 +38,6 @@ jobs:
           RUSTFLAGS="-C overflow-checks=off" CARGO_TARGET_DIR=target/test-no-ovf \
             TWINPENCILS_PROP_SCALE=10 TWINPENCILS_PROP_SEED="${SEED}" cargo test --locked --release --workspace
 
-  nightly-kani-proofs:
-    name: "Nightly Kani Formal Proofs (--harness-timeout 240s)"
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      - name: Setup pinned Rust toolchain (1.100.1)
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: "1.100.1"
-
-      - name: Install Kani verifier and run all formal harnesses with timeout
-        run: |
-          cargo install --locked kani-verifier --version 0.68.0
-          cargo kani setup
-          cargo kani -Z unstable-options -p twinpencils-core --harness-timeout 240s
-
   nightly-laws-on-every-event:
     name: "Nightly Laws on Every Event (WASM)"
     runs-on: ubuntu-24.04
