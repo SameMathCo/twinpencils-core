@@ -426,6 +426,8 @@ fn evaluate_servicing_loan_core(
             opening_deferred_int: sched.opening_deferred_int,
             opening_charged_through: sched.opening_charged_through,
             opening_prepaid_periods: &sched.opening_prepaid_periods,
+            opening_prepaid_io: &sched.opening_prepaid_io,
+            opening_prepaid_io_orig_open: &sched.opening_prepaid_io_orig_open,
             parsed_changes: &setup.parsed_changes,
             parsed_int_adjs: &setup.parsed_int_adjs,
             agreement_days: &setup.agreement_days,

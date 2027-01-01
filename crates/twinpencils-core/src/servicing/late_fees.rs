@@ -429,7 +429,7 @@ pub(super) fn evaluate_contract_late_fees(
             let taken_over = probe.opening.as_ref().and_then(|o| Ymd::parse(&o.as_of));
             let mut on_due = probe.clone();
             on_due.snapshot_date = taken_over.map_or(due, |t| due.max(t)).to_iso();
-            let rep = evaluate_servicing_loan_with_opts(&on_due, false)?;
+            let rep = evaluate_servicing_loan_inner(&on_due, false, None, None, post_snapshot_dep_start, &[])?;
             let on_day = rep.bills.iter().find(|b| Ymd::parse(&b.due_date) == Some(due));
             Ok(on_day.map_or(now, |b| bill_pct_rule_base(b, probe.opening.as_ref())))
         };
@@ -526,7 +526,7 @@ pub(super) fn evaluate_contract_late_fees(
                 opening: input.opening.as_ref(),
                 auto_added_fees: Vec::new(),
             };
-            let _ = evaluate_servicing_loan_inner(&pass_in, true, None, Some(&mut hook), None, &[])?;
+            let _ = evaluate_servicing_loan_inner(&pass_in, true, None, Some(&mut hook), post_snapshot_dep_start, &[])?;
             working.fees.extend(hook.auto_added_fees);
 
             let mut collected: Vec<(usize, ServicingLateFeeCheck)> = not_due_checks;
@@ -544,7 +544,7 @@ pub(super) fn evaluate_contract_late_fees(
                         probe = without_late_fees(&probe);
                     }
                     // Run full projection so grace-date probe reflects shortened/zeroed bills (#347).
-                    let probe_rep = evaluate_servicing_loan_with_opts(&probe, false)?;
+                    let probe_rep = evaluate_servicing_loan_inner(&probe, false, None, None, post_snapshot_dep_start, &[])?;
                     let rem_on_grace = probe_rep
                         .bills
                         .iter()
@@ -722,7 +722,7 @@ pub(super) fn evaluate_contract_late_fees(
                 }
                 let unpaid_on_grace = |p: &ServicingLoanInput| -> Result<i64, String> {
                     // Run full projection so grace-date probe reflects shortened/zeroed bills (#347).
-                    let rep = evaluate_servicing_loan_with_opts(p, false)?;
+                    let rep = evaluate_servicing_loan_inner(p, false, None, None, post_snapshot_dep_start, &[])?;
                     // Match both dueDate and billNo first so two bills sharing a dueDate after MODIFY(KEEP) stay distinct (#313 Point 1).
                     let bill_idx_r = rep
                         .bills

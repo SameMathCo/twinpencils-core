@@ -18,7 +18,7 @@ A fee that was kept back when the loan was paid out is none of these. That is `o
 | `lateFeeRule` | Works out for every bill if a late fee is owed, and compares it with `fees`. With `applyToLoan: true` it charges the fee as well. | You want to check the late fees of another system, or have none yet. | Nothing is checked |
 | `feesCountTowardDelinquency` | `true`: a bill is only paid when its fees are paid too, so a payment of the regular amount can leave a bill open by the fee. | The agreement and the law of the loan allow it. For US consumer loans the default is the safe one (see "A late fee must not make the next payment late"). | `false` |
 | `delinquencyThresholdCents` | A bill with this much or less open does not count as late. The money is still owed. | "We don't report a customer late for less than $10." | 0 |
-| `delinquencyThresholdPctBps` | A bill with this part or less open does not count as late, in basis points of the bill: with `1000`, a payment of 90% is enough. Not together with `delinquencyThresholdCents`. | The policy counts "substantially a full payment". | Off |
+| `delinquencyThresholdPctBps` | A bill does not count as late when this part of it is **paid**, in basis points of the bill: with `9000`, a payment of 90% is enough. The rest is still owed. Not together with `delinquencyThresholdCents`. | The policy counts "substantially a full payment". | Off |
 | `amountsAsked` | Amounts from old statements. Each one is compared with what was really due (see "Checking old statements"). | You check the bills another system has sent. | Nothing is checked |
 
 <!-- options: ServicingDatedFee -->
@@ -155,7 +155,8 @@ const short = (cents) => ({ deposits: [pay('2026-02-01'), pay('2026-03-01', 88_8
 run(short(500)).highlights.daysPastDue; // => 19
 run({ ...short(500), delinquencyThresholdCents: 500 }).highlights.daysPastDue; // => 19
 run({ ...short(500), delinquencyThresholdCents: 1000 }).highlights.daysPastDue; // => 0
-run({ ...short(8000), delinquencyThresholdPctBps: 1000 }).highlights.daysPastDue; // => 0
+run({ ...short(8000), delinquencyThresholdPctBps: 9000 }).highlights.daysPastDue; // => 0
+run({ ...short(10_000), delinquencyThresholdPctBps: 9000 }).highlights.daysPastDue; // => 19
 ```
 
 In cents, shortfalls add up: two payments that are each $5.00 short leave $10.00 open, because the second payment closes the first gap before it pays its own bill. In percent they don't: every payment of 90% or more is enough, month after month.

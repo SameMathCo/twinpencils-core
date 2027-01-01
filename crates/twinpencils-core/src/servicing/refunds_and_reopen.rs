@@ -306,6 +306,7 @@ pub(super) fn rebuild_reopened_bills_after_payoff(
                                     pair,
                                     false,
                                     rate_timeline.has_suspension_in(ps, due_d),
+                                    false,
                                 )
                             })
                         })
@@ -735,6 +736,11 @@ pub(super) fn apply_cash_refund_event(
         bill_gap_credits,
     );
     let open_before = open_for_late_days(loan, bills, bill_dates, ref_date);
+    let mut reopened_bills: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+    let target_eff_dates: std::collections::HashSet<String> = target_indices
+        .iter()
+        .map(|&ti| traces[ti].effective_date.clone())
+        .collect();
     for step in steps {
         if rem <= 0 {
             break;
@@ -839,6 +845,7 @@ pub(super) fn apply_cash_refund_event(
                 a.total_cents = (a.total_cents - cut).max(0);
                 if !was_paid_off && cut > spare {
                     b.remaining_due_cents = (b.remaining_due_cents + cut - spare).min(b.total_due_cents);
+                    reopened_bills.insert(bi);
                 }
                 a.bill_remaining_after_cents = b.remaining_due_cents;
             }
@@ -901,7 +908,8 @@ pub(super) fn apply_cash_refund_event(
                         rec.cp -= cut_cp;
                         rec.ci -= cut_ci;
                         g_left -= undo;
-                        if let Some(b) = bills.iter_mut().find(|b| b.bill_no == rec.bill_no) {
+                        if let Some(bi_idx) = bills.iter().position(|b| b.bill_no == rec.bill_no) {
+                            let b = &mut bills[bi_idx];
                             b.paid_interest_cents = (b.paid_interest_cents - cut_ci).max(0);
                             b.paid_principal_cents = (b.paid_principal_cents - cut_cp).max(0);
                             b.paid_fees_cents = (b.paid_fees_cents - cut_cf).max(0);
@@ -912,6 +920,9 @@ pub(super) fn apply_cash_refund_event(
                             if !was_paid_off {
                                 b.remaining_due_cents =
                                     (b.remaining_due_cents + undo).min(b.total_due_cents);
+                                if undo > 0 {
+                                    reopened_bills.insert(bi_idx);
+                                }
                             }
                             out.rev_gap_pushed_int = checked_add_i64(
                                 out.rev_gap_pushed_int,
@@ -944,6 +955,103 @@ pub(super) fn apply_cash_refund_event(
         rem -= cut;
         out.rev_prin = checked_add_i64(out.rev_prin, p, "refundRevPrin")?;
         out.rev_int = checked_add_i64(out.rev_int, i, "refundRevInt")?;
+    }
+    // #381 Point 11: When a refund reopens an earlier bill while a same-day surviving fee/added-interest
+    // gap credit sits stranded on a later bill (because `unwind_same_day_fee_gaps` pushed it forward),
+    // shift that gap credit back onto the reopened earlier bill.
+    if !was_paid_off && !reopened_bills.is_empty() && !bill_gap_credits.is_empty() {
+        let dep_eff_date: std::collections::HashMap<String, String> = traces
+            .iter()
+            .map(|t| (t.deposit_id.clone(), t.effective_date.clone()))
+            .collect();
+        let mut new_records: Vec<BillGapCreditRecord> = Vec::new();
+        for rec in bill_gap_credits.iter_mut() {
+            let same_day = dep_eff_date
+                .get(&rec.deposit_id)
+                .is_some_and(|ed| target_eff_dates.contains(ed));
+            if !same_day {
+                continue;
+            }
+            let Some(bi_later) = bills.iter().position(|b| b.bill_no == rec.bill_no) else {
+                continue;
+            };
+            loop {
+                let rec_tot = rec.ci.saturating_add(rec.cp).saturating_add(rec.cf).max(0);
+                if rec_tot <= 0 {
+                    break;
+                }
+                let Some(&bi_early) = reopened_bills
+                    .iter()
+                    .find(|&&be| be < bi_later && bills[be].remaining_due_cents > 0)
+                else {
+                    break;
+                };
+                let mv = rec_tot.min(bills[bi_early].remaining_due_cents);
+                if mv <= 0 {
+                    break;
+                }
+                let cut_cf = mv.min(rec.cf.max(0));
+                let cut_cp = (mv - cut_cf).min(rec.cp.max(0));
+                let cut_ci = (mv - cut_cf - cut_cp).min(rec.ci.max(0));
+                rec.cf -= cut_cf;
+                rec.cp -= cut_cp;
+                rec.ci -= cut_ci;
+                {
+                    let bl = &mut bills[bi_later];
+                    bl.paid_interest_cents = (bl.paid_interest_cents - cut_ci).max(0);
+                    bl.paid_principal_cents = (bl.paid_principal_cents - cut_cp).max(0);
+                    bl.paid_fees_cents = (bl.paid_fees_cents - cut_cf).max(0);
+                    bl.total_paid_cents = (bl.total_paid_cents - mv).max(0);
+                    if rec.is_fee {
+                        bl.late_fee_credit_cents = (bl.late_fee_credit_cents - mv).max(0);
+                    }
+                    bl.remaining_due_cents = (bl.remaining_due_cents + mv).min(bl.total_due_cents);
+                }
+                let (add_ci, add_cp, add_cf, early_bill_no) = {
+                    let be = &mut bills[bi_early];
+                    let i_rem = (be.scheduled_interest_cents - be.paid_interest_cents).max(0);
+                    let p_rem = (be.scheduled_principal_cents - be.paid_principal_cents).max(0);
+                    let (aci, acp, acf) = if rec.is_fee {
+                        let acp = mv.min(p_rem);
+                        let aci = (mv - acp).min(i_rem);
+                        let acf = mv - acp - aci;
+                        be.late_fee_credit_cents =
+                            checked_add_i64(be.late_fee_credit_cents, mv, "lateFeeCreditCents")?;
+                        (aci, acp, acf)
+                    } else {
+                        let aci = mv.min(i_rem);
+                        let acp = (mv - aci).min(p_rem);
+                        let acf = mv - aci - acp;
+                        (aci, acp, acf)
+                    };
+                    be.paid_interest_cents =
+                        checked_add_i64(be.paid_interest_cents, aci, "paidInterestCents")?;
+                    be.paid_principal_cents =
+                        checked_add_i64(be.paid_principal_cents, acp, "paidPrincipalCents")?;
+                    be.paid_fees_cents =
+                        checked_add_i64(be.paid_fees_cents, acf, "paidFeesCents")?;
+                    be.total_paid_cents =
+                        checked_add_i64(be.total_paid_cents, mv, "billTotalPaidCents")?;
+                    be.remaining_due_cents = (be.remaining_due_cents - mv).max(0);
+                    (aci, acp, acf, be.bill_no)
+                };
+                new_records.push(BillGapCreditRecord {
+                    deposit_id: rec.deposit_id.clone(),
+                    bill_no: early_bill_no,
+                    is_fee: rec.is_fee,
+                    ci: add_ci,
+                    cp: add_cp,
+                    cf: add_cf,
+                });
+                out.rev_gap_pushed_int = checked_add_i64(
+                    out.rev_gap_pushed_int,
+                    cut_ci - add_ci,
+                    "refundShiftGapPushedInt",
+                )?;
+            }
+        }
+        bill_gap_credits.extend(new_records);
+        bill_gap_credits.retain(|r| r.ci.saturating_add(r.cp).saturating_add(r.cf) > 0);
     }
     // #180: Only a bill that was not late before the whole refund starts again from the refund day.
     // A bill that was already past due (exceeding `delinquency_threshold_cents`) keeps its due date.

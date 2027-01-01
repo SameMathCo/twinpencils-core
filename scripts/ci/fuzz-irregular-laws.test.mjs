@@ -3,7 +3,7 @@
 //
 // Run:
 //   SEED=20261229 N=40 TWINPENCILS_PKG=./dist/unpacked/npm-core/index.mjs node --test scripts/ci/fuzz-irregular-laws.test.mjs
-//   LAW=I1 SEED=20261229 N=60 ...     run only one law family (I1..I6)
+//   LAW=I1 SEED=20261229 N=60 ...     run only one law family (I1..I12)
 //   OLD=/path/to/prev/index.mjs ...   also compare every generated loan against the previous release
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -228,6 +228,10 @@ test(`I1. Same-day recalc payment sweep ($0, $0.01, half, due, >due, extra princ
           break;
         }
       }
+      // $100.00 more than all that is due: all new bills share it (ADR 0011). If the last bill alone gets it, the new payment is too high.
+      const [all, over, extra] = laterOf.slice(3).map(([, later]) => Number(later.split(',').at(-1)));
+      const lastBillTakesIt = loan.customWaterfall?.[0] === 'PRINCIPAL' || changeObj.changes.some((c) => c.payment === 'REDUCE_BY_INTEREST_SAVED'); // there it is meant to
+      if (!lastBillTakesIt && all - Math.min(over, extra) > 5_000) failures.push(`${label} $100.00 more than due: the last bill falls from ${usd(all)} to ${usd(Math.min(over, extra))}`);
     }
   }
   assert.equal(failures.length, 0, `${failures.length} failure(s):\n${failures.slice(0, 12).join('\n')}`);
@@ -713,6 +717,136 @@ test(`I7. #327 laws: DUE_DATE==RECEIVED on-time, payoff-1c, split last bill, bil
         failures.push(`I7g#${i}: held handoff payoff ${oneH.summary.payoffQuoteCents} != ${nextH.summary.payoffQuoteCents}`);
       }
     }
+  }
+  assert.equal(failures.length, 0, `${failures.length} failure(s):\n${failures.slice(0, 12).join('\n')}`);
+});
+
+// ---- I8 to I10: any borrower. Each bill is paid on time, late, short, early, early in part, twice or not at all ------------
+const sorted = (list) => [...list].sort((a, b) => (a.effectiveDate < b.effectiveDate ? -1 : a.effectiveDate > b.effectiveDate ? 1 : 0));
+const anyBorrower = (dueDates, pmt) => dueDates.flatMap((due, k) => {
+  const how = pick([[0, 1], [0, 1], [between(1, 40), 1], [between(0, 8), between(30, 99) / 100], [-between(1, 20), 1], [-between(1, 20), between(5, 99) / 100], [0, 2], null]);
+  return how ? [{ id: `P${k}`, effectiveDate: plusDays(due, how[0]), amountCents: Math.round(pmt * how[1]) }] : [];
+});
+const paysShort = (dueDates, pmt) => dueDates.map((due, k) => ({ id: `P${k}`, effectiveDate: plusDays(due, between(0, 8)), amountCents: Math.round((pmt * between(50, 110)) / 100) }));
+const feesInTheBills = (d) => ({
+  perTermFees: d.map((_, k) => ({ period: k + 1, feeCents: 500, label: 'Fee' })).filter((_, k) => k % 5 !== 4),
+  lateFeeRule: { graceDays: 10, calculation: { mode: 'FLAT_CENTS', flatCents: 1_500 }, applyToLoan: true },
+});
+// One line for each thing that can be agreed. `d` are the due dates, `p` the payment.
+const AGREED = {
+  nothing: () => ({}),
+  '90% rule': () => ({ delinquencyThresholdPctBps: 9000 }),
+  'temporary rate': (d) => ({ changes: [{ id: 'C', type: 'RATE', effectiveDate: plusDays(d[2], between(0, 15)), annualRatePct: 6, until: d[5], payment: 'RECALCULATE' }] }),
+  'later rate': (d) => ({ changes: [{ id: 'C', type: 'RATE', effectiveDate: plusDays(d[4], between(0, 20)), annualRatePct: between(5, 20), payment: 'RECALCULATE' }] }),
+  skip: (d) => ({ changes: [{ id: 'C', type: 'SKIP', effectiveDate: plusDays(d[3], -between(1, 7)), dueDate: d[3], interest: pick(['NEXT_BILL', 'NEXT_PAYMENTS', 'WAIVED']) }] }),
+  'due date moved': (d) => ({ changes: [{ id: 'C', type: 'DUE_DATE', effectiveDate: plusDays(d[3], -5), dueDate: d[3], newDueDate: plusDays(d[3], between(1, 12)) }] }),
+  're-age and a payment': (d, p) => {
+    const day = plusDays(d[2], between(1, 20));
+    return { changes: [{ id: 'C', type: 'RE_AGE', effectiveDate: day }], deposits: [{ id: 'SAME', effectiveDate: day, amountCents: between(1, 3) * 10_000 }] };
+  },
+  'new agreement and a payment': (d, p) => {
+    const day = plusDays(d[2], between(1, 20));
+    return { changes: [{ id: 'C', type: 'MODIFY', effectiveDate: day, firstDueDate: d[3], payments: 10, annualRatePct: between(4, 12) }], deposits: [{ id: 'SAME', effectiveDate: day, amountCents: between(1, 3) * 10_000 }] };
+  },
+  'more payments': (d) => ({ changes: [{ id: 'C', type: 'TERM', effectiveDate: plusDays(d[3], between(1, 25)), addPayments: between(1, 6), payment: 'RECALCULATE' }] }),
+  'fees in the bills': (d) => feesInTheBills(d),
+  'fees and a re-age': (d) => ({ ...feesInTheBills(d), changes: [{ id: 'C', type: 'RE_AGE', effectiveDate: plusDays(d[2], between(1, 25)), moveMissedToEnd: rnd(2) === 1 }] }),
+  'fees and a new agreement': (d) => ({ ...feesInTheBills(d), changes: [{ id: 'C', type: 'MODIFY', effectiveDate: plusDays(d[2], between(1, 20)), firstDueDate: d[3], payments: 10, unpaidInterest: 'ADD_TO_PRINCIPAL', pastDueBills: 'CLEAR' }] }),
+};
+function anyLoan(i) {
+  const model = MODELS[i % 3], what = Object.keys(AGREED)[Math.floor(i / 3) % Object.keys(AGREED).length];
+  const base = baseLoan(model, { annualRatePct: between(600, 2_400) / 100, termMonths: pick([12, 15]), ...(model === 'MONTHLY_ON_BALANCE' && { regularPaymentsCountFrom: pick(['RECEIVED', 'DUE_DATE']), partialMonths: pick(PARTIAL_MODES) }) });
+  const { dueDates, pmt } = scheduledDates(base), { deposits = [], ...agreed } = AGREED[what](dueDates, pmt);
+  const borrower = what === '90% rule' ? paysShort : anyBorrower;
+  return { loan: { ...base, ...agreed, deposits: sorted([...borrower(dueDates, pmt), ...deposits]) }, dueDates, pmt, label: `(${model},${what})#${i}` };
+}
+const lawOnAnyLoan = (id, name, wrong, times = 4) => test(`${id}. Any borrower: ${name} [SEED=${SEED}, N=${N}]`, () => {
+  if (skipLaw(id)) return;
+  const failures = [];
+  for (let i = 0; i < N * times; i += 1) {
+    reseed(`${id} ${i}`);
+    const x = anyLoan(i), w = wrong(x);
+    if (w) failures.push(`${id}${x.label}: ${w}`);
+  }
+  assert.equal(failures.length, 0, `${failures.length} failure(s):\n${failures.slice(0, 12).join('\n')}`);
+});
+
+lawOnAnyLoan('I8', 'a loan handed over once or twice goes on as in one piece, with the same bills', ({ loan: made, dueDates, pmt }) => {
+  if (made.perTermFees) return null; // the periods would have to be counted again
+  if (made.convention === 'ACTUAL_ACTUAL_ICMA' && made.changes?.some((c) => c.type === 'DUE_DATE')) return null; // a moved due date changes what the days before the hand-over cost
+  const agreed = made.changes?.[0].effectiveDate; // half of the hand-overs come shortly before the agreement
+  const first = agreed && rnd(2) ? plusDays(agreed, -between(1, 7)) : plusDays(dueDates[between(0, 4)], between(0, 27)), second = plusDays(first, between(1, 50)), day = plusDays(second, between(1, 60));
+  // Half of the borrowers pay on time, and some money more just before the hand-over: it belongs to the next bill.
+  const onTime = [...dueDates.map((due, k) => ({ id: `P${k}`, effectiveDate: due, amountCents: pmt })), { id: 'AHEAD', effectiveDate: plusDays(first, -between(0, 5)), amountCents: between(20, 1_200) * 100 }];
+  const loan = rnd(2) ? made : { ...made, deposits: sorted([...onTime, ...made.deposits.filter((d) => d.id === 'SAME')]) };
+  const facts = (l) => {
+    const r = tp.evaluateServicingLoan(asKnownRun(l, day));
+    const toCome = r.bills.filter((b) => b.dueDate > day && b.remainingDueCents > 0).map((b) => b.remainingDueCents);
+    return { payoff: r.summary.payoffQuoteCents, pastDue: r.summary.totalPastDueCents, daysLate: r.highlights.daysPastDue, nextBill: toCome[0] ?? 0, lastBill: toCome.at(-1) ?? 0 };
+  };
+  const one = facts(loan), once = handedOver(loan, first), twice = handedOver(once, second);
+  const firstDueAfter = (h) => dueDates.find((d) => d > h);
+  const prePlannedPaidAhead = (h, open) => (open.paidAheadCents > 0 || (open.nextDueDate && firstDueAfter(h) && open.nextDueDate > firstDueAfter(h))) && loan.changes?.some((c) => c.payment === 'RECALCULATE' && c.effectiveDate > h);
+  if (prePlannedPaidAhead(first, once.opening) || prePlannedPaidAhead(second, twice.opening)) return null; // setup.rs pre-plans known RECALCULATE bills across all models (#105/#359)
+  for (const [times, l] of [['once', once], ['twice', twice]]) {
+    const got = facts(l), bad = Object.keys(one).filter((k) => Math.abs(got[k] - one[k]) > (k === 'daysLate' ? 0 : 2));
+    if (bad.length) return `handed over ${times} (${first}, ${second}), seen ${day}: ${bad.map((k) => `${k} ${got[k]} for ${one[k]}`).join(', ')}`;
+  }
+  return null;
+}, 12);
+
+lawOnAnyLoan('I9', 'who pays the listed bills to the cent owes nothing at the end', ({ loan, dueDates }) => {
+  const day = plusDays(dueDates[between(0, 6)], between(0, 30)), known = asKnownRun(loan, day), r = tp.evaluateServicingLoan(known);
+  const pays = r.bills.filter((b) => b.remainingDueCents > 0).map((b) => ({ id: `L${b.billNo}`, effectiveDate: b.dueDate > day ? b.dueDate : day, amountCents: b.remainingDueCents }));
+  if (!pays.length) return null;
+  const end = tp.evaluateServicingLoan({ ...known, snapshotDate: pays.at(-1).effectiveDate, deposits: [...known.deposits, ...pays] }).summary;
+  return Math.max(end.payoffQuoteCents, end.unallocatedOverpaymentCents) > 100 ? `list of ${day} paid: ${usd(end.payoffQuoteCents)} left, ${usd(end.unallocatedOverpaymentCents)} too much` : null;
+});
+
+lawOnAnyLoan('I10', 'without money the payoff goes up by a few days of interest a day at most, and the certificate passes', ({ loan, dueDates }) => {
+  const from = plusDays(dueDates[between(2, 5)], between(0, 5)), moved = (day) => [...loan.deposits, ...(loan.changes ?? [])].some((e) => e.effectiveDate === day);
+  const at = (day) => ({ ...loan, snapshotDate: day, deposits: loan.deposits.filter((d) => d.effectiveDate <= day) });
+  const rate = Math.max(loan.annualRatePct, ...(loan.changes ?? []).map((c) => c.annualRatePct ?? 0));
+  const owed = (payoff) => (loan.billingModel === 'AMORTIZED' ? loan.principalCents : payoff); // its interest runs on the scheduled balance, also for money paid ahead
+  for (let k = 1, before = tp.evaluateServicingLoan(at(from)).summary.payoffQuoteCents; k <= 31; k += 1) {
+    const day = plusDays(from, k), now = tp.evaluateServicingLoan(at(day)).summary.payoffQuoteCents, most = Math.ceil((owed(before) * rate * 5) / 36_000) + 2;
+    if (!moved(day) && !loan.perTermFees && now - before > most) return `payoff ${usd(before)} on ${plusDays(day, -1)}, ${usd(now)} on ${day}`;
+    before = now;
+  }
+  return certOk(at(plusDays(from, 31)), plusDays(from, 31));
+});
+
+test(`I11. A part of a late payment goes back: principal and interest are those of the rest alone (decision 0001) [SEED=${SEED}, N=${N}]`, () => {
+  if (skipLaw('I11')) return;
+  const failures = [];
+  for (let i = 0; i < N; i += 1) {
+    reseed(`I11 ${i}`);
+    const base = baseLoan(MODELS[i % 3], { annualRatePct: pick([6, 12, 18, 24]) }), { dueDates, pmt } = scheduledDates(base);
+    const missed = between(1, 4), paidOn = plusDays(dueDates[missed - 1], between(0, 25)), backOn = plusDays(paidOn, between(1, 12));
+    const amountCents = pmt * missed + pick([0, between(1, 95) * Math.round(pmt / 100)]), back = between(100, amountCents - 100); // some also pay a part of the next bill
+    if (backOn >= dueDates[missed]) continue;
+    const facts = (more) => {
+      const r = tp.evaluateServicingLoan({ ...base, snapshotDate: backOn, deposits: [{ id: 'P', effectiveDate: paidOn, ...more }] });
+      return { principal: r.summary.remainingPrincipalCents, 'interest paid': r.bills.reduce((sum, b) => sum + b.paidInterestCents, 0) };
+    };
+    const got = facts({ amountCents, refunds: [{ id: 'R', effectiveDate: backOn, amountCents: back }] }), want = facts({ amountCents: amountCents - back });
+    const bad = Object.keys(want).filter((k) => Math.abs(got[k] - want[k]) > 2);
+    if (bad.length) failures.push(`I11#${i}(${base.billingModel}): ${usd(back)} of ${usd(amountCents)} go back on ${backOn}: ${bad.map((k) => `${k} ${usd(got[k])} for ${usd(want[k])}`).join(', ')}`);
+  }
+  assert.equal(failures.length, 0, `${failures.length} failure(s):\n${failures.slice(0, 12).join('\n')}`);
+});
+
+test(`I12. A rate that starts later leaves today's payoff alone [SEED=${SEED}, N=${N}]`, () => {
+  if (skipLaw('I12')) return;
+  const failures = [];
+  for (let i = 0; i < N * 3; i += 1) {
+    reseed(`I12 ${i}`);
+    const base = baseLoan(MODELS[i % 3], { annualRatePct: between(600, 2_400) / 100 }), { dueDates, pmt } = scheduledDates(base);
+    const day = plusDays(dueDates[between(1, 6)], between(0, 27)), deposits = anyBorrower(dueDates, pmt).filter((d) => d.effectiveDate <= day);
+    if (rnd(2)) deposits.push({ id: 'X', effectiveDate: plusDays(day, -between(0, 20)), amountCents: between(5, 30) * 10_000, applyTo: ['PRINCIPAL'] });
+    const change = { id: 'C', type: 'RATE', effectiveDate: plusDays(day, between(1, 25)), annualRatePct: between(5, 20), payment: pick(['RECALCULATE', 'KEEP']) };
+    const [without, withIt] = [[], [change]].map((changes) => tp.evaluateServicingLoan({ ...base, deposits, changes, snapshotDate: day }).summary.payoffQuoteCents);
+    if (without !== withIt) failures.push(`I12#${i}(${base.billingModel}): payoff on ${day} ${usd(withIt)} with a rate from ${change.effectiveDate}, ${usd(without)} without`);
   }
   assert.equal(failures.length, 0, `${failures.length} failure(s):\n${failures.slice(0, 12).join('\n')}`);
 });

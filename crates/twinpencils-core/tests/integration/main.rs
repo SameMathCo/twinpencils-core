@@ -60,6 +60,7 @@ mod issues_358_to_371_suite;
 mod certifier_upgrades_v030_suite;
 mod issues_374_to_377_suite;
 mod issue_378_suite;
+mod issues_380_to_384_suite;
 mod issues_23_to_40_suite;
 mod issues_47_to_60_suite;
 mod issues_65_to_78_suite;

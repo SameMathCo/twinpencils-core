@@ -158,8 +158,9 @@ They are in `closingSnapshot` so that not a cent changes when a loan is handed o
 | `currentPeriodPaidInterestCents` | Daily interest: the interest since the last due date that payments have already paid. `MONTHLY_ON_BALANCE`: the interest of the open month that a payment ahead of the due date paid. If the open month is skipped later (`SKIP` with `WAIVED` or `AT_END`, page 9), it goes on principal. |
 | `currentPeriodStart`, `currentPeriodAnchorDay`, `currentPeriodClamp31st` | Where the open billing period began, its due day, and how a 31st counts in it. |
 | `currentPeriodSplitDate`, `currentPeriodPreSplitInterestCents`, `currentPeriodPreSplitWholeShareInterestCents`, `currentPeriodStubPrincipalCents`, `currentPeriodSplitDeltas` | A change of the balance inside the open period: its day, the interest before it, the balance after it. `currentPeriodSplitDeltas` is new in 0.26.0. |
-| `currentPeriodScheduledInterestCents`, `currentPeriodAnnualRatePct`, `currentPeriodPaymentFrequency`, `currentPeriodForcedByDays` | What a rate change or a new agreement inside the open period made of its interest, rate and length. |
+| `currentPeriodScheduledInterestCents`, `currentPeriodAnnualRatePct`, `currentPeriodPaymentFrequency`, `currentPeriodForcedByDays`, `currentPeriodPaymentCents`, `currentPeriodPaymentCount` | What a rate change or a new agreement inside the open period made of its interest, rate, length and payment (when the first future bill(s) kept a different payment from `regularPaymentCents`). |
 | `nextBillDeferredInterestCents`, `atEndDeferredInterestCents` | Interest of a skipped month that waits for the next or the last bill (`SKIP`, page 9). |
+| `delinquencyPaidAheadCents` | With `delinquencyThresholdPctBps`: extra delinquency-status credit carried forward onto `nextDueDate` beyond `paidAheadCents` when earlier payments satisfied bills within the percentage threshold. |
 | `prepaidFuturePeriods` | `AMORTIZED`: bills that were paid before their time, so that a payoff gives back their interest. |
 | `openBilledPrincipalCents` | `MONTHLY_ON_BALANCE` with `regularPaymentsCountFrom: 'DUE_DATE'` (page 4): principal of a bill that is due but not paid and earns no interest any more. |
 | `addedInterestCents` | `AMORTIZED`: interest that a correction added and that is on no bill yet. |
@@ -174,6 +175,7 @@ They are in `closingSnapshot` so that not a cent changes when a loan is handed o
 | `periodStart`, `dueDate` | The billing period that was paid before its time. |
 | `openingBalanceCents`, `paidInterestCents` | The balance of that period, and the interest that was paid for it. |
 | `chargedOn` | The day an early payment charged that period ahead (`MONTHLY_ON_BALANCE` with `creditUnusedDaysOnPayoff: 'SAME_DAY'` or `BY_DAYS` rate-change re-pricing). |
+| `interestOnly` | `AMORTIZED`: true when this prepaid period is an interest-only period whose interest still lowers if later principal payments arrive before its due date. |
 
 <!-- options: ServicingOpeningSplitDelta -->
 | Field | What it holds |

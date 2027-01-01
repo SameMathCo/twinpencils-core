@@ -184,6 +184,16 @@ fn apply_post_maturity_amort_refund_to_bills(
 fn add_to_last_bill(b: &mut ServicingBill, int: i64, prin: i64) -> Result<(), String> {
     let more = checked_add_i64(int, prin, "lastBillMore")?;
     if more > 0 {
+        // #381 Point 15: If the bill was closed with a forgiven shortfall (`forgiveRemaining` / `smallBalanceCents`),
+        // trim that shortfall before reopening so `total_paid + remaining_due == total_due` stays exact.
+        if b.status == "PAID" && b.remaining_due_cents == 0 && b.total_paid_cents < b.total_due_cents {
+            let gap = b.total_due_cents - b.total_paid_cents;
+            let cut_p = gap.min((b.scheduled_principal_cents - b.paid_principal_cents).max(0));
+            let cut_i = (gap - cut_p).min((b.scheduled_interest_cents - b.paid_interest_cents).max(0));
+            b.scheduled_principal_cents -= cut_p;
+            b.scheduled_interest_cents -= cut_i;
+            b.total_due_cents = b.total_paid_cents;
+        }
         b.scheduled_interest_cents = checked_add_i64(b.scheduled_interest_cents, int, "lastBillInterest")?;
         b.scheduled_principal_cents = checked_add_i64(b.scheduled_principal_cents, prin, "lastBillPrincipal")?;
         b.total_due_cents = checked_add_i64(b.total_due_cents, more, "lastBillTotalDue")?;
@@ -538,6 +548,8 @@ pub(super) fn run_amort_engine(
                         opening_stub_opt,
                         opening_split_opt,
         &sched.opening_prepaid_periods,
+                        &sched.opening_prepaid_io,
+                        &sched.opening_prepaid_io_orig_open,
                         initial_balance,
                         *open_int_rem,
                         fee_pushed_int,
@@ -698,6 +710,8 @@ pub(super) fn run_amort_engine(
                         opening_stub_opt,
                         opening_split_opt,
         &sched.opening_prepaid_periods,
+                        &sched.opening_prepaid_io,
+                        &sched.opening_prepaid_io_orig_open,
                         initial_balance,
                         *open_int_rem,
                         *fee_pushed_int,
@@ -1147,6 +1161,8 @@ pub(super) fn run_amort_engine(
             opening_stub_opt,
             opening_split_opt,
         &sched.opening_prepaid_periods,
+            &sched.opening_prepaid_io,
+            &sched.opening_prepaid_io_orig_open,
             initial_balance,
             *open_int_rem,
             *fee_pushed_int,
@@ -1198,6 +1214,8 @@ pub(super) fn run_amort_engine(
             opening_stub_opt,
             opening_split_opt,
         &sched.opening_prepaid_periods,
+            &sched.opening_prepaid_io,
+            &sched.opening_prepaid_io_orig_open,
             initial_balance,
             *open_int_rem,
             *fee_pushed_int,
@@ -1332,7 +1350,7 @@ pub(super) fn run_amort_engine(
         } else {
             let q = compute_amortized_payoff_as_of(
                 &sched.waived_skip_intervals, last, schedule_start, sched.opening_charged_through, opening_stub_opt,
-                opening_split_opt, &sched.opening_prepaid_periods, initial_balance, *open_int_rem, *fee_pushed_int, io_credit,
+                opening_split_opt, &sched.opening_prepaid_periods, &sched.opening_prepaid_io, &sched.opening_prepaid_io_orig_open, initial_balance, *open_int_rem, *fee_pushed_int, io_credit,
                 bal_mods_as_of_snapshot, total_paid_prin_r, forg_prin, int_credit_to_prin, sa_cents, tot_cap_prin, tot_sa_prin,
                 int_credit, &sched.principal_moves, &sched.amort_refund_moves, b_list, bd_list, dc_list, nb_list, ae_list,
                 sched.opening_deferred_int, opening_next_bill_int, opening_at_end_int, df_list, effective_base_rate_m,
@@ -1710,6 +1728,8 @@ pub(super) fn run_amort_engine(
                     opening_stub_opt,
                     opening_split_opt,
         &sched.opening_prepaid_periods,
+                    &sched.opening_prepaid_io,
+                    &sched.opening_prepaid_io_orig_open,
                     initial_balance,
                     amort_opening_int_remaining,
                     amort_fee_pushed_int,
@@ -1990,6 +2010,8 @@ pub(super) fn run_amort_engine(
                         opening_stub_opt,
                         opening_split_opt,
                         &sched.opening_prepaid_periods,
+                        &sched.opening_prepaid_io,
+                        &sched.opening_prepaid_io_orig_open,
                         initial_balance,
                         amort_opening_int_remaining,
                         amort_fee_pushed_int,
@@ -2429,7 +2451,7 @@ pub(super) fn run_amort_engine(
                         )?;
                     }
                 }
-                if rf_out.rev_gap_pushed_int > 0 {
+                if rf_out.rev_gap_pushed_int != 0 {
                     amort_fee_pushed_int = (amort_fee_pushed_int - rf_out.rev_gap_pushed_int).max(0);
                 }
                 if rev_prin > 0 || rev_int > 0 {
@@ -3306,6 +3328,8 @@ pub(super) fn run_amort_engine(
                         bills_covered(&bills, &bill_dates, *eff, excess_to_prin)
                     }
                 };
+                let unwound_ci = sched.unwind_same_day_fee_gaps(*eff, &mut bills);
+                amort_fee_pushed_int = amort_fee_pushed_int.saturating_sub(unwound_ci).max(0);
                 let mut cash = checked_add_i64(dep_int, dep_prin, "reopenedBillBudgetCents")?.max(0);
                 let mut put: Vec<(usize, i64, i64)> = Vec::with_capacity(order.len());
                 for &i in &order {
@@ -3408,6 +3432,8 @@ pub(super) fn run_amort_engine(
             opening_stub_opt,
             opening_split_opt,
         &sched.opening_prepaid_periods,
+            &sched.opening_prepaid_io,
+            &sched.opening_prepaid_io_orig_open,
             initial_balance,
             amort_opening_int_remaining,
             amort_fee_pushed_int,
@@ -3898,6 +3924,8 @@ pub(super) fn run_amort_engine(
             // Subtract IO overpaid credit already moved onto bills earlier (avoid double-counting, F3-2441).
             let io_credit_already_on_bills = (io_credit_before - unearned_applied).max(0);
             let np_rem_before: Vec<i64> = bills.iter().map(|b| b.remaining_due_cents).collect();
+            let unwound_ci = sched.unwind_same_day_fee_gaps(*eff, &mut bills);
+            amort_fee_pushed_int = amort_fee_pushed_int.saturating_sub(unwound_ci).max(0);
             if let Some(put) = per_bill_put {
                 put_on_bills(&mut bills, &put, &dep.id, *eff, &mut touched, &mut bill_allocs)?;
             } else {
@@ -4132,6 +4160,11 @@ pub(super) fn run_amort_engine(
             });
             continue;
         }
+
+        // #381 Point 11: Unwind any same-day fee/added-interest gap credits before allocating a subsequent
+        // regular deposit so split payments on one day match a single combined payment.
+        let unwound_ci = sched.unwind_same_day_fee_gaps(*eff, &mut bills);
+        amort_fee_pushed_int = amort_fee_pushed_int.saturating_sub(unwound_ci).max(0);
 
         // Pay dated fees owed on or before `eff` when FEES precedes PRINCIPAL (exact waterfall order, #33, #319 Point 7).
         let fees_first = active_buckets.first().is_some_and(|b| b == "FEES");
@@ -5031,7 +5064,7 @@ pub(super) fn run_amort_engine(
                     )?;
                 }
             }
-            if rf_out.rev_gap_pushed_int > 0 {
+            if rf_out.rev_gap_pushed_int != 0 {
                 amort_fee_pushed_int = (amort_fee_pushed_int - rf_out.rev_gap_pushed_int).max(0);
             }
             if rev_prin > 0 || rev_int > 0 {

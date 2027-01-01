@@ -91,7 +91,7 @@ The question to answer from the agreement: **has the borrower paid the next mont
 <!-- options: ServicingLoanInput -->
 | Option | What it does | Use it when | If you leave it out |
 |---|---|---|---|
-| `convertExcessToPrincipal` | `true` puts all money above the bills due on principal. The next bill stays due in full and the loan ends earlier. | The agreement says that a prepayment does not delay the next payment. | `false`: the money pays the next bills ahead |
+| `convertExcessToPrincipal` | `true` puts all money above the bills due on principal (when nothing is due yet, an early payment still pays the next bill first). The next bill stays due in full and the loan ends earlier. | The agreement says that a prepayment does not delay the next payment. | `false`: the money pays the next bills ahead |
 | `earlyInstallments` | When a payment that comes before its due date is booked. | Your system holds an early payment and posts it on the due date. | `'ON_RECEIPT'` |
 
 <!-- values: DepositExcessPolicy -->

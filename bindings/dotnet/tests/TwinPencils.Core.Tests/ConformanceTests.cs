@@ -26,7 +26,7 @@ public class ConformanceTests
         Assert.Equal(1u, TwinPencilsClient.AbiVersion());
         Assert.True(TwinPencilsClient.MaxMonetaryCents() > 0);
         string ver = TwinPencilsClient.CoreVersion();
-        Assert.Contains("twinpencils-core 0.30.0", ver);
+        Assert.Contains("twinpencils-core 0.31.0", ver);
         Assert.Contains("Rust/FFI", ver);
     }
 

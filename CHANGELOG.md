@@ -4,6 +4,49 @@ All notable changes to `twinpencils-core`, `twinpencils-wasm`, `twinpencils-cli`
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.31.0] - 2026-12-31
+
+### Added
+- **Hand-over fields on `ServicingOpeningState` / `closingSnapshot` (`#381` Points 1, 2, 4):**
+  - `currentPeriodPaymentCents?: number` & `currentPeriodPaymentCount?: number`: carry the payment amount and remaining count of a partially paid current bill when a temporary `RATE` ends (guarded against SCRA `ReduceByInterestSaved` and reopened bills).
+  - `delinquencyPaidAheadCents?: number`: carries Rule `L-1` (`delinquencyThresholdPctBps`, e.g., 90% rule) credit applied toward the next bill when cash `unpaidBills` is empty.
+  - `prepaidFuturePeriods[].interestOnly?: boolean`: marks prepaid `AMORTIZED` interest-only periods so hand-overs and refunds preserve the exact remaining IO schedule and payoff.
+- **New irregular-borrower fuzz laws (`#382`):** Added `I8`–`I12` to `scripts/ci/fuzz-irregular-laws.test.mjs` covering single/double hand-overs, exact bill-list payoff closure, daily payoff monotonicity + certification, partial late-payment refunds (ADR `0001`), and future rate-change non-interference.
+- **Tests:** Added `crates/twinpencils-core/tests/integration/issues_380_to_384_suite.rs`, `tests/reports/running-list-18.test.mjs` (26 cases), `tests/reports/guide-page-10-the-90-percent-rule.test.mjs`, `tests/reports/a-fee-that-is-given-up.test.mjs`, and `tests/reports/a-payment-on-the-day-the-unpaid-interest-is-dropped.test.mjs`.
+
+### Fixed
+- **Fee forgiveness in `monthEndTotals` & certifier (`#383`, `0.30.0` regression):** Fixed `FORGIVE { feesCents }` and `forgiveRemaining` booking waived late/dated fees as interest in `monthEndTotals` and triggering false certificate refusals; aligned `waive_all_open_fees` and `AMORTIZED` `MODIFY(unpaidInterest: 'FORGIVE', pastDueBills: 'KEEP')`.
+- **`MONTHLY_ON_BALANCE` same-day payment on `MODIFY(unpaidInterest: 'FORGIVE', pastDueBills: 'KEEP')` (`#384`):** Fixed unpaid interest not being dropped when a payment lands on the same day as the modification (`$7,610.80` instead of `$7,664.10`).
+- **Guide corrections (`#380`, `#381` Guide A/B):** Fixed `docs/integration/10-fees.md` (`90%` rule is `delinquencyThresholdPctBps: 9000`, not `1000`), `docs/integration/07-payments.md` (`convertExcessToPrincipal: true` when nothing is due pays the next bill first), and `docs/integration/15-portfolios.md` (`monthEndTotals` `interest.activity.chargedCents` behavior on `ADD_TO_PRINCIPAL`).
+- **Running list 18 (`#381` Points 1–7, 9–19):** Resolved all 18 actionable points across all 3 billing models (see Behavioral & Numeric Changes below). **Point 8** (payoff quote on the day of a change per ADR `0011` Phases 6 & 7) stays documented as-designed in `docs/integration/11-payoff.md` and `docs/decisions/0011-same-day-event-order.md`.
+- **Certifier `INV_BILL_CONSERVATION` `early_bill_fees` synchronization (`F3-622`):** Accounted for `early_bill_fees` (`perTermFees` paid on top of closed/covered bills, `#374`) inside `has_dated_fee_gap` when `total_slice_gap > 0` (caught by fresh-seed `property_scale_suite` `TWINPENCILS_PROP_SEED=2026123102`).
+- **Verification note (`OLD=0.30.0`):** `laws-on-every-event.test.mjs` (`SEED=20261231 N=20`: 22/22 pass, including `The same numbers as in the release before`) and `fuzz-irregular-laws.test.mjs` (`SEED=20261231 N=40`: 12/12 pass, `0 differing case(s)`) report zero unexpected drift on existing random-loan baselines.
+
+### Behavioral & Numeric Changes (`#380`–`#384`)
+| Area | Example Input | Prior (`v0.30.0`) Behavior | `v0.31.0` Behavior | Related |
+| --- | --- | --- | --- | --- |
+| Fee forgiveness (`monthEndTotals` & certifier) | `FORGIVE { feesCents }` or `forgiveRemaining` with open late/dated fee | Booked dropped fee as interest; certifier refused valid loans (`0.30.0` regression) | Booked in `fees.activity.forgivenCents` (not interest); `certifyServicingLoan` certifies | #383 |
+| `MOB` same-day payment on `MODIFY(FORGIVE, KEEP)` | Missed bill paid on day of `MODIFY(unpaidInterest: 'FORGIVE', pastDueBills: 'KEEP')` | Dropped nothing; payoff `$7,664.10` (`+$53.30`) | Drops unpaid interest properly; payoff `$7,610.80` (matches `0.25.0`, `DSI`, `AMORTIZED`) | #384 |
+| Hand-over when temp `RATE` ends w/ partially paid next bill | 6% temp rate Feb 10–Jul 1, `$888.49` each due date, hand-over Jul 15 | Handed-over Aug bill got new payment (`$881.66`/`$884.80`/`$882.17`) | Emits `currentPeriodPaymentCents`/`currentPeriodPaymentCount`; matches single run (`$864.03`/`$867.03`/`$864.03`) | #381 (1) |
+| Hand-over under 90% rule (`delinquencyThresholdPctBps: 9000`) | `$800` Feb 1, `$976.98` Mar 1, `$720` Apr 8, hand-over Mar 15 | Lost `$88.49` credit; Apr 20 past due `$168.49` (19d) | Emits `delinquencyPaidAheadCents`; Apr 20 current (`$0.00`), May 3 `$888.49` (2d) | #381 (2) |
+| `MOB` moved due date of paid-ahead bill across hand-over | May bill paid Apr 25 (full or partial), moved May 1→May 12 on Apr 26, hand-over Apr 28 | Double-charged period interest (`$6,936.65` vs `$6,868.67` Jun 13) | Matches single run across hand-over (`$6,841.48` May 20, `$6,868.67` Jun 13); also fixes `I8 #340` | #381 (3) |
+| `AMORTIZED` prepaid IO periods across hand-over & refund | `interestOnlyPeriods: 3` from May 1, `$1,000` Jun 1, `$1,800` Jun 22, hand-over Jun 4 | Payoff `$7,397.13`, next bill `$990.20` | Carries `prepaidFuturePeriods[].interestOnly`; payoff `$7,391.69`, next bill `$968.98` | #381 (4) |
+| `AMORTIZED` `RATE(RECALCULATE)` starting on next due date | 6% from Apr 1 w/ open `$50` fee, `-$100` credit, or `+$30` added interest | Listed May bill diverged (`$872.62`/`$857.34`/`$870.34`); certifier refused | Exact match between listed and asked (`$866.93`); certifies | #381 (5) |
+| `MOB` `DUE_DATE` + `BY_DAYS` + same-day `MODIFY` & payment | `$100`/`$300` paid on Mar 20 w/ `MODIFY` first due Apr 1, 10 payments | Paying all listed bills left `$0.33`/`$0.31` (at 12%) or `$0.16`/`$0.14` (at 6%) | Closes at exact `$0.00` owed and `$0.00` overpaid; certifies | #381 (6) |
+| Payoff projection when last bill is covered / principal=0 | Open interest after last principal payment (`projectedRemainingPayments`) | Reported `0` payments left and omitted final payment & date | Projects `1` payment left with exact final payment (`$595.69`) and date | #381 (7) |
+| `MOB` weekly early-window quote minus 1¢ | 52 weekly bills, `earlyPaymentWindowDays: 14`, quote minus `$0.01` | Left `$39.88` open | Leaves exact `$0.01` open | #381 (9) |
+| `MOB` `WHOLE`/`BY_DAYS` moved due date monotonicity | Oct 1→Oct 13, `$1.00` extra on Sep 21 | Payoff jumped `+$49.93` (`$7,790.57` vs `$7,740.64`) | Monotone (payoff `<= $7,740.64`); hand-over parity exact | #381 (10) |
+| Same-day split payment w/ dated fee or late fee | `$1,200` vs `$500 + $700` w/ `$15` fee (all models) | Split shifted `$15` between May bill and final bill; forward refund drift | Attributes `late_fee_credits`/`BillGapCreditRecord` to funding deposit; splits match; full refund leaves nothing behind | #381 (11) |
+| `MOB` weekly same-day split payment | `$2,330.18` vs `$1,676.18 + $654.00` on Jul 30 (`earlyPaymentWindowDays: 14`) | Payoff `$17,338.38` vs `$17,337.10` | Exact match `$17,337.10` (with and without `perTermFees`) | #381 (12) |
+| Certifier false alarm on fee paid on bill due today | `$5` `perTermFees`, payment on May 1 covering May fee | Refused `INV_BILL_CONSERVATION` (`48349¢ > 47849¢`) | Excludes fees due on/after `snapshotDate` from past-due check; certifies | #381 (13) |
+| `MOB` `LIFO` excess over final bill | 3-month `ACTUAL_360` `BY_DAYS` `LIFO` loan with overpayment | Bill #3 principal mismatch (`$5,923.10` vs `$5,951.04`); refused | Certifies cleanly at `$0.00` payoff | #381 (14) |
+| `AMORTIZED` interest added after `FORGIVE` / `smallBalanceCents` | `$2.00` added interest after loan closed by forgiveness/write-off | Bill #3 mismatch (`INV_BILL_CONSERVATION`); refused | Reopens cleanly at `$2.00` payoff (`isPaidInFull: false`); certifies | #381 (15) |
+| `AMORTIZED` `perTermFees` + partial payment + `MODIFY(KEEP)` | `$5` fee/bill, `$600` paid Mar 1, `MODIFY` Mar 20 | Last bill interest `$11.41` (included `$5` March fee); refused | Last bill interest matches exact `$6.41`; certifies | #381 (16) |
+| `highlights.paidOffDate` on closed loan w/ later fee | Closed Apr 1, `$10` fee Apr 10 (paid Apr 20) | `DSI`/`MOB` kept Apr 1 while open and after Apr 20 payment | Cleared while fee is open; updates to Apr 20 when paid (matches `AMORTIZED`) | #381 (17) |
+| Certifier false alarm on `MODIFY(FORGIVE, KEEP)` day | Late fee rule + missed Apr bill + `MODIFY` Apr 20 | Refused on Apr 20 (`0.30.0` regression); passed on Apr 21 | Preserves `post_snapshot_dep_start` on late-fee replay; certifies on both days | #381 (18) |
+| `MOB` `creditUnusedDaysOnPayoff` w/ same-day `forgiveRemaining` | `true` or `'SAME_DAY'`, May paid Apr 20, `forgiveRemaining` Apr 20 | Counted `$6,798.42` forgiven & `-$27.91` interest forgiven (`true` refused) | Reports exact `$6,770.51` principal forgiven, `$0.00` interest forgiven; certifies | #381 (19) |
+| Docs: 90% rule, `convertExcessToPrincipal`, `ADD_TO_PRINCIPAL` | `docs/integration/{07,10,15}-*.md` | Guide page 10 said `1000` instead of `9000`; omitted page 7/15 caveats | All 3 guide pages updated with exact rules and tested examples | #380, #381 |
+
 ## [0.30.0] - 2026-12-31
 
 ### Added

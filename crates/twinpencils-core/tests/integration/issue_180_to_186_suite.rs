@@ -1021,16 +1021,29 @@ fn issue_187_running_list_6_fixes_and_payment_frequency_handoff() {
         assert_eq!(a.summary.payoff_quote_cents, 852_734, "Item #1 exact payoff");
         assert_eq!(a.summary.payoff_quote_cents, b.summary.payoff_quote_cents, "Item #1 matches control");
 
-        // Negative regression: extraPrincipal BY_DAYS on a long moved month is NOT under-capped.
-        let by_days_chg = json!({
-            "partialMonths": {"extraPrincipal": "BY_DAYS"},
+        // Negative regression: full BY_DAYS on a 40-day moved month uses actual daily accrual (not capped to 1/12).
+        let by_days_full_chg = json!({
+            "partialMonths": "BY_DAYS",
             "changes": [{"id": "C", "type": "DUE_DATE", "effectiveDate": "2026-03-05", "dueDate": "2026-04-01", "newDueDate": "2026-04-10"}]
         });
-        let bd = eval_cert(&loan_json(MONTHLY, "2026-04-20", twice, by_days_chg));
+        let bd_full = eval_cert(&loan_json(MONTHLY, "2026-04-20", twice.clone(), by_days_full_chg));
         assert!(
-            bd.summary.payoff_quote_cents > b.summary.payoff_quote_cents,
-            "BY_DAYS split on 40-day moved month must not be capped below actual daily accrual: bd={} ctrl={}",
-            bd.summary.payoff_quote_cents,
+            bd_full.summary.payoff_quote_cents > b.summary.payoff_quote_cents,
+            "BY_DAYS periodLength on 40-day moved month must not be capped below actual daily accrual: bd={} ctrl={}",
+            bd_full.summary.payoff_quote_cents,
+            b.summary.payoff_quote_cents
+        );
+
+        // ADR 0007 / #381 Point 10: periodLength WHOLE + extraPrincipal BY_DAYS shares 1/12 across the moved month.
+        let by_days_extra_chg = json!({
+            "partialMonths": {"periodLength": "WHOLE", "extraPrincipal": "BY_DAYS"},
+            "changes": [{"id": "C", "type": "DUE_DATE", "effectiveDate": "2026-03-05", "dueDate": "2026-04-01", "newDueDate": "2026-04-10"}]
+        });
+        let bd_whole_share = eval_cert(&loan_json(MONTHLY, "2026-04-20", twice, by_days_extra_chg));
+        assert!(
+            bd_whole_share.summary.payoff_quote_cents <= b.summary.payoff_quote_cents,
+            "periodLength WHOLE + extraPrincipal BY_DAYS split on moved month shares 1/12: bd={} ctrl={}",
+            bd_whole_share.summary.payoff_quote_cents,
             b.summary.payoff_quote_cents
         );
     }

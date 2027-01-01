@@ -788,42 +788,69 @@ pub(super) struct MonthEndSnapshotState {
     int_corrected: i64,
     fee_bal: i64,
     fee_paid: i64,
+    fee_forgiven: i64,
     fee_waived: i64,
 }
 
-/// Non-recursive O(1) helper returning `(prin_bal, int_bal)` for a single snapshot (#370).
+/// What is owed on one day, and what was given up until then. `dated_fees` are the part of `fees` that is in no bill.
+#[derive(Default)]
+struct MonthEndBalances {
+    principal: i64,
+    interest: i64,
+    unused_credit: i64,
+    fees: i64,
+    dated_fees: i64,
+    forgiven: i64,
+}
+
+/// Non-recursive O(1) helper returning the balances for a single snapshot (#370).
 fn eval_month_end_balances(
     loan: &ServicingLoanInput,
     snap: Ymd,
     known_on: Ymd,
     effective_start: Ymd,
-) -> Result<(i64, i64), String> {
+) -> Result<MonthEndBalances, String> {
     if snap < effective_start {
-        return Ok((0, 0));
+        return Ok(MonthEndBalances::default());
     }
     let mut cloned = loan.clone();
     cloned.snapshot_date = snap.to_iso();
     cloned.as_known_on_date = Some(known_on.to_iso());
-    cloned.include = Some(vec![ServicingReportSection::Summary]);
+    cloned.certify = false;
+    cloned.amounts_asked.clear();
+    cloned.include = Some(vec![
+        ServicingReportSection::Summary,
+        ServicingReportSection::FeeLedger,
+    ]);
     let rep = evaluate_servicing_loan_with_opts(&cloned, true)?;
     let s = &rep.summary;
     let prin_bal = checked_add_i64(s.remaining_principal_cents, s.set_aside_cents, "monthEndPrinBal")?;
+    let unused_credit = if rep.highlights.is_paid_in_full {
+        0
+    } else {
+        s.unused_interest_credit_cents
+    };
     let int_bal = checked_sub_i64(
         checked_sub_i64(
             s.accrued_interest_to_snapshot_cents,
             s.unearned_interest_paid_cents,
             "monthEndIntBal",
         )?,
-        if rep.highlights.is_paid_in_full
-            || loan.credit_unused_days_on_payoff == UnusedDaysCredit::SameDay
-        {
-            0
-        } else {
-            s.unused_interest_credit_cents
-        },
+        unused_credit,
         "monthEndIntBal",
     )?;
-    Ok((prin_bal, int_bal))
+    Ok(MonthEndBalances {
+        principal: prin_bal,
+        interest: int_bal,
+        unused_credit,
+        fees: s.unpaid_fees_cents,
+        dated_fees: rep
+            .fee_ledger
+            .iter()
+            .map(|f| f.remaining_unpaid_cents)
+            .fold(0i64, i64::saturating_add),
+        forgiven: s.total_forgiven_cents,
+    })
 }
 
 pub(super) fn eval_month_end_snapshot_state(
@@ -852,6 +879,9 @@ pub(super) fn eval_month_end_snapshot_state(
     let mut forg_i = 0i64;
     let mut rest_p = 0i64;
     let mut rest_i = 0i64;
+    // Fees given up with `FORGIVE`, and the dated ones of them that went with the rest: the ledger shows these as waived.
+    let mut forg_f = 0i64;
+    let mut rest_dated_f = 0i64;
     for (idx, ch) in loan.changes.iter().enumerate() {
         let gives_up_rest = match ch {
             ServicingChange::Forgive { forgive_remaining, .. } => *forgive_remaining,
@@ -918,60 +948,82 @@ pub(super) fn eval_month_end_snapshot_state(
                 keep.push(c);
             }
             without.changes = keep;
-            let (owed_p, owed_i) = eval_month_end_balances(&without, exec_day, known_on, effective_start)?;
-            if matches!(ch, ServicingChange::Forgive { .. }) {
-                let adj_i = if exec_day > ed {
-                    let budget = s
-                        .total_forgiven_cents
-                        .saturating_sub(rest_p)
-                        .saturating_sub(rest_i)
-                        .saturating_sub(forg_p)
-                        .saturating_sub(forg_i)
-                        .saturating_sub(owed_p)
-                        .max(0);
-                    owed_i.min(budget)
-                } else {
-                    owed_i
-                };
-                rest_p = checked_add_i64(rest_p, owed_p, "monthEndForgivePrin")?;
-                rest_i = checked_add_i64(rest_i, adj_i, "monthEndForgiveInt")?;
-            } else {
-                rest_i = checked_add_i64(rest_i, owed_i.max(0), "monthEndForgiveInt")?;
+            let owed = eval_month_end_balances(&without, exec_day, known_on, effective_start)?;
+            if matches!(ch, ServicingChange::Modify { .. }) {
+                // What this agreement gave up, not all that was owed: a bill that stays (`pastDueBills: 'KEEP'`)
+                // keeps its interest.
+                let before = owed.forgiven;
+                without.changes.push(ch.clone());
+                let after = eval_month_end_balances(&without, exec_day, known_on, effective_start)?.forgiven;
+                rest_i = checked_add_i64(rest_i, (after - before).max(0), "monthEndForgiveInt")?;
+                continue;
             }
-        } else if let ServicingChange::Forgive { principal_cents, interest_cents, .. } = ch {
+            let (mut owed_p, mut owed_i) = (owed.principal, owed.interest);
+            if owed_i < 0 && owed.unused_credit > 0 {
+                // #381 Point 19: MOB unused-days credit offsets forgiven principal rather than
+                // reporting negative forgiven interest (keep AMORTIZED unearned prepaid interest
+                // untouched for monthEndTotals conservation, #134/#370).
+                let shift = owed.unused_credit.min(-owed_i);
+                owed_p = checked_add_i64(owed_p, -shift, "monthEndForgivePrin")?.max(0);
+                owed_i = checked_add_i64(owed_i, shift, "monthEndForgiveInt")?;
+            }
+            let adj_i = if exec_day > ed {
+                let budget = s
+                    .total_forgiven_cents
+                    .saturating_sub(rest_p)
+                    .saturating_sub(rest_i)
+                    .saturating_sub(forg_p)
+                    .saturating_sub(forg_i)
+                    .saturating_sub(forg_f)
+                    .saturating_sub(owed.fees)
+                    .saturating_sub(owed_p)
+                    .max(0);
+                owed_i.min(budget)
+            } else {
+                owed_i
+            };
+            rest_p = checked_add_i64(rest_p, owed_p, "monthEndForgivePrin")?;
+            rest_i = checked_add_i64(rest_i, adj_i, "monthEndForgiveInt")?;
+            forg_f = checked_add_i64(forg_f, owed.fees, "monthEndForgiveFees")?;
+            rest_dated_f = checked_add_i64(rest_dated_f, owed.dated_fees, "monthEndForgiveFees")?;
+        } else if let ServicingChange::Forgive { principal_cents, interest_cents, fees_cents, .. } = ch {
             forg_p = checked_add_i64(forg_p, *principal_cents, "monthEndForgivePrin")?;
             forg_i = checked_add_i64(forg_i, *interest_cents, "monthEndForgiveInt")?;
+            if *fees_cents > 0 {
+                // At most the fees that were open: what the total goes up by when only the fees are given up.
+                let mut only_fees = loan.clone();
+                let mut keep = Vec::with_capacity(only_fees.changes.len());
+                for (i, c) in only_fees.changes.into_iter().enumerate() {
+                    let c_ed = Ymd::parse(c.effective_date());
+                    let drop_same_day_later = i > idx && c_ed == Some(ed);
+                    let drop_deferred_forgive = matches!(
+                        c,
+                        ServicingChange::Forgive { forgive_remaining: true, .. }
+                    ) && c_ed.is_some_and(|d| d == ed);
+                    if i == idx || drop_same_day_later || drop_deferred_forgive {
+                        continue;
+                    }
+                    keep.push(c);
+                }
+                only_fees.changes = keep;
+                let without = eval_month_end_balances(&only_fees, ed, known_on, effective_start)?.forgiven;
+                let mut fee_only = ch.clone();
+                if let ServicingChange::Forgive { principal_cents, interest_cents, .. } = &mut fee_only {
+                    *principal_cents = 0;
+                    *interest_cents = 0;
+                }
+                only_fees.changes.push(fee_only);
+                let with = eval_month_end_balances(&only_fees, ed, known_on, effective_start)?.forgiven;
+                forg_f = checked_add_i64(forg_f, (with - without).max(0), "monthEndForgiveFees")?;
+            }
         }
     }
-    let sole_modify_forgive = loan
-        .changes
-        .iter()
-        .filter(|c| {
-            let known = Ymd::parse(c.effective_date()).is_some_and(|d| d <= snap)
-                && event_known_on(c.entered_date(), Some(known_on)).unwrap_or(false);
-            known
-                && matches!(
-                    c,
-                    ServicingChange::Forgive { .. }
-                        | ServicingChange::Modify {
-                            unpaid_interest: ModifyUnpaidInterestRule::Forgive,
-                            ..
-                        }
-                )
-        })
-        .count()
-        == 1;
-    if sole_modify_forgive
-        && forg_p == 0
-        && forg_i == 0
-        && rest_p == 0
-        && rest_i < s.total_forgiven_cents
-    {
-        // AMORTIZED: a mid-month payment sitting in `unearnedInterestPaidCents` can make `without`
-        // show `owed_i <= 0` even though the lone `MODIFY(FORGIVE)` forgave `total_forgiven_cents`.
-        rest_i = s.total_forgiven_cents;
-    }
-    let named = s.total_forgiven_cents.saturating_sub(rest_p).saturating_sub(rest_i).max(0);
+    let named = s
+        .total_forgiven_cents
+        .saturating_sub(rest_p)
+        .saturating_sub(rest_i)
+        .saturating_sub(forg_f)
+        .max(0);
     let total_forg_input = forg_p.saturating_add(forg_i);
     if total_forg_input > named && total_forg_input > 0 {
         let cap_p = forg_p.min(named);
@@ -1028,7 +1080,8 @@ pub(super) fn eval_month_end_snapshot_state(
         int_corrected: s.total_interest_adjustments_cents,
         fee_bal: s.unpaid_fees_cents,
         fee_paid: s.total_paid_fees_cents,
-        fee_waived: waived_fees,
+        fee_forgiven: forg_f,
+        fee_waived: checked_sub_i64(waived_fees, rest_dated_f, "monthEndWaivedFees")?.max(0),
     })
 }
 
@@ -1182,13 +1235,13 @@ pub fn month_end_totals(input: &MonthEndTotalsInput) -> Result<MonthEndTotalsRep
         corrections: diff_bucket_activity(
             st_a.fee_bal,
             st_a.fee_paid,
-            0,
+            st_a.fee_forgiven,
             st_a.fee_waived,
             0,
             0,
             st_b.fee_bal,
             st_b.fee_paid,
-            0,
+            st_b.fee_forgiven,
             st_b.fee_waived,
             0,
             0,
@@ -1196,13 +1249,13 @@ pub fn month_end_totals(input: &MonthEndTotalsInput) -> Result<MonthEndTotalsRep
         activity: diff_bucket_activity(
             st_b.fee_bal,
             st_b.fee_paid,
-            0,
+            st_b.fee_forgiven,
             st_b.fee_waived,
             0,
             0,
             st_c.fee_bal,
             st_c.fee_paid,
-            0,
+            st_c.fee_forgiven,
             st_c.fee_waived,
             0,
             0,

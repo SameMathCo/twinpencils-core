@@ -101,12 +101,15 @@ pub(super) struct BeforeForecast {
     pub(super) amort_refund_moves: Vec<(Ymd, i64)>,
 }
 
-/// Payments of one day: what was open on the bills before them, and for each payment its id, the dated fees it paid, its cash and
-/// how much of those fees filled a gap on a bill (#366).
+/// Payments of one day: what was open on the bills before them, for each payment its id,
+/// the dated fees and added interest it paid, its cash, and how much of each filled a gap on a bill (#366, #381 Point 11).
 pub(super) struct FeeGapDay {
     pub(super) day: Ymd,
     pub(super) rem_before: Vec<i64>,
-    pub(super) paid: Vec<(String, i64, i64, i64)>,
+    pub(super) paid: Vec<(String, i64, i64, i64, i64, i64)>,
+    pub(super) applied: Vec<(usize, i64, i64, i64, i64)>,
+    pub(super) lfc_start: usize,
+    pub(super) bgc_start: usize,
 }
 
 pub(super) struct ScheduleState<'a, 'b> {
@@ -209,6 +212,8 @@ pub(super) struct ScheduleState<'a, 'b> {
     /// Fees that payments of one day paid, to fill the gap they leave on that day's bills (#366).
     pub(super) fee_gap_day: Option<FeeGapDay>,
     pub(super) opening_prepaid_periods: Vec<PrepaidPeriodTuple>,
+    pub(super) opening_prepaid_io: Vec<bool>,
+    pub(super) opening_prepaid_io_orig_open: Vec<i64>,
     /// First day and balance of the month paid before the hand-over that a new payment frequency cuts.
     pub(super) paid_month_cut: Option<(Ymd, i64)>,
     /// What the payments of a recalc day leave for the new payment (#313 Q D, #315).
@@ -536,6 +541,48 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
         Ok(())
     }
 
+    /// Simulate allocating `b.remaining_due_cents` in the loan's waterfall order to find
+    /// how much interest and principal remain unpaid on an open bill (ignoring unpaid fees
+    /// that exceed `remaining_due_cents` when `feesCountTowardDelinquency` is `false`, #381 Point 16).
+    fn open_bill_int_prin_to_pay(&self, b: &ServicingBill) -> (i64, i64) {
+        let wf: Vec<&str> = if self.input.allocation_strategy == AllocationStrategy::CustomOrder
+            && !self.input.custom_waterfall.is_empty()
+        {
+            self.input.custom_waterfall.iter().map(|s| s.as_str()).collect()
+        } else {
+            vec!["FEES", "INTEREST", "PRINCIPAL"]
+        };
+        let mut rem = b.remaining_due_cents.max(0);
+        let mut f_rem = (b.scheduled_fees_cents - b.paid_fees_cents).max(0);
+        let mut i_rem = (b.scheduled_interest_cents - b.paid_interest_cents).max(0);
+        let mut p_rem = (b.scheduled_principal_cents - b.paid_principal_cents).max(0);
+        let mut i_paid = 0i64;
+        let mut p_paid = 0i64;
+        for &bucket in &wf {
+            match bucket {
+                "FEES" => {
+                    let pay = rem.min(f_rem);
+                    rem -= pay;
+                    f_rem -= pay;
+                }
+                "INTEREST" => {
+                    let pay = rem.min(i_rem);
+                    rem -= pay;
+                    i_rem -= pay;
+                    i_paid += pay;
+                }
+                "PRINCIPAL" => {
+                    let pay = rem.min(p_rem);
+                    rem -= pay;
+                    p_rem -= pay;
+                    p_paid += pay;
+                }
+                _ => {}
+            }
+        }
+        (i_paid, p_paid)
+    }
+
     /// Snapshot pre-payment `(mod_prin, mod_open_int)` on a `MODIFY(pastDueBills: KEEP)` day
     /// when overdue/due bills are open so same-day payments of open bills do not shift the new plan.
     #[allow(clippy::too_many_arguments)]
@@ -641,8 +688,9 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
         let (mut open_int, mut open_prin) = (0i64, 0i64);
         for (b, &(_, d)) in b_list.iter().zip(bd_list.iter()) {
             if d <= mv.eff && b.remaining_due_cents > 0 {
-                open_int += (b.scheduled_interest_cents - b.paid_interest_cents).max(0);
-                open_prin += (b.scheduled_principal_cents - b.paid_principal_cents).max(0);
+                let (bi, bp) = self.open_bill_int_prin_to_pay(b);
+                open_int += bi;
+                open_prin += bp;
             }
         }
         if self.input.billing_model != BillingModel::Amortized {
@@ -1003,6 +1051,7 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                     self.period_sm_pairs.get(idx).copied().unwrap_or(self.sm_pair),
                     cut_by_agreement,
                     self.rate_timeline.has_suspension_in_cutoff(p_start, due, if trial { Some(ev_date) } else { None }),
+                    !self.mob_period_by_days_sched && self.mob_extra_by_days_sched,
                 );
                 if !moved_in_period.is_empty() || (!period_mods.is_empty() && self.mob_extra_by_days_sched) {
                     let moved_sum: i64 = moved_in_period.iter().map(|m| m.1).sum();
@@ -1753,19 +1802,23 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
             let mut unpaid_due_billed_prin = 0i64;
             for (i, b) in b_list.iter().enumerate() {
                 if bd_list[i].1 <= ev_date && b.remaining_due_cents > 0 {
+                    // Bills due on `ev_date` itself keep open dated fees / opening interest / credits on the final bill (#381 Point 5, ADR 0011).
+                    let apply_extras = bd_list[i].1 < ev_date;
                     let mut rem = b.remaining_due_cents;
-                    if lr_fees_first {
+                    if apply_extras && lr_fees_first {
                         let pf_dated = rem.min(fee_left);
                         rem -= pf_dated;
                         fee_left -= pf_dated;
                     }
-                    let pi_open = rem.min(open_int_left);
-                    rem -= pi_open;
-                    open_int_left -= pi_open;
+                    if apply_extras {
+                        let pi_open = rem.min(open_int_left);
+                        rem -= pi_open;
+                        open_int_left -= pi_open;
+                    }
                     let mut f_rem = (b.scheduled_fees_cents - b.paid_fees_cents).max(0);
                     let mut i_rem = (b.scheduled_interest_cents - b.paid_interest_cents).max(0);
                     let mut p_rem = (b.scheduled_principal_cents - b.paid_principal_cents).max(0);
-                    if int_credit_left > 0 {
+                    if apply_extras && int_credit_left > 0 {
                         let cr = int_credit_left.min(i_rem);
                         i_rem -= cr;
                         p_rem = checked_add_i64(p_rem, cr, "recalcIntCreditPrin")?;
@@ -1775,7 +1828,7 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                     for &bucket in &lr_buckets {
                         match bucket {
                             "FEES" => {
-                                if !lr_fees_first && lr_fees_before_prin {
+                                if apply_extras && !lr_fees_first && lr_fees_before_prin {
                                     let pf_d = rem.min(fee_left);
                                     rem -= pf_d;
                                     fee_left -= pf_d;
@@ -1798,7 +1851,7 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                             _ => {}
                         }
                     }
-                    if !lr_fees_first && !lr_fees_before_prin && rem > 0 && lr_has_fees {
+                    if apply_extras && !lr_fees_first && !lr_fees_before_prin && rem > 0 && lr_has_fees {
                         let pf_d = rem.min(fee_left);
                         fee_left -= pf_d;
                     }
@@ -3148,8 +3201,9 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
             let (mut open_int, mut open_prin) = (0i64, 0i64);
             for (b, &(_, d)) in b_list.iter().zip(bd_list.iter()) {
                 if !clear && is_open(b, d) {
-                    open_int += (b.scheduled_interest_cents - b.paid_interest_cents).max(0);
-                    open_prin += (b.scheduled_principal_cents - b.paid_principal_cents).max(0);
+                    let (bi, bp) = self.open_bill_int_prin_to_pay(b);
+                    open_int += bi;
+                    open_prin += bp;
                 }
             }
             let eff_unpaid_int = if already_settled_phase_a {
@@ -3510,6 +3564,7 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                             *sm_pair,
                             j == 0 && mob_first_mod_by_days,
                             self.rate_timeline.has_suspension_in(prev, due_d),
+                            !self.input.partial_months.period_length_is_by_days() && self.input.partial_months.extra_principal_is_by_days(),
                         );
                         mob_accrue_across_rates_and_anchors(
                             sb,
@@ -4321,6 +4376,7 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                             p_pair,
                             j == 0 && mob_first_freq_by_days,
                             self.rate_timeline.has_suspension_in(prev, due_d),
+                            !self.input.partial_months.period_length_is_by_days() && self.input.partial_months.extra_principal_is_by_days(),
                         );
                         mob_accrue_across_rates_and_anchors(
                             sb,
@@ -4474,7 +4530,9 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                             pa_list: &[u8]) -> Result<i64, String> {
         let by_rule = !use_opening_balance_at_start;
         let touched = by_rule && !(self.io_taken_off.is_empty() && self.io_closed.is_empty());
-        if self.active_io_periods == 0 || (prin_tl.len() <= 1 && !touched) {
+        let has_prepaid_io = self.input.billing_model == BillingModel::Amortized
+            && self.opening_prepaid_io.iter().any(|&b| b);
+        if (self.active_io_periods == 0 && !has_prepaid_io) || (prin_tl.len() <= 1 && !touched) {
             return Ok(0);
         }
         for idx in self.onboarding_unpaid_count..b_list.len() {
@@ -4740,7 +4798,7 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
             b.remaining_due_cents = (td - b.total_paid_cents).max(0);
         }
         let nsc = self.non_slice_credits_for(b_list);
-        Ok(rebalance_io_bills(
+        let mut reclass = rebalance_io_bills(
             b_list,
             io_flags,
             self.onboarding_unpaid_count,
@@ -4748,7 +4806,141 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
             self.input.fees_count_toward_delinquency,
             self.fees_last_outside_io,
             &nsc,
-        ))
+        );
+        // #381 Point 4: Refresh `AMORTIZED` prepaid future IO periods carried across hand-over
+        // when subsequent principal payments lower the balance before their due dates.
+        if has_prepaid_io && use_opening_balance_at_start {
+            for k in 0..self.opening_prepaid_periods.len() {
+                if !self.opening_prepaid_io.get(k).copied().unwrap_or(false) {
+                    continue;
+                }
+                let (p_start, due_d, _, old_paid_int) = self.opening_prepaid_periods[k];
+                if due_d <= self.schedule_start
+                    || due_d <= p_start
+                    || changed_at.is_some_and(|cd| due_d <= cd)
+                {
+                    continue;
+                }
+                let orig_open = self
+                    .opening_prepaid_io_orig_open
+                    .get(k)
+                    .copied()
+                    .unwrap_or(self.opening_prepaid_periods[k].2);
+                let bal_offset = orig_open.saturating_sub(self.initial_balance);
+                let anc_opt = if self.input.convention == DayCountConvention::Thirty360Us {
+                    self.effective_anchor_opt
+                } else if self.use_anchor_for_conv {
+                    Some(self.effective_first_anchor)
+                } else {
+                    None
+                };
+                let open_p = prin_tl
+                    .iter()
+                    .rev()
+                    .find(|(d, _)| *d <= p_start)
+                    .map(|(_, p)| p.saturating_add(bal_offset).max(0))
+                    .unwrap_or(orig_open);
+                let mut cur_d = p_start;
+                let mut cur_p = open_p;
+                let mut new_paid_int = 0i64;
+                for &(pd, np) in prin_tl {
+                    let adj_np = np.saturating_add(bal_offset).max(0);
+                    if pd > cur_d && pd < due_d {
+                        if cur_p > 0 {
+                            let (seg_i, _) = accrue_across_rates_and_anchors(
+                                cur_p,
+                                cur_d,
+                                pd,
+                                self.effective_base_rate_m,
+                                self.rate_overrides_m,
+                                self.input.convention,
+                                self.input.rounding_mode,
+                                anc_opt,
+                                &self.anchor_schedule,
+                                self.ppy_u32,
+                                None,
+                                None,
+                            )?;
+                            new_paid_int = checked_add_i64(new_paid_int, seg_i, "prepaidIoInt")?;
+                        }
+                        cur_d = pd;
+                        cur_p = adj_np;
+                    } else if pd == cur_d {
+                        cur_p = adj_np;
+                    }
+                }
+                if due_d > cur_d && cur_p > 0 {
+                    let (tail_i, _) = accrue_across_rates_and_anchors(
+                        cur_p,
+                        cur_d,
+                        due_d,
+                        self.effective_base_rate_m,
+                        self.rate_overrides_m,
+                        self.input.convention,
+                        self.input.rounding_mode,
+                        anc_opt,
+                        &self.anchor_schedule,
+                        self.ppy_u32,
+                        None,
+                        None,
+                    )?;
+                    new_paid_int = checked_add_i64(new_paid_int, tail_i, "prepaidIoInt")?;
+                }
+                let delta = old_paid_int - new_paid_int;
+                self.opening_prepaid_periods[k].2 = open_p;
+                self.opening_prepaid_periods[k].3 = new_paid_int;
+                if delta > 0 {
+                    let mut extra = delta;
+                    for b in b_list.iter_mut().skip(self.onboarding_unpaid_count) {
+                        if extra <= 0 {
+                            break;
+                        }
+                        let take = extra.min(b.remaining_due_cents);
+                        let to_int =
+                            take.min((b.scheduled_interest_cents - b.paid_interest_cents).max(0));
+                        let to_prin = (take - to_int)
+                            .min((b.scheduled_principal_cents - b.paid_principal_cents).max(0));
+                        let to_fees = take - to_int - to_prin;
+                        b.paid_interest_cents += to_int;
+                        b.paid_principal_cents += to_prin;
+                        b.paid_fees_cents += to_fees;
+                        b.total_paid_cents += take;
+                        b.remaining_due_cents -= take;
+                        extra -= take;
+                    }
+                    reclass = checked_add_i64(reclass, delta, "prepaidIoReclass")?;
+                } else if delta < 0 && self.allow_io_pull_back {
+                    let mut pull = -delta;
+                    for b in b_list.iter_mut().skip(self.onboarding_unpaid_count).rev() {
+                        if pull <= 0 {
+                            break;
+                        }
+                        let slice_sum = b
+                            .payments
+                            .iter()
+                            .map(|s| s.total_cents)
+                            .fold(0i64, i64::saturating_add);
+                        let avail = b.total_paid_cents.saturating_sub(slice_sum).max(0);
+                        let take = pull.min(avail);
+                        if take <= 0 {
+                            continue;
+                        }
+                        let from_f = take.min(b.paid_fees_cents.max(0));
+                        let from_p = (take - from_f).min(b.paid_principal_cents.max(0));
+                        let from_i = (take - from_f - from_p).min(b.paid_interest_cents.max(0));
+                        b.paid_fees_cents -= from_f;
+                        b.paid_principal_cents -= from_p;
+                        b.paid_interest_cents -= from_i;
+                        b.total_paid_cents -= from_f + from_p + from_i;
+                        b.remaining_due_cents =
+                            (b.total_due_cents - b.total_paid_cents).max(0);
+                        pull -= from_f + from_p + from_i;
+                    }
+                    reclass = checked_add_i64(reclass, delta, "prepaidIoReclass")?;
+                }
+            }
+        }
+        Ok(reclass)
     }
 
     pub(super) fn paid_ahead_for_refund(&self, linked_id: Option<&str>) -> bool {
@@ -4764,6 +4956,41 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
         !self.input.convert_excess_to_principal
     }
 
+    /// Unwind fee/added-interest gap credits previously applied on `eff` so a second payment
+    /// arriving on the same day allocates cash identically to a single combined payment (#381 Point 11).
+    pub(super) fn unwind_same_day_fee_gaps(
+        &mut self,
+        eff: Ymd,
+        b_list: &mut [ServicingBill],
+    ) -> i64 {
+        let Some(g) = self.fee_gap_day.as_mut() else {
+            return 0;
+        };
+        if g.day != eff || g.applied.is_empty() || g.rem_before.len() != b_list.len() {
+            return 0;
+        }
+        let mut unwound_ci = 0i64;
+        for (bi, ci, cp, cf, from_fee) in g.applied.drain(..) {
+            if let Some(b) = b_list.get_mut(bi) {
+                let take = ci.saturating_add(cp).saturating_add(cf);
+                b.paid_interest_cents = (b.paid_interest_cents - ci).max(0);
+                b.paid_principal_cents = (b.paid_principal_cents - cp).max(0);
+                b.paid_fees_cents = (b.paid_fees_cents - cf).max(0);
+                b.total_paid_cents = (b.total_paid_cents - take).max(0);
+                b.remaining_due_cents = b.remaining_due_cents.saturating_add(take);
+                b.late_fee_credit_cents = (b.late_fee_credit_cents - from_fee).max(0);
+                unwound_ci = unwound_ci.saturating_add(ci);
+            }
+        }
+        for p in &mut g.paid {
+            p.4 = 0;
+            p.5 = 0;
+        }
+        self.late_fee_credits.truncate(g.lfc_start);
+        self.bill_gap_credits.truncate(g.bgc_start);
+        unwound_ci
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn credit_dated_fee_gaps(&mut self, dep_id: &str,
                                  eff: Ymd,
@@ -4774,25 +5001,35 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                                  order: &[usize],
                                  b_list: &mut [ServicingBill],
                                  bd_list: &[(Ymd, Ymd)]) -> Result<i64, String> {
-        // #366: Two payments of one day count as one: fees the first one paid still fill the gap once the second one covers the bill.
+        // #366 & #381 Point 11: Two payments of one day count as one: fees/added-interest the first one paid
+        // are unwound before the second allocates cash and re-credited across the day's combined payment.
         let net_cash_of_dep = net_cash;
         let own_fees = if self.input.fees_count_toward_delinquency {
             0
         } else {
             dated_fees_paid.max(0)
         };
+        let own_added_int = added_interest_paid.max(0);
         let mut gap_day = match self.fee_gap_day.take().filter(|g| g.day == eff && g.rem_before.len() == rem_before.len()) {
             Some(g) => g,
-            None => FeeGapDay { day: eff, rem_before: rem_before.to_vec(), paid: Vec::new() },
+            None => FeeGapDay {
+                day: eff,
+                rem_before: rem_before.to_vec(),
+                paid: Vec::new(),
+                applied: Vec::new(),
+                lfc_start: self.late_fee_credits.len(),
+                bgc_start: self.bill_gap_credits.len(),
+            },
         };
         gap_day.paid.retain(|p| p.0 != dep_id);
-        let left_before: i64 = gap_day.paid.iter().map(|p| p.1.saturating_sub(p.3).max(0)).fold(0i64, i64::saturating_add);
-        let net_cash = gap_day.paid.iter().map(|p| p.2).fold(net_cash, i64::saturating_add);
+        let left_before: i64 = gap_day.paid.iter().map(|p| p.1.saturating_sub(p.4).max(0)).fold(0i64, i64::saturating_add);
+        let int_left_before: i64 = gap_day.paid.iter().map(|p| p.2.saturating_sub(p.5).max(0)).fold(0i64, i64::saturating_add);
+        let net_cash = gap_day.paid.iter().map(|p| p.3).fold(net_cash, i64::saturating_add);
         let rem_day_start = gap_day.rem_before.clone();
         let rem_before = rem_day_start.as_slice();
         let mut fee_credit = own_fees.saturating_add(left_before);
-        let mut int_credit = added_interest_paid.max(0);
-        gap_day.paid.push((dep_id.to_string(), own_fees, net_cash_of_dep, 0));
+        let mut int_credit = own_added_int.saturating_add(int_left_before);
+        gap_day.paid.push((dep_id.to_string(), own_fees, own_added_int, net_cash_of_dep, 0, 0));
         self.fee_gap_day = Some(gap_day);
         if fee_credit <= 0 && int_credit <= 0 {
             return Ok(0);
@@ -4857,39 +5094,89 @@ impl<'a, 'b> ScheduleState<'a, 'b> {
                 if from_fee > 0 {
                     b.late_fee_credit_cents =
                         checked_add_i64(b.late_fee_credit_cents, from_fee, "lateFeeCreditCents")?;
-                    self.late_fee_credits
-                        .push((dep_id.to_string(), eff, b.bill_no, from_fee));
-                }
-                if from_fee > 0 {
-                    self.bill_gap_credits.push(BillGapCreditRecord {
-                        deposit_id: dep_id.to_string(),
-                        bill_no: b.bill_no,
-                        is_fee: true,
-                        ci: f_ci,
-                        cp: f_cp,
-                        cf: f_cf,
-                    });
-                }
-                if from_int > 0 {
-                    self.bill_gap_credits.push(BillGapCreditRecord {
-                        deposit_id: dep_id.to_string(),
-                        bill_no: b.bill_no,
-                        is_fee: false,
-                        ci: ci - f_ci,
-                        cp: cp - f_cp,
-                        cf: cf - f_cf,
-                    });
                 }
                 b.remaining_due_cents = (b.remaining_due_cents - take).max(0);
                 credited_int = checked_add_i64(credited_int, ci, "feePushedIntCents")?;
                 fee_credit -= from_fee;
                 int_credit -= from_int;
-                // #366: The first payments' fees are used up first.
-                let mut used = from_fee;
-                for p in self.fee_gap_day.iter_mut().flat_map(|g| g.paid.iter_mut()) {
-                    let take = used.min(p.1.saturating_sub(p.3).max(0));
-                    p.3 = p.3.saturating_add(take);
-                    used -= take;
+                let mut rem_f_cp = f_cp;
+                let mut rem_f_ci = f_ci;
+                let mut rem_f_cf = f_cf;
+                let mut rem_a_ci = ci - f_ci;
+                let mut rem_a_cp = cp - f_cp;
+                let mut rem_a_cf = cf - f_cf;
+                if let Some(g) = self.fee_gap_day.as_mut() {
+                    g.applied.push((bi, ci, cp, cf, from_fee));
+                    // #366 & #381 Point 11: The first payments' fees and added interest are used up first,
+                    // and each credit record is attributed to the deposit whose fee/added-interest cash funded it.
+                    let mut used_f = from_fee;
+                    let mut used_i = from_int;
+                    for p in &mut g.paid {
+                        let take_f = used_f.min(p.1.saturating_sub(p.4).max(0));
+                        if take_f > 0 {
+                            p.4 = p.4.saturating_add(take_f);
+                            used_f -= take_f;
+                            let p_cp = take_f.min(rem_f_cp);
+                            rem_f_cp -= p_cp;
+                            let p_ci = (take_f - p_cp).min(rem_f_ci);
+                            rem_f_ci -= p_ci;
+                            let p_cf = (take_f - p_cp - p_ci).min(rem_f_cf);
+                            rem_f_cf -= p_cf;
+                            self.late_fee_credits
+                                .push((p.0.clone(), eff, b.bill_no, take_f));
+                            self.bill_gap_credits.push(BillGapCreditRecord {
+                                deposit_id: p.0.clone(),
+                                bill_no: b.bill_no,
+                                is_fee: true,
+                                ci: p_ci,
+                                cp: p_cp,
+                                cf: p_cf,
+                            });
+                        }
+                        let take_i = used_i.min(p.2.saturating_sub(p.5).max(0));
+                        if take_i > 0 {
+                            p.5 = p.5.saturating_add(take_i);
+                            used_i -= take_i;
+                            let p_ci = take_i.min(rem_a_ci);
+                            rem_a_ci -= p_ci;
+                            let p_cp = (take_i - p_ci).min(rem_a_cp);
+                            rem_a_cp -= p_cp;
+                            let p_cf = (take_i - p_ci - p_cp).min(rem_a_cf);
+                            rem_a_cf -= p_cf;
+                            self.bill_gap_credits.push(BillGapCreditRecord {
+                                deposit_id: p.0.clone(),
+                                bill_no: b.bill_no,
+                                is_fee: false,
+                                ci: p_ci,
+                                cp: p_cp,
+                                cf: p_cf,
+                            });
+                        }
+                    }
+                }
+                let rem_f_tot = rem_f_cp.saturating_add(rem_f_ci).saturating_add(rem_f_cf);
+                if rem_f_tot > 0 {
+                    self.late_fee_credits
+                        .push((dep_id.to_string(), eff, b.bill_no, rem_f_tot));
+                    self.bill_gap_credits.push(BillGapCreditRecord {
+                        deposit_id: dep_id.to_string(),
+                        bill_no: b.bill_no,
+                        is_fee: true,
+                        ci: rem_f_ci,
+                        cp: rem_f_cp,
+                        cf: rem_f_cf,
+                    });
+                }
+                let rem_a_tot = rem_a_ci.saturating_add(rem_a_cp).saturating_add(rem_a_cf);
+                if rem_a_tot > 0 {
+                    self.bill_gap_credits.push(BillGapCreditRecord {
+                        deposit_id: dep_id.to_string(),
+                        bill_no: b.bill_no,
+                        is_fee: false,
+                        ci: rem_a_ci,
+                        cp: rem_a_cp,
+                        cf: rem_a_cf,
+                    });
                 }
             }
             if due_y > eff && rem_before[bi] > 0 {
