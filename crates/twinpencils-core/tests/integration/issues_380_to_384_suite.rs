@@ -1579,3 +1579,258 @@ fn f3_622_per_term_fee_above_bill_due_refund_and_repay_certifies() {
         cert_bad.invariants
     );
 }
+
+#[test]
+fn mob_semi_monthly_30_360_uneven_halves_split_refund_and_handoff() {
+    let base_deposits = vec![
+        json!({"id": "P0", "effectiveDate": "2025-09-30", "amountCents": 40_123}),
+        json!({"id": "P1", "effectiveDate": "2025-10-31", "amountCents": 40_123}),
+        json!({"id": "P2", "effectiveDate": "2025-11-30", "amountCents": 40_123}),
+        json!({"id": "P3", "effectiveDate": "2025-12-31", "amountCents": 21_243}),
+        json!({"id": "P4", "effectiveDate": "2026-01-16", "amountCents": 21_243}),
+        json!({"id": "P5", "effectiveDate": "2026-01-31", "amountCents": 21_243}),
+        json!({"id": "P6", "effectiveDate": "2026-02-16", "amountCents": 21_243}),
+        json!({"id": "P7", "effectiveDate": "2026-02-28", "amountCents": 21_243}),
+        json!({"id": "P8", "effectiveDate": "2026-03-16", "amountCents": 21_243}),
+    ];
+    let back = json!([{"id": "R", "effectiveDate": "2026-02-03", "amountCents": 21_243}]);
+
+    // 1. Exact SEED=20270101 loan across both THIRTY_360_US and THIRTY_360, refund on first and second deposit.
+    for conv in ["THIRTY_360_US", "THIRTY_360"] {
+        let base_loan = json!({
+            "id": "L",
+            "name": "L",
+            "startDate": "2025-08-31",
+            "snapshotDate": "2026-03-17",
+            "principalCents": 460_000,
+            "annualRatePct": 8.51,
+            "termMonths": 12,
+            "billingModel": "MONTHLY_ON_BALANCE",
+            "convention": conv,
+            "roundingMode": "ROUND_HALF_UP",
+            "allocationStrategy": "FIFO",
+            "contractPaymentCents": 40_123,
+            "changes": [{
+                "type": "FREQUENCY",
+                "id": "c",
+                "effectiveDate": "2025-12-18",
+                "paymentFrequency": "SEMI_MONTHLY",
+                "firstDueDate": "2025-12-31"
+            }],
+            "deposits": base_deposits
+        });
+        let r_base = eval_cert(base_loan.clone(), &format!("seed_20270101_base_{conv}"));
+        assert_eq!(r_base.summary.payoff_quote_cents, 228_833, "{conv}");
+
+        for on_first in [true, false] {
+            let mut deps = base_deposits.clone();
+            if on_first {
+                deps[5]["refunds"] = back.clone();
+                deps.insert(
+                    6,
+                    json!({"id": "again", "effectiveDate": "2026-01-31", "amountCents": 21_243}),
+                );
+            } else {
+                deps.insert(
+                    6,
+                    json!({"id": "again", "effectiveDate": "2026-01-31", "amountCents": 21_243, "refunds": back}),
+                );
+            }
+            let mut with_loan = base_loan.clone();
+            with_loan["deposits"] = json!(deps);
+            let r_with = eval_cert(
+                with_loan.clone(),
+                &format!("seed_20270101_with_{conv}_{on_first}"),
+            );
+            let b7 = &r_with.bills[6];
+            assert_eq!(b7.bill_no, 7);
+            assert_eq!(b7.due_date, "2026-02-16");
+            assert_eq!(b7.paid_interest_cents, 1_012, "{conv} on_first={on_first}");
+            assert!(
+                r_with.summary.payoff_quote_cents <= 228_833,
+                "{conv} on_first={on_first}: payoff {} > 228833",
+                r_with.summary.payoff_quote_cents
+            );
+            assert_eq!(r_with.summary.total_past_due_cents, 0);
+            assert_eq!(r_with.highlights.days_past_due, 0);
+
+            // 2. Mid-period hand-off on 2026-02-05 -> 2026-03-17 matches uninterrupted run within 1c.
+            let mut handoff_src = with_loan.clone();
+            handoff_src["snapshotDate"] = json!("2026-02-05");
+            handoff_src["deposits"] = json!(deps
+                .iter()
+                .filter(|d| d["effectiveDate"].as_str().unwrap() <= "2026-02-05")
+                .cloned()
+                .collect::<Vec<_>>());
+            let r_snap = eval_cert(
+                handoff_src,
+                &format!("seed_20270101_snap_{conv}_{on_first}"),
+            );
+            let opening = r_snap.closing_snapshot.clone();
+            let after_deps: Vec<_> = deps
+                .iter()
+                .filter(|d| d["effectiveDate"].as_str().unwrap() > "2026-02-05")
+                .cloned()
+                .collect();
+            let second_loan = json!({
+                "id": "L",
+                "name": "L",
+                "startDate": "2026-02-05",
+                "snapshotDate": "2026-03-17",
+                "principalCents": opening.principal_cents,
+                "annualRatePct": 8.51,
+                "termMonths": opening.payments_left,
+                "paymentFrequency": opening.payment_frequency,
+                "billingModel": "MONTHLY_ON_BALANCE",
+                "convention": conv,
+                "roundingMode": "ROUND_HALF_UP",
+                "allocationStrategy": "FIFO",
+                "contractPaymentCents": opening.regular_payment_cents,
+                "opening": opening,
+                "deposits": after_deps
+            });
+            let r_second = eval_cert(
+                second_loan,
+                &format!("seed_20270101_handoff_{conv}_{on_first}"),
+            );
+            assert!(
+                (r_second.summary.payoff_quote_cents - r_with.summary.payoff_quote_cents).abs() <= 1,
+                "{conv} on_first={on_first}: handoff payoff {} vs {}",
+                r_second.summary.payoff_quote_cents,
+                r_with.summary.payoff_quote_cents
+            );
+            assert!(
+                (r_second.summary.remaining_principal_cents
+                    - r_with.summary.remaining_principal_cents)
+                    .abs()
+                    <= 1,
+                "{conv} on_first={on_first}: handoff principal {} vs {}",
+                r_second.summary.remaining_principal_cents,
+                r_with.summary.remaining_principal_cents
+            );
+        }
+    }
+
+    // 3. Uneven dueDays [1, 15] under both THIRTY_360 and THIRTY_360_US: $1.00 extra BY_DAYS & double-pay+refund never raise payoff.
+    for conv in ["THIRTY_360", "THIRTY_360_US"] {
+        let base_15 = json!({
+            "id": "U15",
+            "name": "U15",
+            "startDate": "2026-01-01",
+            "snapshotDate": "2026-02-01",
+            "principalCents": 1_000_000,
+            "annualRatePct": 12.0,
+            "termMonths": 12,
+            "paymentFrequency": "SEMI_MONTHLY",
+            "dueDays": [1, 15],
+            "billingModel": "MONTHLY_ON_BALANCE",
+            "convention": conv,
+            "roundingMode": "ROUND_HALF_UP",
+            "allocationStrategy": "FIFO",
+            "earlyPaymentWindowDays": 0,
+            "partialMonths": "BY_DAYS",
+            "deposits": []
+        });
+        let p1 = eval_cert(base_15.clone(), &format!("u15_p1_{conv}")).bills[0].remaining_due_cents;
+        let mut base_paid = base_15.clone();
+        base_paid["deposits"] = json!([{"id": "P1", "effectiveDate": "2026-01-15", "amountCents": p1}]);
+        let r_base = eval_cert(base_paid.clone(), &format!("u15_base_{conv}"));
+
+        let mut extra = base_15.clone();
+        extra["deposits"] = json!([
+            {"id": "P1", "effectiveDate": "2026-01-15", "amountCents": p1},
+            {"id": "E", "effectiveDate": "2026-01-20", "amountCents": 100, "extraPrincipalRule": "BY_DAYS"}
+        ]);
+        let r_extra = eval_cert(extra.clone(), &format!("u15_extra_{conv}"));
+        assert!(
+            r_base.summary.payoff_quote_cents - r_extra.summary.payoff_quote_cents >= 100,
+            "{conv} [1,15]: $1 extra should save >= $1.00 (base={} extra={})",
+            r_base.summary.payoff_quote_cents,
+            r_extra.summary.payoff_quote_cents
+        );
+        if conv == "THIRTY_360_US" {
+            // Tamper-killer (a): changing ADR 0007 split line days from actual 12 to 30/360 11 fails INV_CALENDAR_ISDA_30U360.
+            let mut bad = r_extra.clone();
+            let line = bad
+                .accrual_lines
+                .iter_mut()
+                .find(|l| l.from_date == "2026-01-20" && l.to_date == "2026-02-01")
+                .expect("split line 2026-01-20..2026-02-01");
+            assert_eq!(line.days, 12);
+            line.days = 11;
+            let cert_bad = verify_servicing_report_invariants(&parse_in(extra), &bad).unwrap();
+            assert_eq!(cert_bad.status, "INVARIANT_FAILED");
+            assert!(
+                cert_bad
+                    .invariants
+                    .iter()
+                    .any(|inv| !inv.passed && inv.id == "INV_CALENDAR_ISDA_30U360"),
+                "expected INV_CALENDAR_ISDA_30U360 failure: {:?}",
+                cert_bad.invariants
+            );
+        }
+
+        let mut dbl = base_15.clone();
+        dbl["partialMonths"] = json!("WHOLE");
+        dbl["deposits"] = json!([
+            {"id": "P1", "effectiveDate": "2026-01-15", "amountCents": p1},
+            {"id": "P2", "effectiveDate": "2026-01-15", "amountCents": p1, "refunds": [{"id": "R", "effectiveDate": "2026-01-18", "amountCents": p1}]}
+        ]);
+        let r_dbl = eval_cert(dbl, &format!("u15_dbl_{conv}"));
+        assert!(
+            r_dbl.summary.payoff_quote_cents < r_base.summary.payoff_quote_cents,
+            "{conv} [1,15]: double-pay+refund {} must be < base {}",
+            r_dbl.summary.payoff_quote_cents,
+            r_base.summary.payoff_quote_cents
+        );
+    }
+
+    // 4. Control: equal-half [15, 31] and monthly stay exact 30/360 and CERTIFIED.
+    let eq_half = json!({
+        "id": "EQ1531",
+        "name": "EQ1531",
+        "startDate": "2025-12-31",
+        "snapshotDate": "2026-03-15",
+        "principalCents": 1_000_000,
+        "annualRatePct": 12.0,
+        "termMonths": 24,
+        "paymentFrequency": "SEMI_MONTHLY",
+        "dueDays": [15, 31],
+        "billingModel": "MONTHLY_ON_BALANCE",
+        "convention": "THIRTY_360_US",
+        "roundingMode": "ROUND_HALF_UP",
+        "allocationStrategy": "FIFO",
+        "deposits": [
+            {"id": "P1", "effectiveDate": "2026-01-15", "amountCents": 44_321},
+            {"id": "P2", "effectiveDate": "2026-01-15", "amountCents": 44_321, "refunds": [{"id": "R", "effectiveDate": "2026-01-17", "amountCents": 44_321}]}
+        ]
+    });
+    let r_eq_base = eval_cert(
+        {
+            let mut l = eq_half.clone();
+            l["deposits"] = json!([{"id": "P1", "effectiveDate": "2026-01-15", "amountCents": 44_321}]);
+            l
+        },
+        "eq1531_base",
+    );
+    let r_eq_dbl = eval_cert(eq_half.clone(), "eq1531_dbl");
+    assert!(r_eq_dbl.summary.payoff_quote_cents < r_eq_base.summary.payoff_quote_cents);
+    // Tamper-killer (b): changing a non-ADR-0007 equal-half [15, 31] THIRTY_360_US line's days fails INV_CALENDAR_ISDA_30U360.
+    let mut bad_eq = r_eq_dbl.clone();
+    let eq_line = bad_eq
+        .accrual_lines
+        .iter_mut()
+        .find(|l| l.from_date == "2026-01-17" && l.to_date == "2026-01-31")
+        .expect("equal-half split line 2026-01-17..2026-01-31");
+    eq_line.days += 1;
+    let cert_bad_eq = verify_servicing_report_invariants(&parse_in(eq_half), &bad_eq).unwrap();
+    assert_eq!(cert_bad_eq.status, "INVARIANT_FAILED");
+    assert!(
+        cert_bad_eq
+            .invariants
+            .iter()
+            .any(|inv| !inv.passed && inv.id == "INV_CALENDAR_ISDA_30U360"),
+        "expected INV_CALENDAR_ISDA_30U360 failure on equal-half [15, 31]: {:?}",
+        cert_bad_eq.invariants
+    );
+}

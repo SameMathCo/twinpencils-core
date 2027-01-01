@@ -81,3 +81,31 @@ test('keep: twice a month saves 2/360 of a year on the payment ($1.66)', () => {
   assert.equal(diff, -Math.round(saving(amount, 15, 24)));
   assert.equal(diff, -166);
 });
+
+for (const convention of ['THIRTY_360', 'THIRTY_360_US']) {
+  test(`twice a month uneven [16, 31] (SEED=20270101), ${convention}: refunded double payment saves 3 days of 1/24`, () => {
+    const loan = {
+      id: 'L', name: 'L', startDate: '2025-08-31', principalCents: 460000, annualRatePct: 8.51, termMonths: 12,
+      billingModel: 'MONTHLY_ON_BALANCE', convention, roundingMode: 'ROUND_HALF_UP', allocationStrategy: 'FIFO',
+      contractPaymentCents: 40123,
+      changes: [{ type: 'FREQUENCY', id: 'c', effectiveDate: '2025-12-18', paymentFrequency: 'SEMI_MONTHLY', firstDueDate: '2025-12-31' }],
+    };
+    const once = payAsAsked(loan, '2026-03-17'), bill = once.find(p => p.effectiveDate === '2026-01-31');
+    const withIt = [...once, { ...bill, id: 'again', refunds: [{ id: 'R', effectiveDate: '2026-02-03', amountCents: bill.amountCents }] }]
+      .sort((a, b) => (a.effectiveDate < b.effectiveDate ? -1 : 1));
+    const rOnce = seen({ ...loan, deposits: once }, '2026-03-17');
+    const rWith = seen({ ...loan, deposits: withIt }, '2026-03-17');
+    const diff = rWith.summary.payoffQuoteCents - rOnce.summary.payoffQuoteCents;
+    assert.ok(diff <= 0, `payoff went up by ${diff} cents`);
+    const wantSave = bill.amountCents * 0.0851 * 3 / (16 * 24);
+    assert.ok(Math.abs(diff + wantSave) <= 2, `saved ${-diff} cents, want ~${wantSave.toFixed(2)}`);
+  });
+
+  test(`twice a month uneven [1, 15], ${convention}: refunded double payment saves 2 days of 1/24`, () => {
+    const loan = { ...BASE, convention, paymentFrequency: 'SEMI_MONTHLY', dueDays: [1, 15] };
+    const bills = seen({ ...loan, deposits: [] }, loan.startDate).bills;
+    const { amount, diff } = twice(loan, bills[3].dueDate, bills[4].dueDate);
+    assert.ok(diff <= 0, `payoff went up by ${diff} cents`);
+    assert.ok(saves(diff, amount, 14, 24), `saved ${-diff} cents, want ${want(amount, 14, 24)}`);
+  });
+}

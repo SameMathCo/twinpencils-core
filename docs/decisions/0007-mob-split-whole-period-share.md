@@ -2,11 +2,11 @@
 
 - **Status:** accepted
 - **Issues:** #211 (Small #3), #216, #237, #262, #381 (Point 10)
-- **Models:** `MONTHLY_ON_BALANCE` only, for `ACTUAL_365`, `ACTUAL_ACTUAL`, `ACTUAL_360`, and `THIRTY_ACTUAL` (all frequencies), `THIRTY_360` and `THIRTY_360_US` on weekly (`52/yr`) and bi-weekly (`26/yr`) periods (`#237`), plus `ACTUAL_ACTUAL_ICMA` on semi-monthly (`24/yr`) periods (`#262`).
+- **Models:** `MONTHLY_ON_BALANCE` only, for `ACTUAL_365`, `ACTUAL_ACTUAL`, `ACTUAL_360`, and `THIRTY_ACTUAL` (all frequencies), `THIRTY_360` and `THIRTY_360_US` whenever `360 % period_ppy != 0` (weekly `52/yr`, bi-weekly `26/yr`, `#237`) or the anchored 30/360 length of the whole standard period differs from `360 / period_ppy` (such as uneven `SEMI_MONTHLY` pairs `[16, 31]` and `[1, 15]`), plus `ACTUAL_ACTUAL_ICMA` on semi-monthly (`24/yr`) periods (`#262`).
 
 ## The rule
 
-When a **complete, non-suspended, non-waived** whole standard `MONTHLY_ON_BALANCE` period `[p_start, p_due]` is split by days (due to a mid-period `BY_DAYS` extra principal payment, balance modification, rate change, refund, or hand-over), each sub-stretch `[a, b)` under `ACTUAL_365`, `ACTUAL_ACTUAL`, `ACTUAL_360`, or `THIRTY_ACTUAL` — under `THIRTY_360` or `THIRTY_360_US` when `period_ppy` is `52` (weekly) or `26` (bi-weekly) (`#237`), or under `ACTUAL_ACTUAL_ICMA` when `period_ppy` is `24` (semi-monthly) (`#262`) — receives its exact day share of `1 / period_ppy`: `actual_days(a, b) / (actual_days(p_start, p_due) * period_ppy)`.
+When a **complete, non-suspended, non-waived** whole standard `MONTHLY_ON_BALANCE` period `[p_start, p_due]` is split by days (due to a mid-period `BY_DAYS` extra principal payment, balance modification, rate change, refund, or hand-over), each sub-stretch `[a, b)` under `ACTUAL_365`, `ACTUAL_ACTUAL`, `ACTUAL_360`, or `THIRTY_ACTUAL` — under `THIRTY_360` or `THIRTY_360_US` whenever `360 % period_ppy != 0` (weekly `52/yr` or bi-weekly `26/yr`, `#237`) or the anchored 30/360 length of `[p_start, p_due]` differs from `360 / period_ppy` (for example uneven `SEMI_MONTHLY` pairs `[16, 31]` or `[1, 15]`), or under `ACTUAL_ACTUAL_ICMA` when `period_ppy` is `24` (semi-monthly) (`#262`) — receives its exact day share of `1 / period_ppy`: `actual_days(a, b) / (actual_days(p_start, p_due) * period_ppy)`.
 
 When `partialMonths` uses `periodLength: 'WHOLE'` together with `extraPrincipal: 'BY_DAYS'` and a complete, non-suspended, non-waived non-standard period (for example a moved `DUE_DATE` month) is split by extra principal, each sub-stretch likewise shares `1 / period_ppy` by actual days across all conventions (`#381` Point 10), so paying extra principal never raises a whole-period charge to raw day-count.
 
@@ -19,7 +19,7 @@ For lossless mid-month hand-off continuity when a split non-suspended whole peri
 Consistency with `MONTHLY_ON_BALANCE` whole-period billing (`1 / period_ppy` per standard period) and the conservation laws in [`docs/QA.md`](../QA.md):
 
 - An unsplit whole month costs `1 / 12` of the annual rate; splitting it must not change the total (Law 4: `$1.00` extra never raises payoff; Law 5: no jump on a rate change; Law 2: `0¢` mid-month hand-over drift; Law 9: refund jump equals refunded amount).
-- `ACTUAL_ACTUAL_ICMA` (except semi-monthly `24/yr`, where unequal 15/16-day spans inside a 31-day month cause `16/(31 * 12) > 1/24`, fixed in `#262`), and `THIRTY_360` / `THIRTY_360_US` on monthly (`30/360 = 1/12`) and semi-monthly (`15/360 = 1/24`) periods, already satisfy this property. Weekly (`7/360 != 1/52`) and bi-weekly (`14/360 != 1/26`) 30/360 periods require the day share above (`#237`).
+- `ACTUAL_ACTUAL_ICMA` (except semi-monthly `24/yr`, where unequal 15/16-day spans inside a 31-day month cause `16/(31 * 12) > 1/24`, fixed in `#262`), and `THIRTY_360` / `THIRTY_360_US` on monthly (`30/360 = 1/12`) and equal-half semi-monthly (`15/360 = 1/24`) periods, already satisfy this property. Weekly (`7/360 != 1/52`), bi-weekly (`14/360 != 1/26`), and uneven semi-monthly (`[16, 31]` or `[1, 15]`, where anchored 30/360 period length differs from `15`) 30/360 periods require the day share above (`#237`).
 
 ## Example, worked by hand
 
