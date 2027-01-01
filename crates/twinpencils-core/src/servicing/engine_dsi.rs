@@ -461,7 +461,7 @@ pub(super) fn run_dsi_engine(
             }
             apply_int_adjs_up_to(fd, a_idx, prin, unpaid_int)?;
             if f_rem {
-                let rem_fees = waive_all_open_fees(df_list, b_list, fd)?;
+                let rem_fees = waive_all_open_fees(df_list, b_list, cur_bill_dates, fd)?;
                 // #369: What is given up is what was owed: an interest credit that is still open has already lowered it.
                 let forg_int = checked_add_i64(*unpaid_int, *at_end_int, "totalForgivenCents")?;
                 let forg_now = checked_add_i64(
@@ -1712,6 +1712,15 @@ pub(super) fn run_dsi_engine(
             }
         }
         refresh_dsi_io_bills(sched, &dsi_prin_timeline, &mut bills, &bill_dates, &is_io_bill, &period_anchor_days)?;
+        if paid_off_date.is_some()
+            && (dsi_principal > 0
+                || set_aside_cents > 0
+                || dsi_unpaid_interest > 0
+                || dsi_at_end_deferred_int > 0
+                || sum_unpaid_fees_at(*eff, &bills, &bill_dates, &dated_fees)? > 0)
+        {
+            paid_off_date = None;
+        }
 
         // Snapshot bill remaining balances BEFORE this deposit for #48 fee-gap check
         let bill_rem_before: Vec<i64> = bills.iter().map(|b| b.remaining_due_cents).collect();
@@ -1968,6 +1977,9 @@ pub(super) fn run_dsi_engine(
         };
 
         let paid_on = eff.to_iso();
+        if !is_principal_only {
+            let _ = sched.unwind_same_day_fee_gaps(*eff, &mut bills);
+        }
         let bill_order: Vec<usize> = match input.allocation_strategy {
             AllocationStrategy::Lifo => {
                 // Issue #31: compare against payment date `paid_on`, NEVER `snapshot_date`
@@ -2744,6 +2756,14 @@ pub(super) fn run_dsi_engine(
     run.held_early_payments_cents = held_early_payments_cents;
     run.unused_interest_credit_cents = unused_interest_credit_cents;
     run.settled_origination_fee_rebate_cents = settled_origination_fee_rebate_cents;
+    if dsi_principal > 0
+        || set_aside_cents > 0
+        || dsi_unpaid_interest > 0
+        || dsi_at_end_deferred_int > 0
+        || sum_unpaid_fees_at(snapshot, &bills, &bill_dates, &dated_fees)? > 0
+    {
+        paid_off_date = None;
+    }
     run.paid_off_date = paid_off_date;
     run.settled_on_any = settled_on_any;
     run.reopened_on_any = reopened_on_any;

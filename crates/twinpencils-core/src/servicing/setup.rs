@@ -308,6 +308,8 @@ impl<'a> LoanSetup<'a> {
             late_fee_credits: init.late_fee_credits,
             fee_gap_day: None,
             opening_prepaid_periods: init.opening_prepaid_periods,
+            opening_prepaid_io: init.opening_prepaid_io,
+            opening_prepaid_io_orig_open: init.opening_prepaid_io_orig_open,
             paid_month_cut: None,
             recalc_day: None,
             modify_keep_day: None,
@@ -354,6 +356,8 @@ pub(super) struct ScheduleStateInit {
     pub(super) bill_gap_credits: Vec<BillGapCreditRecord>,
     pub(super) late_fee_credits: Vec<LateFeeCreditTuple>,
     pub(super) opening_prepaid_periods: Vec<PrepaidPeriodTuple>,
+    pub(super) opening_prepaid_io: Vec<bool>,
+    pub(super) opening_prepaid_io_orig_open: Vec<i64>,
 }
 
 pub(super) struct RunState {
@@ -796,6 +800,21 @@ pub(super) fn prepare_loan<'a>(
         if let Some(rp) = op.regular_payment_cents {
             if !(0..=MAX_MONETARY_CENTS).contains(&rp) {
                 return Err("opening.regularPaymentCents out of supported range".into());
+            }
+        }
+        if let Some(cp) = op.current_period_payment_cents {
+            if !(1..=MAX_MONETARY_CENTS).contains(&cp) {
+                return Err("opening.currentPeriodPaymentCents out of supported range".into());
+            }
+        }
+        if let Some(n) = op.current_period_payment_count {
+            if n == 0 || n > max_payments {
+                return Err("opening.currentPeriodPaymentCount out of supported range".into());
+            }
+        }
+        if let Some(da) = op.delinquency_paid_ahead_cents {
+            if !(0..=MAX_MONETARY_CENTS).contains(&da) {
+                return Err("opening.delinquencyPaidAheadCents out of supported range".into());
             }
         }
         if let Some(si) = op.current_period_scheduled_interest_cents {
@@ -1830,6 +1849,7 @@ pub(super) fn prepare_loan<'a>(
                             orig_sm_pair,
                             false,
                             false,
+                            !input.partial_months.period_length_is_by_days() && input.partial_months.extra_principal_is_by_days(),
                         );
                         let (eff_base_m, eff_rates_slice): (i64, &[(Ymd, i64)]) =
                             if input.partial_months.period_length_is_by_days() {
@@ -2359,18 +2379,28 @@ pub(super) fn prepare_loan<'a>(
     let after_agreement = |d: Ymd| agreement_days.first().is_some_and(|&a| d > a);
     let mut later_changes: Vec<(Ymd, &ServicingChange)> = Vec::new();
     // Parse opening.prepaidFuturePeriods before applying changes so a DUE_DATE after handoff can shift prepaid bills (#313 Point 7).
+    let opening_current_period_payment_cents: Option<i64> = opening_parsed
+        .as_ref()
+        .and_then(|po| po.op.current_period_payment_cents);
+    let opening_current_period_payment_count: usize = opening_parsed
+        .as_ref()
+        .and_then(|po| po.op.current_period_payment_count)
+        .unwrap_or(1) as usize;
+    let mut opening_prepaid_io: Vec<bool> = Vec::new();
+    let mut opening_prepaid_io_orig_open: Vec<i64> = Vec::new();
     let mut opening_prepaid_periods: Vec<PrepaidPeriodTuple> = opening_parsed
         .as_ref()
         .map(|po| {
-            po.op
-                .prepaid_future_periods
-                .iter()
-                .filter_map(|pp| {
-                    let ps = Ymd::parse(&pp.period_start)?;
-                    let dd = Ymd::parse(&pp.due_date)?;
-                    Some((ps, dd, pp.opening_balance_cents, pp.paid_interest_cents))
-                })
-                .collect()
+            let mut list = Vec::new();
+            for pp in &po.op.prepaid_future_periods {
+                let (Some(ps), Some(dd)) = (Ymd::parse(&pp.period_start), Ymd::parse(&pp.due_date)) else {
+                    continue;
+                };
+                list.push((ps, dd, pp.opening_balance_cents, pp.paid_interest_cents));
+                opening_prepaid_io.push(pp.interest_only);
+                opening_prepaid_io_orig_open.push(pp.opening_balance_cents);
+            }
+            list
         })
         .unwrap_or_default();
     // #373: A running period starting after `opening.asOf` means bills due up to then were paid before hand-over.
@@ -2384,6 +2414,8 @@ pub(super) fn prepare_loan<'a>(
                     break;
                 };
                 opening_prepaid_periods.insert(0, (before, due, 0, 0));
+                opening_prepaid_io.insert(0, false);
+                opening_prepaid_io_orig_open.insert(0, 0);
                 due = before;
             }
         }
@@ -3409,6 +3441,7 @@ pub(super) fn prepare_loan<'a>(
                             .as_ref()
                             .is_some_and(|po| po.op.current_period_forced_by_days),
                     rate_timeline.has_suspension_in(period_start, due),
+                    !mob_period_by_days_sched && mob_extra_by_days_sched,
                 );
                 let mut seg_bal = opening_before_mod;
                 let mut seg_cursor = sd;
@@ -3482,6 +3515,7 @@ pub(super) fn prepare_loan<'a>(
                         period_sm_pairs.get(idx).copied().unwrap_or(active_sm_pair),
                         false,
                         rate_timeline.has_suspension_in(period_start, due),
+                        !mob_period_by_days_sched && mob_extra_by_days_sched,
                     );
                     let mut seg_bal = opening_before_mod;
                     let mut seg_cursor = period_start;
@@ -3518,6 +3552,7 @@ pub(super) fn prepare_loan<'a>(
                         period_sm_pairs.get(idx).copied().unwrap_or(active_sm_pair),
                         false,
                         rate_timeline.has_suspension_in(period_start, due),
+                        !mob_period_by_days_sched && mob_extra_by_days_sched,
                     );
                     let (acc, _) = mob_accrue_across_rates_and_anchors(
                         bal_at_due,
@@ -3738,8 +3773,8 @@ pub(super) fn prepare_loan<'a>(
                     } else {
                         calc_pmt_equal(balance, r_now, rem_dates.len().saturating_sub(skipped).max(1) as u32)
                     };
-                    cids.push(t_id.clone());
                 }
+                cids.push(t_id.clone());
             }
         }
 
@@ -4034,7 +4069,18 @@ pub(super) fn prepare_loan<'a>(
                     .or_else(|| pay_override_map.get(&period).copied())
                 {
                     Some(ov_p) => ov_p,
-                    None => (current_pmt - scra_interest_reduction).max(0),
+                    None => {
+                        let base_pmt = if bills.len() >= onboarding_unpaid_count
+                            && bills.len()
+                                < onboarding_unpaid_count
+                                    .saturating_add(opening_current_period_payment_count)
+                        {
+                            opening_current_period_payment_cents.unwrap_or(current_pmt)
+                        } else {
+                            current_pmt
+                        };
+                        (base_pmt - scra_interest_reduction).max(0)
+                    }
                 };
                 let target_pmt = checked_add_i64(eff_base, add_now, "targetPaymentCents")?;
                 // Issue #23: never bill more than the agreed payment (+ explicit NEXT_BILL skip interest); carry excess forward
@@ -4426,6 +4472,8 @@ pub(super) fn prepare_loan<'a>(
         bill_gap_credits: Vec::new(),
         late_fee_credits: Vec::new(),
         opening_prepaid_periods: Vec::new(),
+        opening_prepaid_io: Vec::new(),
+        opening_prepaid_io_orig_open: Vec::new(),
     };
     let mut modify_idx = 0usize;
     let mut frequency_idx = 0usize;
@@ -4599,6 +4647,8 @@ pub(super) fn prepare_loan<'a>(
         Some((sd, pre, po.op.current_period_stub_principal_cents))
     });
     sched_init.opening_prepaid_periods = opening_prepaid_periods;
+    sched_init.opening_prepaid_io = opening_prepaid_io;
+    sched_init.opening_prepaid_io_orig_open = opening_prepaid_io_orig_open;
 
     let mut total_refunded_cents = 0i64;
     let mut total_overpayment_cents = opening_parsed

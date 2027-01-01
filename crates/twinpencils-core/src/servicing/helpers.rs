@@ -213,6 +213,27 @@ pub(crate) fn pct_rule_status_remaining(
             }
         })
         .collect();
+    if let Some(mut carry) = opening
+        .and_then(|op| op.delinquency_paid_ahead_cents)
+        .filter(|&v| v > 0)
+    {
+        let op_as_of = opening.and_then(|op| Ymd::parse(&op.as_of));
+        let start_j = op_as_of
+            .and_then(|as_of| {
+                bills
+                    .iter()
+                    .position(|b| Ymd::parse(&b.due_date).is_some_and(|d| d > as_of))
+            })
+            .unwrap_or(0);
+        for rem_slot in rem.iter_mut().skip(start_j) {
+            if carry <= 0 {
+                break;
+            }
+            let take = carry.min(*rem_slot);
+            *rem_slot -= take;
+            carry -= take;
+        }
+    }
     let mut k = 0usize;
     for paid in paid_by_day.into_values() {
         let mut credit = paid.max(0);
@@ -852,6 +873,7 @@ impl CutMonth {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn eval_opening_prepaid_periods(
     opening_prepaid_periods: &[(Ymd, Ymd, i64, i64)],
+    opening_prepaid_io: &[bool],
     as_of: Ymd,
     start: Ymd,
     principal_moves: &[(Ymd, i64)],
@@ -879,10 +901,11 @@ pub(super) fn eval_opening_prepaid_periods(
     let mut pp_cum_saved = 0i64;
     let mut pp_active_adj_ob: Option<i64> = None;
 
-    for &(ap_ps, ap_due, ap_ob, ap_paid_int) in opening_prepaid_periods {
+    for (k, &(ap_ps, ap_due, ap_ob, ap_paid_int)) in opening_prepaid_periods.iter().enumerate() {
+        let is_io_pp = opening_prepaid_io.get(k).copied().unwrap_or(false);
         let has_move_before_due = pp_moves.iter().any(|&(d, _)| d < ap_due);
         if ap_due <= as_of {
-            if has_move_before_due && ap_paid_int > 0 {
+            if !is_io_pp && has_move_before_due && ap_paid_int > 0 {
                 let prior_delta: i64 = pp_moves
                     .iter()
                     .filter(|&&(d, _)| d <= ap_ps)
@@ -945,7 +968,7 @@ pub(super) fn eval_opening_prepaid_periods(
                     "openingPrepaidFutureInterestCents",
                 )?;
             }
-            if ap_ps <= as_of && has_move_before_due {
+            if !is_io_pp && ap_ps <= as_of && has_move_before_due {
                 let prior_delta: i64 = pp_moves
                     .iter()
                     .filter(|&&(d, _)| d <= ap_ps)
@@ -972,6 +995,8 @@ pub(super) fn compute_amortized_payoff_as_of(
     opening_stub_opt: Option<(Ymd, i64)>,
     opening_split_opt: Option<(Ymd, i64, Option<i64>)>,
     opening_prepaid_periods: &[(Ymd, Ymd, i64, i64)],
+    opening_prepaid_io: &[bool],
+    opening_prepaid_io_orig_open: &[i64],
     opening_principal: i64,
     opening_unpaid_interest: i64,
     fee_pushed_interest: i64,
@@ -1078,6 +1103,7 @@ pub(super) fn compute_amortized_payoff_as_of(
     let (pp_future_prepaid, pp_extra_unpaid_int, pp_active_adj_ob) =
         eval_opening_prepaid_periods(
             opening_prepaid_periods,
+            opening_prepaid_io,
             as_of,
             start,
             principal_moves,
@@ -1138,7 +1164,7 @@ pub(super) fn compute_amortized_payoff_as_of(
     // daily payoff quote converges continuously to the scheduled bill (falling back to real principal
     // + prepaid principal past maturity or when the next bill has zero opening balance).
     let next_bill_idx = last_billed_idx.map_or(0, |i| i + 1);
-    let active_prepaid_period = if next_bill_idx == 0 {
+    let active_prepaid_period_idx = if next_bill_idx == 0 {
         let base_anchor = match (last_billed_idx.map(|i| bill_dates[i].1), opening_charged_through) {
             (Some(due), Some(through)) if through <= as_of => due.max(through),
             (Some(due), _) => due,
@@ -1152,14 +1178,26 @@ pub(super) fn compute_amortized_payoff_as_of(
         if as_of < nb_anchor {
             opening_prepaid_periods
                 .iter()
-                .copied()
-                .find(|&(ap_ps, ap_due, _, _)| ap_ps <= as_of && as_of < ap_due)
+                .position(|&(ap_ps, ap_due, _, _)| ap_ps <= as_of && as_of < ap_due)
         } else {
             None
         }
     } else {
         None
     };
+    let active_prepaid_period = active_prepaid_period_idx.map(|k| opening_prepaid_periods[k]);
+    let active_prepaid_period_is_io = active_prepaid_period_idx
+        .is_some_and(|k| opening_prepaid_io.get(k).copied().unwrap_or(false));
+    let active_prepaid_io_bal_offset = active_prepaid_period_idx
+        .filter(|&k| opening_prepaid_io.get(k).copied().unwrap_or(false))
+        .map(|k| {
+            opening_prepaid_io_orig_open
+                .get(k)
+                .copied()
+                .unwrap_or(opening_prepaid_periods[k].2)
+                .saturating_sub(opening_principal)
+        })
+        .unwrap_or(0);
     let accrual_anchor = if let Some((ap_ps, _, _, _)) = active_prepaid_period {
         ap_ps
     } else if let Some(nb) = bills.get(next_bill_idx) {
@@ -1461,18 +1499,24 @@ pub(super) fn compute_amortized_payoff_as_of(
         let mut tail_held = held;
         if use_opening_split.is_none()
             && use_opening_stub.is_none()
-            && is_io_bill.get(next_bill_idx).copied().unwrap_or(false)
+            && (is_io_bill.get(next_bill_idx).copied().unwrap_or(false)
+                || active_prepaid_period_is_io)
             && !amort_prin_timeline.is_empty()
             && rem_prin > 0
             && as_of > accrual_anchor
         {
-            // #145 Small #8: Match `refresh_io_bills` on IO loans by walking `amort_prin_timeline`
-            // across `[accrual_anchor, as_of]` instead of dropping mid-period principal payments.
+            // #145 Small #8 & #381 Point 4: Match `refresh_io_bills` on IO loans (including prepaid
+            // IO periods carried across hand-over) by walking `amort_prin_timeline` across `[accrual_anchor, as_of]`.
+            let io_bal_off = if active_prepaid_period_is_io {
+                active_prepaid_io_bal_offset
+            } else {
+                0
+            };
             let mut io_held = amort_prin_timeline
                 .iter()
                 .rev()
                 .find(|&&(d, _)| d <= accrual_anchor)
-                .map(|&(_, p)| p)
+                .map(|&(_, p)| p.saturating_add(io_bal_off).max(0))
                 .unwrap_or(stub_basis_prin);
             let mut io_from = accrual_anchor;
             sg = 0;
@@ -1481,6 +1525,7 @@ pub(super) fn compute_amortized_payoff_as_of(
             pre_tail_sg = 0;
             tail_held = io_held;
             for &(pd, np) in amort_prin_timeline {
+                let adj_np = np.saturating_add(io_bal_off).max(0);
                 if pd > io_from && pd < as_of {
                     if io_held > 0 {
                         let part = accrue_unwaived(
@@ -1494,12 +1539,12 @@ pub(super) fn compute_amortized_payoff_as_of(
                     }
                     had_mid_split = true;
                     io_from = pd;
-                    io_held = np;
+                    io_held = adj_np;
                     tail_start_d = io_from;
                     pre_tail_sg = sg;
                     tail_held = io_held;
                 } else if pd == io_from {
-                    io_held = np;
+                    io_held = adj_np;
                     tail_held = io_held;
                     if io_held != stub_basis_prin {
                         had_mid_split = true;
@@ -1846,9 +1891,11 @@ pub(super) fn consume_dated_fees_up_to(
 }
 
 /// Waive all active unwaived dated fees effective on or before `cutoff` and all unpaid bill fees.
+/// Returns what was owed of them on that day: the fee of a bill that is not due yet is dropped, but nobody owed it.
 pub(super) fn waive_all_open_fees(
     df_list: &mut [DatedFeeState],
     b_list: &mut [ServicingBill],
+    bd_list: &[(Ymd, Ymd)],
     cutoff: Ymd,
 ) -> Result<i64, String> {
     let mut rem_fees = 0i64;
@@ -1859,9 +1906,11 @@ pub(super) fn waive_all_open_fees(
             df.waived_date = Some(cutoff);
         }
     }
-    for b in b_list.iter_mut() {
-        let u = (b.scheduled_fees_cents - b.paid_fees_cents).max(0);
-        rem_fees = checked_add_i64(rem_fees, u, "forgivenFeesCents")?;
+    for (i, b) in b_list.iter_mut().enumerate() {
+        if bd_list.get(i).is_none_or(|&(_, due)| due <= cutoff) {
+            let u = (b.scheduled_fees_cents - b.paid_fees_cents).max(0);
+            rem_fees = checked_add_i64(rem_fees, u, "forgivenFeesCents")?;
+        }
         b.scheduled_fees_cents = b.paid_fees_cents;
     }
     Ok(rem_fees)

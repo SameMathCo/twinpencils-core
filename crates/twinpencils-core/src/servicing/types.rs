@@ -1259,6 +1259,21 @@ pub struct ServicingOpeningState {
     /// earlier late fee never makes a later one bigger (#293).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub without_late_fees: Option<Box<ServicingOpeningState>>,
+    /// Payment amount of the first post-handoff bill (`nextDueDate`) when it differs from
+    /// `regularPaymentCents` (e.g. a partially-paid bill that kept its prior amount when a
+    /// rate or term recalculation changed later bills, #381 Point 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_period_payment_cents: Option<i64>,
+    /// Number of consecutive post-handoff bills starting at `nextDueDate` that use
+    /// `currentPeriodPaymentCents` when more than one paid-ahead bill kept a prior amount
+    /// after a recalculation (defaults to `1` when omitted, #381).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_period_payment_count: Option<u32>,
+    /// With `delinquencyThresholdPctBps`: extra delinquency-status credit already carried forward
+    /// onto `nextDueDate` (and later bills) beyond `paidAheadCents` when earlier payments satisfied
+    /// bills within the percentage threshold (#381 Point 2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delinquency_paid_ahead_cents: Option<i64>,
 }
 
 /// Fully-paid future `AMORTIZED` period carried across `closingSnapshot -> opening` handoffs (#168 Case 8).
@@ -1273,6 +1288,10 @@ pub struct ServicingOpeningPrepaidPeriod {
     /// `MONTHLY_ON_BALANCE`: the day of the early payment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub charged_on: Option<String>,
+    /// `AMORTIZED`: true when this prepaid future period is an interest-only period whose
+    /// interest still lowers if later principal payments arrive before its due date (#381 Point 4).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interest_only: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

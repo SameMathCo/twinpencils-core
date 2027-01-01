@@ -158,23 +158,25 @@ pub(crate) fn mob_accrue_across_rates_and_anchors(
     default_anchor_day: Option<u8>,
     anchor_schedule: &[(Ymd, u8)],
     periods_per_year: u32,
-    whole_period_share: Option<(Ymd, Ymd, u32)>,
+    whole_period_share: Option<(Ymd, Ymd, u32, bool)>,
     mut lines_out: Option<&mut Vec<AccrualStretchLine>>,
     note: Option<&str>,
 ) -> Result<(i64, i64), String> {
-    let uses_actual_share = matches!(
-        convention,
-        DayCountConvention::Actual365
-            | DayCountConvention::ActualActual
-            | DayCountConvention::Actual360
-            | DayCountConvention::ThirtyActual
-    ) || (matches!(
-        convention,
-        DayCountConvention::Thirty360 | DayCountConvention::Thirty360Us
-    ) && whole_period_share.is_some_and(|(_, _, p_ppy)| p_ppy == 52 || p_ppy == 26))
+    let uses_actual_share = whole_period_share.is_some_and(|(_, _, _, force)| force)
+        || matches!(
+            convention,
+            DayCountConvention::Actual365
+                | DayCountConvention::ActualActual
+                | DayCountConvention::Actual360
+                | DayCountConvention::ThirtyActual
+        )
+        || (matches!(
+            convention,
+            DayCountConvention::Thirty360 | DayCountConvention::Thirty360Us
+        ) && whole_period_share.is_some_and(|(_, _, p_ppy, _)| p_ppy == 52 || p_ppy == 26))
         || (convention == DayCountConvention::ActualActualIcma
-            && whole_period_share.is_some_and(|(_, _, p_ppy)| p_ppy == 24));
-    if let (true, Some((p_start, p_due, p_ppy))) = (uses_actual_share, whole_period_share) {
+            && whole_period_share.is_some_and(|(_, _, p_ppy, _)| p_ppy == 24));
+    if let (true, Some((p_start, p_due, p_ppy, _))) = (uses_actual_share, whole_period_share) {
         let period_days = p_start.days_between(p_due);
         if period_days > 0 && p_ppy > 0 && from >= p_start && to <= p_due {
             if to <= from {
@@ -268,7 +270,8 @@ pub(crate) fn mob_whole_period_share_at(
     sm_pair: [u8; 2],
     forced: bool,
     suspended_in_period: bool,
-) -> Option<(Ymd, Ymd, u32)> {
+    whole_period_by_days_extra: bool,
+) -> Option<(Ymd, Ymd, u32, bool)> {
     if forced
         || suspended_in_period
         || to_d <= from_d
@@ -278,7 +281,9 @@ pub(crate) fn mob_whole_period_share_at(
         return None;
     }
     if freq.is_whole_period(p_start, p_due, anchor, sm_pair) {
-        Some((p_start, p_due, freq.periods_per_year_u32()))
+        Some((p_start, p_due, freq.periods_per_year_u32(), false))
+    } else if whole_period_by_days_extra {
+        Some((p_start, p_due, freq.periods_per_year_u32(), true))
     } else {
         None
     }
@@ -427,6 +432,7 @@ pub(super) fn compute_mob_projected_period_interest(p: MobProjectedPeriodParams<
             p.sm_pair,
             p.forced_by_days || p.waived_in_period,
             p.rate_timeline.has_suspension_in(p.from_d, p.due_d),
+            !p.mob_period_by_days && p.extra_prin_by_days,
         );
         let (sd_start, mut seg_tot) = match p.open_split {
             Some((sd, pre_dc, pre_wps, _, _)) => (
@@ -513,6 +519,7 @@ pub(super) fn compute_mob_projected_period_interest(p: MobProjectedPeriodParams<
             p.sm_pair,
             p.forced_by_days || p.waived_in_period,
             p.rate_timeline.has_suspension_in(p.from_d, p.due_d),
+            !p.mob_period_by_days && p.extra_prin_by_days,
         );
         Ok(mob_accrue_across_rates_and_anchors(
             p.end_prin,

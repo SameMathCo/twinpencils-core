@@ -110,6 +110,8 @@ pub(super) struct PostLoopContext<'a> {
     pub(super) opening_deferred_int: i64,
     pub(super) opening_charged_through: Option<Ymd>,
     pub(super) opening_prepaid_periods: &'a [PrepaidPeriodTuple],
+    pub(super) opening_prepaid_io: &'a [bool],
+    pub(super) opening_prepaid_io_orig_open: &'a [i64],
     pub(super) parsed_changes: &'a [ParsedChange<'a>],
     pub(super) parsed_int_adjs: &'a [ParsedIntAdj<'a>],
     pub(super) agreement_days: &'a [Ymd],

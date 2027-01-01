@@ -119,7 +119,7 @@ The payment came earlier than the books of February knew, so 26 cents too much i
 | `corrections` | What was entered in this period but belongs to an earlier one. Book it apart. |
 | `activity` | The business of this period. |
 | `closingCents` | The balance at the end of `through`. |
-| `chargedCents` | New interest or fees. In `principal`: interest or fees that were added to the balance. |
+| `chargedCents` | New interest or fees. In `principal`: interest or fees that were added to the balance. When unpaid interest is capitalized (`ADD_TO_PRINCIPAL`), the moved interest appears in `principal.*.chargedCents` and reduces `interest.*.chargedCents` (which can make `interest.*.chargedCents` negative in that period). |
 | `paidCents` | What payments paid, without money that was sent back. Negative when a payment was returned. |
 | `forgivenCents` | Given up with `FORGIVE`, or written off as a small balance. |
 | `waivedCents` | Fees that were waived. |

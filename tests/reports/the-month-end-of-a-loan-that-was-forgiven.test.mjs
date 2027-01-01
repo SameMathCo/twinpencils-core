@@ -77,6 +77,6 @@ test('control: every month adds up, opening + charged - paid - forgiven - waived
       const { chargedCents, paidCents, forgivenCents, waivedCents, correctedCents } = b.activity;
       assert.equal(b.openingCents + b.corrections.netChangeCents + chargedCents - paidCents - forgivenCents - waivedCents + correctedCents, b.closingCents, model);
     }
-    assert.equal(usd(m.fees.activity.waivedCents), '25.00', model);
+    assert.equal(usd(m.fees.activity.forgivenCents), '25.00', model); // it goes with the rest, so it is given up with FORGIVE
   }
 });

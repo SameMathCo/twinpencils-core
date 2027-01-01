@@ -1,12 +1,14 @@
 # 0007: `MONTHLY_ON_BALANCE` split whole periods share `1 / period_ppy`
 
 - **Status:** accepted
-- **Issues:** #211 (Small #3), #216, #237, #262
+- **Issues:** #211 (Small #3), #216, #237, #262, #381 (Point 10)
 - **Models:** `MONTHLY_ON_BALANCE` only, for `ACTUAL_365`, `ACTUAL_ACTUAL`, `ACTUAL_360`, and `THIRTY_ACTUAL` (all frequencies), `THIRTY_360` and `THIRTY_360_US` on weekly (`52/yr`) and bi-weekly (`26/yr`) periods (`#237`), plus `ACTUAL_ACTUAL_ICMA` on semi-monthly (`24/yr`) periods (`#262`).
 
 ## The rule
 
 When a **complete, non-suspended, non-waived** whole standard `MONTHLY_ON_BALANCE` period `[p_start, p_due]` is split by days (due to a mid-period `BY_DAYS` extra principal payment, balance modification, rate change, refund, or hand-over), each sub-stretch `[a, b)` under `ACTUAL_365`, `ACTUAL_ACTUAL`, `ACTUAL_360`, or `THIRTY_ACTUAL` — under `THIRTY_360` or `THIRTY_360_US` when `period_ppy` is `52` (weekly) or `26` (bi-weekly) (`#237`), or under `ACTUAL_ACTUAL_ICMA` when `period_ppy` is `24` (semi-monthly) (`#262`) — receives its exact day share of `1 / period_ppy`: `actual_days(a, b) / (actual_days(p_start, p_due) * period_ppy)`.
+
+When `partialMonths` uses `periodLength: 'WHOLE'` together with `extraPrincipal: 'BY_DAYS'` and a complete, non-suspended, non-waived non-standard period (for example a moved `DUE_DATE` month) is split by extra principal, each sub-stretch likewise shares `1 / period_ppy` by actual days across all conventions (`#381` Point 10), so paying extra principal never raises a whole-period charge to raw day-count.
 
 **Incomplete months** — mid-month payoffs, accrued-to-snapshot queries before `p_due`, unused-day payoff credits, pre-modify stubs, charge-offs, and any period containing an `ACCRUAL_SUSPEND` interval or `WAIVED` skip — use the loan's day-count `convention` directly (`1/30` of a month under `ACTUAL_360`, `1/365` of the year under `ACTUAL_365`, matching `docs/STANDARDS.md` `M-2` and `v0.15.1`). Odd-length periods, `forced_by_days` transition periods, and post-maturity accruals also continue using `convention` directly.
 

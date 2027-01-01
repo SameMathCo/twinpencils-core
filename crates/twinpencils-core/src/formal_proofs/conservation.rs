@@ -1054,10 +1054,10 @@ pub(super) fn verify_recalc_day_payment_monotonicity(
         || input.credit_unused_days_on_payoff.is_on()
         || input.balloon_payment_cents.is_some()
         || input.interest_only_periods > 0
-        || input
-            .opening
-            .as_ref()
-            .is_some_and(|o| o.interest_only_periods_left.is_some_and(|n| n > 0))
+        || input.opening.as_ref().is_some_and(|o| {
+            o.interest_only_periods_left.is_some_and(|n| n > 0)
+                || o.prepaid_future_periods.iter().any(|p| p.interest_only)
+        })
         || input.late_fee_rule.is_some()
         || !input.per_term_fees.is_empty()
     {
@@ -1393,10 +1393,10 @@ pub(super) fn verify_handoff_snapshot_equivalence(
             || !input.balance_modifications.is_empty()
             || input.interest_adjustments.iter().any(|a| a.amount_cents < 0)
             || input.interest_only_periods > 0
-            || input
-                .opening
-                .as_ref()
-                .is_some_and(|o| o.interest_only_periods_left.is_some_and(|n| n > 0))
+            || input.opening.as_ref().is_some_and(|o| {
+                o.interest_only_periods_left.is_some_and(|n| n > 0)
+                    || o.prepaid_future_periods.iter().any(|p| p.interest_only)
+            })
             || input
                 .deposits
                 .iter()
@@ -1543,10 +1543,10 @@ pub(super) fn verify_handoff_snapshot_equivalence(
 
     let has_open_due_on_sd = open1.iter().any(|(d, _)| Ymd::parse(d) == Some(sd));
     let no_io = input.interest_only_periods == 0
-        && input
-            .opening
-            .as_ref()
-            .is_none_or(|o| o.interest_only_periods_left.is_none_or(|n| n == 0));
+        && input.opening.as_ref().is_none_or(|o| {
+            o.interest_only_periods_left.is_none_or(|n| n == 0)
+                && !o.prepaid_future_periods.iter().any(|p| p.interest_only)
+        });
     let check_next_due = no_io
         && cs.paid_ahead_cents == 0
         && input.payment_overrides.is_empty()
@@ -1775,7 +1775,9 @@ pub(super) fn verify_month_end_rollforward_conservation(
         .forgiven_cents
         .saturating_add(me_full.principal.activity.forgiven_cents)
         .saturating_add(me_full.interest.corrections.forgiven_cents)
-        .saturating_add(me_full.interest.activity.forgiven_cents);
+        .saturating_add(me_full.interest.activity.forgiven_cents)
+        .saturating_add(me_full.fees.corrections.forgiven_cents)
+        .saturating_add(me_full.fees.activity.forgiven_cents);
     let tot_forg_rep = s
         .total_forgiven_cents
         .saturating_add(s.written_off_small_balance_cents);

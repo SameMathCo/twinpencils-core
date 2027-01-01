@@ -249,6 +249,8 @@ Written by `node scripts/ci/test-doc-coverage.mjs --write` from the tables of th
 | `currentPeriodClamp31st` | [12-hand-over](./12-hand-over.md): option of `ServicingOpeningState` |
 | `currentPeriodForcedByDays` | [12-hand-over](./12-hand-over.md): option of `ServicingOpeningState` |
 | `currentPeriodPaidInterestCents` | [12-hand-over](./12-hand-over.md): option of `ServicingOpeningState` |
+| `currentPeriodPaymentCents` | [12-hand-over](./12-hand-over.md): option of `ServicingOpeningState` |
+| `currentPeriodPaymentCount` | [12-hand-over](./12-hand-over.md): option of `ServicingOpeningState` |
 | `currentPeriodPaymentFrequency` | [12-hand-over](./12-hand-over.md): option of `ServicingOpeningState` |
 | `currentPeriodPreSplitInterestCents` | [12-hand-over](./12-hand-over.md): option of `ServicingOpeningState` |
 | `currentPeriodPreSplitWholeShareInterestCents` | [12-hand-over](./12-hand-over.md): option of `ServicingOpeningState` |
@@ -296,6 +298,7 @@ Written by `node scripts/ci/test-doc-coverage.mjs --write` from the tables of th
 | `DEFAULT` | [18-fee-ledger](./18-fee-ledger.md): value of `FeeCategory` |
 | `deficiencyCents` | [19-mortgages](./19-mortgages.md): in the result `RespaEscrowReport` |
 | `DELINQUENCY` | [18-fee-ledger](./18-fee-ledger.md): value of `FeeCategory` |
+| `delinquencyPaidAheadCents` | [12-hand-over](./12-hand-over.md): option of `ServicingOpeningState` |
 | `delinquencyRemainingCents` | [12-hand-over](./12-hand-over.md): option of `ServicingOpeningUnpaidBill` |
 | `delinquencySatisfied` | [12-hand-over](./12-hand-over.md): option of `ServicingOpeningUnpaidBill` |
 | `delinquencyThresholdCents` | [10-fees](./10-fees.md): option of `ServicingLoanInput` |
@@ -534,6 +537,7 @@ Written by `node scripts/ci/test-doc-coverage.mjs --write` from the tables of th
 | `interestExpenseMinorUnits` | [21-commercial](./21-commercial.md): in the result `LeasePeriodRow` |
 | `interestFromReserveMinorUnits` | [21-commercial](./21-commercial.md): in the result `CreditFacilityPeriodRow` |
 | `interestMinorUnits` | [21-commercial](./21-commercial.md): in the result `CreditFacilityPeriodRow` |
+| `interestOnly` | [12-hand-over](./12-hand-over.md): option of `ServicingOpeningPrepaidPeriod` |
 | `interestOnlyPeriods` | [06-rates-payments-terms](./06-rates-payments-terms.md): option of `ServicingLoanInput` |
 | `interestOnlyPeriodsLeft` | [12-hand-over](./12-hand-over.md): option of `ServicingOpeningState` |
 | `interestReserveMinorUnits` | [21-commercial](./21-commercial.md): option of `CreditFacilityInput` |

@@ -110,17 +110,26 @@ pub fn verify_servicing_report_invariants(
             // `remainingPrincipalCents` yet, but the next `opening` needs it (#119, #164). It is the interest that was
             // paid and is on no bill any more.
             let paid_ahead = input.opening.as_ref().map_or(0, |o| {
-                if o.interest_only_periods_left.is_some_and(|n| n > 0) {
+                if o.interest_only_periods_left.is_some_and(|n| n > 0)
+                    || o.prepaid_future_periods.iter().any(|p| p.interest_only)
+                {
                     o.paid_ahead_cents.max(0)
                 } else {
                     0
                 }
             });
+            let prepaid_io_int = input.opening.as_ref().map_or(0, |o| {
+                o.prepaid_future_periods
+                    .iter()
+                    .filter(|p| p.interest_only)
+                    .map(|p| p.paid_interest_cents.max(0))
+                    .fold(0i64, i64::saturating_add)
+            });
             let has_interest_only = input.interest_only_periods > 0
-                || input
-                    .opening
-                    .as_ref()
-                    .is_some_and(|o| o.interest_only_periods_left.is_some_and(|n| n > 0));
+                || input.opening.as_ref().is_some_and(|o| {
+                    o.interest_only_periods_left.is_some_and(|n| n > 0)
+                        || o.prepaid_future_periods.iter().any(|p| p.interest_only)
+                });
             let io_moved: i64 = if input.billing_model == BillingModel::Amortized && has_interest_only {
                 let on_bills = report
                     .bills
@@ -129,6 +138,7 @@ pub fn verify_servicing_report_invariants(
                     .fold(0i64, i64::saturating_add);
                 s.total_paid_interest_cents
                     .saturating_add(paid_ahead)
+                    .saturating_add(prepaid_io_int)
                     .saturating_sub(on_bills)
                     .max(0)
             } else {
@@ -652,7 +662,10 @@ pub fn verify_servicing_report_invariants(
                 .bills
                 .iter()
                 .map(|b| {
-                    if b.paid_fees_cents > 0 {
+                    let is_due_before_snap = Ymd::parse(&b.due_date).is_some_and(|d| d < snap_d);
+                    if !is_due_before_snap {
+                        b.paid_interest_cents.saturating_add(b.paid_principal_cents)
+                    } else if b.paid_fees_cents > 0 {
                         b.total_due_cents.saturating_sub(b.remaining_due_cents).max(0)
                     } else {
                         b.total_paid_cents
@@ -728,6 +741,7 @@ pub fn verify_servicing_report_invariants(
     // Issue #140 & #167: Verify bill-vs-trace interest split parity on clean loans without IO-overpay moves,
     // opening unpaid interest, post-near-payoff residual settlement, unused-day/unearned interest credits,
     // dated-fee bill-gap credits (#48), or AMORTIZED added-interest bill-gap credits (#167).
+    let mut dated_fee_gap_cap_outer = 0i64;
     if bill_conservation_ok && total_slice_gap > 0 {
         // A bill that asks nothing any more gets its own fee on top: the regular amount paid it before it opened,
         // or a known re-age / MODIFY(pastDueBills: CLEAR) dropped it (#374, #375).
@@ -790,10 +804,22 @@ pub fn verify_servicing_report_invariants(
                 .max(0)
                 .saturating_add(early_bill_fees)
         };
+        dated_fee_gap_cap_outer = dated_fee_gap_cap;
         let opening_paid_ahead_cap = input
             .opening
             .as_ref()
-            .map(|o| o.paid_ahead_cents.max(0))
+            .map(|o| {
+                let prepaid_io = if input.billing_model == BillingModel::Amortized {
+                    o.prepaid_future_periods
+                        .iter()
+                        .filter(|p| p.interest_only)
+                        .map(|p| p.paid_interest_cents.max(0))
+                        .fold(0i64, i64::saturating_add)
+                } else {
+                    0
+                };
+                o.paid_ahead_cents.max(0).saturating_add(prepaid_io)
+            })
             .unwrap_or(0);
         let added_interest_cap = if input.billing_model == BillingModel::Amortized {
             let trace_unbilled_int: i64 = report
@@ -845,12 +871,13 @@ pub fn verify_servicing_report_invariants(
         }
     }
     let has_dated_fee_gap = !input.fees_count_toward_delinquency
-        && report.deposit_traces.iter().any(|t| {
-            t.active && t.applied_as_of_snapshot && {
-                let per_term: i64 = t.bill_allocations.iter().map(|a| a.allocated_fees_cents).sum();
-                t.allocated_fees_cents > per_term
-            }
-        });
+        && (dated_fee_gap_cap_outer > 0
+            || report.deposit_traces.iter().any(|t| {
+                t.active && t.applied_as_of_snapshot && {
+                    let per_term: i64 = t.bill_allocations.iter().map(|a| a.allocated_fees_cents).sum();
+                    t.allocated_fees_cents > per_term
+                }
+            }));
     if bill_conservation_ok
         && input.opening.is_none()
         && s.unused_interest_credit_cents == 0
@@ -1549,6 +1576,7 @@ pub fn verify_servicing_report_invariants(
                     && t.allocated_fees_cents == 0
                     && t.excess_to_principal_cents == 0
                     && t.unallocated_excess_cents == 0
+                    && t.net_applied_cents == b.total_paid_cents
                     && t.loan_principal_before_cents == b.opening_balance_cents
             }) {
                 // Interest pushed out of an earlier payment by a dated fee is collected here on top (#123, #122).
@@ -2626,10 +2654,12 @@ pub fn verify_servicing_report_invariants(
                                 // paid_principal_cents (`amort_io_overpaid_credit_final`) while keeping loan-level
                                 // remaining_principal_cents unchanged until payoff/settlement consumes that credit (#119.3/#164).
                                 let io_reclass_credit = if input.interest_only_periods > 0
-                                    || input
-                                        .opening
-                                        .as_ref()
-                                        .is_some_and(|o| o.interest_only_periods_left.is_some_and(|n| n > 0))
+                                    || input.opening.as_ref().is_some_and(|o| {
+                                        o.interest_only_periods_left.is_some_and(|n| n > 0)
+                                            || o.prepaid_future_periods
+                                                .iter()
+                                                .any(|p| p.interest_only)
+                                    })
                                 {
                                     let sum_bill_paid_prin: i64 = report
                                         .bills

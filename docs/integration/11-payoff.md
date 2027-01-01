@@ -2,7 +2,7 @@
 
 ## What closes the loan today
 
-`summary.payoffQuoteCents` is the amount that closes the loan on `snapshotDate`. Pay exactly that on that day, and the loan is closed. One cent less leaves one cent open. For a payoff letter, set `snapshotDate` to the day the money will arrive, not to today.
+`summary.payoffQuoteCents` is the amount that closes the loan on `snapshotDate`. Pay exactly that on that day, and the loan is closed. One cent less leaves one cent open. For a payoff letter, set `snapshotDate` to the day the money will arrive, not to today. On a day with a same-day change (such as `MODIFY` dropping unpaid interest or a rate/term recalculation), deposits run in Phase 6 before changes in Phase 7 ([ADR 0011](../decisions/0011-same-day-event-order.md)), so quote the next day if the payoff should happen after the change takes effect.
 
 | Part of the payoff | Field in `report.summary` |
 |---|---|

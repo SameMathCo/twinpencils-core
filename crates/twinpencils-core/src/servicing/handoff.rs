@@ -315,11 +315,18 @@ pub(super) fn build_closing_handoff(
     let first_open_bill_idx: Option<usize> = if cls.is_paid_in_full {
         None
     } else if ctx.input.billing_model == BillingModel::MonthlyOnBalance {
-        // Issue #69 Case 1: NEVER advance `nextDueDate` past a bill whose monthly interest hasn't been assessed yet!
+        // Issue #69 Case 1 & #381 Point 3: NEVER advance `nextDueDate` past a bill whose monthly
+        // interest hasn't been assessed yet, AND never re-include a bill already passed by
+        // `mob_closing_next_bill_idx` just because its due date moved past `mob_assessed_cutoff`!
         state.bills
             .iter()
             .zip(ctx.bill_dates.iter())
-            .position(|(b, &(_, d))| d > ctx.snapshot && (d > mob_assessed_cutoff || b.remaining_due_cents > 0))
+            .enumerate()
+            .position(|(i, (b, &(_, d)))| {
+                d > ctx.snapshot
+                    && ((i >= mob.mob_closing_next_bill_idx && d > mob_assessed_cutoff)
+                        || b.remaining_due_cents > 0)
+            })
             // What is still owed goes on the last bill during forecast; keep the next bill even if its
             // interest was charged early inside the window (#299).
             .or_else(|| {
@@ -936,10 +943,14 @@ pub(super) fn build_closing_handoff(
                     opening_balance_cents: b.opening_balance_cents,
                     paid_interest_cents: b.paid_interest_cents.saturating_sub(waited(i)).max(0),
                     charged_on: None,
+                    interest_only: ctx.is_io_bill.get(i).copied().unwrap_or(false),
                 })
                 .collect();
-            // #373: Carry prepaid periods from an earlier hand-over on their current due dates and interest.
-            for &(period_start, due, opening_balance_cents, paid_interest_cents) in ctx.opening_prepaid_periods {
+            // #373 & #381 Point 4: Carry prepaid periods from an earlier hand-over on their current
+            // due dates, interest, and interest-only flag.
+            for (k, &(period_start, due, opening_balance_cents, paid_interest_cents)) in
+                ctx.opening_prepaid_periods.iter().enumerate()
+            {
                 let due_iso = due.to_iso();
                 if due > ctx.snapshot && paid_interest_cents > 0 && !list.iter().any(|x| x.due_date == due_iso) {
                     list.push(ServicingOpeningPrepaidPeriod {
@@ -948,6 +959,7 @@ pub(super) fn build_closing_handoff(
                         opening_balance_cents,
                         paid_interest_cents,
                         charged_on: None,
+                        interest_only: ctx.opening_prepaid_io.get(k).copied().unwrap_or(false),
                     });
                 }
             }
@@ -1030,8 +1042,110 @@ pub(super) fn build_closing_handoff(
     };
     let held_payments: Vec<ServicingDeposit> = ctx.input.deposits.iter().filter(is_held).cloned().collect();
 
+    let has_active_scra_rate = ctx.parsed_changes.iter().any(|pc| {
+        pc.eff <= ctx.snapshot
+            && matches!(
+                pc.change,
+                ServicingChange::Rate {
+                    payment: RateChangePaymentRule::ReduceByInterestSaved,
+                    until,
+                    ..
+                } if until
+                    .as_deref()
+                    .and_then(Ymd::parse)
+                    .is_none_or(|u| u > ctx.snapshot)
+            )
+    });
+    let (closing_current_period_payment_cents, closing_current_period_payment_count) =
+        if !cls.is_paid_in_full && ctx.closing_regular_pmt > 0 && !has_active_scra_rate {
+            first_future_bill_idx
+                .and_then(|fi| {
+                    let b = state.bills.get(fi)?;
+                    if fi + 1 >= state.bills.len()
+                        || b.reopened.is_some()
+                        || ctx.is_io_bill.get(fi).copied().unwrap_or(false)
+                        || ctx.skipped_set.contains(&b.bill_no)
+                        || b.closing_balance_cents <= ctx.balloon_cents
+                    {
+                        return None;
+                    }
+                    let inst_base = b
+                        .scheduled_interest_cents
+                        .saturating_add(b.scheduled_principal_cents)
+                        .saturating_sub(*state.closing_next_bill_int)
+                        .max(0);
+                    if inst_base <= 0 || inst_base == ctx.closing_regular_pmt {
+                        return None;
+                    }
+                    let mut count = 1usize;
+                    for k in (fi + 1)..state.bills.len() {
+                        if k + 1 >= state.bills.len() {
+                            break;
+                        }
+                        let bk = &state.bills[k];
+                        if bk.reopened.is_some()
+                            || ctx.is_io_bill.get(k).copied().unwrap_or(false)
+                            || ctx.skipped_set.contains(&bk.bill_no)
+                            || bk.closing_balance_cents <= ctx.balloon_cents
+                        {
+                            break;
+                        }
+                        let kb = bk
+                            .scheduled_interest_cents
+                            .saturating_add(bk.scheduled_principal_cents)
+                            .max(0);
+                        if kb == inst_base {
+                            count += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    Some((Some(inst_base), (count > 1).then_some(count as u32)))
+                })
+                .unwrap_or((None, None))
+        } else {
+            (None, None)
+        };
+    let closing_delinquency_paid_ahead_cents = if !cls.is_paid_in_full {
+        match (ctx.input.delinquency_threshold_pct_bps, first_future_bill_idx) {
+            (Some(pct_bps), Some(fi)) => {
+                let pct_rem = pct_rule_status_remaining(
+                    state.bills,
+                    pct_bps,
+                    ctx.input.opening.as_ref(),
+                    ctx.post_maturity_interest_cents.max(0),
+                    cls.last_bill_orig_total_due,
+                );
+                let mut ahead = 0i64;
+                for (i, b) in state.bills.iter().enumerate().skip(fi) {
+                    let full = b.total_due_cents.max(0);
+                    let cash_rem = b.remaining_due_cents.max(0);
+                    let non_slice = full.saturating_sub(cash_rem);
+                    let tol = bill_delinquency_limit_cents(0, Some(pct_bps), full);
+                    let base_init = if non_slice > 0 && cash_rem <= tol {
+                        0
+                    } else {
+                        cash_rem
+                    };
+                    ahead = ahead.saturating_add(
+                        base_init
+                            .saturating_sub(pct_rem.get(i).copied().unwrap_or(cash_rem).max(0))
+                            .max(0),
+                    );
+                }
+                (ahead > 0).then_some(ahead)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
     let closing_snapshot = ServicingOpeningState {
         without_late_fees: None,
+        current_period_payment_cents: closing_current_period_payment_cents,
+        current_period_payment_count: closing_current_period_payment_count,
+        delinquency_paid_ahead_cents: closing_delinquency_paid_ahead_cents,
         held_payments,
         signed_start_date,
         earlier_due_dates,

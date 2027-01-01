@@ -27,7 +27,7 @@ class ConformanceTest {
         assertEquals(1, TwinPencils.abiVersion());
         assertTrue(TwinPencils.maxMonetaryCents() > 0);
         String ver = TwinPencils.coreVersion();
-        assertTrue(ver.contains("twinpencils-core 0.30.0"), ver);
+        assertTrue(ver.contains("twinpencils-core 0.31.0"), ver);
         assertTrue(ver.contains("Rust/FFI"), ver);
     }
 

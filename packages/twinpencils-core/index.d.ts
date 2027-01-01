@@ -2351,6 +2351,8 @@ export interface ServicingOpeningPrepaidPeriod {
   paidInterestCents: number;
   /** `MONTHLY_ON_BALANCE`: the day of the early payment that charged this period ahead (#326). */
   chargedOn?: string;
+  /** `AMORTIZED`: true when this prepaid future period is an interest-only period whose interest still lowers if later principal payments arrive before its due date (#381 Point 4). */
+  interestOnly?: boolean;
 }
 
 export interface ServicingOpeningState {
@@ -2507,6 +2509,12 @@ export interface ServicingOpeningState {
   currentPeriodForcedByDays?: boolean;
   /** The same loan on `asOf` without any late fee. The next run works out its late fees on it (`lateFeeRule.antiPyramiding`, #293). */
   withoutLateFees?: ServicingOpeningState;
+  /** Payment amount of the first post-handoff bill (`nextDueDate`) when it differs from `regularPaymentCents` (#381 Point 1). */
+  currentPeriodPaymentCents?: number;
+  /** Number of consecutive post-handoff bills starting at `nextDueDate` that use `currentPeriodPaymentCents` (defaults to `1`, #381). */
+  currentPeriodPaymentCount?: number;
+  /** With `delinquencyThresholdPctBps`: extra delinquency-status credit carried forward onto `nextDueDate` (and later bills) beyond `paidAheadCents` (#381 Point 2). */
+  delinquencyPaidAheadCents?: number;
 }
 
 export type ServicingChange =
@@ -3703,7 +3711,7 @@ export interface ServicingLoanInput {
   /** Optional per-period due-date overrides. `period` is 1-based; when `opening` is present, `period: 1` targets the first future bill (`nextDueDate`). Emits `UNUSED_DUE_DATE_OVERRIDE` if a period matches no bill. */
   dueDateOverrides?: ServicingDueDateOverride[];
   /**
-   * `true` puts all money above the bills due on principal. The next bill stays due in full and the loan ends earlier.
+   * `true` puts all money above the bills due on principal (when nothing is due yet, an early payment still pays the next bill first). The next bill stays due in full and the loan ends earlier.
    * Use it when: The agreement says that a prepayment does not delay the next payment.
    * Left out: `false`: the money pays the next bills ahead
    * Guide: 07-payments
@@ -4608,7 +4616,10 @@ export interface CompareInterestMethodsReport {
 }
 
 export interface MonthEndBucketActivity {
-  /** New interest or fees. In `principal`: interest or fees that were added to the balance. Guide: 15-portfolios */
+  /**
+   * New interest or fees. In `principal`: interest or fees that were added to the balance. When unpaid interest is capitalized (`ADD_TO_PRINCIPAL`), the moved interest appears in `principal.*.chargedCents` and reduces `interest.*.chargedCents` (which can make `interest.*.chargedCents` negative in that period).
+   * Guide: 15-portfolios
+   */
   chargedCents: number;
   /** What payments paid, without money that was sent back. Negative when a payment was returned. Guide: 15-portfolios */
   paidCents: number;

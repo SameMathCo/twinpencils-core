@@ -16,7 +16,7 @@ When multiple events share the same civil date `d`, they are processed in seven 
 6. Cash `deposits` with `effectiveDate == d` (input order for ties). Forward-dated cash refunds on `d` follow [ADR 0001](./0001-money-sent-back.md) and run before schedule rebuilds (`forgiveRemaining`, `MODIFY` Phase B, `FREQUENCY`, `RE_AGE`, #171).
 7. Same-day settlement `FORGIVE` (`forgiveRemaining: true`, `effectiveDate == d`), combined same-day `RATE` / `TERM` / `PAYMENT` recalculation batch, and same-day `MODIFY` (`effectiveDate == d`).
    - **When bills were overdue before Phase 6 deposits (#315, #319 Point 10):** The recalculated payment uses the pre-payment balance minus principal paid **beyond** the overdue bills. Paying nothing, `$0.01`, half, or all of what is due on `d` produces the **same** future bills; paying more than due or extra principal lowers the new payment.
-   - **Same-day `MODIFY` with `pastDueBills: 'KEEP'` in `MONTHLY_ON_BALANCE` (#319 Point 9):** The pre-modify stub settles before Phase 6 deposits reduce the balance so paying an open bill on the `MODIFY` day cannot change the new plan's payment.
+   - **Same-day `MODIFY` with `pastDueBills: 'KEEP'` and `unpaidInterest: 'KEEP'` or `'ADD_TO_PRINCIPAL'` in `MONTHLY_ON_BALANCE` (#319 Point 9, #384):** The pre-modify stub settles before Phase 6 deposits reduce the balance so paying an open bill on the `MODIFY` day cannot change the new plan's payment. When `unpaidInterest: 'FORGIVE'`, Phase 6 deposits pay open bills first and Phase 7 drops whatever unpaid interest remains.
 
 ## Where it comes from
 
