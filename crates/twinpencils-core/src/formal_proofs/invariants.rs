@@ -3146,6 +3146,9 @@ pub fn verify_servicing_report_invariants(
                         ServicingChange::Modify { .. } | ServicingChange::Frequency { .. }
                     )
                 });
+                let whole_by_days_extra = input.billing_model == BillingModel::MonthlyOnBalance
+                    && !input.partial_months.period_length_is_by_days()
+                    && input.partial_months.extra_principal_is_by_days();
                 skip_line_days
                     || report.accrual_lines.iter().all(|l| {
                         if l.convention != DayCountConvention::Thirty360Us {
@@ -3155,7 +3158,74 @@ pub fn verify_servicing_report_invariants(
                             if td < fd {
                                 return true;
                             }
-                            l.days == days_across_anchors(fd, td, DayCountConvention::Thirty360Us, def_anc, &sched)
+                            let adr_0007_actual_days = input.billing_model
+                                == BillingModel::MonthlyOnBalance
+                                && l.note.as_deref()
+                                    == Some("Monthly-on-balance partial-month billing (BY_DAYS)")
+                                && report.bills.iter().enumerate().any(|(bi, b)| {
+                                    let (Some(p_start), Some(p_due)) =
+                                        (Ymd::parse(&b.period_start), Ymd::parse(&b.due_date))
+                                    else {
+                                        return false;
+                                    };
+                                    if !(p_start <= fd && td <= p_due) {
+                                        return false;
+                                    }
+                                    let bill_freq = if bi == onboarding_n {
+                                        input
+                                            .opening
+                                            .as_ref()
+                                            .and_then(|o| o.current_period_payment_frequency)
+                                            .unwrap_or(input.payment_frequency)
+                                    } else {
+                                        input.payment_frequency
+                                    };
+                                    let bill_anc = p_ancs.get(bi).copied().unwrap_or(sub_a);
+                                    let sm_pair = input.due_days.unwrap_or_else(|| {
+                                        crate::servicing::PaymentFrequency::default_semi_monthly_pair(
+                                            bill_anc,
+                                        )
+                                    });
+                                    let Some((_, _, bill_ppy, force)) =
+                                        crate::servicing::mob_whole_period_share_at(
+                                            p_start,
+                                            p_due,
+                                            p_start,
+                                            p_due,
+                                            bill_freq,
+                                            bill_anc,
+                                            sm_pair,
+                                            false,
+                                            false,
+                                            whole_by_days_extra,
+                                        )
+                                    else {
+                                        return false;
+                                    };
+                                    force
+                                        || bill_ppy == 0
+                                        || 360 % bill_ppy != 0
+                                        || def_anc.is_none()
+                                        || days_across_anchors(
+                                            p_start,
+                                            p_due,
+                                            DayCountConvention::Thirty360Us,
+                                            def_anc,
+                                            &sched,
+                                        ) != (360 / bill_ppy) as i64
+                                });
+                            let expected_days = if adr_0007_actual_days {
+                                fd.days_between(td)
+                            } else {
+                                days_across_anchors(
+                                    fd,
+                                    td,
+                                    DayCountConvention::Thirty360Us,
+                                    def_anc,
+                                    &sched,
+                                )
+                            };
+                            l.days == expected_days
                         } else {
                             true
                         }

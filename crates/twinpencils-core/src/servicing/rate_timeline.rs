@@ -1,6 +1,6 @@
 use super::helpers::{event_known_on, round_whole_period_interest};
 use super::types::*;
-use crate::calendar::{resolve_rate_millionths, DayCountConvention};
+use crate::calendar::{days_across_anchors, resolve_rate_millionths, DayCountConvention};
 use crate::date::Ymd;
 use crate::dsi::{accrue_across_rates_and_anchors, AccrualStretchLine};
 use crate::rounding::{round_rational, RoundingMode};
@@ -140,11 +140,13 @@ impl EffectiveRateTimeline {
 }
 
 /// Shared accrual helper for `MONTHLY_ON_BALANCE` (#211 Small #3, #237, #262, ADR 0007):
-/// When `whole_period_share == Some((p_start, p_due, period_ppy))` and the convention uses actual days
-/// (`ACTUAL_365`, `ACTUAL_ACTUAL`, `ACTUAL_360`, or `THIRTY_ACTUAL`), `THIRTY_360`/`THIRTY_360_US`
-/// on weekly/bi-weekly periods (`52`/`26`), or `ACTUAL_ACTUAL_ICMA` on semi-monthly periods (`24`),
-/// each sub-stretch `[a, b)` inside the whole standard period receives its exact day share of
-/// `1 / period_ppy`: `actual_days(a, b) / (actual_days(p_start, p_due) * period_ppy)`.
+/// When `whole_period_share == Some((p_start, p_due, period_ppy, force))` and either `force` is set,
+/// the convention uses actual days (`ACTUAL_365`, `ACTUAL_ACTUAL`, `ACTUAL_360`, or `THIRTY_ACTUAL`),
+/// `THIRTY_360`/`THIRTY_360_US` has `360 % period_ppy != 0` (`52`/`26`), no anchor day, or an anchored
+/// 30/360 period length different from `360 / period_ppy` (e.g. uneven `SEMI_MONTHLY` pairs `[16, 31]`
+/// or `[1, 15]`), or `ACTUAL_ACTUAL_ICMA` on semi-monthly periods (`24`), each sub-stretch `[a, b)`
+/// inside the whole standard period receives its exact day share of `1 / period_ppy`:
+/// `actual_days(a, b) / (actual_days(p_start, p_due) * period_ppy)`.
 /// Otherwise delegates directly to `accrue_across_rates_and_anchors`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn mob_accrue_across_rates_and_anchors(
@@ -173,7 +175,18 @@ pub(crate) fn mob_accrue_across_rates_and_anchors(
         || (matches!(
             convention,
             DayCountConvention::Thirty360 | DayCountConvention::Thirty360Us
-        ) && whole_period_share.is_some_and(|(_, _, p_ppy, _)| p_ppy == 52 || p_ppy == 26))
+        ) && whole_period_share.is_some_and(|(p_start, p_due, p_ppy, _)| {
+            p_ppy == 0
+                || 360 % p_ppy != 0
+                || default_anchor_day.is_none()
+                || days_across_anchors(
+                    p_start,
+                    p_due,
+                    convention,
+                    default_anchor_day,
+                    anchor_schedule,
+                ) != (360 / p_ppy) as i64
+        }))
         || (convention == DayCountConvention::ActualActualIcma
             && whole_period_share.is_some_and(|(_, _, p_ppy, _)| p_ppy == 24));
     if let (true, Some((p_start, p_due, p_ppy, _))) = (uses_actual_share, whole_period_share) {
