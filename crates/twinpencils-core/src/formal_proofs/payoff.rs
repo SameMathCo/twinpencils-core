@@ -2320,7 +2320,8 @@ pub(super) fn verify_payoff_invariant(
                     };
                 }
                 // The payments of one day: what was open on the bills before them, the fees that left a gap no bill has got yet, and their cash.
-                let mut mob_gap_day: Option<(Ymd, Vec<i64>, i64, i64, Vec<(usize, i64)>)> = None;
+                type MobGapDay = (Ymd, Vec<i64>, i64, i64, Vec<(usize, i64)>);
+                let mut mob_gap_day: Option<MobGapDay> = None;
                 for t in &report.deposit_traces {
                     if !t.active || !t.applied_as_of_snapshot || t.held_until_due_date.is_some() || t.net_applied_cents == 0 {
                         continue;
